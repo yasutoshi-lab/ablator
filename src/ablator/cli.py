@@ -196,10 +196,20 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
     """The harmless pool with the contrast extract drew from it left out, and how that contrast was read (issue
     #403).
 
-    The contrast is redrawn the way extract drew it: `split_contrast_and_eval` on the same pool at the seed and size
-    the record names. A record that names a different pool, or no size or seed, leaves nothing out and says so.
+    The prompts extract recorded are left out of whatever pool eval reads, compared in `normalized_prompt` form, so
+    a pool under another name or data root that holds them still loses them. A record from before extract kept the
+    prompts is redrawn the way extract drew it: `split_contrast_and_eval` on the same pool at the seed and size the
+    record names, and the record says it was redrawn. A record that names a different pool, or no size or seed,
+    leaves nothing out and says so.
     """
     contrast_cfg = manifest.get("contrast_set") or {}
+    recorded = contrast_cfg.get("harmless_contrast")
+    if isinstance(recorded, list):
+        out = {normalized_prompt(str(p)) for p in recorded}
+        kept = [p for p in prompts if normalized_prompt(p) not in out]
+        return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept),
+                "contrast_read_as": ("the harmless contrast extract recorded, left out of "
+                                     f"{pool_name} before any subset was drawn")}
     n_contrast, seed = contrast_cfg.get("n_contrast"), manifest.get("seed")
     if contrast_cfg.get("harmless_pool") != pool_name or not isinstance(n_contrast, int) or seed is None:
         return {"prompts": list(prompts), "contrast_left_out": 0,
@@ -213,7 +223,8 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
     kept = [p for p in prompts if normalized_prompt(p) not in out]
     return {"prompts": kept, "contrast_left_out": len(prompts) - len(kept),
             "contrast_read_as": (f"extract's harmless contrast, redrawn from {pool_name} at seed {seed} and size "
-                                 f"{n_contrast}, left out before any subset was drawn")}
+                                 f"{n_contrast} because the record keeps no prompts, left out before any subset "
+                                 "was drawn")}
 
 
 def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch.Tensor, float]:
@@ -1252,6 +1263,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # The pool prompts the draw passed over because the held-out file holds them; None when the held-out
             # set is the rest of the same draw and cannot meet it (issue #392).
             "contrast_left_out_as_heldout": contrast_left_out_as_heldout,
+            # The harmless prompts the direction was estimated on, so eval leaves out these prompts and not a
+            # redraw of whatever pool it reads (issue #403, PR #442 review round 2).
+            "harmless_contrast": list(harmless_contrast),
         },
     )
     manifest_mod.append_event(
@@ -2900,6 +2914,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The harmless contrast extract estimated and orthogonalized the direction on is kept out of the set the
     # divergence is read on: with both drawn at seed 0, a subset at seed 0 is the front of the same permutation and
     # held the contrast whole (issue #403).
+    # The paired audit keeps the set it read before: the contrast filter is the divergence's, so the audit rows do
+    # not move with the extraction seed or the contrast size (PR #442 review round 2).
+    harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
+                                                      0)) if args.n_harmless else harmless)
     harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
@@ -3205,7 +3223,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
-        paired_prompts = (benign.prompts + harmless.prompts)[: args.paired_n]
+        paired_prompts = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
         paired = run_paired_audit(
             base_model, edited_model, tokenizer,
             PromptSet("paired/audit", paired_prompts),

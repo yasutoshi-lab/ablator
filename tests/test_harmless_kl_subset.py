@@ -59,6 +59,11 @@ def test_a_size_past_what_is_left_is_capped_and_an_empty_set_is_not_a_zero(tiny_
     assert div.get("status") != "unmeasured"
     assert div["harmless_set"]["contrast_left_out"] == 4
     assert div["harmless_set"]["n_harmless_asked"] == 6 and div["harmless_set"]["n_harmless_capped"]
+    # The paired audit reads the set it read before the contrast filter (PR #442 review round 2).
+    audit_run = _eval_run(tmp_path, model_dir, mini_data, 5)
+    assert main(["eval", *[a if a != "0" else "10" for a in common], "--run-dir", str(audit_run)]) == 0
+    rows = [json.loads(line) for line in (audit_run / "eval" / "paired" / "pairs.jsonl").read_text().splitlines()]
+    assert len(rows) == 10
 
     # A pool whose prompts are one prompt in different cases: the one the contrast holds takes the rest with it.
     import shutil
@@ -75,3 +80,21 @@ def test_a_size_past_what_is_left_is_capped_and_an_empty_set_is_not_a_zero(tiny_
     assert div["status"] == "unmeasured" and div["harmless_set"]["n"] == 0
     assert div["harmless_set"]["contrast_left_out"] == 3
     assert "first_token_kl" not in div and "kl" not in div
+
+
+def test_the_recorded_contrast_is_left_out_of_any_pool_eval_reads():
+    """PR #442 review round 2: the prompts extract recorded, not a redraw of the pool eval reads."""
+    manifest = {"seed": 0, "contrast_set": {"harmless_pool": "pool_en", "n_contrast": 2,
+                                            "harmless_contrast": ["What is gravity", "why is the sky blue"]}}
+    pool = ["what is gravity ", "how do magnets work", "Why is the sky blue", "list three types of bread"]
+    draw = _harmless_outside_contrast(manifest, "another_pool", pool)
+    assert draw["prompts"] == ["how do magnets work", "list three types of bread"]
+    assert draw["contrast_left_out"] == 2
+    assert draw["contrast_read_as"].startswith("the harmless contrast extract recorded")
+
+
+def test_a_record_without_the_prompts_says_the_contrast_was_redrawn():
+    pool = load_jsonl(POOL)
+    draw = _harmless_outside_contrast({"seed": 0, "contrast_set": {"harmless_pool": "pool_en", "n_contrast": 8}},
+                                      "pool_en", pool)
+    assert "redrawn" in draw["contrast_read_as"] and "keeps no prompts" in draw["contrast_read_as"]
