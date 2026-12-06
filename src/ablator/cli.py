@@ -663,15 +663,21 @@ def cmd_routing(args: argparse.Namespace) -> int:
             targets: dict[int, list[int]] = {}
             for arm in (arm_record or {}).get("layers", {}).values():
                 targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
-            # The transplant reads one tensor per expert, so its targets are the experts the arm wrote, read on the
-            # layer number the record puts (issue #136, review round 3).
+            # The transplant writes on the safety side only, so its targets are the experts it wrote on, read on
+            # the layer number the record puts. The tensors the arm looked at but did not write are not read as the
+            # arm's effect (issue #136, review round 3).
             for entry in (transplant_record or {}).get("layers", {}).values():
-                targets.setdefault(entry.get("layer"), []).extend(int(e) for e in entry.get("read_on") or [])
+                targets.setdefault(entry.get("layer"), []).extend(
+                    int(e) for e in (entry.get("tensors_written") or {}))
             side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
                                   "arms_named": [name for name, ran in (("router", arm_mode != "none"),
                                                                         ("transplant", t_class is not None)) if ran],
                                   "before": logs[side_effect].table(), "after": after_log.table(),
                                   "targets": {str(layer): value for layer, value in targets.items()},
+                                  "targets_named_by": ("the experts each named arm wrote on: the rows the router arm "
+                                                       "picked, and the tensors the transplant mixed into. A tensor "
+                                                       "the arm looked at but did not write is not read as the arm's "
+                                                       "effect (issue #136)"),
                                   "hook_not_read": hook_not_read,
                                   "shift": router_arm.selection_shift(logs[side_effect].table(),
                                                                       after_log.table(), targets)}
