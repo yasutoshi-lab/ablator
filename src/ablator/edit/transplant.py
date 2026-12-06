@@ -94,7 +94,8 @@ def puts_down_proj(name: str) -> dict:
 def classify_experts(scale_record: dict, expert_count: int | None, direction: torch.Tensor | None,
                      method: str, tensors: dict[int, torch.Tensor],
                      safety_count: int | None = None, layer: int | None = None,
-                     layer_named_by: str | None = None, rows: dict[int, torch.Tensor] | None = None) -> dict:
+                     layer_named_by: str | None = None, rows: dict[int, torch.Tensor] | None = None,
+                     direction_source: str | None = None) -> dict:
     """Which experts are safety and which are capability, and the reading that decided it (issue #133, #136).
 
     `routing_statistics` reads the two sides the run named: the experts the harmful side put more weight on are
@@ -143,6 +144,16 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
         return {"method": method, "safety": [int(e) for e in safety], "capability": [int(e) for e in capability],
                 "not_scored": unscored,
                 "scored_on": "the router row the name puts for each expert, read against the direction",
+                # A direction that read nothing answers no score, so every row ties at 0 and the set the count takes
+                # is decided by the order the arm read the experts, not by the direction. The record names that as
+                # the side that decided it (issue #136, review round 5).
+                "ties_named_by": ("the order the arm read the experts decided the set, because every row scored the "
+                                   "same against the direction"
+                                   if scored and len(set(round(v, 12) for v in scored.values())) == 1 else
+                                   "the scores differ, so no tie decided the set"),
+                "direction_named_by": (f"the direction the run named ({direction_source})"
+                                       if direction_source else
+                                       "the direction this call read, which the arm scores each layer against"),
                 "safety_count_named_by": (f"the top {len(safety)} rows by the inner product against the direction, "
                                           f"{decided}"
                                           + (", which answers no safety expert" if not safety else "")
@@ -304,7 +315,7 @@ def transplant_search_space(blend_range: list[float] | None, count_range: list[i
 
 def apply_transplant(model, blend: float, classification: str, direction: torch.Tensor | None = None,
                      scale_record: dict | None = None, write_weights: bool = True,
-                     safety_count: int | None = None) -> dict:
+                     safety_count: int | None = None, direction_source: str | None = None) -> dict:
     """Run the transplant on the routed experts the arm can read as one tensor, and record what it wrote (issue #136).
 
     An expert reaches the arm two ways: the name puts it as a path part, or the shape names the axis against the
@@ -403,7 +414,8 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         read = classify_experts(scale_record or {}, count, direction, classification,
                                 {int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)},
                                 safety_count=safety_count, layer=layer, layer_named_by=holder["layer_named_by"],
-                                rows={int(e): rows_for_layer[int(e)]["row"] for e in sorted(rows_for_layer)})
+                                rows={int(e): rows_for_layer[int(e)]["row"] for e in sorted(rows_for_layer)},
+                                direction_source=direction_source)
         mean, mean_named = mean_of({int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)}, read["capability"])
         entry = {"layer": layer, "layer_named_by": holder["layer_named_by"],
                  "read_on": sorted(tensors),

@@ -69,6 +69,16 @@ def test_the_static_classification_scores_the_router_row_and_names_the_side_that
                               rows={0: torch.ones(4), 1: torch.ones(4)})
     assert unread["safety"] == [] and unread["not_scored"] == [0, 1]
 
+    # A direction that read nothing answers no score, so every row ties and the order the arm read the experts
+    # decides the set. The record names which side decided it, and names the direction the run put.
+    tied = classify_experts({}, EXPERTS, torch.zeros(HIDDEN), "static_projection", tensors=TENSORS,
+                            rows={e: torch.ones(HIDDEN) for e in range(EXPERTS)},
+                            direction_source="the direction file the run named (/tmp/direction.safetensors)")
+    assert tied["safety"] == [0, 1] and "every row scored the same" in tied["ties_named_by"]
+    assert tied["direction_named_by"].startswith("the direction file the run named")
+    assert "the scores differ" in classify_experts({}, EXPERTS, DIRECTION, "static_projection",
+                                                    tensors=TENSORS, rows=ROWS)["ties_named_by"]
+
 
 def test_the_statistics_classify_the_sides_the_run_named_and_leave_excluded_experts_out():
     scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.2, 0.1, None, -0.5, 0.0],

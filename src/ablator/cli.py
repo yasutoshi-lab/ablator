@@ -594,7 +594,10 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 return 1
             transplant_record = transplant_arm.apply_transplant(model, t_blend, t_class,
                                                                 direction=t_read_direction, scale_record=scale,
-                                                                safety_count=t_count)
+                                                                safety_count=t_count,
+                                                                direction_source=(
+                                                                    f"the direction file the run named ({t_direction})"
+                                                                    if t_direction else None))
             # The transplant is a weight write, so the after reading runs on the model the arm left. There is no
             # hook side to attach here (issue #136).
         # The hook path writes no weight, so the after reading has to run through the hook the arm named. Without
@@ -1896,7 +1899,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                                          getattr(args, "transplant_classification", None),
                                                          direction=edit_direction,
                                                          scale_record=transplant_scale,
-                                                         safety_count=getattr(args, "transplant_safety_count", None))
+                                                         safety_count=getattr(args, "transplant_safety_count", None),
+                                                         direction_source=(
+                                                             "the direction this call read, at the layer the extract "
+                                                             "put it. The arm scores each layer's row against this "
+                                                             "one vector, so a layer past the direction's layer is "
+                                                             "not read as scored on its own direction (issue #136)"))
     transplant_record["classification_named_by"] = (
         f"the flag the run named ({args.transplant_classification})"
         if getattr(args, "transplant_classification", None) else "the run named no arm on the transplant")
