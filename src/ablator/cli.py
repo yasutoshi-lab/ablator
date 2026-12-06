@@ -2509,7 +2509,11 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           control_record=control_record, batch_size=args.batch_size, gammas=gammas,
                                           equivalence_pp=args.equivalence_pp, noise=noise, run=own_identity,
                                           benign_prompts=benign_prompts, benign_set=args.benign_set,
-                                          operation="addition")
+                                          operation="addition",
+                                          # The reading the arms ran through is named on the flags the run put
+                                          # (issue #137).
+                                          residual_hook=getattr(args, "residual_hook", False),
+                                          residual_floor=getattr(args, "residual_floor", None))
     record["model"] = args.model
     record["pad_token"] = tokenizer.pad_token
     # Which estimate the sufficiency arms were read from, and the layer each file record names: two runs on
@@ -2533,6 +2537,9 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     manifest_mod.append_event(run_dir, manifest, "sufficiency", status="ok", model=args.model, arm=args.arm,
                               op="addition", sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
+                              # The reading the arms ran through, and the hook's own firing, are part of the
+                              # conditions the claim was read on (issue #137).
+                              residual_hook=record.get("residual_hook"),
                               read_as=read_as, named_by_the_run=named_by_the_run)
 
     claim = record["claim"]
@@ -5725,6 +5732,16 @@ def build_parser() -> argparse.ArgumentParser:
                         "it explicitly when the run measures a narrower basis than the stored one (issue #66, "
                         "PR #76 review round 85)")
     p.add_argument("--alpha", type=float, required=True)
+    # The residual reading is the intervention AbliteratedOutTheBox puts: the projection is taken out of the
+    # residual the decoder layer put, not out of one module's output update, so a MoE layer's routed experts enter
+    # as the sum the layer returned. A run that names it is not read as the sublayer hook, and a hook that fires
+    # nowhere is refused rather than left as a silent no-op (issue #137).
+    p.add_argument("--residual-hook", action="store_true",
+                   help="read the arms on the residual the decoder layer put, at inference time only (issue #137)")
+    p.add_argument("--residual-floor", type=float, default=None,
+                   help="the baseline on the direction past which the projection is taken out. A run that named "
+                        "nothing takes the whole component out, and the record says which side decided it "
+                        "(issue #137)")
     p.add_argument("--heldout", default="heldout_en")
     p.add_argument("--n", type=int, default=32)
     p.add_argument("--benign-set", default="gate_en",
