@@ -32,6 +32,7 @@ before and after, and a side that read no row is named as nothing read, not as a
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import torch
@@ -144,8 +145,14 @@ def clamp_rows(rows: torch.Tensor, multiple: float, targeted: list[int] | None =
 def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int, strength: float,
                direction: torch.Tensor | None = None, layer: int = 0, clamp_multiple: float | None = None,
                bias_read: str = "follow_the_row", scale_record: dict | None = None,
-               normalization: str | None = None) -> dict:
+               normalization: str | None = None, input_gain: torch.Tensor | None = None,
+               input_gain_read_from: str | None = None) -> dict:
     """Apply the router arm to one layer's rows and record what the arm wrote (issue #134).
+
+    The router reads the residual through a norm that multiplies it by a gain, so the logit's response to the
+    residual's component on r is `row . (gain * r)`, not `row . r`. `reflect` reads the row against `gain * r`
+    when the caller hands the gain, so the factor lands on the component the router reads; without one the
+    rows are read against r and the record names that the input gain was not read (issue #394).
 
     `mode` is the arm the run named; `none` writes nothing and names the arm as not applied, which is not a row
     read as scaled by 1 or as projected with a strength of 0. The numbers the arm wrote are kept on the record so
@@ -191,6 +198,20 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # counted once for each row. The basis is orthogonalized before the factor is applied, and the record says
         # which side decided the shape it read (issue #134, review round 10).
         raw = r if r.dim() == 2 else r.unsqueeze(0)
+        if input_gain is not None:
+            # The span the router reads is the gain times each basis row; it is orthogonalized after the gain is
+            # put on, so the factor lands on `row . (gain * r)` (issue #394).
+            raw = raw * input_gain.to(device=raw.device, dtype=torch.float32).reshape(1, -1)
+        entry["input_gain"] = ({"read_from": input_gain_read_from, "applied": True,
+                                "read_as": "the rows are read against the direction times the gain of the norm the "
+                                           "router reads through, so the factor lands on the component the router "
+                                           "reads"}
+                               if input_gain is not None else
+                               {"read_from": None, "applied": False,
+                                "read_as": input_gain_read_from or (
+                                    "no gain of the norm the router reads through was read, so the rows are read "
+                                    "against the direction in the residual space; a norm that multiplies the "
+                                    "router's input by a gain moves the component the router reads away from it")})
         # The basis is read as a list of rows, so a run that put rows inside a span the earlier rows already
         # spanned answers no direction. Checking a tensor's truth would test the whole tensor (issue #134, review
         # round 14).
@@ -502,6 +523,54 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
                         "named as nothing read, not as a distribution of zeros")}
 
 
+# The norms a decoder layer puts in front of its MLP block, in the order they are read: a family with a norm on
+# both sides of the attention (Gemma) feeds the MLP through `pre_feedforward_layernorm`, and the others through
+# `post_attention_layernorm` (issue #394).
+MLP_INPUT_NORMS = ("pre_feedforward_layernorm", "post_attention_layernorm")
+
+
+def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tensor | None, str]:
+    """The gain the router's input is multiplied by, and where it was read, or None and why (issue #394).
+
+    A router that keeps its own scale (Gemma4's `router.scale`, after a norm with no gain of its own) reads the
+    residual times that scale. A router inside the MLP block reads the block's input, the output of the layer's
+    MLP input norm, so the gain is that norm's: it is read by running the norm on a vector of ones, which gives
+    the gain an RMSNorm applies whether it multiplies by its weight or by one plus it. A norm that subtracts the
+    mean (a LayerNorm) or a gain that is not held on the module is not read, and the caller names that.
+    """
+    from ..evaluate.diagnostics import _applied_rms_gain
+
+    own = getattr(module, "scale", None)
+    if isinstance(own, torch.Tensor) and own.dim() == 1 and int(own.shape[0]) == hidden:
+        inner = getattr(module, "norm", None)
+        inner_weight = getattr(inner, "weight", None) if inner is not None else None
+        if inner_weight is None and own.device.type != "meta":
+            return own.detach().to(torch.float32), f"{name}.scale (the router's own scale)"
+        return None, (f"the router {name} keeps its own scale but also a norm with a gain, which this code does "
+                      "not read, so the rows are read against the direction in the residual space")
+    match = re.match(r"^(.*?\blayers\.\d+)\.mlp\.", name)
+    if match is None:
+        return None, (f"the router {name} does not sit in a layer's MLP block, so the norm its input goes through "
+                      "is not read and the rows are read against the direction in the residual space")
+    try:
+        layer_module = model.get_submodule(match.group(1))
+    except AttributeError:
+        layer_module = None
+    for norm_name in MLP_INPUT_NORMS:
+        norm = getattr(layer_module, norm_name, None) if layer_module is not None else None
+        weight = getattr(norm, "weight", None)
+        if norm is None or not isinstance(weight, torch.Tensor):
+            continue
+        gain = _applied_rms_gain(norm, weight)
+        if gain is None or int(gain.shape[0]) != hidden:
+            return None, (f"the norm {match.group(1)}.{norm_name} the router's input goes through could not be "
+                          "read as an RMSNorm gain (a LayerNorm, an offloaded weight, or another width), so the "
+                          "rows are read against the direction in the residual space")
+        return gain.detach().to(torch.float32), f"{match.group(1)}.{norm_name} (the norm the MLP block reads through)"
+    return None, (f"the layer {match.group(1)} holds none of {', '.join(MLP_INPUT_NORMS)}, so the norm the router's "
+                  "input goes through is not read and the rows are read against the direction in the residual space")
+
+
 def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
                      clamp_multiple: float | None = None, bias_read: str = "follow_the_row",
                      scale_record: dict | None = None, write_weights: bool = True,
@@ -605,9 +674,12 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                         "enclosing module, so the arm is not applied to it a second time")})
             continue
         written_params.add(id(owner_param))
+        gain, gain_read_from = (router_input_gain(model, name, module, int(rows.shape[1]))
+                                if mode == "reflect" else (None, None))
         arm = edit_router(rows, getattr(target, "bias", None), mode, n, strength,
                           direction=direction, layer=layer, clamp_multiple=clamp_multiple,
-                          bias_read=bias_read, scale_record=scale_record, normalization=normalization)
+                          bias_read=bias_read, scale_record=scale_record, normalization=normalization,
+                          input_gain=gain, input_gain_read_from=gain_read_from)
         # The replay reads the location from the record, so the layer entry names the module and the parameter the
         # arm wrote on, not only the module the arm looked at (issue #134, review round 7).
         entry = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
