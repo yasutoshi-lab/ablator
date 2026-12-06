@@ -96,7 +96,7 @@ def transplant(rows: torch.Tensor, mean_rows: torch.Tensor, blend: float, safety
         # the row as it came, not the row after the write (issue #136, review round 1).
         before = out[j].clone()
         out[j] = (1.0 - float(blend)) * before + float(blend) * mean_rows
-        difference = float((out[j] - before).norm())
+        difference = float((out[j] - before).detach().norm())
         # A blend of 0 writes nothing on the row, which is not a change of zero to report as a delta.
         if difference == 0.0:
             delta[int(j)] = None
@@ -165,14 +165,24 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             axis, note = expert_axis(param, count, f"the shape the parameter carries against the expert count "
                                                    f"{count_named_by or 'nothing put'}")
             if axis is None:
-                not_read.append({"parameter": name, "read_as": note["read_as"]})
+                # The entry keeps the reading and the side that decided it, so the record can say which shape failed
+                # to match the expert count the record put (issue #132, #136, review round 1).
+                not_read.append({"parameter": name, "read_as": note["read_as"], "named_by": note["named_by"],
+                                 "shape": note.get("shape"),
+                                 "expert_count_named_by_the_record": note.get(
+                                     "expert_count_named_by_the_record")})
                 continue
             for expert in range(int(param.shape[axis])):
                 slice_rows = torch.moveaxis(param, axis, 0)[expert]
                 per_layer[f"{name}[{expert}]"] = {"rows": slice_rows, "shape": "a slice of the fused parameter",
                                                   "axis_named_by": note["named_by"]}
         else:
-            not_read.append({"parameter": name, "named_as": "the parameter is not read as rows per expert"})
+            # Every entry of `parameters_not_read` is read the same way: the parameter, the reading, the side that
+            # decided it, and the shape the arm looked at. A dim count that is not 2 or 3 names no expert axis, so
+            # the arm reports it as not read instead of picking one (issue #132, #136, review round 2).
+            not_read.append({"parameter": name, "read_as": "the parameter is not read as rows per expert",
+                             "named_by": f"the shape, against the expert count {count_named_by or 'nothing put'}",
+                             "shape": [int(s) for s in param.shape]})
 
     rows_by_layer = list(per_layer.values())
     if not rows_by_layer:

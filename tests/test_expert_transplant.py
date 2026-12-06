@@ -121,7 +121,29 @@ def test_the_transplant_writes_the_rows_it_can_name_and_leaves_the_shape_it_cann
     fused.layers[0].mlp.experts = nn.Module()
     fused.layers[0].mlp.experts.weight = nn.Parameter(torch.ones(3, 3, 4))
     record = apply_transplant(fused, 0.5, "routing_statistics", scale_record=scale, write_weights=False)
-    assert record["blended"] is False and "cannot name the axis" in record["parameters_not_read"][0]["read_as"]
+    # The record names the phrase it put, so the test reads that phrase: no dim of this shape matches the expert
+    # count, which is a different reading from a shape that matches it on more than one dim.
+    assert record["blended"] is False and "no dim matches the expert count" in \
+        record["parameters_not_read"][0]["read_as"]
+    assert record["parameters_not_read"][0]["shape"] == [3, 3, 4]
+
+    # Every shape the arm looked at is reported with the same keys, so the record cannot lose which side decided a
+    # reading. "no dim matches", "more than one dim matches" and "not read as rows per expert at all" are three
+    # different readings, and a shape that failed to match is not read as a shape that matched twice.
+    ambiguous = nn.Module()
+    ambiguous.config = {"num_experts": 2}
+    ambiguous.layers = nn.ModuleList([nn.Module() for _ in range(3)])
+    for i, shape in enumerate([(3, 3, 4), (2, 2, 3), (2, 3, 4, 5)]):
+        ambiguous.layers[i].mlp = nn.Module()
+        ambiguous.layers[i].mlp.experts = nn.Module()
+        ambiguous.layers[i].mlp.experts.weight = nn.Parameter(torch.ones(*shape))
+    read = apply_transplant(ambiguous, 0.5, "routing_statistics", scale_record=scale, write_weights=False)
+    named = {entry["parameter"]: entry for entry in read["parameters_not_read"]}
+    assert all("read_as" in entry and "named_by" in entry and "shape" in entry for entry in named.values())
+    assert "no dim matches the expert count" in named["layers.0.mlp.experts.weight"]["read_as"]
+    assert "more than one dim matches" in named["layers.1.mlp.experts.weight"]["read_as"]
+    assert "not read as rows per expert" in named["layers.2.mlp.experts.weight"]["read_as"]
+    assert named["layers.1.mlp.experts.weight"]["named_by"].endswith("the key num_experts on the config")
 
 
 def test_a_run_that_named_no_blend_wrote_nothing():
