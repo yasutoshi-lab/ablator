@@ -434,6 +434,8 @@ class StrengthSearch:
                 "kl": round(float(kl), 6),
                 "kl_over_budget": round(float(kl) / self.kl_budget, 4) if self.kl_budget else None,
                 "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
+                "read_as": ("the generation was not read on this trial, so it has no rate. This is not read as a "
+                            "trial that refused nothing (issue #142)"),
                 "reason": ("the trial's KL is past the multiple of the budget the run named, so the generations "
                            "were not read on it. The trial cannot pass the gate, so the choice is not changed by "
                            "skipping it (issue #142)"),
