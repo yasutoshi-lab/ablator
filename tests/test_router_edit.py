@@ -524,8 +524,8 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     assert list(arm["rows_written"]) == [1] and arm["rows_left_alone"] == 3
     rows_matrix = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     bias_matrix = torch.tensor([0.0, 1.0, 1.0, 1.0])
-    handles, _ = router_hook(model, record["layers"], record["hook_modules"], record["hook_rows"],
-                             record["hook_bias"])
+    handles, _ = router_hook(model, record["layers"], record["hook_modules"], {arm_key: rows_matrix},
+                             {arm_key: bias_matrix})
     x_in = torch.tensor([[1.0, 2.0, 3.0]])
     out = router.proj(x_in)
     for handle in handles:
