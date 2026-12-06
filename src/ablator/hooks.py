@@ -118,11 +118,14 @@ class AblationHook:
         # The hook has to select the same modules as the weight edit, including the side the run named (issue
         # #144). A hook on the input side reads the projections that read the residual, not the ones that write
         # it back.
+        # `targets` is the side the run named; a hook that names no side is read on the output side, the way every
+        # recorded run was (issue #144).
+        hook_targets = getattr(self, "targets", "out")
         editable = find_edit_modules(self.model, self.moe_experts,
-                                     targets=("out+qkv" if self.targets == "in" else "out"))
+                                     targets=("out+qkv" if hook_targets == "in" else "out"))
         found: dict[str, torch.nn.Module] = {}
         for kind in ("attn", "mlp", "attn_in"):
-            if kind == "attn_in" and self.targets != "in":
+            if kind == "attn_in" and hook_targets != "in":
                 continue
             # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention
             # output. The arm it compares against edits only the MLP side, and a hook that also projected the
