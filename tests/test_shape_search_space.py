@@ -239,7 +239,7 @@ def test_the_final_edit_skips_the_layers_the_run_excluded(monkeypatch):
     seen = {}
 
     def fake_apply_edit(model, direction, *, attn_alphas, mlp_alphas, attn_modules, mlp_modules,
-                        norm_mode="none", gammas=None, rows_by_layer=None):
+                        norm_mode="none", gammas=None, rows_by_layer=None, fused_modules=None):
         seen["attn_alphas"] = attn_alphas
         seen["mlp_alphas"] = mlp_alphas
         seen["rows_by_layer"] = rows_by_layer
@@ -290,5 +290,5 @@ def test_the_shape_search_decides_on_the_count_the_run_measured(tiny_model_and_t
     assert result["m_tests_read_on"]["m_tests_decided_on"] == planned
     assert result["shape_trials"][0]["m_tests_decided_on"] == planned
     assert search.m_tests == 1
-    assert result["m_tests"]["m_tests"] == planned
+    assert result["m_tests"] == planned
     assert "gates and its selection decided on" in result["m_tests_read_on"]["decided_on_named_by"]

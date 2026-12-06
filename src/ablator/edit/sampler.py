@@ -301,11 +301,16 @@ class ShapeTPE:
                 continue
             good_counts = {c: sum(1 for p in good if p.get(name) == c) for c in choices}
             rest_counts = {c: sum(1 for p in rest if p.get(name) == c) for c in choices}
-            scores = {c: math.log(max(good_counts[c], 1e-12)) - math.log(max(rest_counts[c], 1e-12))
-                      for c in choices}
-            best_c = max(scores, key=lambda c: scores[c])
+            # A value the good part never put cannot be proposed by the good density, so it is not scored against
+            # a floor the rest also misses: a category absent from both parts would beat one the sample actually
+            # put on the good side (issue #140, review round 1).
+            present = [c for c in choices if good_counts[c]]
+            if not present:
+                point[name] = rng.choice(choices)
+                named[name] = (f"the good part held no point with this {name}, so the value is a draw from the "
+                               "space the run was given, not a choice the density could make")
+                continue
+            best_c = max(present, key=lambda c: math.log(good_counts[c]) - math.log(max(rest_counts[c], 1e-12)))
             point[name] = best_c
-            named[name] = (f"the {name} the good part put most often, read against the frequencies the rest put"
-                           if sum(good_counts.values()) else
-                           f"the sample held no feasible point, so the {name} is a draw")
+            named[name] = (f"the {name} the good part put most often, read against the frequencies the rest put")
         return {"point": point, "named_by": named, "good_part": dict(self.good_part)}
