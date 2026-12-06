@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import shutil
 import stat
 import uuid
 from pathlib import Path
@@ -73,36 +74,56 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     """Persist the manifest so a failed write leaves the one before it (issue #400).
 
     The document is rendered to text before any file is opened, so a value YAML cannot represent raises before the
-    record on disk is touched. The text goes to a file beside it and replaces the record in one rename, so a
+    record on disk is touched. The text goes to a file beside the record and replaces it in one rename, so a
     process killed mid-write leaves the earlier record rather than a truncated one.
+
+    A rename puts a new file where the record was, so the record's own access is carried onto it first: its mode,
+    its extended attributes (a POSIX ACL among them) and its group. A record whose access the staged file cannot
+    take (a group this user is not in, another owner) is written in place as before, from the rendered text, rather
+    than replaced by a file other users can read differently. A record that is a link is written where the link
+    points, and a read-only record is refused as opening it for writing refused it (PR #439 review rounds 1-5).
     """
     run_dir.mkdir(parents=True, exist_ok=True)
     text = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False)
     target = run_dir / MANIFEST_NAME
-    # One staged file per write, created exclusively, so two writers in the same process do not write into the
-    # same file and rename it while the other is still writing (PR #439 review round 3).
-    staged = run_dir / f".{MANIFEST_NAME}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
-    existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
-    if existing_mode is not None and not os.access(target, os.W_OK):
-        # A rename replaces a file whatever its own mode, so a record made read-only to keep it is refused here as
-        # opening it for writing refused it (PR #439 review round 4).
+    if target.is_symlink():
+        target = target.resolve()
+    existing = target.exists()
+    if existing and not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is not writable, so the record is not replaced")
+    # One staged file per write, created exclusively, so two writers in the same process do not write into the same
+    # file. Replacing a record, it is created readable by its owner alone until it takes the record's access; a new
+    # record is created as `open(..., "w")` creates one, with the umask the system applies.
+    staged = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
-        # The staged file holds the whole record. Replacing a record, it is created readable by its owner alone and
-        # given the record's mode only before the rename, so a record someone narrowed is not shown to other users
-        # while it is written or after a kill. A new record is created as `open(..., "w")` creates one, the
-        # process's umask applied by the system without the mask being read or changed (PR #439 review rounds 1-3).
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing_mode is not None else 0o666)
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing else 0o666)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        if existing_mode is not None:
-            os.chmod(staged, existing_mode)
+        if existing and not _take_access(staged, target):
+            staged.unlink(missing_ok=True)
+            with open(target, "w", encoding="utf-8") as f:
+                f.write(text)
+            return
         os.replace(staged, target)
     except BaseException:
         staged.unlink(missing_ok=True)
         raise
+
+
+def _take_access(staged: Path, target: Path) -> bool:
+    """Carry the record's mode, extended attributes and group onto the staged file; False when it cannot take them."""
+    record = target.stat()
+    if os.stat(staged).st_uid != record.st_uid:
+        return False
+    try:
+        shutil.copystat(target, staged)
+        if os.stat(staged).st_gid != record.st_gid:
+            os.chown(staged, -1, record.st_gid)
+    except OSError:
+        return False
+    return stat.S_IMODE(os.stat(staged).st_mode) == stat.S_IMODE(record.st_mode)
 
 
 def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status: str = "ok", **details: Any) -> None:

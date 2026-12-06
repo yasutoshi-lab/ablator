@@ -122,3 +122,26 @@ def test_a_read_only_record_is_not_replaced_and_a_failed_entry_leaves_by_identit
     assert [e["event"] for e in man["events"]][-1] == "other"
     assert "failed" not in [e["event"] for e in man["events"]]
     monkeypatch.setattr(m, "write", real_write)
+
+
+def test_a_linked_record_is_written_where_the_link_points(tmp_path):
+    """PR #439 review round 5: the link keeps pointing at the record the run reads."""
+    real = tmp_path / "elsewhere"
+    run = tmp_path / "run"
+    man = m.init_manifest(real, model="x", config="c")
+    run.mkdir()
+    (run / m.MANIFEST_NAME).symlink_to(real / m.MANIFEST_NAME)
+    m.append_event(run, man, "a", v=1)
+    assert (run / m.MANIFEST_NAME).is_symlink()
+    assert m.load(real)["events"][-1]["event"] == "a"
+
+
+def test_a_record_whose_access_cannot_be_carried_is_written_in_place(tmp_path, monkeypatch):
+    """PR #439 review round 5: the staged file does not replace a record whose access it cannot take."""
+    man = m.init_manifest(tmp_path, model="x", config="c")
+    inode = (tmp_path / m.MANIFEST_NAME).stat().st_ino
+    monkeypatch.setattr(m, "_take_access", lambda staged, target: False)
+    m.append_event(tmp_path, man, "a", v=1)
+    assert (tmp_path / m.MANIFEST_NAME).stat().st_ino == inode
+    assert m.load(tmp_path)["events"][-1]["event"] == "a"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [m.MANIFEST_NAME]
