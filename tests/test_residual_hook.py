@@ -64,7 +64,7 @@ def test_the_residual_hook_reads_the_residual_the_layer_put_and_writes_no_weight
         hook.remove()
     # The module's own output is zeroed, so the residual is the input: the hook took the direction component out
     # of it, and the record names the reading as inference time only.
-    assert float(out[0][0][0]) == pytest.approx(0.0)
+    assert float(out[0][0]) == pytest.approx(0.0)
     record = hook.record()
     assert record["weights_written"] is False and "inference time" in record["read_at"]
     assert record["fired_per_layer"]["0"] == 1 and record["never_fired"] == []
