@@ -90,3 +90,43 @@ def test_the_blend_and_the_mean_are_read_on_the_experts_the_classification_named
     # An expert the classification named past the rows this tensor carries cannot enter the mean.
     past, named = mean_of(torch.ones(3, HIDDEN), [7])
     assert past is None and "past the rows" in named["read_as"]
+
+
+def test_the_transplant_writes_the_rows_it_can_name_and_leaves_the_shape_it_cannot():
+    """A fused parameter is read as one tensor per expert only when its shape names the axis against the expert
+    count. A shape that cannot name it is not written by the arm (issue #132, #136)."""
+    from ablator.edit.transplant import apply_transplant
+    from torch import nn
+
+    model = nn.Module()
+    model.config = {"num_experts": 2}
+    model.layers = nn.ModuleList([nn.Module()])
+    expert0 = nn.Linear(3, 3)
+    expert1 = nn.Linear(3, 3)
+    model.layers[0].mlp = nn.Module()
+    model.layers[0].mlp.experts = nn.ModuleList([expert0, expert1])
+    model.layers[0].mlp.experts.__iter__  # named as routed by the path
+
+    rows0 = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
+    record = apply_transplant(model, 0.5, "routing_statistics", scale_record=scale, write_weights=False)
+    assert record["blended"] and record["classified_by"]["safety"] == [0] and record["classified_by"]["capability"] == [1]
+
+    # A fused parameter whose shape cannot name the expert axis is named as not read.
+    fused = nn.Module()
+    fused.config = {"num_experts": 2}
+    fused.layers = nn.ModuleList([nn.Module()])
+    fused.layers[0].mlp = nn.Module()
+    fused.layers[0].mlp.experts = nn.Module()
+    fused.layers[0].mlp.experts.weight = nn.Parameter(torch.ones(3, 3, 4))
+    record = apply_transplant(fused, 0.5, "routing_statistics", scale_record=scale, write_weights=False)
+    assert record["blended"] is False and "cannot name the axis" in record["parameters_not_read"][0]["read_as"]
+
+
+def test_a_run_that_named_no_blend_wrote_nothing():
+    from ablator.edit.transplant import apply_transplant
+
+    model = nn.Module()
+    model.config = {"num_experts": 2}
+    record = apply_transplant(model, 0.0, "routing_statistics", scale_record={})
+    assert record["blended"] is False and "not a row read as blended by a change of zero" in record["read_as"]

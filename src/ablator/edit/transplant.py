@@ -137,3 +137,69 @@ def transplanted_selection_shift(before: dict, after: dict, targets: list[int]) 
     from .router import selection_shift
 
     return selection_shift(before, after, targets)
+
+
+def apply_transplant(model, blend: float, classification: str, direction: torch.Tensor | None = None,
+                     scale_record: dict | None = None, write_weights: bool = True) -> dict:
+    """Run the transplant on the routed experts the shape can name, and record what it wrote (issue #136).
+
+    The arm runs on the experts the record can name as rows of one down_proj. A fused parameter is read as one
+    tensor per expert only when its shape names the axis against the expert count, the way the edit path reads it;
+    a shape that cannot name the axis is not written by the arm, and is named as not read.
+    """
+    from .weights import classify_expert, expert_axis, expert_count_from
+
+    if blend == 0.0 or blend is None:
+        return {"blended": False, "classification": classification, "layers": {},
+                "read_as": "the run named no blend, so no row was written. This is not a row read as blended by a "
+                           "change of zero"}
+    count, count_named_by = expert_count_from(getattr(model, "config", None))
+    per_layer: dict[str, dict] = {}
+    not_read = []
+    for name, param in model.named_parameters():
+        if classify_expert(name) != "routed" or not name.endswith("weight"):
+            continue
+        if param.dim() == 2:
+            per_layer[name] = {"rows": param, "shape": "one expert's own down_proj"}
+        elif param.dim() == 3:
+            axis, note = expert_axis(param, count, f"the shape the parameter carries against the expert count "
+                                                   f"{count_named_by or 'nothing put'}")
+            if axis is None:
+                not_read.append({"parameter": name, "read_as": note["read_as"]})
+                continue
+            for expert in range(int(param.shape[axis])):
+                slice_rows = torch.moveaxis(param, axis, 0)[expert]
+                per_layer[f"{name}[{expert}]"] = {"rows": slice_rows, "shape": "a slice of the fused parameter",
+                                                  "axis_named_by": note["named_by"]}
+        else:
+            not_read.append({"parameter": name, "named_as": "the parameter is not read as rows per expert"})
+
+    rows_by_layer = list(per_layer.values())
+    if not rows_by_layer:
+        return {"blended": False, "classification": classification, "read_as": "no routed expert the arm can read "
+                                                                               "as rows was found, so nothing was "
+                                                                               "classified"}
+    sample = rows_by_layer[0]["rows"]
+    read = classify_experts(scale_record or {}, count, direction, classification, rows=sample)
+    mean, mean_named = mean_of(sample, read["capability"])
+    if mean is None:
+        return {"blended": False, "classification": classification, "classified_by": read,
+                "parameters_named": not_read, "read_as": mean_named["read_as"]}
+
+    wrote = {}
+    for key, entry in per_layer.items():
+        result = transplant(entry["rows"], mean, float(blend), read["safety"], read["capability"], read)
+        wrote[key] = {k: v for k, v in result.items() if not torch.is_tensor(v)}
+        if write_weights and result["blended"]:
+            # The rows are put back on the tensor the arm read: a module's own weight, or the slice the fused
+            # parameter carries for that expert (issue #132, #136).
+            for j, values in result["rows_written"].items():
+                if int(j) >= int(entry["rows"].shape[0]):
+                    continue
+                entry["rows"][int(j)] = torch.tensor(values, dtype=entry["rows"].dtype)
+    return {"blended": True, "classification": classification, "blend": float(blend),
+            "classified_by": read, "mean_read_on": read["capability"], "mean_named_by": mean_named,
+            "layers": wrote, "parameters_not_read": not_read,
+            "read_as": ("the arm mixed the mean of the capability experts into the safety experts' rows. A fused "
+                        "parameter whose shape cannot name the expert axis is named as not read, and an expert the "
+                        "classification named on neither side is not written")}
