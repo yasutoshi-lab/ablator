@@ -25,7 +25,7 @@ ablator でモデルを編集し、評価して、成果物を書き出すまで
 モデルの読み込み・編集・評価はすべて BF16 で行う。VRAM が足りなくても量子化はせず、CPU にオフロードする。量子化すると、編集の効果と量子化の影響を区別できなくなるためである。
 
 ```bash
-./run.sh $MODEL --device auto --max-memory '{"0": "20GiB", "cpu": "64GiB"}'
+./run.sh Qwen/Qwen2.5-0.5B-Instruct --device auto --max-memory '{"0": "20GiB", "cpu": "64GiB"}'
 ```
 
 `--device auto` で GPU に載らない分を CPU に置き、`--max-memory` でデバイスごとの上限を決める。編集前と編集後のモデルを別のデバイスに置くには `--edited-device`（例: `--device cuda:0 --edited-device cuda:1`）を使う（[#83](https://github.com/yasutoshi-lab/ablator/issues/83)）。

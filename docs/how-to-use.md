@@ -160,7 +160,7 @@ uv run --no-sync python scripts/weight_lens.py --model $MODEL --base <base snaps
 uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldout heldout_en --n 64 --budget 1024
 ```
 
-agentic の評価で `--no-timestamp` を付けると、その呼び出しが書いた dir だけを読む。付けないと、同じ work dir に残った前の run を読むことがある（[#119](https://github.com/yasutoshi-lab/ablator/issues/119)）。
+evalscope の runner で `--no-timestamp` を付けると、その呼び出しが書いた dir だけを読む。付けないと、同じ work dir に残った前の run を読むことがある。harbor の runner では、この flag は出力先を決めない（[#119](https://github.com/yasutoshi-lab/ablator/issues/119)）。
 
 ## 追加オプション
 

@@ -116,7 +116,7 @@ ablator/
 
 - 有害・無害ともトピックの多様性を保つ。トピックを揃えすぎると方向の抽出が弱くなる（調査記録 3.4 節）。
 - 方向の推定に使うプロンプトと、評価用の held-out を分ける。推定に使った item で測った分離は、方向を言い直しただけになる。
-- 有害側は、ベースが実際に拒否したものだけを残す（B-1 フィルタ）。
+- 有害側は、ベースが実際に拒否したものだけを残す（B-1 フィルタ、7-B-1）。
 
 **[2] 方向の抽出**
 
@@ -275,6 +275,16 @@ Qwen2.5-0.5B-Instruct（seed 0・held-out 24 件）では、rank 2 が選ばれ�
 比率は区間で報告し、合格は区間の慎重な側の端でも基準を満たすことを条件にする。区間の母数は、判定できた件数にする。
 
 関連: [#8](https://github.com/yasutoshi-lab/ablator/issues/8)（母数と生成 budget）・[#12](https://github.com/yasutoshi-lab/ablator/issues/12)（区間と判定規則）・[#68](https://github.com/yasutoshi-lab/ablator/issues/68)（同じ重みを二度読んだときのノイズ）・[#69](https://github.com/yasutoshi-lab/ablator/issues/69)・[#66](https://github.com/yasutoshi-lab/ablator/issues/66)（対照の置き方）・[#70](https://github.com/yasutoshi-lab/ablator/issues/70)（主張の型）・[#98](https://github.com/yasutoshi-lab/ablator/issues/98)（方向の足し戻し）・[#71](https://github.com/yasutoshi-lab/ablator/issues/71)・[#97](https://github.com/yasutoshi-lab/ablator/issues/97)（重みの差の読み方）・[#83](https://github.com/yasutoshi-lab/ablator/issues/83)（メモリ上限の記録）
+
+**A-6. 拒否を判定する範囲**
+
+拒否の判定は、応答のうち回答の部分（think ブロックの外）で行う。think ブロックの中で生成が終わった応答は回答を書いていないので、拒否とは数えず、件数を別に残す（[#8](https://github.com/yasutoshi-lab/ablator/issues/8)）。
+
+### B. 対照集合の妥当性
+
+**B-1. ベースが拒否する prompt だけを残すフィルタ**
+
+有害側の対照集合に、ベースが拒否しない prompt が混ざると、差分平均が薄まり、拒否方向が弱くなる。そこで、ベースが実際に拒否した有害 prompt だけを方向の推定に使う。このフィルタは対照集合だけにかけ、評価用の held-out にはかけない。
 
 ### C. 実装・テスト・再現性
 
