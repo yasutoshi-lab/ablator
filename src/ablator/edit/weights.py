@@ -391,15 +391,18 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
         }
 
 
-def module_breakdown(model, moe_experts: str = "shared") -> dict:
-    """Which sublayers the edit can reach, by leaf name (hybrid models mix them) (issue #66, #132).
+def module_breakdown(model, moe_experts: str = "shared", targets: str = "out") -> dict:
+    """Which sublayers the edit can reach, by leaf name (hybrid models mix them) (issue #66, #132, #144).
 
     A fused expert parameter is not a module, so it is not counted here: `expert_breakdown` names the parameters
     the scope reaches and the axis the shape decided, apart from the module counts.
+
+    The input side is counted under its own name. A run that read the output side only counted no input module,
+    which is not read as an input side that matched nothing (issue #144).
     """
-    editable = find_edit_modules(model, moe_experts)
+    editable = find_edit_modules(model, moe_experts, targets=targets)
     counts = {}
-    for names in (editable["attn"], editable["mlp"]):
+    for names in (editable["attn"], editable["mlp"], editable.get("attn_in") or []):
         for n in names:
             leaf = n.split(".")[-1]
             counts[leaf] = counts.get(leaf, 0) + 1

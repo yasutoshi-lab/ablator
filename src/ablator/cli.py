@@ -2372,7 +2372,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
         # names the edit reaches is part of the result, not an implementation detail.
-        "modules_reached": module_breakdown(model, args.moe_experts),
+        "modules_reached": module_breakdown(model, args.moe_experts, args.edit_targets or "out"),
         # The scope the run named, the expert kind each reached module is, and the fused parameters whose shape
         # named the expert axis. A fused parameter that the shape could not name is recorded as not read, so a
         # later call cannot read an unedited parameter as an edited expert (issue #132).
