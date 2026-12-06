@@ -52,14 +52,25 @@ DIRECTION_POSITIONS = ("final_token", "last_user_token", "just_before_generation
 # the three definitions force (issue #205). An offset is read on the row the batch call produced, on the same
 # mapping the three definitions use: the positions the mask keeps, not the text's own list.
 OFFSET_PREFIX = "offset:"
+# The rule an offset is read under: the source's negative index, `offset:-1` the row's last position (issue #393).
+# A record made before the rule was named read `offset:-N` one position earlier, so a run that names no rule is not
+# the same position as one that names it.
+OFFSET_RULE = "negative index, -1 the last position (issue #393)"
+
+
+def offset_rule_for(position: str | None) -> str | None:
+    """The offset rule a run that read at this position names, or None for a position that is not an offset."""
+    value = offset_value(position) if isinstance(position, str) else None
+    return OFFSET_RULE if value is not None and value < 0 else None
 
 
 def offset_value(position: str) -> int | None:
     """The place an offset position names, as the run wrote it, or None when the string is not an offset
     (issue #205).
 
-    The source wrote its places as negative counts from the end, so the number is read as it came: `offset:-5`
-    names 5 places back. A string that is not an offset is not a position the collector can read, so the run
+    The source wrote its places as negative indexes from the end, counted the way Python counts them, so the number
+    is read as it came: `offset:-1` is the last position the row carries and `offset:-5` the fifth from the end
+    (issue #393). A string that is not an offset is not a position the collector can read, so the run
     names that instead of reading an index of its own. A count that is not a place back is the row's end read
     under a second name, and `final_token` already names that place.
     """
@@ -85,10 +96,11 @@ def position_definition(position: str) -> str:
         return (f"{position!r} is not one of the positions the run can name, and not a count back from the row's "
                 "end, so the record has no definition for it (issue #205)")
     back = -value
-    return (f"the position {back} places back from the last position the row carries, as the batch call produced "
-            f"it (issue #205). Where the call appended its own token after the text, the offset counts back from "
-            f"that token, so this is not the text read {back} words before its end; an item whose row carries "
-            "fewer positions than the offset names no position and contributes no row.")
+    return (f"the position at index {value} of the row as the batch call produced it, counted from the end the way "
+            f"the source counts (-1 is the last position the row carries) (issue #205, issue #393). Where the call "
+            f"appended its own token after the text, that token is index -1, so this is not the text's word at "
+            f"index {value}; an item whose row carries fewer than {back} positions names no position and "
+            "contributes no row.")
 
 
 def read_record(read: dict, position: str, items_given: int, identity: list[int] | None = None) -> dict:
@@ -314,11 +326,12 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
                     # names it, not the text (issue #205). A row that carries fewer positions than the offset
                     # names no place: reading it at the text's start would put the offset on a token the run
                     # never meant.
-                    back = -value
-                    if len(real_positions) <= back:
+                    # The offset is the source's negative index, so `offset:-1` is the row's last position and a
+                    # row of exactly `-value` positions still carries the place (issue #393).
+                    if len(real_positions) < -value:
                         rows[position]["shorter_than_the_offset"].append(item)
                         continue
-                    read_at = real_positions[-1 - back]
+                    read_at = real_positions[value]
                 else:
                     index = indices[position][item]
                     if index is None:
