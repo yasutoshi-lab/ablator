@@ -428,7 +428,11 @@ class StrengthSearch:
         # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
         # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
         pruned_from_generation = None
-        if self.prune_kl_factor is not None and float(kl) > self.prune_kl_factor * self.kl_budget:
+        # A factor below 1 puts the pruning threshold below the budget itself, so a trial that satisfied the gate
+        # could be skipped, and the edit would be applied on a reading the run never made (issue #142, review
+        # round 2).
+        if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
+                and float(kl) > self.prune_kl_factor * self.kl_budget):
             pruned_from_generation = {
                 "skipped": "the refusal generation",
                 "kl": round(float(kl), 6),
@@ -1134,7 +1138,11 @@ class StrengthSearch:
         rescored_block = None
         choice_over = self.trace.trials
         if self.rescore_top_k and self.explore_budget:
-            top = sorted(self.trace.trials, key=self._select_key)[: self.rescore_top_k]
+            # The trials put on the full budget are the ones the run could have chosen. A trial that failed a gate
+            # is not put on the second reading ahead of a feasible one, or the fallback choice reads as a choice
+            # the gates made (issue #142, review round 2).
+            feasible_before_rescore = [t for t in self.trace.trials if self._feasible(t)]
+            top = sorted(feasible_before_rescore or self.trace.trials, key=self._select_key)[: self.rescore_top_k]
             self.max_new_tokens = self._full_budget
             rescored = []
             for trial in top:
@@ -1145,10 +1153,11 @@ class StrengthSearch:
                                  "refusal_rate_rescored": again["refusal_rate"],
                                  "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
                                  "trial": again})
+            # `_evaluate_trial` already put each full-budget reading in the trace, so the trace is not rewritten:
+            # writing it again would hold the same trial twice and put the same reading into the counts twice
+            # (issue #142, review round 2).
             ids = {r["trial_id"] for r in rescored}
-            # The choice is read on the values the full budget read, so a trial the short budget read cannot win
-            # it. The short-budget values stay in the record, apart from the rescored ones (issue #142).
-            self.trace.trials = [t for t in self.trace.trials if t["trial_id"] not in ids] + [r["trial"] for r in rescored]
+            new_ids = {r["trial"]["trial_id"] for r in rescored}
             choice_over = [r["trial"] for r in rescored]
             rescored_block = {
                 "top_k": self.rescore_top_k,
@@ -1159,7 +1168,10 @@ class StrengthSearch:
                              "and the choice is made on the values the full budget read. The two budgets are kept "
                              "apart because a rate read on a short answer is not the same measurement as the one "
                              "the report compares (issue #142, issue #8)"),
-                "not_rescored": [t["trial_id"] for t in self.trace.trials if t["trial_id"] not in ids],
+                "short_budget_readings": sorted(ids),
+                "full_budget_readings": sorted(new_ids),
+                "not_rescored": sorted(t["trial_id"] for t in self.trace.trials
+                                       if t["trial_id"] not in ids | new_ids),
             }
 
         chosen, choice_read_on, edit_applied, choice = scorers.choose(choice_over,
@@ -1688,7 +1700,10 @@ class StrengthSearch:
         used = [o for o in self.scorers["objectives"] if o["direction"] != "none"]
         self.trace.good_part["read_on"] = [o["name"] for o in used]
 
-        pool = [t for t in sampler.observed if self._feasible(t)] or list(sampler.observed)
+        # The points an earlier run measured put density on the sample, but they are not readings this run made,
+        # so the stage cannot pick its winner from them (issue #142, review round 2).
+        measured_here = [t for t in sampler.observed if t.get("measured_by_this_run", True)]
+        pool = [t for t in measured_here if self._feasible(t)] or measured_here or list(sampler.observed)
         chosen = min(pool, key=self._select_key)
         # The points the sample read, so the stage can say whether they could show a violation (issue #257).
         if getattr(self, "_bisection_points", None) is None:

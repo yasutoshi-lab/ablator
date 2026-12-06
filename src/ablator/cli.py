@@ -1723,6 +1723,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
                          "count as nothing put, not as a count of zero (issue #209)")
     # The layers the call took out of the edit set (issue #140). A name the call put is not a layer the shape
     # reached at zero, and a layer the model does not have is not an exclusion.
+    # A multiple below 1 puts the pruning threshold below the gate itself, so a trial that could have won the
+    # selection would be skipped before its refusal was read (issue #142, review round 2).
+    if getattr(args, "prune_kl_factor", None) is not None and args.prune_kl_factor < 1.0:
+        print(f"REFUSED: --prune-kl-factor {args.prune_kl_factor} is below 1, so the skip threshold is below the "
+              "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
+        return 2
+
     excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
     # The points an earlier run measured, put on the sampler before this run draws (issue #142).
     seeded: list[dict] = []
