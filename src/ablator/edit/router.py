@@ -242,12 +242,15 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     # floats per entry puts millions of numbers in the manifest, and the rows the arm left alone are named as a
     # count instead of as rows the test cannot tell apart (issue #134, review round 4).
     valid = [int(j) for j in picked if int(j) < int(out.shape[0])]
-    entry["rows_written"] = {int(j): [float(v) for v in out.detach()[j]] for j in valid}
+    # The rows go to the host in one transfer: a float() per entry synchronizes a CUDA model once per number, which
+    # is hundreds of thousands of separate reads across the layers (issue #134, review round 20).
+    host_rows = out.detach()[valid].to("cpu").tolist() if valid else []
+    entry["rows_written"] = {j: row for j, row in zip(valid, host_rows)}
     # An artifact that names more experts than this router carries cannot be put back as rows: the arm skipped
     # those targets, and the record names the side it left out (issue #134, review round 6).
     entry["targets_recorded"] = valid
     entry["targets_out_of_range"] = [int(j) for j in picked if int(j) >= int(out.shape[0])]
-    entry["bias_written"] = ({int(j): float(v) for j, v in enumerate(wrote_bias.detach()) if int(j) in picked}
+    entry["bias_written"] = ({j: v for j, v in enumerate(wrote_bias.detach().to("cpu").tolist()) if j in {int(e) for e in picked}}
                              if wrote_bias is not None else None)
     entry["rows_left_alone"] = int(out.shape[0]) - len(valid)
     entry["read_as"] = ("the arm wrote the rows it picked on the mode the run named; the selection is read on the "
@@ -716,13 +719,20 @@ def _orthogonalized(rows: torch.Tensor) -> tuple[torch.Tensor, str]:
     # leaves is not exactly zero, so the side that says "no new direction" is read on a tolerance: normalizing a
     # residual would add a direction the run did not put, and the reflection would change a component outside the
     # span the basis names (issue #134, review round 14).
+    # The tolerance is read against the row's own scale and the float32 precision the read runs in: a fixed 1e-9 is
+    # far below what float32 Gram-Schmidt leaves on a duplicate row, so the noise was normalized into a direction
+    # the run did not put. The projection runs twice, because one pass leaves a residual of the same order as the
+    # tolerance on rows that are nearly dependent (issue #134, review round 20).
+    eps = torch.finfo(torch.float32).eps
     out, dropped = [], []
     for i, row in enumerate(rows):
         current = row.to(torch.float32)
-        for kept in out:
-            current = current - float(kept @ current) * kept
+        scale = float(current.norm())
+        for _ in range(2):
+            for kept in out:
+                current = current - float(kept @ current) * kept
         norm = float(current.norm())
-        if norm <= 1e-9:
+        if norm <= max(scale, 1.0) * eps * max(current.numel(), 1):
             dropped.append(i)
             continue
         out.append(current / norm)

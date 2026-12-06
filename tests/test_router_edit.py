@@ -648,3 +648,18 @@ def test_the_hook_reads_nothing_on_a_tuple_router_that_named_no_function():
     # The module's own answer: the row it carries, not the row the arm named.
     expected = x_in @ rows.T
     assert torch.allclose(out[1], torch.topk(expected, 2, dim=-1).values, atol=1e-6)
+
+
+def test_a_duplicate_row_in_float32_answers_no_new_direction():
+    # float32 Gram-Schmidt leaves a residual on a duplicate row far above a fixed 1e-9; the arm reads that residual
+    # against the row's own scale, so the duplicate is dropped instead of normalized into a direction the run did
+    # not put (issue #134, review round 20).
+    from ablator.edit.router import _orthogonalized
+
+    gen = torch.Generator().manual_seed(0)
+    first = torch.randn(4096, generator=gen) * 30.0
+    other = torch.randn(4096, generator=gen)
+    rows = torch.stack([first, other, first * 0.7 + other * 1.3, first.clone()])
+    basis, named = _orthogonalized(rows)
+    assert len(basis) == 2
+    assert "rows [2, 3]" in named
