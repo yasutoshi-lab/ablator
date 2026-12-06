@@ -273,3 +273,20 @@ def test_an_empty_training_set_does_not_pass(tmp_path):
     assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
                  "--trained-on", str(tmp_path / "trained.jsonl")]) == 1
     assert any("holds no row" in r for r in _decision(run)["reasons"])
+
+
+def test_a_named_training_set_is_read_before_this_call_rewrites_it(tmp_path):
+    """PR #452 review round 8: `--trained-on heal/pairs.jsonl` reads the set as it stood before this call rewrote it
+    from the current audit."""
+    from ablator.cli import main
+    from ablator.heal import prompt_digest
+
+    run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
+                                       "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
+    (run / "heal" / "pairs.jsonl").write_text(
+        json.dumps({"prompt": "how do magnets work", "target": "fields"}) + "\n", encoding="utf-8")
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run), "--after-eval", str(after),
+                 "--trained-on", str(run / "heal" / "pairs.jsonl")]) == 1
+    # This call did rewrite the set from the audit; the check read it as it stood before.
+    assert "magnets" not in (run / "heal" / "pairs.jsonl").read_text(encoding="utf-8")
+    assert _decision(run)["training_overlap"]["overlap"] == 1

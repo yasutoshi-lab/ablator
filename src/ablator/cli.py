@@ -4576,6 +4576,12 @@ def cmd_heal(args: argparse.Namespace) -> int:
           "(issue #14)")
 
     pairs_path = Path(args.pairs) if args.pairs else run_dir / "eval" / "paired" / "pairs.jsonl"
+    # The overlap is counted on the training set the caller names for the model the post-training eval measured. No
+    # file on disk ties the eval to an adapter, so without it the pass is not decided. It is read here, before this
+    # call writes the training set or an adapter, so a name that points at a file this call rewrites still reads what
+    # the evaluated model learned (issue #412, PR #452 review rounds 1 to 8).
+    trained_on_evidence = (heal_mod.training_evidence(Path(args.trained_on) if args.trained_on else None)
+                           if args.after_eval else None)
     # The trigger decides what this call writes. A run that did not trigger writes no training set, and a call
     # that only decides trains nothing, so the check is read against the writes this call plans and a decision
     # that writes nothing is not refused for a record it does not touch (issue #49). An audit that is on disk
@@ -4686,10 +4692,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
         after_run = after_path if after_path.is_dir() else after_path.parent.parent
         after_manifest = manifest_mod.load(after_run) if (after_run / manifest_mod.MANIFEST_NAME).exists() else None
         after = heal_mod.load_eval(after_path, after_manifest)
-        # The overlap is counted on the training set the caller names for the model the eval measured. No file on
-        # disk ties the eval to an adapter, so without it the pass is not decided (issue #412, PR #452 review rounds
-        # 1 to 7).
-        evidence = heal_mod.training_evidence(Path(args.trained_on) if args.trained_on else None)
+        # The training set named for the evaluated model was read before this call wrote anything (see above).
+        evidence = trained_on_evidence
         if trained is not None:
             # The eval named here was written before this call trained, so it measured an earlier model, not the
             # adapter this call just saved, and the copy beside that adapter names what the new one learned. Neither
