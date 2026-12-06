@@ -1106,6 +1106,12 @@ class StrengthSearch:
             raise ValueError(f"rank cap {max_rank} leaves no candidate to search: the caller has to "
                              f"record a run that applied no edit, not a run that searched the stored basis")
         max_rank = max_rank if max_rank is not None else stored
+        # Each rank's trial projects onto the leading rows, which is a projection only on an orthonormal basis. Only
+        # the rows a trial reaches are checked, so a row the cap leaves out (a deflection row, a row past `--rank`)
+        # does not stop the search (issue #396, PR #435 review round 1).
+        from .weights import refuse_not_orthonormal
+        if directions.dim() == 2:
+            refuse_not_orthonormal(directions[:min(max_rank, stored)], "run_rank_search")
         rank_trials = []
         for rank in range(1, min(max_rank, stored) + 1):
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial

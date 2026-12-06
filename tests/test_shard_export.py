@@ -557,7 +557,7 @@ def test_the_shard_path_applies_each_pass_in_order_like_the_whole_model_path(tmp
     """issue #376: a pass is a set of rows with its own strengths, applied on what the previous pass wrote."""
     base = tmp_path / "base"
     model = small_saved_model(base)
-    rows_a, rows_b = torch.tensor([[1.0, 2.0, 0.0, 0.0]]), torch.tensor([[0.0, 1.0, 3.0, 0.0], [0.0, 0.0, 1.0, 2.0]])
+    rows_a, rows_b = torch.tensor([[1.0, 2.0, 0.0, 0.0]]), torch.tensor([[0.0, 1.0, 3.0, 0.0], [0.0, 0.0, 0.0, 2.0]])
     whole_path(model, rows_a, {0: 1.0, 1: 0.5}, {0: 0.25, 1: 0.0})
     whole = whole_path(model, rows_b, {0: 0.5, 1: 1.0}, {0: 2.0, 1: 1.0})
     out = tmp_path / "sharded"

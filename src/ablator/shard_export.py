@@ -42,6 +42,7 @@ from .edit.weights import (
     fused_slice_output_mismatch,
     project_out_vector,
     normalize_direction,
+    refuse_not_orthonormal,
     reaches,
 )
 
@@ -240,6 +241,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     passes = [(normalize_direction(d), a, m) for d, a, m in
               (stages if stages else [(direction, attn_alphas, mlp_alphas)])]
+    # Each pass projects onto its rows, which is a projection only on an orthonormal basis, as the whole-model
+    # path checks (issue #396).
+    for pass_rows, _, _ in passes:
+        refuse_not_orthonormal(pass_rows, "export_by_shard")
     # The hidden width every pass shares; a shape is read against it.
     rows = passes[0][0]
 

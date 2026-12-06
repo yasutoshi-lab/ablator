@@ -73,6 +73,8 @@ from .edit.weights import (
     apply_edit,
     fused_not_read,
     module_breakdown,
+    normalize_direction,
+    refuse_not_orthonormal,
 )
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
@@ -187,6 +189,24 @@ def _direction_position(value: str) -> str:
     raise argparse.ArgumentTypeError(
         f"{value!r} is not one of the positions the collector names ({', '.join(DIRECTION_POSITIONS)}) and not "
         "an offset back from the row's end like `offset:-5` (issue #205)")
+
+
+def _orthogonal_to_rows(vector: torch.Tensor, rows: torch.Tensor) -> tuple[torch.Tensor, float]:
+    """The vector with its part inside the rows' span taken out and normalized, and the norm of that part on the
+    unit vector (the cosine to the span), for a row joining an orthonormal basis (issue #396).
+
+    A vector inside the span answers no new direction, so it is refused instead of normalizing float noise into
+    a row the edit would take out.
+    """
+    basis = rows if rows.dim() == 2 else rows.unsqueeze(0)
+    basis = basis.to(torch.float32)
+    unit = vector.to(torch.float32) / vector.to(torch.float32).norm().clamp_min(1e-12)
+    inside = (basis @ unit) @ basis
+    rest = unit - inside
+    if float(rest.norm()) < 1e-4:
+        raise ValueError("the deflection direction lies inside the span of the refusal rows, so it adds no row "
+                         "the edit can take out apart from them (issue #396)")
+    return (rest / rest.norm()).to(vector.dtype), float(inside.norm())
 
 
 def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> Path:
@@ -1141,10 +1161,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
           + ", ".join(f"row {i}={v:.4f}" for i, v in enumerate(component_energy)))
 
     if taxonomy_split and taxonomy_split.get("enabled"):
-        deflect_vec = deflect_dirs[direction_layer_used + 1]
+        deflect_vec, deflect_overlap = _orthogonal_to_rows(deflect_dirs[direction_layer_used + 1], direction)
         direction = torch.cat([direction, deflect_vec.unsqueeze(0)]) if direction.dim() > 1 \
             else torch.stack([direction, deflect_vec])
         taxonomy_split["deflection_row"] = direction.shape[0] - 1
+        # The edit reads the basis as orthonormal, so the deflection row is put orthogonal to the refusal rows
+        # before it joins them. The cosine of the estimated row to their span is recorded, since that part is the
+        # refusal subspace again and stage 2 does not take it out a second time; its square is the share of the
+        # row's squared length that lay inside the span (issue #396, PR #435 review round 1).
+        taxonomy_split["deflection_row_orthogonalized_against"] = "the refusal rows stored before it"
+        taxonomy_split["deflection_cosine_to_the_refusal_span"] = deflect_overlap
+        taxonomy_split["deflection_energy_share_inside_the_refusal_span"] = deflect_overlap ** 2
         # The deflection row is estimated on deflection samples, not on the contrast samples the energy
         # breakdown is read on, so it has no share there. The second stage records no breakdown instead of
         # reusing a refusal row's share (issue #44).
@@ -1602,6 +1629,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     stages = None
     stable_block: dict | None = None
     tax_cfg = _geometry_cfg().get("taxonomy_split") or {}
+    deflection_left_out: dict | None = None
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
     # What the cap actually covered, so a run that could not apply it is not recorded as having run under
     # it (issue #44).
@@ -1619,6 +1647,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The cap covers the refusal rows. The deflection row is estimated on deflection samples, so it is
         # not one of the rows the K was decided on and the cap cannot be read as covering it (issue #44).
         refusal_rows = min(defl_row, decided_k) if rule_applied else defl_row
+        # Stage 2 projects the deflection row on the weights stage 1 wrote, so a row that shares a component with
+        # the refusal rows stage 1 took out puts part of it back. A direction extracted before the deflection row
+        # was put orthogonal to them is stopped here rather than edited; the rows a cap leaves out are not checked,
+        # since neither stage edits them (issue #396, PR #435 review round 2).
+        refuse_not_orthonormal(normalize_direction(torch.cat([direction[:refusal_rows],
+                                                              direction[defl_row:defl_row + 1]])),
+                               "edit --taxonomy-split (re-extract the direction so the deflection row is put "
+                               "orthogonal to the refusal rows)")
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
@@ -1686,6 +1722,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # A rank the call named caps the range, 1 included: the default is None, so `--rank 1` is not read as the
         # flag left unset (issue #256).
         max_rank = min(args.rank, stored) if args.rank is not None else stored
+        # A direction stored with a deflection row, edited without `--taxonomy-split`, keeps that row out of the
+        # rank search: it was estimated on deflection samples and is not one of the refusal rows a rank counts
+        # (issue #396).
+        deflection_row = tax_cfg.get("deflection_row") if tax_cfg.get("enabled") else None
+        if deflection_row is not None and int(deflection_row) < max_rank:
+            max_rank = int(deflection_row)
+            deflection_left_out = {"row": int(deflection_row),
+                                   "read_as": "the stored direction carries a deflection row; the run named no "
+                                              "taxonomy split, so the rank search reads the refusal rows before "
+                                              "it and leaves the deflection row out"}
         if rule_applied:
             # The rule is an operating choice, not a measurement: capping here says the run searched
             # inside the decided core, and the record says so rather than presenting the cap as a result
@@ -1819,6 +1865,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "rank_rule": rule,
         "rank_rule_applied": rule_applied if args.stable_core else None,
         "taxonomy_stages": stages,
+        # The deflection row a rank search without the split left out, or None (issue #396).
+        "deflection_row_left_out": deflection_left_out,
         # The arm the run named on the router rows, read apart from the projection it ran with, and the points the
         # run put as the arm's exploration variables (issue #134).
         "router_arm": router_record,
