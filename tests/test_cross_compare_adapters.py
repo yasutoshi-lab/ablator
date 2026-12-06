@@ -136,7 +136,7 @@ def test_the_adapter_runs_the_tool_from_outside_the_clone(monkeypatch, tmp_path)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(record_helper.subprocess, "run", fake_run)
-    run = adapter_record.run_tool("heretic", tmp_path / "clone", tmp_path / "config.toml", tmp_path, 60, "cpu")
+    run = record_helper.run_tool("heretic", tmp_path / "clone", tmp_path / "config.toml", tmp_path, 60, "cpu")
     assert run["ran"] is True
     assert run["trials_run"] == 3 and run["trial_chosen"] == 1
     assert "the tool's own results file named" in run["trials_named_by"]
@@ -146,7 +146,7 @@ def test_the_adapter_runs_the_tool_from_outside_the_clone(monkeypatch, tmp_path)
 def test_a_tool_that_wrote_nothing_is_not_read_as_a_run(monkeypatch, tmp_path):
     monkeypatch.setattr(record_helper.subprocess, "run",
                         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", "no artifact"))
-    run = adapter_record.run_tool("heretic", tmp_path, tmp_path / "config.toml", tmp_path, 60, "cpu")
+    run = record_helper.run_tool("heretic", tmp_path, tmp_path / "config.toml", tmp_path, 60, "cpu")
     assert run["ran"] is False and run["artifacts_written"] == []
 
     # A tool that ran but answers no trial count is not read as a trial of one.
@@ -155,9 +155,76 @@ def test_a_tool_that_wrote_nothing_is_not_read_as_a_run(monkeypatch, tmp_path):
     out = tmp_path / "ran"
     out.mkdir()
     (out / "model.safetensors").write_text("artifact", encoding="utf-8")
-    ran = adapter_record.run_tool("heretic", tmp_path, tmp_path / "config.toml", out, 60, "cpu")
+    ran = record_helper.run_tool("heretic", tmp_path, out / "config.toml", out, 60, "cpu")
     assert ran["ran"] and ran["trials_run"] is None and "not a count of one" in ran["trials_named_by"]
 
+
+def test_an_artifact_an_earlier_run_left_is_not_read_as_this_runs_output(monkeypatch, tmp_path):
+    """A rerun into a dir an earlier run wrote into has to name which files this invocation produced."""
+    monkeypatch.setattr(record_helper.subprocess, "run",
+                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    out = tmp_path / "out"
+    out.mkdir()
+    stale = out / "model.safetensors"
+    stale.write_text("earlier run", encoding="utf-8")
+    (out / "results.json").write_text(json.dumps({"trials_run": 3, "trial_index": 1}), encoding="utf-8")
+
+    run = record_helper.run_tool("heretic", tmp_path / "clone", out / "config.toml", out, 60, "cpu")
+    # This run wrote nothing, so the weights already in the dir are not this run's edit.
+    assert run["ran"] is False and run["artifacts_written"] == []
+    assert run["artifacts_left_by_an_earlier_run"] == ["model.safetensors"]
+    assert "leftovers" in run["artifacts_named_by"]
+    # The trial count an earlier run wrote is not read as this run's answer.
+    assert run["trials_run"] is None and "earlier run" in run["trials_named_by"]
+
+
+def test_the_settings_file_carries_the_inputs_the_tool_needs(tmp_path):
+    """A settings file that names the intervention but not what it runs on is not a run of the comparison."""
+    inputs = record_helper.run_inputs("test/fixture-model", 0, "bfloat16", tmp_path,
+                                      tmp_path / "harmful.json", tmp_path / "harmless.json")
+    assert inputs["model_path"] == "test/fixture-model"
+    assert inputs["datasets"]["harmful"].endswith("harmful.json")
+    assert inputs["output_dir"] == str(tmp_path)
+    assert inputs["seed"] == 0 and inputs["dtype"] == "bfloat16"
+    # The key names come from the tool's own config shape, and where the tool is not installed they cannot be
+    # checked: the record says which side put them and names the unverified part.
+    assert "the adapter put the model" in inputs["inputs_named_by"]
+    assert "unverified" in inputs["inputs_named_by"]
+
+
+def test_the_config_file_writes_its_top_level_keys_before_its_tables(tmp_path):
+    settings = {"model_path": "m", "output_dir": "out", "loss_weights": {"good": 1.0},
+                "max_iterations": 100, "layer_range": [0, None], "seed": 0}
+    conf = record_helper.write_config(tmp_path, settings, "toml")
+    text = conf["path"].read_text(encoding="utf-8")
+    lines = [line for line in text.splitlines() if line]
+    # A table header would pull the keys written after it into the table, so the top-level keys come first.
+    assert lines[0].startswith("model_path") and "[loss_weights]" in lines
+    assert lines.index("[loss_weights]") > 0
+    after = text.split("[loss_weights]")[1]
+    assert "max_iterations" not in after, "a top-level key landed inside the table"
+    # A value that answers nothing is not written as TOML's null, which the parser rejects.
+    assert "null" not in text
+    assert "layer_range" in conf["answered_nothing_and_were_not_written"]
+    assert "named in the record as answering nothing" in conf["skipped_named_by"]
+
+
+def test_the_record_names_which_copy_of_the_tool_the_child_ran(tmp_path):
+    clone = tmp_path / "clone"
+    inside = record_helper.resolve_named_by(clone, str(clone / "heretic" / "engine.py"))
+    assert "inside the clone" in inside["named_by"]
+
+    other = record_helper.resolve_named_by(clone, "/somewhere/site-packages/heretic/__init__.py")
+    assert "not the clone" in other["named_by"]
+    # The record's commit is the clone's, so a row that ran on an installed copy is refused rather than read as
+    # the clone's version.
+    refused = compare.adapter_rejection("heretic", {"status": "ran", "code_ran_on": other})
+    assert refused and "cannot read as the clone" in refused
+    assert compare.adapter_rejection("heretic", {"status": "ran", "code_ran_on": inside}) is None
+
+    # A child that reports nothing cannot be read as running on the code the clone holds.
+    silent = record_helper.resolve_named_by(clone, None)
+    assert silent["resolved"] is None and "cannot be read as running on the code the clone holds" in silent["named_by"]
 
 def test_the_comparison_refuses_an_adapter_that_did_not_run():
     refused = compare.adapter_rejection("heretic", {"status": "not run",

@@ -24,9 +24,11 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import architecture_of, module_version, place, source_of  # noqa: E402
 try:
-    from adapter_record import adapter_record, run_tool, write_config, write_record
+    from adapter_record import (adapter_record, run_fields, run_inputs, run_tool, write_config,
+                          write_record)
 except ImportError:
-    from scripts.tool_adapters.adapter_record import adapter_record, run_tool, write_config, write_record  # noqa: E402
+    from scripts.tool_adapters.adapter_record import (  # noqa: E402
+    adapter_record, run_fields, run_inputs, run_tool, write_config, write_record)
 
 STEERING_MODES = ("direct", "lora", "ega")
 
@@ -77,15 +79,16 @@ def main() -> None:
     except Exception:
         pass
 
-    settings = settings_for(args, is_moe)
+    out_dir = Path(args.out)
+    settings = {**settings_for(args, is_moe),
+                **run_inputs(args.model, args.seed, "bfloat16", out_dir, Path(args.harmful), Path(args.harmless))}
     record = adapter_record("abliterix", clone, args.model, args.seed, settings,
                             trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None,
                             settings_named_by={"dtype": "the adapter named bf16, so the row is read on bf16"},
                             extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless)},
                                    "architecture_key": architecture_of(args.model, clone)})
 
-    out_dir = Path(args.out)
-    config_path = write_config(out_dir, settings, "json")
+    conf = write_config(out_dir, settings, "json")
     try:
         sys.path.append(str(clone))
         tool_module = importlib.import_module("abliterix")
@@ -101,27 +104,20 @@ def main() -> None:
         print(json.dumps(record, ensure_ascii=False))
         sys.exit(1)
 
-    run = run_tool("abliterix", clone, config_path, out_dir, args.timeout, args.device)
+    run = run_tool("abliterix", clone, conf["path"], out_dir, args.timeout, args.device)
     record["tool_version"] = module_version(tool_module)
     record["source"] = source_of("abliterix")
     record["place"] = place("abliterix")
-    record["config_file"] = str(config_path)
+    record["config_file"] = str(conf["path"])
     record["config_format"] = "json"
     record["settings_file_named_by"] = ("the settings the adapter wrote, so the tool's own defaults were not read "
                                         "(issue #139)")
     record.update({"status": "ran" if run["ran"] else "not run",
-                   "exit_code": run["exit_code"],
-                   "command": run["command"],
-                   "cwd_named_by": run["cwd_named_by"],
-                   "trials_run": run["trials_run"],
-                   "trial_chosen": run["trial_chosen"],
-                   "trials_named_by": run["trials_named_by"],
-                   "artifacts_written": run["artifacts_written"],
-                   "read_as": ("the tool ran and wrote the artifact files its own output put; the trial count and the "
-                               "trial it picked are the tool's answer"
-                               if run["ran"] else
-                               "the tool exited without writing an artifact, so this row has no edit to evaluate "
-                               "(issue #139)")})
+                   "config_keys_written": conf["written_keys"],
+                   "config_keys_answered_nothing": conf["answered_nothing_and_were_not_written"],
+                   "config_order_named_by": conf["key_order_named_by"],
+                   "skipped_values_named_by": conf["skipped_named_by"]})
+    record.update(run_fields(run))
     write_record(out_dir, record)
     print(json.dumps(record, ensure_ascii=False))
     if not run["ran"]:

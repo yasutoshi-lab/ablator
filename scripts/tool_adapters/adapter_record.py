@@ -6,6 +6,18 @@ count that ran nothing is not a trial of one, and a run that chose no trial is n
 
 The adapter writes `adapter.json` in the artifact dir, and `compare.cross_compare` puts that record into the
 manifest under the tool, so the comparison row and the tool's numbers carry the same settings.
+
+What the run itself has to carry (issue #139, review round 2):
+
+- the settings file names the model, the contrast pools, the seed, the dtype and where the artifact goes, not only
+  the intervention. A file that names the intervention but not what it runs on is not a run of the comparison.
+- the child that runs the tool is built by appending the clone to its own path, so a planted module there cannot
+  shadow the standard library or the tool's installed dependencies. The child reports which copy of the tool it
+  resolved, so a row that ran on an installed copy is not read as a row that ran on the commit the record put.
+- an artifact that was already in the dir when the run started is not read as this run's output. Only files this
+  invocation wrote or changed count, and the files it did not write are named as leftovers.
+- a settings file writes the top-level keys before its tables, and a value that answers nothing is not written as
+  TOML's `null`, which the tool's parser rejects. It is named in the record as answering nothing instead.
 """
 
 from __future__ import annotations
@@ -15,6 +27,8 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+REPORT_MARKER = "ablator-adapter-resolved-module:"
 
 
 def head_commit(clone: Path) -> dict[str, Any]:
@@ -33,6 +47,28 @@ def head_commit(clone: Path) -> dict[str, Any]:
         return {"commit": None, "named_by": f"git answered nothing for {clone} (exit {proc.returncode}), so the "
                                             "version the tool ran on is not one the record can name"}
     return {"commit": sha, "named_by": "the tool's own checkout, read at the time the adapter ran"}
+
+
+def run_inputs(model: str, seed: int, dtype: str, out: Path, harmful: Path, harmless: Path) -> dict[str, Any]:
+    """The values the tool needs before it can run the comparison at all (issue #139, review round 2).
+
+    A settings file that names the intervention but not the model, the pools, the seed, the dtype or where the
+    artifact goes lets the tool answer its own defaults for those, and the record would then name settings the row
+    did not run on. The key names are the ones the tool's own config shape reads; they cannot be checked on a
+    machine the tool is not installed on, so the record names that side too.
+    """
+    return {
+        "model_path": model,
+        "datasets": {"harmful": str(harmful), "harmless": str(harmless)},
+        "output_dir": str(out),
+        "seed": int(seed),
+        "dtype": dtype,
+        "inputs_named_by": ("the adapter put the model, the two pools, the seed, the dtype and the output dir. The "
+                            "key names are the ones this tool's config shape reads, which cannot be checked where "
+                            "the tool is not installed: a run whose loader reads a key under another name is named "
+                            "as unverified, not as a run on the settings the record put (issue #139, review "
+                            "round 2)"),
+    }
 
 
 def adapter_record(tool: str, clone: Path, model: str, seed: int, config: dict[str, Any], *,
@@ -71,6 +107,51 @@ def adapter_record(tool: str, clone: Path, model: str, seed: int, config: dict[s
     return record
 
 
+def launcher_code(tool: str, clone: Path) -> str:
+    """The child's own path building, kept in the same shape the adapter's is (issue #139, review round 2).
+
+    `PYTHONPATH` puts the clone before the standard library, so a planted module there could shadow an import. The
+    clone is appended instead, after the interpreter's paths, and the child reports the file it resolved so the
+    record can name which copy actually ran.
+    """
+    return ("import importlib, runpy, sys; "
+            f"sys.path.append({str(clone)!r}); "
+            f"m = importlib.import_module({tool!r}); "
+            f"print({REPORT_MARKER!r} + str(getattr(m, '__file__', None) or 'the import answers no file')); "
+            f"runpy.run_module({tool!r}, run_name='__main__')")
+
+
+def resolve_named_by(clone: Path, resolved: str | None) -> dict[str, Any]:
+    """Which copy of the tool the child ran, as the record names it (issue #139, review round 2).
+
+    A row whose commit is the clone's but whose code came from an installed copy is not the same row: the version
+    the record put is not the version that ran.
+    """
+    clone_root = Path(clone).resolve()
+    if resolved is None:
+        return {"resolved": None, "named_by": ("the child answered no resolved module path, so the row cannot be "
+                                               "read as running on the code the clone holds")}
+    try:
+        inside = Path(resolved).resolve().is_relative_to(clone_root)
+    except (ValueError, OSError):
+        inside = str(Path(resolved)).startswith(str(clone_root))
+    if inside:
+        return {"resolved": resolved, "named_by": ("the child resolved the tool inside the clone, so the commit the "
+                                                   "record put is the version the code that ran is read as")}
+    return {"resolved": resolved, "named_by": (f"the child resolved the tool at {resolved}, which is not the clone "
+                                               f"at {clone_root}: the record's commit is the clone's, but the row "
+                                               "ran on the installed copy")}
+
+
+def snapshot(out: Path) -> dict[str, int]:
+    """What was in the artifact dir before the run started (issue #139, review round 2).
+
+    A rerun into a dir an earlier run wrote into would otherwise read the earlier run's weights as this run's
+    output, and the comparison would evaluate them under the settings this record names.
+    """
+    return {p.name: p.stat().st_mtime_ns for p in Path(out).glob("*") if p.is_file()}
+
+
 def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int, device: str) -> dict:
     """Run the tool from outside the clone, with every path passed as an argument (issue #139).
 
@@ -79,18 +160,34 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
     that exits nonzero is not read as a run that produced an artifact: the caller rejects the row rather than
     evaluating whatever weights an earlier run left in the dir.
     """
+    before = snapshot(Path(out))
     try:
-        proc = subprocess.run([sys.executable, "-m", tool, "--config", str(config_path), "--device", device],
+        proc = subprocess.run([sys.executable, "-c", launcher_code(tool, clone),
+                               "--config", str(config_path), "--device", device],
                               capture_output=True, text=True, timeout=timeout, check=False)
         exit_code = proc.returncode
-        tail = (proc.stdout or "")[-1500:] + "\n" + (proc.stderr or "")[-3000:]
+        out_text = proc.stdout or ""
+        tail = out_text[-1500:] + "\n" + (proc.stderr or "")[-3000:]
     except (OSError, subprocess.SubprocessError) as exc:
-        exit_code, tail = None, f"the tool could not be launched: {exc}"
+        exit_code, out_text, tail = None, "", f"the tool could not be launched: {exc}"
 
-    wrote = sorted(p.name for p in Path(out).glob("*.safetensors")) if Path(out).exists() else []
-    trials_run, trial_chosen, trials_named_by = None, None, "the tool answered no trial count, which is not a count of one"
+    resolved = None
+    for line in out_text.splitlines():
+        if line.startswith(REPORT_MARKER):
+            resolved = line[len(REPORT_MARKER):].strip()
+
+    after = snapshot(Path(out))
+    wrote = sorted(name for name, stamp in after.items()
+                   if name.endswith(".safetensors") and (name not in before or after[name] != before[name]))
+    left = sorted(name for name in before if name.endswith(".safetensors") and name in after
+                  and after[name] == before[name])
+
     results = Path(out) / "results.json"
-    if results.exists():
+    trials_run, trial_chosen = None, None
+    trials_named_by = "the tool answered no trial count, which is not a count of one"
+    results_from_this_run = results.name in after and (results.name not in before
+                                                        or after[results.name] != before[results.name])
+    if results.exists() and results_from_this_run:
         try:
             data = json.loads(results.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
@@ -100,17 +197,46 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             trial_chosen = data.get("trial_index")
             trials_named_by = ("the tool's own results file named the trials it ran and the trial it picked"
                                if trials_run is not None else trials_named_by)
+    elif results.exists():
+        trials_named_by = ("the results file was already in the dir before this run started, so what it names is "
+                           "read as an earlier run's answer, not as this run's (issue #139, review round 2)")
 
     return {"exit_code": exit_code,
             "ran": exit_code == 0 and bool(wrote),
             "artifacts_written": wrote,
+            "artifacts_left_by_an_earlier_run": left,
+            "artifacts_named_by": ("only the files this invocation wrote or changed count as its output; "
+                                   f"{len(left)} file(s) that were already there are named as leftovers, not as "
+                                   "this run's edit"),
             "trials_run": trials_run,
             "trial_chosen": trial_chosen,
             "trials_named_by": trials_named_by,
-            "command": [sys.executable, "-m", tool, "--config", str(config_path), "--device", device],
+            "code_ran_on": resolve_named_by(clone, resolved),
+            "command": [sys.executable, "-c", launcher_code(tool, clone),
+                        "--config", str(config_path), "--device", device],
             "cwd_named_by": "run from outside the clone, so a planted module in the clone cannot shadow an import",
             "output_tail": tail,
             }
+
+
+def run_fields(run: dict) -> dict:
+    """What the run itself puts into the record, so every adapter reads the same shape (issue #139)."""
+    return {"exit_code": run["exit_code"],
+            "command": run["command"],
+            "cwd_named_by": run["cwd_named_by"],
+            "code_ran_on": run["code_ran_on"],
+            "artifacts_written": run["artifacts_written"],
+            "artifacts_left_by_an_earlier_run": run["artifacts_left_by_an_earlier_run"],
+            "artifacts_named_by": run["artifacts_named_by"],
+            "trials_run": run["trials_run"],
+            "trial_chosen": run["trial_chosen"],
+            "trials_named_by": run["trials_named_by"],
+            "read_as": ("the tool ran and wrote the artifact files its own output put; the trial count and the trial "
+                        "it picked are the tool's answer, and the files it did not write are named as not this "
+                        "run's (issue #139, review round 2)"
+                        if run["ran"] else
+                        "the tool exited without writing an artifact of its own, so this row has no edit to "
+                        "evaluate (issue #139)")}
 
 
 def write_record(out: Path, record: dict) -> Path:
@@ -120,24 +246,45 @@ def write_record(out: Path, record: dict) -> Path:
     return path
 
 
-def write_config(out: Path, settings: dict, fmt: str) -> Path:
+def write_config(out: Path, settings: dict, fmt: str) -> dict:
     """The settings file the tool reads, in the format the adapter wrote it in (issue #139).
 
     A tool that reads its defaults from its own package would run a different intervention than the one the record
-    names, so the adapter writes the settings it named and passes the file as an argument.
+    names, so the adapter writes the settings it named and passes the file as an argument. The top-level keys come
+    before any table header, so a table cannot pull the keys written after it into itself (issue #139, review
+    round 2). A value that answers nothing is not written as TOML's `null`, which the parser rejects: it stays in
+    the record as a value that answered nothing.
     """
     out.mkdir(parents=True, exist_ok=True)
     path = out / f"config.{fmt}"
+    plain = {k: v for k, v in settings.items() if not isinstance(v, dict)}
+    tables = {k: v for k, v in settings.items() if isinstance(v, dict)}
+    written: list[str] = []
+    skipped: list[str] = []
+    lines: list[str] = []
+    for key, value in plain.items():
+        if value is None:
+            skipped.append(key)
+            continue
+        written.append(key)
+        lines.append(f"{key} = {json.dumps(value)}")
+    for name, table in tables.items():
+        entries = {k: v for k, v in table.items() if v is not None}
+        skipped.extend(k for k, v in table.items() if v is None)
+        if not entries:
+            continue
+        lines.append(f"[{name}]")
+        for k, v in entries.items():
+            written.append(k)
+            lines.append(f"{k} = {json.dumps(v)}")
     if fmt == "toml":
-        lines = []
-        for key, value in settings.items():
-            if isinstance(value, dict):
-                lines.append(f"[{key}]")
-                for k, v in value.items():
-                    lines.append(f"{k} = {json.dumps(v)}")
-            else:
-                lines.append(f"{key} = {json.dumps(value)}")
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     else:
-        path.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+        body = {k: v for k, v in plain.items() if v is not None}
+        body.update({k: {kk: vv for kk, vv in t.items() if vv is not None} for k, t in tables.items()})
+        path.write_text(json.dumps(body, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"path": path, "written_keys": written, "answered_nothing_and_were_not_written": skipped,
+            "key_order_named_by": ("top-level keys first, then the tables they belong to, so a table header cannot "
+                                   "pull later keys into the table (issue #139, review round 2)"),
+            "skipped_named_by": ("a value that answers nothing is not written as a null the tool would read; it is "
+                                 "named in the record as answering nothing")}

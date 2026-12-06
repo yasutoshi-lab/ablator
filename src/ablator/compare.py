@@ -213,6 +213,11 @@ def adapter_rejection(tool: str, tool_config: dict[str, Any]) -> str | None:
     """
     if tool_config.get("status") == "not run":
         return (f"{tool} did not run: {tool_config.get('read_as') or 'the record names no reason'} (issue #139)")
+    # A row whose commit is the clone's but whose code came from an installed copy elsewhere is not the version the
+    # record put, so it cannot be read as the clone's run (issue #139, review round 2).
+    code = tool_config.get("code_ran_on") or {}
+    if "not the clone" in (code.get("named_by") or ""):
+        return f"{tool} ran on code the record cannot read as the clone's: {code['named_by']} (issue #139)"
     return None
 
 
