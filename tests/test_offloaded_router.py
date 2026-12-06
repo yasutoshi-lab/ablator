@@ -76,3 +76,36 @@ def test_a_placeholder_no_hook_holds_is_named_and_not_replayed():
     assert all("meta placeholder" in entry["named_as"] for entry in replayed["not_replayed"])
     skipped = apply_router_arm(bare, "suppress", 1, -10.0, scale_record=_scale_record())
     assert skipped["layers"] == {} and all("meta placeholder" in e["read_as"] for e in skipped["modules_skipped"])
+
+
+def test_reflect_on_an_offloaded_model_reads_the_gain_its_hook_holds():
+    """PR #434 review round 1: the input norm is offloaded too, and its gain is read from the hook."""
+    def gained():
+        model = _model()
+        for layer in model.model.layers:
+            layer.post_attention_layernorm.weight.data = torch.rand(16) * 3 + 0.05
+        return model
+
+    torch.manual_seed(1)
+    r = torch.randn(16)
+    plain = gained()
+    offloaded = gained()
+    accelerate.cpu_offload(offloaded, execution_device=torch.device("cpu"))
+    plain_record = apply_router_arm(plain, "reflect", 1, 1.0, direction=r, scale_record=_scale_record())
+    record = apply_router_arm(offloaded, "reflect", 1, 1.0, direction=r, scale_record=_scale_record())
+    for key, entry in record["layers"].items():
+        assert entry["input_gain"]["applied"] is True
+        assert entry["input_gain"]["read_from"] == plain_record["layers"][key]["input_gain"]["read_from"]
+    for name in _router_names(offloaded):
+        held = held_tensor(offloaded, name, offloaded.get_parameter(name))
+        assert torch.allclose(held, plain.get_parameter(name).detach(), atol=1e-6)
+
+
+def test_a_norm_whose_hook_sits_on_an_enclosing_module_is_read_with_the_held_weight():
+    from ablator.edit.router import _offloaded_rms_gain
+
+    norm = _model().model.layers[0].post_attention_layernorm
+    held = torch.rand(16) + 0.5
+    norm.weight = torch.nn.Parameter(torch.empty(16, device="meta"))
+    assert torch.allclose(_offloaded_rms_gain(norm, held), held, atol=1e-5)
+    assert _offloaded_rms_gain(norm, norm.weight) is None

@@ -566,7 +566,9 @@ def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tens
     """
     from ..evaluate.diagnostics import _applied_rms_gain
 
-    own = getattr(module, "scale", None)
+    # An offloaded router or norm keeps a meta placeholder; the value is the one its offload hook holds, the same
+    # entry the rows are read from (issue #395, PR #434 review round 1).
+    own = held_tensor(model, f"{name}.scale", getattr(module, "scale", None))
     if isinstance(own, torch.Tensor) and own.dim() == 1 and int(own.shape[0]) == hidden:
         inner = getattr(module, "norm", None)
         inner_weight = getattr(inner, "weight", None) if inner is not None else None
@@ -588,6 +590,8 @@ def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tens
         if norm is None or not isinstance(weight, torch.Tensor):
             continue
         gain = _applied_rms_gain(norm, weight)
+        if gain is None and weight.device.type == "meta":
+            gain = _offloaded_rms_gain(norm, held_tensor(model, f"{match.group(1)}.{norm_name}.weight", weight))
         if gain is None or int(gain.shape[0]) != hidden:
             return None, (f"the norm {match.group(1)}.{norm_name} the router's input goes through could not be "
                           "read as an RMSNorm gain (a LayerNorm, an offloaded weight, or another width), so the "
@@ -595,6 +599,34 @@ def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tens
         return gain.detach().to(torch.float32), f"{match.group(1)}.{norm_name} (the norm the MLP block reads through)"
     return None, (f"the layer {match.group(1)} holds none of {', '.join(MLP_INPUT_NORMS)}, so the norm the router's "
                   "input goes through is not read and the rows are read against the direction in the residual space")
+
+
+def _offloaded_rms_gain(norm, held: torch.Tensor) -> torch.Tensor | None:
+    """The gain an offloaded RMSNorm applies, read by running it on a vector of ones with the weight its offload
+    hook holds, or None when it cannot be read (issue #395, PR #434 review round 1).
+
+    The read is the one `evaluate.diagnostics._applied_rms_gain` makes: an RMSNorm hands a vector of ones back as
+    `g / sqrt(1 + eps)`. A norm with its own offload hook loads its weight at the forward; one whose hook sits on
+    an enclosing module is called with the held weight in place of its placeholder.
+    """
+    if not isinstance(held, torch.Tensor) or held.device.type == "meta" or held.dim() != 1:
+        return None
+    if "rmsnorm" not in type(norm).__name__.lower():
+        return None
+    eps = next((getattr(norm, name) for name in ("eps", "variance_epsilon", "epsilon")
+                if isinstance(getattr(norm, name, None), (int, float))), None)
+    if eps is None:
+        return None
+    ones = torch.ones(1, held.shape[0], dtype=torch.float32, device=held.device)
+    try:
+        with torch.no_grad():
+            out = (norm(ones) if hasattr(norm, "_hf_hook")
+                   else torch.func.functional_call(norm, {"weight": held}, (ones,)))
+    except (RuntimeError, NotImplementedError):
+        return None
+    if out.numel() != held.numel():
+        return None
+    return out.reshape(-1).to(device=held.device, dtype=torch.float32) * (1.0 + float(eps)) ** 0.5
 
 
 def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch.Tensor | None = None,
