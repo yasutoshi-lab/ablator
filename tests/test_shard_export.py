@@ -259,8 +259,10 @@ def test_the_export_event_names_the_files_it_wrote_and_not_a_load_it_did_not_mak
     """
     run_dir = tmp_path / "run"
     manifest = manifest_mod.init_manifest(run_dir, model=str(tmp_path / "base"), config="export", seed=0)
-    manifest_mod.update(manifest, edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 0.0,
-                                        "kernel": {}, "norm_mode": "none", "rank": 1})
+    # The base the shard path reads is the local directory the record names (issue #376).
+    manifest_mod.update(manifest, provenance={"source": str(tmp_path / "base"), "revision": "local"},
+                        edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 0.0,
+                              "kernel": {}, "norm_mode": "none", "rank": 1})
     manifest_mod.write(run_dir, manifest)
 
     base = tmp_path / "base"
@@ -453,8 +455,10 @@ def test_an_export_with_an_unreadable_shard_header_is_recorded_as_an_error(tmp_p
 
     run_dir = tmp_path / "run"
     manifest = manifest_mod.init_manifest(run_dir, model=str(tmp_path / "base"), config="export", seed=0)
-    manifest_mod.update(manifest, edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 0.0,
-                                        "kernel": {}, "norm_mode": "none", "rank": 1})
+    # The base the shard path reads is the local directory the record names (issue #376).
+    manifest_mod.update(manifest, provenance={"source": str(tmp_path / "base"), "revision": "local"},
+                        edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 0.0,
+                              "kernel": {}, "norm_mode": "none", "rank": 1})
     manifest_mod.write(run_dir, manifest)
     base = tmp_path / "base"
     base.mkdir()
@@ -518,3 +522,120 @@ def test_the_refusal_of_an_existing_artifact_names_the_refusal_without_a_recorde
     assert event["status"] == "refused"
     assert event["details"]["arm"] is None
     assert "already holds files" in event["details"]["reason"]
+
+
+def _streaming_run(tmp_path, edit: dict, direction: torch.Tensor):
+    """A run dir whose record names `edit`, a base saved as shards, and the stored direction (issue #376)."""
+    base = tmp_path / "base"
+    model = small_saved_model(base)
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base), config="export", seed=0)
+    manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"},
+                        edit={"arm": "test-arm", "kernel": {}, "norm_mode": "none", **edit})
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    save_file({"direction": direction}, run_dir / "direction" / "direction.safetensors")
+    return base, model, run_dir
+
+
+def _whole_staged(model, passes) -> dict[str, torch.Tensor]:
+    """The whole-model path applied pass by pass, as the merged export applies a recorded taxonomy."""
+    from ablator.edit.kernel import kernel_weights
+
+    kernel = kernel_weights(model.config.num_hidden_layers, {})
+    out = {}
+    for rows, a_attn, a_mlp in passes:
+        out = whole_path(model, rows, {i: float(k) * a_attn for i, k in enumerate(kernel)},
+                         {i: float(k) * a_mlp for i, k in enumerate(kernel)})
+    return out
+
+
+BASIS = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
+
+
+def test_the_shard_path_applies_each_pass_in_order_like_the_whole_model_path(tmp_path):
+    """issue #376: a pass is a set of rows with its own strengths, applied on what the previous pass wrote."""
+    base = tmp_path / "base"
+    model = small_saved_model(base)
+    rows_a, rows_b = torch.tensor([[1.0, 2.0, 0.0, 0.0]]), torch.tensor([[0.0, 1.0, 3.0, 0.0], [0.0, 0.0, 1.0, 2.0]])
+    whole_path(model, rows_a, {0: 1.0, 1: 0.5}, {0: 0.25, 1: 0.0})
+    whole = whole_path(model, rows_b, {0: 0.5, 1: 1.0}, {0: 2.0, 1: 1.0})
+    out = tmp_path / "sharded"
+    info = export_by_shard(base, out, rows_a, {}, {}, "none", "llama",
+                           stages=[(rows_a, {0: 1.0, 1: 0.5}, {0: 0.25, 1: 0.0}),
+                                   (rows_b, {0: 0.5, 1: 1.0}, {0: 2.0, 1: 1.0})])
+    assert info["streamed"]
+    wrote = load_file(out / "model.safetensors")
+    for name, expected in whole.items():
+        assert torch.equal(wrote[name], expected), name
+
+
+def test_the_streaming_export_applies_the_rows_the_rank_search_chose(tmp_path):
+    """issue #376: a rank 2 chosen from a stored basis of 4 rows writes those 2 rows, not all 4."""
+    from ablator.cli import main
+
+    base, model, run_dir = _streaming_run(tmp_path, {"alpha_attn": 1.0, "alpha_mlp": 0.5, "rank": 2,
+                                                     "rank_trials": [{"rank": 1}, {"rank": 2}]}, BASIS)
+    whole = _whole_staged(model, [(BASIS[:2], 1.0, 0.5)])
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 0
+    wrote = load_file(run_dir / "artifacts" / "model.safetensors")
+    for name, expected in whole.items():
+        assert torch.equal(wrote[name], expected), name
+    details = manifest_mod.load(run_dir)["events"][-1]["details"]
+    assert details["applied_rows"] == 2 and details["reproduced_recorded_edit"] is True
+
+
+def test_the_streaming_export_applies_each_stage_at_its_own_strengths(tmp_path):
+    """issue #376: each recorded stage's rows at that stage's strengths, as the merged export applies them."""
+    from ablator.cli import main
+
+    stages = [{"rows": [0, 1], "alpha_attn": 1.0, "alpha_mlp": 0.5},
+              {"rows": [1, 3], "alpha_attn": 2.0, "alpha_mlp": 0.25}]
+    base, model, run_dir = _streaming_run(tmp_path, {"alpha_attn": 2.0, "alpha_mlp": 0.25,
+                                                     "taxonomy_stages": stages}, BASIS)
+    whole = _whole_staged(model, [(BASIS[0:1], 1.0, 0.5), (BASIS[1:3], 2.0, 0.25)])
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 0
+    wrote = load_file(run_dir / "artifacts" / "model.safetensors")
+    for name, expected in whole.items():
+        assert torch.equal(wrote[name], expected), name
+    details = manifest_mod.load(run_dir)["events"][-1]["details"]
+    assert details["applied_rows"] == 3 and details["reproduced_recorded_edit"] is True
+
+
+def test_a_streaming_export_that_cannot_reproduce_the_record_writes_nothing(tmp_path):
+    """issue #376: a rank the record defaults to without a search is not a choice the export can read back."""
+    from ablator.cli import main
+
+    base, _, run_dir = _streaming_run(tmp_path, {"alpha_attn": 1.0, "alpha_mlp": 0.5, "rank": 1}, BASIS)
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 1
+    assert not (run_dir / "artifacts").exists()
+    event = manifest_mod.load(run_dir)["events"][-1]
+    assert event["event"] == "export" and event["status"] == "refused"
+    assert event["details"]["reproduced_recorded_edit"] is False
+
+
+def test_a_streaming_export_from_another_base_writes_nothing(tmp_path):
+    """issue #376: the shard path reads the base by its directory, and a record made from another base is not the
+    edit these files would carry."""
+    from ablator.cli import main
+
+    base, _, run_dir = _streaming_run(tmp_path, {"alpha_attn": 1.0, "alpha_mlp": 0.5, "rank": 4}, BASIS)
+    manifest = manifest_mod.load(run_dir)
+    manifest_mod.update(manifest, provenance={"source": "test-org/test-model", "revision": "a" * 40})
+    manifest_mod.write(run_dir, manifest)
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 1
+    assert not (run_dir / "artifacts").exists()
+    details = manifest_mod.load(run_dir)["events"][-1]["details"]
+    assert details["reproduced_recorded_edit"] is False and details["resolved_revision"] == "local"
+
+
+def test_a_hub_cache_snapshot_is_read_as_the_repository_and_commit_its_path_names(tmp_path):
+    """issue #376: a record made from a hub id is matched by the snapshot directory the files sit in."""
+    from ablator.provenance import shard_dir_identity
+
+    snapshot = tmp_path / "models--test-org--test-model" / "snapshots" / ("b" * 40)
+    snapshot.mkdir(parents=True)
+    named = shard_dir_identity(str(snapshot))
+    assert (named["model"], named["resolved_revision"]) == ("test-org/test-model", "b" * 40)
+    other = shard_dir_identity(str(tmp_path))
+    assert (other["model"], other["resolved_revision"]) == (str(tmp_path), "local")

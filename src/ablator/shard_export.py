@@ -164,7 +164,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     expert_count: int | None = None, expert_count_named_by: str | None = None,
                     layer_count: int | None = None,
                     router_rows: dict[str, dict[int, list[float]]] | None = None,
-                    router_entries: dict[str, dict[int, float]] | None = None) -> dict[str, Any]:
+                    router_entries: dict[str, dict[int, float]] | None = None,
+                    stages: list[tuple[torch.Tensor, dict[int, float], dict[int, float]]] | None = None
+                    ) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
     A shard is read, edited and released one at a time. Only the gain vectors a later shard needs stay held,
@@ -177,6 +179,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     edited (issue #260). They take the dtype every tensor of the shard they sit in takes: a shard the run reads is
     written with its floating tensors in BF16, the dtype the whole-model path loads and writes, and a shard it
     copies keeps the source's (issue #182, PR #328 review round 1).
+
+    `stages` names the edit as passes, each a set of rows with its own strengths, applied in order on the tensor
+    the previous pass wrote: the way the whole-model path applies a recorded taxonomy stage by stage. Without it
+    the one pass is `direction` at `attn_alphas` and `mlp_alphas` (issue #376).
     """
     artifact, out = Path(artifact), Path(out)
     mapping, index_name, pickle_shards = shard_map(artifact)
@@ -196,7 +202,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                           "(issue #260)"}
 
     out.mkdir(parents=True, exist_ok=True)
-    rows = normalize_direction(direction)
+    passes = [(normalize_direction(d), a, m) for d, a, m in
+              (stages if stages else [(direction, attn_alphas, mlp_alphas)])]
+    # The hidden width every pass shares; a shape is read against it.
+    rows = passes[0][0]
 
     def in_decoder(name: str) -> bool:
         layer = decoder_layer_of(name, prefix)
@@ -214,9 +223,13 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     for name, shard in mapping.items():
         by_shard.setdefault(shard, []).append(name)
 
-    def alpha_of(name: str) -> float:
+    def alpha_of(name: str, attn: dict[int, float], mlp: dict[int, float]) -> float:
         kind = targets.get(name)
-        return ((attn_alphas if kind == "attn" else mlp_alphas).get(_layer_index(name), 0.0)) if kind else 0.0
+        return ((attn if kind == "attn" else mlp).get(_layer_index(name), 0.0)) if kind else 0.0
+
+    def passes_on(name: str) -> list[tuple[torch.Tensor, float]]:
+        """The rows and the strength of each pass that reaches the tensor, in the order they are applied."""
+        return [(r, alpha_of(name, a, m)) for r, a, m in passes if alpha_of(name, a, m) != 0.0]
 
     def fused_weight_not_edited(weight: str) -> str | None:
         """Why the fused weight a `*_bias` belongs to is not edited, read from the header's shape, or None."""
@@ -260,7 +273,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         # not reach it. A shard that carries such a row is read and written, so the artifact is not read as the
         # copy the path made (issue #134, review round 7).
         router_names = {name for name in list(router_rows or {}) + list(router_entries or {}) if name in held}
-        if not any(alpha_of(name) != 0.0 for name in held) and shard not in gain_shards and not router_names:
+        if not any(passes_on(name) for name in held) and shard not in gain_shards and not router_names:
             copied.append(shard)
             continue
         read_shards.append(shard)
@@ -298,7 +311,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 wrote.append(name)
                 router_rows_written[name] = {"rows": put, "entries": put_entries}
         for name in sorted(held):
-            if targets.get(name) is None or alpha_of(name) == 0.0:
+            if targets.get(name) is None or not passes_on(name):
                 continue
             gamma = retained.get(gains.get(name))
             # The checkpoint holds the norm's stored weight; the gain the forward applies is read from it the way
@@ -316,7 +329,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     if tensor.dim() != 1:
                         experts_not_read[name] = f"the bias shape {list(tensor.shape)} is not one vector"
                         continue
-                    tensors[name] = project_out_vector(tensor, rows, alpha_of(name), gamma)
+                    # Each pass is put back into BF16, the dtype the whole-model path holds between stages.
+                    for r, alpha in passes_on(name):
+                        tensor = project_out_vector(tensor, r, alpha, gamma).to(torch.bfloat16)
+                    tensors[name] = tensor
                     wrote.append(name)
                     continue
                 weight_reason = fused_weight_not_edited(name[:-len("_bias")])
@@ -333,7 +349,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     continue
                 moved = torch.moveaxis(tensor, axes[0], 0).clone()
                 for i in range(moved.shape[0]):
-                    moved[i] = project_out_vector(moved[i], rows, alpha_of(name), gamma)
+                    for r, alpha in passes_on(name):
+                        moved[i] = project_out_vector(moved[i], r, alpha, gamma)
                 tensors[name] = torch.moveaxis(moved, 0, axes[0]).contiguous()
                 experts_read[name] = {"axis_named_by": f"the dim equal to the expert count {expert_count}",
                                       "experts": int(moved.shape[0]), "read_as": "a bias per expert"}
@@ -363,8 +380,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     # The rows are handed at the precision the projection computes in, as the whole-model
                     # path reads them; rounding them to the shard's storage dtype here would write a
                     # different number for the same basis (issue #299, review round 1, issue #151).
-                    new, _, _, _ = edit_one_tensor(piece, rows, alpha_of(name), gamma,
-                                                   norm_mode)
+                    new = piece
+                    for r, alpha in passes_on(name):
+                        new, _, _, _ = edit_one_tensor(new, r, alpha, gamma, norm_mode)
                     moved[i].copy_(new.T if side == "last" else new)
                 tensors[name] = torch.moveaxis(moved, 0, axis).contiguous()
                 experts_read[name] = {"axis_named_by": note["named_by"], "experts": int(moved.shape[0]),
@@ -374,7 +392,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                                                        else "no gain: the architecture is pre-norm")}
                 wrote.append(name)
                 continue
-            new, _, _, _ = edit_one_tensor(tensor, rows, alpha_of(name), gamma, norm_mode)
+            new = tensor
+            for r, alpha in passes_on(name):
+                new, _, _, _ = edit_one_tensor(new, r, alpha, gamma, norm_mode)
             tensors[name] = new
             wrote.append(name)
         written.append(shard)

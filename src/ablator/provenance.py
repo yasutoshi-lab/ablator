@@ -149,6 +149,22 @@ def pinned_commit(record: dict, provenance: dict, model: str, revision: str | No
         commit if commit not in (None, "local") else revision)
 
 
+def shard_dir_identity(path: str) -> dict[str, str]:
+    """The base a directory of shard files names, for a call that reads files instead of loading (issue #376).
+
+    A hub cache snapshot is `models--<org>--<name>/snapshots/<commit>`, so its path names the repository and the
+    commit the files came from, the identity a record made from the hub id carries. Any other directory is the
+    local sentinel, read against a record made from the same path.
+    """
+    p = Path(path).resolve()
+    repo_dir = p.parent.parent.name
+    if p.parent.name == "snapshots" and repo_dir.startswith("models--") and repo_dir.count("--") >= 2:
+        return {"model": repo_dir[len("models--"):].replace("--", "/"), "resolved_revision": p.name,
+                "base_identity_read_as": "a hub cache snapshot: the repository and the commit its path names"}
+    return {"model": path, "resolved_revision": "local",
+            "base_identity_read_as": "a local directory: the sentinel a record made from the same path carries"}
+
+
 def same_base_as_recorded(loaded: dict, record: dict, provenance: dict) -> bool:
     """Whether the base the measurement read is the base the record it is attributed to was made from (issue #70,
     PR #95 review rounds 17, 18, 19 and 20).
