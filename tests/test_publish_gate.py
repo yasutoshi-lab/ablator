@@ -497,8 +497,8 @@ def test_a_repo_the_run_could_not_list_is_named_as_not_read(tmp_path):
     assert result["hub"]["visibility_asked"] == "public"
     assert result["hub"]["visibility_read_from_the_hub"] == "public"
     assert result["hub"]["same_visibility"] is True
-    assert sorted(result["uploaded"]) == sorted([publish.CARD_NAME, "config.json"])
-    assert result["sha256"][publish.CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
+    assert sorted(result["uploaded"]) == sorted([publish.REPO_CARD_NAME, "config.json"])
+    assert result["sha256"][publish.REPO_CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
     assert result["sha256"]["config.json"] == publish.hash_file(config)
 
 
@@ -531,7 +531,7 @@ def test_the_files_the_hub_took_before_a_failure_are_kept(tmp_path):
 
     class HalfApi(FakeApi):
         def upload_file(self, path_or_fileobj=None, path_in_repo=None, repo_id=None):
-            if path_in_repo == publish.CARD_NAME:
+            if path_in_repo == publish.REPO_CARD_NAME:
                 return SimpleNamespace(oid="first", took=path_in_repo)
             raise OSError("the hub stopped on the second file")
 
@@ -539,7 +539,7 @@ def test_the_files_the_hub_took_before_a_failure_are_kept(tmp_path):
     result = publish.upload(tmp_path, "org/derived", public=False, manifest=manifest(),
                             hub=hub_for(half, False), existing=None)
     assert result["hub"]["failed"] is True
-    assert result["uploaded"] == [publish.CARD_NAME]
+    assert result["uploaded"] == [publish.REPO_CARD_NAME]
     assert result["hub"]["commit"] == "first"
     assert "OSError" in result["read_as"]
 
@@ -586,7 +586,7 @@ def test_an_upload_the_hub_answered_nothing_to_is_not_reported_as_written(tmp_pa
     assert result["uploaded"] == []
     # The card was written on disk, so the record names which side the hub took.
     assert (tmp_path / publish.CARD_NAME).exists()
-    assert result["files_written_by_this_call"] == sorted([publish.CARD_NAME, "config.json"])
+    assert result["files_written_by_this_call"] == sorted([publish.REPO_CARD_NAME, "config.json"])
 
     partial = FakeApi(takes=["config.json"])
     took = publish.upload(tmp_path, "org/derived3", public=False, manifest=manifest(),
@@ -689,9 +689,9 @@ def test_the_publish_event_is_recorded_once_with_the_content_this_call_read(tmp_
     assert event["details"]["listing_read"] is False
     assert event["details"]["hub"]["visibility_read_from_the_hub"] == "private"
     assert event["details"]["hub"]["commit"] == "abc123"
-    assert sorted(event["details"]["uploaded"]) == sorted([publish.CARD_NAME, "config.json",
+    assert sorted(event["details"]["uploaded"]) == sorted([publish.REPO_CARD_NAME, "config.json",
                                                             "model.safetensors"])
-    assert event["details"]["sha256"][publish.CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
+    assert event["details"]["sha256"][publish.REPO_CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
 
 
 def test_an_upload_the_hub_refused_records_an_error_not_a_success(tmp_path):
@@ -722,7 +722,7 @@ def test_an_upload_the_hub_refused_records_an_error_not_a_success(tmp_path):
     assert event["details"]["hub"]["failed"] is True
     assert event["details"]["uploaded"] == []
     # The card is on disk, but the record does not call it content that reached the repo.
-    assert event["details"]["files_written_by_this_call"] == sorted([publish.CARD_NAME, "config.json",
+    assert event["details"]["files_written_by_this_call"] == sorted([publish.REPO_CARD_NAME, "config.json",
                                                                   "model.safetensors"])
 
 

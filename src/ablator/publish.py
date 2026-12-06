@@ -38,6 +38,14 @@ from .report import CRITERION_BY_SECTION, _applied_edit, artifact_on_disk, crite
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
 LARGE_MIN = 10000
 CARD_NAME = "model_card.md"
+# The name the hub shows a repo's card from (huggingface_hub's REPOCARD_NAME). The card is kept on disk as
+# CARD_NAME and handed to the repo under this name, so the repo page shows the card this call wrote (issue #391).
+REPO_CARD_NAME = "README.md"
+
+
+def repo_path(path: Path) -> str:
+    """The path a file this call hands over takes in the repo: the card goes up as the repo's card (issue #391)."""
+    return REPO_CARD_NAME if path.name == CARD_NAME else path.name
 
 
 # The metric each section writes, so a section the run called unmeasured can still be matched to the criterion
@@ -539,7 +547,7 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
     taken, commit = [], None
     for path in files:
         try:
-            result = api.upload_file(path_or_fileobj=str(path), path_in_repo=path.name, repo_id=repo)
+            result = api.upload_file(path_or_fileobj=str(path), path_in_repo=repo_path(path), repo_id=repo)
         except (AttributeError, OSError, ValueError, RuntimeError) as error:
             return {"failed": True,
                     "reason": f"the hub answered nothing to this call ({type(error).__name__})",
@@ -548,7 +556,7 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
                                     else "the hub answered no commit"),
                     "visibility_asked": asked, "visibility_read_from_the_hub": seen, "same_visibility": True,
                     "repo_created_by_this_call": bool(getattr(created, "created", False))}
-        entry = getattr(result, "took", path.name)
+        entry = getattr(result, "took", repo_path(path))
         if entry:
             taken.append(entry)
         commit = getattr(result, "oid", None) or commit
@@ -579,16 +587,27 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         # the reason, instead of a FileNotFoundError traceback after it (issue #193).
         return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
                                            "nothing to publish"}
+    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir()
+                      if p.is_file() and p.name in (CARD_NAME, REPO_CARD_NAME))
+    if clashing:
+        # A card the artifacts carry (a base's README.md a copy brought along) would go up under the name the
+        # card this call writes takes, and the repo page would show it instead (issue #391).
+        return {"refused": True,
+                "reason": f"the artifacts dir holds {', '.join(clashing)}, which would go up under the name of the "
+                          "card this call writes, so nothing was uploaded",
+                "clashing_files": clashing}
     card, license = build_card(run_dir, manifest, arm, agreement_floor)
     out = run_dir / CARD_NAME
     out.write_text(card, encoding="utf-8")
     files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file())
     handed = [out, *files]
     result = hub(repo, handed, public=public)
-    hashes = {p.name: hash_file(p) for p in handed}
+    # Keyed by the path each file takes in the repo, so the card is named as the README.md the hub shows.
+    hashes = {repo_path(p): hash_file(p) for p in handed}
     out_record = {"repo": repo, "listing_read": (existing is not None),
-                  "files_written_by_this_call": sorted(p.name for p in handed),
-                  "sha256": hashes, "card_written_to": str(out), "license": license}
+                  "files_written_by_this_call": sorted(repo_path(p) for p in handed),
+                  "sha256": hashes, "card_written_to": str(out), "card_put_in_the_repo_as": REPO_CARD_NAME,
+                  "license": license}
     if result.get("refused"):
         # The card was written on disk, but the hub's repo is not the repo this call asked for, so the record
         # names the call as refused before anything reached it (issue #148, PR #166 review round 2).
