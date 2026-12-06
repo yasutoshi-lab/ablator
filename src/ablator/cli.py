@@ -1929,7 +1929,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             moe_experts=args.moe_experts,
             # Which projections the run reaches, and the strength named for the input side (issue #144).
             # A run that named no target is read on the output side, the way every recorded run was (issue #144).
-            targets=getattr(args, "targets", None) or "out", alpha_in=getattr(args, "alpha_in", None),
+            # A run that named no target is read on the output side, the way every recorded run was (issue #144).
+            targets=args.edit_targets or "out", alpha_in=args.alpha_in,
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
@@ -2337,6 +2338,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "capability_choice_without_gate": result.get("capability_choice_without_gate"),
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
+        # Which projections the run reached, the side each group acted on, and the strength named for the input
+        # side (issue #144). A side the run did not reach has no strength named for it.
+        "targets": result.get("targets"),
+        "targets_named_by": result.get("targets_named_by"),
+        "input_side_named_by": result.get("input_side_modules_named_by"),
+        "alpha_in": result.get("alpha_in"),
+        "alpha_in_named_by": (result.get("targets") == "out+qkv" and
+                              "the strength the run named for the input side, kept apart from the two output sides")
+                         or ("the run read no input side, so no strength is named for it (issue #144)"),
+        "input_alphas_named_by": ("the flag the call named" if args.alpha_in is not None
+                                  else "the call named no strength for the input side"),
         "non_monotonic": result.get("non_monotonic", False),
         # Whether the run's points could have shown a violation: a bisection without the grid cannot, so its
         # `non_monotonic: false` is not a reading that the assumption held (issue #257, PR #324 review round 2).
