@@ -1093,10 +1093,18 @@ class StrengthSearch:
         # strength, so the record can say how much of the change came from reading the residual and how much from
         # writing it back. A run that read the output side only has no third stage, and no strength is named for a
         # side it did not reach.
+        # The input side's strength is read apart from the two output sides (issue #144). A call that names it
+        # fixes it: the run does not search a value the caller put. A run that names nothing searches it, and the
+        # record names the rule as the side that decided.
         best_in = 0.0
         if self.targets == "out+qkv":
-            best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
-                                         alpha_max, iterations, stage=3)
+            if self.alpha_in is not None:
+                best_in = float(self.alpha_in)
+                self._input_side_decided_by = "the flag the call named, so the run searched no value there"
+            else:
+                best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
+                                             alpha_max, iterations, stage=3)
+                self._input_side_decided_by = "the rule the run reads, not a value the call named"
             best_in = self._grid_check(3, alpha_max, best_in,
                                        lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True, alpha_in=a))
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
@@ -1119,6 +1127,7 @@ class StrengthSearch:
             "targets_named_by": ("the flag the run named" if self.targets != "out" else
                                  "the run read the output side only, the way every recorded run did (issue #144)"),
             "input_side_modules_named_by": self.modules.get("input_side_named_by"),
+            "input_side_decided_by": getattr(self, "_input_side_decided_by", None),
             "chosen": chosen,
             "edit_applied": edit_applied,
             "choice_read_on": choice_read_on,

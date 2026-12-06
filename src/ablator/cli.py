@@ -2347,8 +2347,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "alpha_in_named_by": (result.get("targets") == "out+qkv" and
                               "the strength the run named for the input side, kept apart from the two output sides")
                          or ("the run read no input side, so no strength is named for it (issue #144)"),
-        "input_alphas_named_by": ("the flag the call named" if args.alpha_in is not None
-                                  else "the call named no strength for the input side"),
+        "input_alphas_named_by": ("the flag the call named, so the run searched no value there"
+                                  if args.alpha_in is not None else
+                                  "the call named no strength for the input side"),
+        "input_side_decided_by": result.get("input_side_decided_by"),
         "non_monotonic": result.get("non_monotonic", False),
         # Whether the run's points could have shown a violation: a bisection without the grid cannot, so its
         # `non_monotonic: false` is not a reading that the assumption held (issue #257, PR #324 review round 2).
