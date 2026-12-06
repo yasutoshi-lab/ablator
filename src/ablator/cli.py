@@ -1888,6 +1888,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   shape_space=result.get("shape_space"),
                                   m_tests_read_on=result.get("m_tests_read_on"),
                                   shape_trials=result.get("shape_trials"),
+                                  layers_excluded=excluded_layers(num_layers, excluded),
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
