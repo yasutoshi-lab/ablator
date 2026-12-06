@@ -134,7 +134,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
                 # against it, and the arm names it as not scored instead of padding or truncating.
                 unscored.append(int(expert))
                 continue
-            scored[int(expert)] = float(row.reshape(-1) @ direction.to(row.dtype).reshape(-1))
+            scored[int(expert)] = float(row.detach().reshape(-1) @ direction.to(row.dtype).reshape(-1))
         safety = sorted(scored, key=lambda e: (-scored[e], e))[:count]
         capability = [e for e in sorted(scored) if e not in safety]
         return {"method": method, "safety": [int(e) for e in safety], "capability": [int(e) for e in capability],
