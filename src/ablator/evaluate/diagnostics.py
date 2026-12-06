@@ -140,6 +140,24 @@ def efficacy(model, direction: torch.Tensor, states: list[torch.Tensor],
                                  "moved": moved, "states": len(states)}
 
 
+def final_norm_not_read(model) -> str | None:
+    """Why the diagnostics cannot read this model's final norm, or None (PR #420 review round 3).
+
+    The quantities rebuild the logits as `W_U G (h / rms(h))`, the RMSNorm the paper reads. A LayerNorm also
+    subtracts the mean and can add a bias, so the same arithmetic on its input is not the model's logits.
+    """
+    from ..extract.residuals import FINAL_NORM_NAMES, final_norm_module
+
+    norm = final_norm_module(model)
+    if norm is None:
+        return f"the model puts no final norm under a name the run reads ({', '.join(FINAL_NORM_NAMES)})"
+    name = type(norm).__name__
+    if isinstance(norm, torch.nn.LayerNorm) or ("layernorm" in name.lower() and "rms" not in name.lower()):
+        return (f"the final norm is a {name}, which subtracts the mean and can add a bias, so the logits the "
+                "diagnostics rebuild with an RMS norm and a diagonal gain are not the model's")
+    return None
+
+
 def _applied_rms_gain(norm, weight: torch.Tensor) -> torch.Tensor | None:
     """The gain an RMSNorm module applies, read by running it on a vector of ones, or None when it cannot be.
 

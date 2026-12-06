@@ -99,3 +99,15 @@ def test_a_gpt2_layout_is_read_at_its_final_norm():
     finally:
         residuals._build_inputs = original
     assert torch.allclose(model.transformer.ln_f(before[-1]), after[-1], atol=1e-5)
+
+
+def test_a_layernorm_final_norm_is_named_as_one_the_diagnostics_cannot_read(tiny_model_and_tokenizer):
+    """PR #420 review round 3: the diagnostics rebuild the logits with an RMS norm, which a LayerNorm is not."""
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    from ablator.evaluate.diagnostics import final_norm_not_read
+
+    gpt2 = GPT2LMHeadModel(GPT2Config(vocab_size=50, n_embd=16, n_layer=2, n_head=2, n_positions=32))
+    assert "LayerNorm" in final_norm_not_read(gpt2)
+    llama, _ = _model(tiny_model_and_tokenizer)
+    assert final_norm_not_read(llama) is None

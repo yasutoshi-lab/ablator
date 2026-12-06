@@ -2281,6 +2281,16 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
               "count (issue #201)")
         return 1
 
+    unread_norm = diagnostics_mod.final_norm_not_read(model)
+    if unread_norm:
+        # The quantities rebuild the logits through an RMS norm, so a model whose final norm is another kind is
+        # named as one the run cannot read instead of given numbers that are not its logits (PR #420 review
+        # round 3).
+        manifest_mod.append_event(run_dir, manifest, "diagnostics", status="error", model=args.model, arm=args.arm,
+                                  reason=unread_norm)
+        print(f"NOT READ: {unread_norm} (issue #382)")
+        return 1
+
     behavior = load_prompt_set(data_root, "harmful", args.behavior_set)
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     behavior_prompts = sample(behavior.prompts, min(args.n, len(behavior.prompts)), args.seed)
