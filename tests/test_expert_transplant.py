@@ -273,7 +273,9 @@ def test_a_fused_shape_that_cannot_name_the_axis_is_not_read_by_the_arm():
     assert all("read_as" in e and "named_by" in e and "shape" in e for e in named.values())
     assert "no dim matches the expert count" in named["layers.0.mlp.experts.down_proj_weight"]["read_as"]
     assert "more than one dim matches" in named["layers.1.mlp.experts.down_proj_weight"]["read_as"]
-    assert "not read as one expert's matrix" in named["layers.2.mlp.experts.down_proj_weight"]["read_as"]
+    # The shape matched the count on one dim, so the axis was decided, but a 4-dim tensor answers no per-expert
+    # reading and the arm names it as not read.
+    assert "not read as one tensor per expert" in named["layers.2.mlp.experts.down_proj_weight"]["read_as"]
     assert named["layers.1.mlp.experts.down_proj_weight"]["named_by"].endswith("the key num_experts on the config")
 
 
