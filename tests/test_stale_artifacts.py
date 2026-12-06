@@ -70,3 +70,15 @@ def test_the_writer_is_read_by_order_whether_or_not_it_recorded_sizes(tmp_path):
     # A save without sizes followed by an unsaved edit is still stale.
     edit_c = {"event": "edit", "status": "ok", "time": "t4", "details": {"arm": "C"}}
     assert stale_artifact_reason(manifest_mod.load(_run(tmp_path / "b", [edit_b, later_save, edit_c])))
+
+
+def test_an_artifact_with_no_recorded_writer_is_stale_after_an_edit_that_found_it(tmp_path):
+    """PR #426 review round 2: a copied artifact has no writer, and the edit that left it says so."""
+    run_dir = _run(tmp_path, [])
+    manifest = manifest_mod.load(run_dir)
+    manifest["events"] = [{"event": "edit", "status": "ok", "time": "t2",
+                           "details": {"arm": "B", "artifact_left_from_an_earlier_call": "left"}}]
+    assert "no save or export the record holds" in stale_artifact_reason(manifest)
+    # An edit that found no artifact left none, so a later copy is read as it stands.
+    manifest["events"] = [{"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "B"}}]
+    assert stale_artifact_reason(manifest) is None

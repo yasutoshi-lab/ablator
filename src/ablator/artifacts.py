@@ -137,7 +137,12 @@ def edit_after_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
     events = manifest.get("events") or []
     at = next((n for n in range(len(events) - 1, -1, -1) if _merged_write(events[n])), None)
     if at is None:
-        return {}
+        # An artifact copied or restored into the run has no writer in the record. An edit that found it on disk
+        # and did not save named it as left from an earlier call, so that edit is the one it is older than (PR #426
+        # review round 2).
+        return next((event for event in reversed(events)
+                     if event.get("event") == "edit" and event.get("status", "ok") == "ok"
+                     and (event.get("details") or {}).get("artifact_left_from_an_earlier_call")), {})
     return next((event for event in reversed(events[at + 1:])
                  if event.get("event") == "edit" and event.get("status", "ok") == "ok"), {})
 
@@ -153,7 +158,11 @@ def stale_artifact_reason(manifest: dict[str, Any]) -> str | None:
     later = edit_after_artifact(manifest)
     if not later:
         return None
-    writer = next(event for event in reversed(manifest.get("events") or []) if _merged_write(event))
+    writer = next((event for event in reversed(manifest.get("events") or []) if _merged_write(event)), None)
+    if writer is None:
+        return (f"artifacts/ was put in the run by no save or export the record holds, and the edit at "
+                f"{later.get('time')} (arm {(later.get('details') or {}).get('arm')!r}) found it and did not save, "
+                "so the directory is not the edit the record describes")
     return (f"artifacts/ was written by the {writer.get('event')} at {writer.get('time')}, and an edit ran after it "
             f"at {later.get('time')} (arm {(later.get('details') or {}).get('arm')!r}) without saving, so the "
             "directory is not the edit the record describes")
