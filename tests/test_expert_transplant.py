@@ -134,6 +134,9 @@ def test_the_layer_and_the_expert_are_two_different_parts_of_the_name():
     # mixes the mean into the down one. A name that puts the up side is not read as the arm's target
     # (issue #136, review round 4).
     assert puts_down_proj("layers.0.mlp.experts.3.down_proj.weight")["written"]
+    # A family that stores the fused tensor under the name `experts.down_proj` puts the down side on the name, and a
+    # parameter read through `named_parameters()` is a weight: the arm does not require the name to end on `weight`.
+    assert puts_down_proj("model.language_model.layers.0.experts.down_proj")["written"]
     for side in ("gate_proj", "up_proj"):
         refused = puts_down_proj(f"layers.0.mlp.experts.3.{side}.weight")
         assert refused["written"] is False and f"`{side}` names a projection that is not the down side" in \

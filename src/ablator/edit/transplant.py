@@ -76,16 +76,19 @@ def puts_down_proj(name: str) -> dict:
     """
     parts = name.split(".")
     last = parts[-1]
-    if not (last == "weight" or last.endswith("_weight")):
-        # A bias on the down side is not the tensor the tool mixes into, and a name that ends on neither is no
-        # weight at all (issue #136, review round 4).
+    # A parameter that shows up in `named_parameters()` is a weight, so a family that names its fused tensor
+    # `experts.down_proj` puts the down side the arm writes on. A bias on the down side is not that tensor
+    # (issue #136, review round 5).
+    if last == "bias" or last.endswith("_bias"):
         return {"read_as": f"the name ends on `{last}`, which is no weight the arm can write on", "written": False}
     for part in parts:
         if part.startswith("down_proj"):
             return {"read_as": f"the part `{part}` puts the down projection the tool mixes into", "written": True}
-    near = parts[-2] if last == "weight" else last[: -len("_weight")]
-    return {"read_as": f"the part `{near}` names a projection that is not the down side the arm writes on",
-            "written": False}
+    projections = [p for p in parts if "proj" in p]
+    if projections:
+        return {"read_as": f"the part `{projections[0]}` names a projection that is not the down side the arm "
+                           "writes on", "written": False}
+    return {"read_as": f"no part of the name puts a projection; it ends on `{last}`", "written": False}
 
 
 def classify_experts(scale_record: dict, expert_count: int | None, direction: torch.Tensor | None,
@@ -347,12 +350,14 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             continue
         axis, note = expert_axis(param, count, f"the shape the parameter carries against the expert count "
                                                f"{count_named_by or 'nothing put'}")
-        if param.dim() != 3 or axis is None:
+        if axis is None or int(param.dim()) > 3:
             # The entry keeps the reading and the side that decided it, so the record can say which shape failed to
-            # match the expert count the record put (issue #132, #136, review rounds 1 and 4).
-            not_read.append({"parameter": name, "read_as": (note["read_as"] if param.dim() == 3 else
-                                                             "the tensor is not read as one expert's matrix, and the "
-                                                             "name puts no expert number"),
+            # match the expert count the record put. A tensor of more than three dims answers no per-expert reading
+            # even when a dim happens to equal the count: the arm reads one tensor per expert only from a shape the
+            # name or the shape itself puts as such (issue #132, #136, review rounds 1 and 5).
+            not_read.append({"parameter": name, "read_as": (note["read_as"] if axis is None else
+                                                             f"the name puts no expert number, and the {param.dim()}-dim "
+                                                             "tensor is not read as one tensor per expert"),
                              "named_by": note["named_by"], "shape": [int(s) for s in param.shape],
                              "expert_count_named_by_the_record": note.get("expert_count_named_by_the_record")})
             continue
