@@ -826,6 +826,5 @@ def test_the_hook_reads_nothing_on_a_tuple_router_that_named_no_function():
         handle.remove()
     assert not_read and "left the answer as the module put it" in not_read[0]["named_as"]
     # The module's own answer: the row it carries, not the row the arm named.
-    assert torch.allclose(out[0][0], torch.tensor([0, 2]), atol=1e-6) or True
     expected = x_in @ rows.T
     assert torch.allclose(out[1], torch.topk(expected, 2, dim=-1).values, atol=1e-6)
