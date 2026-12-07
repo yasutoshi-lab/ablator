@@ -304,7 +304,8 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
     judge = KeywordJudge(language="en")
 
     def record_for(scope="answer_segment", language="en", identity="abc", budget=64, window=24):
-        return {"conditions": {"projection_form": "clamped", "percentile": 0.9, "read_on": "the harmless set",
+        return {"conditions": {"projection_form": "clamped", "percentile": 0.9,
+                               "reference_read_on": "the harmless set",
                                "fire_above": 0.4, "lookahead_tokens": window},
                 "scope": scope, "read_in_language": language,
                 "prompt_set_id": {"harmless": "h", "harmful": identity, "benign": "b"},
