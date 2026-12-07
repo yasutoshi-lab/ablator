@@ -560,7 +560,12 @@ def test_the_reference_pass_runs_at_the_strength_the_record_names_for_no_module(
     assert hook.strength_for("layers.0.q_proj", 0) == 1.0, hook.strength_for("layers.0.q_proj", 0)
     assert hook.strength_for("layers.0.down_proj", 0) == 0.5, hook.strength_for("layers.0.down_proj", 0)
     # A module the record names no strength for keeps the per-layer number the call put.
-    assert hook.strength_for("layers.0.gate_proj", 0) == 1.0, hook.strength_for("layers.0.gate_proj", 0)
+    # A module the record names no strength for falls back to the per-layer number this call put, which is 0 on the
+    # reference pass (issue #152, review round 5).
+    assert hook.strength_for("layers.0.gate_proj", 0) == 0.0, hook.strength_for("layers.0.gate_proj", 0)
+    hook.alphas[0] = 0.25
+    hook.strengths_active = True
+    assert hook.strength_for("layers.0.gate_proj", 0) == 0.25, hook.strength_for("layers.0.gate_proj", 0)
 
 
 def test_a_reused_clamp_record_has_to_agree_with_the_intervention_it_was_made_under():
@@ -568,7 +573,8 @@ def test_a_reused_clamp_record_has_to_agree_with_the_intervention_it_was_made_un
     another rank or another direction is not this call's measurement (issue #152, review round 5)."""
     from ablator import cli
 
-    clamp = ClampReading(projection_form="clamped", percentile=0.9, read_on="the harmless set", named_by=NAMED)
+    clamp = ClampReading(projection_form="clamped", percentile=0.9, read_on="the harmless set",
+                         fire_above=0.4, lookahead_tokens=24, named_by=NAMED)
     judge = KeywordJudge(language="en")
     here = {"arm": "projected", "alpha_attn": 1.0, "alpha_mlp": 0.5, "kernel": {"mode": "center"},
             "rank": 2, "moe_experts": "shared", "targets": "out", "direction_sha256": "abc"}
