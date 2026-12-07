@@ -2005,6 +2005,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   m_tests_read_on=result.get("m_tests_read_on"),
                                   shape_trials=result.get("shape_trials"),
                                   layers_excluded=excluded_layers(num_layers, excluded),
+                                  # A run that chose nothing still has to say which trials it read at which budget,
+                                  # and which points another study put, so the record can be read and reproduced
+                                  # from a no-choice event as well (issue #142, review round 8).
+                                  rescored=result.get("rescored"),
+                                  seeded_from=result.get("seeded_from"),
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1

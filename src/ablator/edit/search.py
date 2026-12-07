@@ -117,6 +117,20 @@ def distinct_strength(trials: list[dict]) -> list[dict]:
     return out
 
 
+def top_candidates(trials: list[dict], *, key_fn, feasible_fn, k: int) -> list[dict]:
+    """The trials to put on the second reading, filling the count the run was asked for (issue #142, review round 8).
+
+    The gate-passing trials come first, then the trials the run read a refusal on. A trial whose generation was
+    skipped has no reading on the measure the rule ranks, so it cannot take a slot. The count is not cut short when
+    fewer trials passed the gates: a longer generation can change a gate decision, so the trials the run did read
+    are the ones the second budget can say something about.
+    """
+    readable = [t for t in trials if not t.get("pruned_from_generation")]
+    feasible = [t for t in readable if feasible_fn(t)]
+    rest = [t for t in readable if not feasible_fn(t)]
+    return distinct_strength(sorted(feasible, key=key_fn) + sorted(rest, key=key_fn))[:k]
+
+
 @dataclass
 class SearchTrace:
     trials: list[dict] = field(default_factory=list)
@@ -278,6 +292,8 @@ class StrengthSearch:
         self.explore_budget = explore_budget
         self.anchor_measure = anchor_measure
         self.seed_from = list(seed_from or [])
+        # How the points the run was given enter the space it searched, named per search (issue #142, review round 8).
+        self._seeds_read_as = None
         self._full_budget = max_new_tokens
         self.component_energy = component_energy
         self.decided_k = decided_k
@@ -836,6 +852,24 @@ class StrengthSearch:
         """
         return scorers.rule_key(t, self.selection_rule)
 
+    def _seeded_record(self) -> dict | None:
+        """The points the run took from another study, read as the initial points it drew around (issue #142).
+
+        The rank and shape searches run the strength search per candidate, so the seeds show up only in the inner
+        results. The run has to record the points it was given at the level the record reads, or a later study
+        cannot be audited or reproduced from the seeds that shaped its proposals (issue #142, review round 8).
+        """
+        if not self.seed_from:
+            return None
+        named_by = ("the points an earlier run measured. This run reads them as the initial points it drew "
+                    "around, not as measurements it made, so a choice made here is not a choice these "
+                    "points earned, and they are not read against the good density either (issue #142, "
+                    "review rounds 4 and 5)")
+        block = {"points": [dict(t) for t in self.seed_from], "n": len(self.seed_from), "named_by": named_by}
+        if getattr(self, "_seeds_read_as", None):
+            block["points_read_as"] = self._seeds_read_as
+        return block
+
     def _scorer_record(self, trials: list[dict], choice: dict | None = None,
                        pool_named_by: str | None = None) -> dict:
         """The measures and the rule as the record has to carry them (issue #141).
@@ -1181,14 +1215,16 @@ class StrengthSearch:
             # The stage winner is evaluated again after the stage search, so the trace can hold the same strength
             # more than once. The top k is read on distinct strengths: two slots on one point would spend the
             # second reading on the same edit and leave another candidate out (issue #142, review round 7).
-            readable_before_rescore = [t for t in self.trace.trials if not t.get("pruned_from_generation")]
-            feasible_before_rescore = [t for t in readable_before_rescore if self._feasible(t)]
-            top = distinct_strength(sorted(feasible_before_rescore or readable_before_rescore,
-                                          key=self._select_key))[: self.rescore_top_k]
-            rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first, one slot "
-                                      "per strength. A trial whose generation was skipped has no reading to rank, "
-                                      "and a strength the run read twice is one point, not two candidates "
-                                      "(issue #142, review rounds 2, 6 and 7)")
+            # The count the call named is filled with the trials the run read a refusal on: the gate-passing ones
+            # first, then the rest. A run that read one feasible trial still puts the other readings it has on the
+            # second budget, because a longer generation can change a gate decision (issue #142, review round 8).
+            top = top_candidates(self.trace.trials, key_fn=self._select_key, feasible_fn=self._feasible,
+                                 k=self.rescore_top_k)
+            rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first and the "
+                                      "rest filling the count the call named, one slot per strength. A trial whose "
+                                      "generation was skipped has no reading to rank, and a strength the run read "
+                                      "twice is one point, not two candidates (issue #142, review rounds 2, 6, 7 "
+                                      "and 8)")
             self.max_new_tokens = self._full_budget
             # The capability and degeneration references were cached on the readings the short budget produced.
             # Switching the budget has to invalidate them, or a full-budget trial is judged against a short
@@ -1294,12 +1330,7 @@ class StrengthSearch:
             "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
             "pool_read_for_the_choice": ("the trials the run could have chosen: the full-budget readings, without "
                                           "the trials whose generation was skipped (issue #142, review round 3)"),
-            "seeded_from": ({"points": [dict(t) for t in self.seed_from], "n": len(self.seed_from),
-                             "named_by": ("the points an earlier run measured. This run reads them as the initial "
-                                          "points it drew around, not as measurements it made, so a choice made here "
-                                          "is not a choice these points earned, and they are not read against the "
-                                          "good density either (issue #142, review rounds 4 and 5)")}
-                            if self.seed_from else None),
+            "seeded_from": self._seeded_record(),
             "tpe_trials": self.tpe_trials,
             "trial_id": chosen.get("trial_id") if chosen else None,
             # The diagnostics are read on the pool the rule could have chosen, not on the whole trace: a trial the
@@ -1397,6 +1428,9 @@ class StrengthSearch:
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
                 "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                # The points the run was given shape the proposals even when the run chose nothing, so the seeds
+                # are recorded at the level the record reads (issue #142, review round 8).
+                "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 **self._scorer_record([]),
             }
@@ -1428,6 +1462,7 @@ class StrengthSearch:
             "multi_start_used": any(t["multi_start_used"] for t in rank_trials),
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
+            "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
             # The counterfactual is read with the rank tie-break, so an undecided difference is
             # compared against the choice the run's own rule would have made (issue #46).
@@ -1492,6 +1527,20 @@ class StrengthSearch:
                             if len([o for o in self.scorers["objectives"] if o["direction"] != "none"]) > 1
                             else None, fixed=fixed_values)
                    if self.search_sampler == "tpe" else None)
+
+        # A point from another study seeds the shape space only when it carries a dimension of the space this run
+        # searches. A study that searched no shape puts no shape, so its points cannot be read as the initial
+        # points this run drew, and the record says which points carried one (issue #142, review round 8).
+        if sampler is not None and self.seed_from:
+            carried = [p for p in self.seed_from if any(d in p for d in sampler.dims)]
+            for point in carried:
+                sampler.observe(point)
+                sampler.seeded_ids.add(id(point))
+            self._seeds_read_as = ("the points that study put on this run's shape space, read as the initial points "
+                                   "this run drew around" if carried else
+                                   ("the study this run seeded from searched no shape, so its points carry no "
+                                    "dimension of this run's space. They are not read as initial points the shape "
+                                    "search drew (issue #142, review round 8)"))
 
         shape_trials = []
         for trial_number in range(n_trials):
@@ -1607,6 +1656,7 @@ class StrengthSearch:
                 "multi_start": self.multi_start,
                 "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
                 "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
+                "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
                 "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
                 "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),

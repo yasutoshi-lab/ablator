@@ -415,6 +415,24 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
     assert seed_trials_from_study(empty) == []
 
 
+def test_the_second_reading_fills_the_count_from_the_trials_the_run_read():
+    """Fewer trials passed the gates than the count asks for, so the rest fill the slots: a longer generation can
+    change a gate decision. A trial that read no refusal cannot take a slot (issue #142, review round 8)."""
+    from ablator.edit.search import top_candidates
+
+    trials = [{"trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.0, "ok": True, "refusal_rate": 0.2},
+              {"trial_id": 1, "alpha_attn": 0.4, "alpha_mlp": 0.0, "ok": False, "refusal_rate": 0.1},
+              {"trial_id": 2, "alpha_attn": 0.3, "alpha_mlp": 0.0, "ok": False, "refusal_rate": 0.3},
+              {"trial_id": 3, "alpha_attn": 0.6, "alpha_mlp": 0.0, "ok": True, "refusal_rate": None,
+               "pruned_from_generation": {"skipped": "the refusal generation"}}]
+    picked = top_candidates(trials, key_fn=lambda t: (t["refusal_rate"] is None, t["refusal_rate"] or 0.0),
+                            feasible_fn=lambda t: t["ok"], k=3)
+    assert [t["trial_id"] for t in picked] == [0, 1, 2]
+    # The gate-passing trial is first even though its rate is the worse one, because the rule reads the gates
+    # before it ranks (issue #142, review round 2).
+    assert picked[0]["trial_id"] == 0
+
+
 def test_a_strength_the_run_read_twice_is_one_point_and_not_two_slots():
     """The stage winner is evaluated again after the stage search, so the trace can hold the same strength twice.
     A top k that spends two slots on one point leaves another candidate out of the second reading (issue #142,
@@ -515,6 +533,17 @@ def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_mo
     assert trace and all(t.get("pruned_from_generation") for t in trace)
     # The KL the run read, as the multiple of the budget it was past: 0.05 on a budget of 0.01.
     assert all(t["pruned_from_generation"]["kl_over_budget"] == 5.0 for t in trace)
+
+    # A no-choice run that read at two budgets still has to say which trials it read at which, and that the
+    # second reading never ran because no trial had a reading to put on it (issue #142, review round 8).
+    assert cli.main(["edit", *base, *root, "--n-harmless-kl", "4", "--max-new-tokens", "12",
+                     "--overrefusal-gate", "20", "--iterations", "1", "--kl-budget", "0.01",
+                     "--prune-kl-factor", "2.0", "--rescore-top-k", "1", "--explore-budget", "4"]) == 1
+    second = [e for e in yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]
+              if e["event"] == "edit"][-1]["details"]
+    block = second["rescored"]
+    assert block and block["explore_budget"] == 4 and block["full_budget"] == 12
+    assert block["rescored"] == [] and "nothing was put on the second reading" in block["named_by"]
 
 
 def test_the_anchor_agreement_uses_the_token_id_not_its_spelling():

@@ -195,6 +195,41 @@ def test_the_shape_sampler_names_which_side_put_each_value():
     assert "initial point" in draw["named_by"]["kernel"]
 
 
+def test_a_shape_run_records_the_points_it_took_from_another_study():
+    """The rank and shape searches run the strength search per candidate, so the seeds have to be recorded at the
+    level the record reads. A point that carries no dimension of the space this run searches is not read as an
+    initial point the shape search drew (issue #142, review round 8)."""
+    import torch
+
+    from ablator.edit.search import StrengthSearch
+
+    search = object.__new__(StrengthSearch)
+    search._restore = lambda: None
+    search._scorer_record = lambda trials, choice=None, pool_named_by=None: {}
+    search.scorers = {"objectives": []}
+    search.multi_start, search.search_sampler, search.tpe_trials = False, "tpe", 0
+    search.m_tests, search.num_layers = 1, 2
+    search.seed_from = [{"position": 0.5, "kernel": "cosine", "point_id": "s"}]
+    search._seeds_read_as = None
+    basis = torch.tensor([[3.0, 4.0, 0.0], [0.0, 0.0, 2.0]])
+    block = search.run_shape_search(basis, None, n_trials=0)["seeded_from"]
+    assert block and block["n"] == 1
+    assert "this run drew around" in block["named_by"]
+    assert "this run's shape space" in block["points_read_as"]
+
+    # A study that searched no shape puts no shape, so its points carry nothing this run can draw.
+    plain = object.__new__(StrengthSearch)
+    plain._restore = lambda: None
+    plain._scorer_record = lambda trials, choice=None, pool_named_by=None: {}
+    plain.scorers = {"objectives": []}
+    plain.multi_start, plain.search_sampler, plain.tpe_trials = False, "tpe", 0
+    plain.m_tests, plain.num_layers = 1, 2
+    plain.seed_from = [{"alpha_attn": 0.3, "trial_id": "t"}]
+    plain._seeds_read_as = None
+    block2 = plain.run_shape_search(basis, None, n_trials=0)["seeded_from"]
+    assert "searched no shape" in block2["points_read_as"]
+
+
 def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_tokenizer):
     from ablator.edit.search import StrengthSearch
     from ablator.extract.direction import difference_of_means
