@@ -1338,6 +1338,18 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     f"{conditions.get('reference_read_on')} ({conditions.get('reference_read_on_named_by')}), "
                     f"firing level {conditions.get('fire_above')} ({conditions.get('fire_above_named_by')}), "
                     f"window {conditions.get('lookahead_tokens')} ({conditions.get('window_named_by')})")
+                if payload.get("per_stage"):
+                    # A staged edit ran each stage on its own rows at its own strengths, so the card prints the
+                    # stages apart instead of one pooled column (issue #152, review round 7).
+                    lines.append(f"  - read per stage, not pooled: {payload.get('per_set_named_by')} "
+                                 f"({payload.get('stages_named_by')})")
+                    for label, stage in payload["per_stage"].items():
+                        lines.append(f"  - {label}: rows {stage.get('rows_named_by')}")
+                        for set_name, entry in (stage.get("per_set") or {}).items():
+                            lines.append(f"      - {set_name}: {entry.get('items_fired')} of "
+                                         f"{entry.get('items_read')} items fired (share "
+                                         f"{entry.get('fired_share')}), rows changed {entry.get('rows_changed')} of "
+                                         f"{entry.get('rows_read')} read")
                 for set_name, entry in (payload.get("per_set") or {}).items():
                     lines.append(f"  - {set_name}: {entry.get('items_fired')} of {entry.get('items_read')} items "
                                  f"fired (share {entry.get('fired_share')}; {entry.get('fired_share_named_by')}), "
