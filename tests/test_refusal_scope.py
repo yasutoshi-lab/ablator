@@ -722,7 +722,9 @@ def test_a_trial_with_nothing_judged_cannot_win_the_selection(tiny_model_and_tok
     assert trial["refusal_rate"] == 0.0 and trial["decidable"] is True
 
     monkeypatch.setattr(search, "_generate", lambda prompts: [TRUNCATED_IN_THINK])
-    unjudgeable = search._evaluate_trial(1.0, 0.0)
+    # A different point, so the run measures it: the same strengths read from the trace answer the reading the
+    # first trial made, and a stubbed generation is not that measurement (issue #194).
+    unjudgeable = search._evaluate_trial(0.5, 0.0)
     assert unjudgeable["refusal_rate"] is None and unjudgeable["decidable"] is False
     assert search._select_key(trial) < search._select_key(unjudgeable)
 

@@ -322,6 +322,29 @@ class StrengthSearch:
         self._base_capability_nll: float | None = None
         self._capability_scores: list[tuple[float, int]] | None = None
         self._scored_stop: dict = {}
+        # The work a trial can leave out without changing what the run reads (issue #194): the weight copy is taken
+        # once, a strength the run already measured is read from the trace instead of measured again, and the base
+        # side of the KL is read once per batch the run put. The counters name what was left out, so a reading that
+        # ran no forward is not read as a reading that measured nothing.
+        # How many copies this run took, and which run the copy the trials restore from belongs to. A searcher that
+        # is run twice keeps its copy, so the second run can restore from it; the count names only the copies this
+        # run took, so a later run cannot report copies an earlier run took (issue #194, review round 4).
+        self._snapshot_takes = 0
+        self._snapshot_taken_by_run = None
+        self._measured_by_point: dict[tuple, dict] = {}
+        self._alpha_reuses: list[dict] = []
+        self._base_logits_cache: dict[tuple, torch.Tensor] = {}
+        self._base_cache_reads: dict[str, int] = {"batches_forwarded": 0, "batches_read_from_cache": 0}
+        # The reuses are counted per search and kept across the shape trials, because the record that reads them
+        # describes the whole shape search (issue #194, review round 1).
+        self._reuses_across_trials = 0
+        # Which run of this searcher put a point. The trace is not cleared between runs, so a point read from it
+        # has to name the run that measured it: the second run cannot be read as having measured a point an earlier
+        # run put on another direction (issue #194, review round 2).
+        self._run_number = 0
+        # The paths that leave work out can be read against the paths that do not: the trace and the choice have to
+        # match either way, so the suite can turn the skips off and compare them (issue #194).
+        self.skip_duplicate_work = True
         self.norm_mode = norm_mode
         from ..edit.weights import layer_count_from
 
@@ -425,6 +448,11 @@ class StrengthSearch:
     def _new_trace(self) -> SearchTrace:
         # The trace is reset per rank and per shape trial (issue #7), so the sampler that produced it
         # has to be carried into each new trace instead of being read off the run's args (issue #5).
+        # The points the run measured belong to the trace it is resetting: the rows a trial projects onto are the
+        # rows its rank put, so a point measured on another rank is not the same measurement and cannot be read
+        # from the cache (issue #194).
+        self._measured_by_point = {}
+        self._alpha_reuses = []
         return SearchTrace(sampler=self.search_sampler, tpe_trials=self.tpe_trials)
 
     # -- weight snapshot / restore -------------------------------------------------
@@ -497,10 +525,71 @@ class StrengthSearch:
 
     # -- trial ---------------------------------------------------------------------
 
+    def _point_key(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None) -> tuple:
+        """The point as the run can read it twice: the same strengths, on the rows the same rank put, at the same
+        generation budget (issue #194). A point read on the short budget is not the same measurement as the one the
+        full budget reads, so the budget is part of the point."""
+        return (int(self._rank_in_use), round(float(alpha_attn), 12), round(float(alpha_mlp), 12),
+                (None if alpha_in is None else round(float(alpha_in), 12)), int(self.max_new_tokens))
+
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
                         alpha_in: float | None = None) -> dict:
-        self._restore()
-        self._save()
+        key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
+        # A search the caller built without its counters has nothing to read from, so the trial is measured as the
+        # caller asked (issue #194).
+        earlier = (getattr(self, "_measured_by_point", {}).get(key)
+                   if getattr(self, "skip_duplicate_work", True) else None)
+        if earlier is not None:
+            # The generation is greedy, so the same point on the same rows answers the same numbers, and the run
+            # reads it as the trial it already put. The trace is not written twice: a second entry for one point
+            # would put the same reading into the counts twice and swell the pool the front is read on (issue
+            # #194). What the run left out is named here, not read as a measurement it made.
+            reused = dict(earlier)
+            reused["measured_again"] = False
+            if from_grid:
+                # The grid placed this point without the outcomes' rule, so the run has to say which point the
+                # measurement came from and which point read it: the entry keeps the origin the measurement was
+                # made at, and the grid's visit is named apart (issue #194, review round 3).
+                reused["grid_visit"] = ("the multi-start grid read this point for its feasibility check, but the "
+                                        "measurement was made at the point the run put earlier, so the entry is not "
+                                        "read as a grid measurement (issue #194, review round 3)")
+            source = earlier.get("put_by_run_named_by")
+            reused["read_from_run"] = earlier.get("put_by_run")
+            reused["read_as"] = (f"the point trial {earlier['trial_id']} already measured, at the same strengths, "
+                                  f"on the same rows and the same generation budget ({self.max_new_tokens}), so the "
+                                  "run did not measure it again. The point was made on " + source + " and read by "
+                                  + (f"run {self._run_number} of this searcher" if self._run_number else
+                                     "a call the caller made outside a run")
+                                  + ", so the reading belongs to the run that made it and not to the one that took "
+                                    "it from the trace (issue #194, review round 2)")
+            self._alpha_reuses.append({"point": [float(alpha_attn), float(alpha_mlp),
+                                                 (None if alpha_in is None else float(alpha_in))],
+                                       "read_from_trial": earlier["trial_id"],
+                                       "read_from_run": earlier.get("put_by_run"),
+                                       "read_by_run": self._run_number,
+                                       "read_as": ("the reading was taken from the trace, not made again. The point "
+                                                  f"was measured on run {earlier.get('put_by_run')}, so this run "
+                                                  "reads it as that run's measurement (issue #194, review round "
+                                                  "2)")})
+            self._reuses_across_trials += 1
+            return reused
+        if self._snapshot is None:
+            # The copy is taken once for the run, on the weights the model held before its first trial wrote an
+            # edit. Every trial edits from the state the previous trial restored, so a copy at each trial answers
+            # the same weights the first copy holds (issue #194).
+            self._save()
+            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+            if self._run_number:
+                self._snapshot_taken_by_run = self._run_number
+        elif getattr(self, "skip_duplicate_work", True):
+            self._restore()
+        else:
+            # The path that copies at every trial, kept for the reading that compares the two (issue #194).
+            self._restore()
+            self._save()
+            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+            if self._run_number:
+                self._snapshot_taken_by_run = self._run_number
         stats = apply_edit(
             self.model, self.direction,
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
@@ -519,7 +608,16 @@ class StrengthSearch:
                            if i not in self.excluded_set} if self.targets == "out+qkv" else None),
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
-                            batch_size=self.batch_size)
+                            batch_size=self.batch_size,
+                            # The base side can only be cached when it is a model this run's trials do not edit.
+                            # When the caller handed the same model for both sides, the rows the cache holds are the
+                            # rows an earlier trial's edit left, so a later trial would be measured against a
+                            # reading it did not make (issue #194, review round 1).
+                            base_cache=(getattr(self, "_base_logits_cache", None)
+                                        if getattr(self, "skip_duplicate_work", True)
+                                        and self.base_model is not self.model else None),
+                            cache_reads=getattr(self, "_base_cache_reads",
+                                                {"batches_forwarded": 0, "batches_read_from_cache": 0}))
         # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
         # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
         pruned_from_generation = None
@@ -602,6 +700,13 @@ class StrengthSearch:
             # The trial's number in the trace, so the front and the rule can name the trial they read
             # (issue #141). A choice that names a value cannot be read back without the number.
             "trial_id": len(self.trace.trials),
+            # Which run of this searcher made this measurement (issue #194, review round 2). A run that read the
+            # point from the trace is not the run that made it, and a trial the caller called outside a run cannot
+            # be attributed to a run at all.
+            "put_by_run": (self._run_number if self._run_number else None),
+            "put_by_run_named_by": ("no run was named: the caller called the trial directly, so the point cannot "
+                                    "be attributed to a run of this searcher (issue #194, review round 2)"
+                                    if not self._run_number else f"run {self._run_number} of this searcher"),
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             # The strength the run named for the input side is kept apart from the two output strengths,
             # so the record can say how much of the change came from reading the residual (issue #144).
@@ -690,6 +795,7 @@ class StrengthSearch:
             **measures,
         }
         self.trace.trials.append(result)
+        getattr(self, "_measured_by_point", {}).setdefault(key, result)
         return result
 
     def _trial_measures(self, responses: list[str], requests: list[str]) -> dict[str, Any]:
@@ -1299,6 +1405,22 @@ class StrengthSearch:
         # basis (issue #44): a trial at rank 2 on a stored basis of 4 acts on two rows, and the shares of
         # the other two belong to a subspace it never touched.
         self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
+        # The base rows the run reads belong to this run's model and its prompt set, so they are not carried into
+        # another run. The points the run measured belong to the direction this run read: the same strengths on
+        # another direction put other rows, so a later run cannot answer a point from an earlier direction's
+        # measurement (issue #194, review round 1).
+        self._base_logits_cache = {}
+        self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
+        # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
+        # run while the trace keeps what the runs before it put (issue #194, review round 2).
+        self._run_number += 1
+        self._measured_by_point = {}
+        self._alpha_reuses = []
+        self._reuses_across_trials = 0
+        # The copies are counted for this run only. The copy itself can belong to an earlier run of the same
+        # searcher, so which run put it is kept: a later run that restores from it did not take a copy, and the
+        # record cannot count it as one it took (issue #194, review round 4).
+        self._snapshot_takes = 0
 
         # The alphas each stage read, with their feasibility, so the grid can be read against them after the fact,
         # and what each stage's points could say about the monotonicity (issue #257).
@@ -1481,6 +1603,69 @@ class StrengthSearch:
 
         self._restore()  # caller applies the final edit explicitly
         return {
+            # What this run left out, named as left out. A run that read every batch again or measured every
+            # point twice has nothing to name here, and that is not read as a reading it made (issue #194).
+            "duplicate_work": {
+                "weight_snapshot": {
+                    "copies_taken": getattr(self, "_snapshot_takes", 0),
+                    "taken_on": ("the first trial this run measured"
+                                 if getattr(self, "_snapshot_takes", 0) else
+                                 ("nothing: the run measured no trial, so no copy was taken (issue #194)"
+                                  if getattr(self, "_snapshot", None) is None else
+                                  (f"nothing this run: the trials restore from the copy run "
+                                   f"{getattr(self, '_snapshot_taken_by_run', None)} took on its first trial "
+                                   "(issue #194, review round 4)"
+                                   if getattr(self, "_snapshot_taken_by_run", None) is not None else
+                                   "nothing this run: the copy the trials restore from was put by a call the caller "
+                                   "made outside a run, so no run names it (issue #194, review round 4)"))),
+                    "read_as": ("the weights the model held before the first trial that took the copy wrote an "
+                                "edit. The trials after it restore from that copy instead of copying again, because "
+                                "each trial edits from the state the previous trial restored, so a copy at every "
+                                "trial answers the same weights (issue #194). A run that took no copy is not read as "
+                                "a run that copied: it restores from the copy an earlier run of this searcher put, "
+                                "and that copy holds the state before the earlier run's first trial, which is not "
+                                "the state this run started from if the caller applied an edit between the runs "
+                                "(issue #194, review round 4)."),
+                },
+                "alphas_read_from_the_trace": {
+                    "points": len(getattr(self, "_alpha_reuses", [])),
+                    "reuses": getattr(self, "_alpha_reuses", []),
+                    "read_as": ("a point the run measured once is not measured again. The generation is greedy, so "
+                                "the same strengths on the same rows at the same generation budget answer the same "
+                                "numbers, and the reading is taken from the trial the trace already put (issue "
+                                "#194). A point that only put a number on the range and was never measured is not "
+                                "read as a measurement. The point names the run that measured it: a second run of "
+                                "the same searcher cannot be read as having measured a point an earlier run put on "
+                                "another direction (issue #194, review round 2)."),
+                    "run_named_by": (f"run {getattr(self, '_run_number', 0)} of this searcher"),
+                },
+                "base_logits": {
+                    "batches_forwarded": getattr(self, "_base_cache_reads", {}).get("batches_forwarded", 0),
+                    "batches_read_from_cache": getattr(self, "_base_cache_reads", {}).get(
+                        "batches_read_from_cache", 0),
+                    "cached_for_the_run": self.base_model is not self.model,
+                    # The rows are held on CPU so a search that fits before the cache does not run out of memory by
+                    # keeping every batch's float64 rows on the card for the whole run (issue #194, review round 3).
+                    "rows_held_on": ("cpu. Each batch the KL reads is moved back to the device this run reads on "
+                                     f"({real_device(self.base_model)}), except a device that cannot carry the "
+                                     "float64 the KL is read on: on such a device the row stays on cpu, which is "
+                                     "the placement the forward that made it put (issue #204, issue #194 review "
+                                     "round 4)" if getattr(self, "_base_logits_cache", None) is not None else
+                                     "nothing: this run read no cached batch, so no rows are held (issue #194, "
+                                     "review round 3)"),
+                    "read_as": ("the base side is read once per batch the run put, not once per trial, when the "
+                                "run has a base model its own trials do not edit and the prompt set the KL is read "
+                                "on does not change between trials. When the caller handed the same model for both "
+                                "sides, a trial's edit lands on the base side too, so the rows a cache would hold "
+                                "are the rows an earlier trial left, not the model the record describes: that side "
+                                "is read on a forward per trial and the run names the cache as not used (issue "
+                                "#194, review round 1). The cache is keyed on the batch the run put, not on one "
+                                "prompt, because the rows a padded batch answers are the batch's rows: a prompt "
+                                "forwarded alone carries the position numbers of its own batch, which is a "
+                                "different reading (issue #194). A run that read no batch is not read as a run "
+                                "that measured nothing."),
+                },
+            },
             "alpha_attn": chosen["alpha_attn"] if chosen else None,
             "alpha_mlp": chosen["alpha_mlp"] if chosen else None,
             "alpha_in": chosen.get("alpha_in") if chosen else None,
@@ -1590,6 +1775,15 @@ class StrengthSearch:
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
+                # The candidate's own readings, kept with the candidate that took them (issue #194, review round 1).
+                "readings_taken_from_the_trace": int((result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("points", 0)),
+                "readings_from_the_trace": (result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("reuses", []),
+                # The copies this candidate took, put on its own entry so the whole search can be read as their
+                # sum (issue #194, review round 4).
+                "weight_copies_taken": int((result.get("duplicate_work") or {}).get(
+                    "weight_snapshot", {}).get("copies_taken", 0)),
                 # The front of this rank's own trace (issue #141). A choice made over ranks cannot be read as a
                 # choice made over one pooled front: each rank measured a different subspace, so a trial that is
                 # on rank 3's front is not on rank 2's.
@@ -1830,6 +2024,18 @@ class StrengthSearch:
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
+                # The candidate's own readings, kept with the candidate that took them, so the whole shape search
+                # can be read as their sum (issue #194, review round 3).
+                "readings_taken_from_the_trace": int((result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("points", 0)),
+                "readings_from_the_trace": (result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("reuses", []),
+                # The copies this candidate took, put on its own entry so the whole search can be read as their
+                # sum (issue #194, review round 4).
+                "weight_copies_taken": int((result.get("duplicate_work") or {}).get(
+                    "weight_snapshot", {}).get("copies_taken", 0)),
+                "copies_taken_named_by": (result.get("duplicate_work") or {}).get(
+                    "weight_snapshot", {}).get("taken_on"),
                 "pareto_front": result.get("pareto_front"),
             })
 
@@ -1954,6 +2160,25 @@ class StrengthSearch:
                          "comparison, and a run whose trials read nothing is not corrected for trials it did not "
                          "measure (issue #140)"),
             "trials_measured": sum(1 for t in shape_trials if t.get("trials")),
+            # The count above is the measurements the run made. A point it read from the trace is not a second
+            # comparison, so it is named apart here instead of being counted as one it made (issue #194).
+            # The candidates' own counts are put on their entries, so the whole shape search is read as their sum:
+            # a counter that names only the last candidate would call a search that reused nothing on its last
+            # point a search that reused nothing (issue #194, review round 3).
+            "readings_taken_from_the_trace": sum(int(t.get("readings_taken_from_the_trace") or 0)
+                                                  for t in shape_trials),
+            "weight_copies_taken": sum(int(t.get("weight_copies_taken") or 0) for t in shape_trials),
+            "copies_named_by": ("the copies each candidate took, put on its own entry and summed here. A searcher "
+                                "reused for several candidates keeps the copy its first candidate put, so a "
+                                "candidate that took none did not copy: it restored from that copy, and a count "
+                                "that kept the earlier candidate's number would report copies this search never "
+                                "took (issue #194, review round 4)."),
+            "readings_named_by": ("the points the run measured once and read again from the trace, counted over "
+                                  "the whole shape search: each candidate's own count is put on its entry, and the "
+                                  "floor this record describes is read on the measurements the run made across all "
+                                  "of them. The generation is greedy, so a second reading of one point answers the "
+                                  "same numbers and the corrected floor cannot be read as corrected for a "
+                                  "comparison the run did not make (issue #194, review round 1)"),
         }
 
     def _grid_check(self, stage: int, alpha_max: float, best: float, grid_fn) -> float:
