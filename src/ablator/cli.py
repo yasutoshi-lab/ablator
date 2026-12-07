@@ -1674,11 +1674,14 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         event_two_stage = False
         event_kept: set[str] = set()
         event_short: set[str] = set()
+        candidate_rescored = False
         for owner in owners:
             ids, _, kept, two = replaced_of(owner)
             event_two_stage = event_two_stage or two
             event_kept |= kept
             event_short |= ids
+            if owner is not detail and two:
+                candidate_rescored = True
         for shape in detail.get("shape_trials") or []:
             if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
                 continue
@@ -1716,7 +1719,15 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             # a candidate named as its short reading is read as that short reading, not as a full reading another
             # candidate put under the same number (issue #142, review round 24).
             against = kept if owner is not detail else (event_kept - event_short)
-            for trial in (owner.get("search_trace") or owner.get("trials") or []):
+            # A candidate's own list, and the reading its block names as the one put on the second budget, are the
+            # trials it measured. The event's flattened list is a copy of the candidates' readings: when a candidate
+            # put a reading on the second budget, a number on the copy cannot be read as that candidate's reading,
+            # so the copy is not read as its own owner (issue #142, review round 24).
+            if owner is detail and event_two_stage and candidate_rescored:
+                continue
+            for trial in ((owner.get("search_trace") or owner.get("trials") or [])
+                          + [row["trial"] for row in (owner.get("rescored") or [])
+                             if isinstance(row, dict) and isinstance(row.get("trial"), dict)]):
                 if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
                     continue
                 held = str(trial.get("trial_id"))

@@ -1188,9 +1188,10 @@ def test_a_number_two_candidates_put_is_not_read_as_one_reading(tmp_path):
                                             dict(good, trial_id=2, alpha_attn=0.2, alpha_mlp=0.2, refusal_rate=0.04)],
                               rank_trials=[cand_a, cand_b])
     # Candidate b never put its trial on the second reading, so its number cannot be read as candidate a's full
-    # reading. Candidate a's full reading is the one the event's trace names, and it is the seed.
+    # reading, and the event's flattened list is not read as its own owner when a candidate named a second reading.
+    # The seed is candidate a's full reading, read through candidate a.
     picked = seed_trials_from_study(study)
-    assert [str(t["trial_id"]) for t in picked] == ["2"], picked
+    assert [str(t["trial_id"]) for t in picked] == ["1"], picked
 
 
 def test_the_anchor_hands_positions_only_to_a_forward_that_takes_them():
