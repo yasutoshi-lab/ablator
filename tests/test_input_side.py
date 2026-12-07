@@ -723,7 +723,9 @@ def test_a_fused_parameter_on_an_excluded_layer_is_not_named_as_an_omitted_edit(
     class Experts(nn.Module):
         def __init__(self):
             super().__init__()
-            self.down_proj = nn.Parameter(torch.randn(4, 6, 8))
+            # The fused shape as a Qwen MoE stores it: (experts, hidden, intermediate), so the family
+            # names the side after the expert axis as the output side (issue #261).
+            self.down_proj = nn.Parameter(torch.randn(4, 8, 6))
 
     class Layer(nn.Module):
         def __init__(self):
