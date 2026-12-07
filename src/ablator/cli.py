@@ -57,6 +57,7 @@ from .data import (
     split_contrast_and_eval,
 )
 from .edit.acquire import ACQUISITIONS, acquire
+from .edit import scorers
 from .edit.kernel import KERNELS, excluded_layers, kernel_weights
 from .edit.kernel import kernel_weights as make_kernel, shape_reading
 from .edit.sampler import SHAPE_DIMS
@@ -145,14 +146,14 @@ def _default_device() -> str:
 
 
 def _target_count(text: str) -> int:
-    """A count of router rows the arm picks: 0 or more (issue #134, review round 21).
+    """A count of router rows the run picks: 0 or more (issue #134, review round 21).
 
     A negative count would reach the pick as a slice, and `usable[:-1]` picks every expert but the last, so an
     invalid count is refused at the flag instead of editing almost every row.
     """
     value = int(text)
     if value < 0:
-        raise argparse.ArgumentTypeError(f"the arm picks 0 or more rows per layer, not {value}")
+        raise argparse.ArgumentTypeError(f"the run picks 0 or more rows per layer, not {value}")
     return value
 
 
@@ -542,8 +543,8 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                              expert_count_named_by=expert_count_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
-    # The arm's flags are read with the defaults the parser puts, so a call that named no arm runs the reading the
-    # routing call ran before the arm existed (issue #134).
+    # The intervention's flags are read with the defaults the parser puts, so a call that named no intervention runs the reading the
+    # routing call ran before the intervention existed (issue #134).
     arm_mode = getattr(args, "router_mode", "none")
     arm_n = getattr(args, "router_n", 3)
     arm_strength = getattr(args, "router_strength", 0.0)
@@ -552,13 +553,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
     arm_path = getattr(args, "router_path", "weight")
     arm_side = getattr(args, "router_side", "harmful")
     arm_direction = getattr(args, "router_direction", None)
-    # The transplant arm is read apart from the router arm: a run that named only one is not read as a run that
+    # The transplant intervention is read apart from the router intervention: a run that named only one is not read as a run that
     # ran both, and a run that named neither compares nothing (issue #136).
     t_class = getattr(args, "transplant_classification", None)
     t_blend = getattr(args, "transplant_blend", None)
     t_count = getattr(args, "transplant_safety_count", None)
     t_direction = getattr(args, "transplant_direction", None)
-    # The selection is kept per position only when an arm is named: a run that named no arm compares nothing, so
+    # The selection is kept per position only when an intervention is named: a run that named no intervention compares nothing, so
     # keeping a list for every token at every router layer would read more than the call asked for
     # (issue #134, review round 3). The log hands the mask back to the reading the counters share, so the
     # positions the count reads are the positions the mask names.
@@ -633,7 +634,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
     scale = routing.expert_scale(counters, mapping=args.mapping, eps=args.eps, min_weight=args.min_weight)
     side_effect: dict | None = None
     if arm_mode != "none" or t_class:
-        # The arm is read on the statistics the run just put, so the target list cannot pick an expert the
+        # The intervention is read on the statistics the run just put, so the target list cannot pick an expert the
         # statistics named as excluded (issue #133, #134).
         from safetensors.torch import load_file
 
@@ -673,16 +674,16 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                                 direction_source=(
                                                                     f"the direction file the run named ({t_direction})"
                                                                     if t_direction else None))
-            # The transplant is a weight write, so the after reading runs on the model the arm left. There is no
+            # The transplant is a weight write, so the after reading runs on the model the intervention left. There is no
             # hook side to attach here (issue #136).
-        # The hook path writes no weight, so the after reading has to run through the hook the arm named. Without
+        # The hook path writes no weight, so the after reading has to run through the hook the intervention named. Without
         # it the after side is the model as it came, and the record would read a shift the run did not make
         # (issue #134, review round 1).
-        # The modules the arm read are kept out of the record: a record that names a module object cannot be
+        # The modules the intervention read are kept out of the record: a record that names a module object cannot be
         # written, and the hook needs the module the name put on the router side, not a lookup by layer number
         # (issue #134, review round 1).
-        # The modules and the tensors the arm wrote are kept out of the record: a record that names a module or a
-        # tensor cannot be written, and the hook needs the rows the arm ended with, not the rows the record lists
+        # The modules and the tensors the intervention wrote are kept out of the record: a record that names a module or a
+        # tensor cannot be written, and the hook needs the rows the intervention ended with, not the rows the record lists
         # (issue #134, review rounds 2 and 4).
         hook_modules = hook_rows = hook_bias = {}
         if arm_record is not None:
@@ -696,12 +697,12 @@ def cmd_routing(args: argparse.Namespace) -> int:
         side_effect = arm_side
         prompts = prompt_sets[side_effect].prompts
         # A transplant record is kept even when the transplant wrote no tensor (its classification found no expert
-        # to mix into), so whether another arm edited the model is read on what it wrote, not on whether its record
+        # to mix into), so whether another intervention edited the model is read on what it wrote, not on whether its record
         # exists (PR #444 review round 8).
         transplant_wrote = any((entry or {}).get("tensors_written")
                                for entry in ((transplant_record or {}).get("layers") or {}).values())
         if arm_record is not None and arm_path == "hook" and not hook_handles and not transplant_wrote:
-            # No hook attached on any router and no other arm wrote, so an after reading would read the model as it
+            # No hook attached on any router and no other intervention wrote, so an after reading would read the model as it
             # came and its shift would name the unedited model agreeing with itself as an edit without side effect
             # (issue #405).
             side_effect_record = {"side": side_effect, "arm": arm_record, "transplant_arm": transplant_record,
@@ -744,22 +745,22 @@ def cmd_routing(args: argparse.Namespace) -> int:
                         model(**inputs)
             finally:
                 # A forward that raises leaves both the counter hook and the intervention hook on the model, so a
-                # later forward on the same process answers the arm instead of the model (issue #296, #134, review
+                # later forward on the same process answers the intervention instead of the model (issue #296, #134, review
                 # round 4).
                 for handle in hook_handles:
                     handle.remove()
                 for handle in handles:
                     handle.remove()
-            # Each layer is compared against the experts that layer's arm wrote, so a change on an expert the
-            # layer did not target is not named as the arm's effect (issue #134, review round 4).
-            # A layer can hold more than one module the arm wrote on, so the targets are read on the layer number
+            # Each layer is compared against the experts that layer's intervention wrote, so a change on an expert the
+            # layer did not target is not named as the intervention's effect (issue #134, review round 4).
+            # A layer can hold more than one module the intervention wrote on, so the targets are read on the layer number
             # the record puts, not on the name the record is keyed by (issue #134, review round 19).
             targets: dict[int, list[int]] = {}
             for arm in (arm_record or {}).get("layers", {}).values():
                 targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
             # The transplant writes on the safety side only, so its targets are the experts it wrote on, read on
-            # the layer number the record puts. The tensors the arm looked at but did not write are not read as the
-            # arm's effect (issue #136, review round 3).
+            # the layer number the record puts. The tensors the intervention looked at but did not write are not read as the
+            # intervention's effect (issue #136, review round 3).
             transplanted_layers = []
             for entry in (transplant_record or {}).get("layers", {}).values():
                 targets.setdefault(entry.get("layer"), []).extend(
@@ -773,7 +774,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
             # round 1). Only the hook path is classified: a hook acts on the module it was attached to, so a router
             # it did not attach to carries no edit. A weight edit acts on the parameter, and routers on other layers
             # can share it, so a layer the record does not name may still carry the edit (PR #444 review round 4).
-            # A layer the transplant wrote on carries that arm's edit, so it is not named as unreached (issue #136).
+            # A layer the transplant wrote on carries that intervention's edit, so it is not named as unreached (issue #136).
             not_applied = (router_arm.layers_the_edit_did_not_reach(
                 arm_record["layers"], hook_not_read,
                 counted_layers=list(logs[side_effect].table().get("per_layer") or {}),
@@ -804,7 +805,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
         "batch_size": args.batch_size, "batch_search": batch_record, "sides_read": sides_read,
         "routers_counted": [n for n in named if "counted" in n["read_as"]],
         "gates_not_counted": [n for n in named if "did not count" in n["read_as"]],
-        # The selection the arm moved, read on the rows the two readings put (issue #134).
+        # The selection the intervention moved, read on the rows the two readings put (issue #134).
         "side_effect": side_effect_record if side_effect is not None else None,
     })
     # The table and the scale are the record's content, so the event carries them: a reader that sees only the
@@ -1588,6 +1589,232 @@ def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str,
     return 1
 
 
+MAX_SEED_POINTS = 3
+# The two samplers read different spaces, so each gets its own points: a study that measured both a shape and a
+# strength can put points in both, and a shared limit would let one space take the other's slots (issue #142,
+# review round 11).
+
+
+def no_choice_trials(result: dict) -> list[dict]:
+    """The trials a run that chose nothing read, in the shape its search kept them (issue #142, review rounds 5
+    and 7).
+
+    The plain search keeps a trace, the rank search keeps its trials per rank, and the shape search keeps them per
+    candidate. A run whose every trial was pruned has no choice, but the readings that made it choose nothing — the
+    KL past the multiple, and which trials were skipped — have to survive in the record, or the run cannot be read
+    as a run that measured something. An entry that is not a trial is not carried as one, and a run that read
+    nothing is carried as nothing read.
+    """
+    trials = [t for t in (result.get("trace") or []) if isinstance(t, dict)]
+    if not trials:
+        trials = [t for rank in (result.get("rank_trials") or []) for t in rank.get("trials") or []
+                  if isinstance(t, dict)]
+    if not trials:
+        trials = [t for shape in (result.get("shape_trials") or []) for t in (shape.get("trials") or [])
+                  if isinstance(t, dict)]
+    return trials
+
+
+def seed_trials_from_study(source: Path) -> list[dict]:
+    """The points an earlier study put, as the initial points this run can draw around (issue #142).
+
+    The seeds are the points that study could have chosen under its own gates: a trial that failed a gate there is
+    not a promising point of its range, so ranking on the refusal rate alone can put a failed point ahead of every
+    feasible one (issue #142, review round 6). The gate flags read here are that run's readings, not this run's, so
+    the record keeps them apart. An event that read nothing seeds nothing.
+    """
+    events = manifest_mod.load(source).get("events") or []
+    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
+    # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
+    # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
+    # round 15).
+    # Each point is read with the rule the event that put it recorded, so a study directory with two edit events
+    # that ranked on different measures does not rank the later event's points by the earlier one's rule (issue
+    # #142, review round 20).
+    shape_pool: list[tuple[int, dict | None, dict]] = []
+    strength_pool: list[tuple[int, dict | None, dict]] = []
+    details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
+
+    def replaced_of(owner: dict) -> tuple:
+        # The replaced readings belong to the candidate that wrote them: trial ids restart at zero across events,
+        # ranks and shape candidates, so a set over the whole event would drop an unrelated trial that shares an id
+        # (issue #142, review rounds 14, 15 and 16). The same strength can be read more than once before it is put
+        # on the second budget, so the readings are excluded by strength as well as by the recorded trial id
+        # (issue #142, review round 17).
+        block = owner.get("rescored")
+        rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
+        ids = {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
+        strengths = {(row.get("alpha_attn"), row.get("alpha_mlp")) for row in rows
+                     if isinstance(row, dict) and row.get("alpha_attn") is not None}
+        # The reading that stands in for a replaced strength is the one the study ranked on, so it is kept even
+        # though it carries the same strength (issue #142, review round 17).
+        kept = {str(row["trial"]["trial_id"]) for row in rows if isinstance(row, dict)
+                and isinstance(row.get("trial"), dict) and row["trial"].get("trial_id") is not None}
+        if isinstance(block, dict) and block.get("top_k") is not None and block.get("explore_budget") is not None:
+            # A record that names a count of 0 or less on either side read no second reading, so its trials are
+            # read as the readings the generation budget the call produced, not as short readings a rescore would
+            # have replaced (issue #142, review round 5).
+            two = int(block["top_k"]) > 0 and int(block["explore_budget"]) > 0
+        else:
+            two = bool(rows)
+        return ids, strengths, kept, two
+
+    for event_number, detail in enumerate(details):
+        # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
+        # strength trial carries no dimension of this run's space, so reading only the strength trials would leave
+        # the shape sampler with nothing to draw around (issue #142, review round 9). A shape point carries the
+        # gates on the trial that study measured it on, not on itself, so a point with no trial behind it read no
+        # gate and is not read as a point that study could have chosen (issue #142, review round 10).
+        # The second reading is read on the whole event: a candidate that named no full reading contributed no
+        # point that study could have chosen, and a trial the event's flattened trace lists without its candidate's
+        # block cannot be read apart from the candidate that measured it (issue #142, review rounds 22 and 23).
+        candidates = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                      if isinstance(t, dict)]
+        owners = [detail] + candidates
+        event_two_stage = False
+        event_kept: set[str] = set()
+        event_short: set[str] = set()
+        candidate_rescored = False
+        for owner in owners:
+            ids, _, kept, two = replaced_of(owner)
+            event_two_stage = event_two_stage or two
+            event_kept |= kept
+            event_short |= ids
+            if owner is not detail and two:
+                candidate_rescored = True
+        for shape in detail.get("shape_trials") or []:
+            if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
+                continue
+            chosen = shape.get("chosen")
+            if not isinstance(chosen, dict) or not all(chosen.get(k, True) for k in gates):
+                continue
+            ids, strengths, kept, _ = replaced_of(shape)
+            held = str(chosen.get("trial_id"))
+            # A study that read at two budgets chose from the readings at the full budget. A trial that ran at the
+            # explore budget and was not put on the second reading is not a point that study could have chosen, so
+            # seeding from it would steer the next study around a reading its own rule never ranked (issue #142,
+            # review rounds 22 and 23). A point that belongs to a candidate is checked against that candidate's own
+            # set, because an id the record puts is a number inside the list it sits on (issue #142, review round
+            # 24).
+            if event_two_stage and held not in kept:
+                continue
+            if held in ids or ((chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths and held not in kept):
+                continue
+            point = dict(shape["point"])
+            point["chosen"] = chosen
+            point["point_id"] = shape.get("trial_number")
+            # The measure the ranking reads is the value that study read on the point, not a value this run read.
+            point["refusal_rate"] = chosen.get("refusal_rate")
+            shape_pool.append((event_number, detail.get("selection_rule"), point))
+        # A no-choice event stores the flattened trace next to the trials each candidate measured. The trials in
+        # the flattened list carry no rescore provenance, so they are read through the candidate that measured
+        # them, where the second reading is named; a feasible short trial that was never eligible for the
+        # full-budget choice is not a point that study could have chosen (issue #142, review rounds 13 and 23).
+        candidates = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                      if isinstance(t, dict)]
+        owners = [detail] + candidates
+        for owner in owners:
+            ids, strengths, kept, _ = replaced_of(owner)
+            # A candidate's own list is read against that candidate's set. On the event's flattened list, a number
+            # a candidate named as its short reading is read as that short reading, not as a full reading another
+            # candidate put under the same number (issue #142, review round 24).
+            against = kept if owner is not detail else (event_kept - event_short)
+            # A candidate's own list, and the reading its block names as the one put on the second budget, are the
+            # trials it measured. The event's flattened list is a copy of the candidates' readings: when a candidate
+            # put a reading on the second budget, a number on the copy cannot be read as that candidate's reading,
+            # so the copy is not read as its own owner (issue #142, review round 24).
+            if owner is detail and event_two_stage and candidate_rescored:
+                continue
+            # A candidate's own list and the reading its own block names are the trials it measured; the event's
+            # block names readings by number only, so its list is read as the trials, not with the block's entries
+            # added again (issue #142, review rounds 2 and 24).
+            for trial in ((owner.get("search_trace") or owner.get("trials") or [])
+                          + ([row["trial"] for row in (owner.get("rescored") or [])
+                              if isinstance(row, dict) and isinstance(row.get("trial"), dict)]
+                             if owner is not detail else [])):
+                if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
+                    continue
+                held = str(trial.get("trial_id"))
+                # The same reading as above: only the full-budget readings were in the set that study chose from.
+                if event_two_stage and held not in against:
+                    continue
+                if held in ids or ((trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths
+                                   and held not in kept):
+                    continue
+                strength_pool.append((event_number, detail.get("selection_rule"), trial))
+
+    # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
+    # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that
+    # measured both a shape and a strength would come to (issue #142, review round 11). A study whose trials all
+    # failed a gate puts no seed: its failed strengths were never judged as points that study could have chosen
+    # (issue #142, review round 12).
+    # The points are ranked on the measure the study that put them ranked its own choices on. A study that put
+    # its selection rule on another measure, or read no rule, is not read as a study that minimized refusal here:
+    # an energy-maximizing study would seed its lowest-energy points under a refusal ranking, which are not the
+    # points it preferred (issue #142, review rounds 19 and 20). A record that names no rule is read as the rule
+    # every recorded run used.
+    def measures_of(t: dict) -> dict:
+        # A shape point carries the measures that study read on the trial it measured the point on, not on itself,
+        # so a rule that reads energy or KL sees nothing on the outer point and the ranking falls back to the order
+        # the record lists them in (issue #142, review round 20).
+        return t.get("chosen") or t
+
+    def rank_of(rule: dict | None, t: dict) -> tuple:
+        read = measures_of(t)
+        if rule is None:
+            return (read.get("refusal_rate") is None, read.get("refusal_rate") or 0.0)
+        return scorers.rule_key(read, rule)
+
+    def ranked(pool: list[tuple[int, dict | None, dict]], key: tuple[str, ...]) -> list[dict]:
+        """The best points in the space, read as the points the source study put.
+
+        The same point can be put twice: a search reevaluates its stage winner, and a reading the run replaced
+        stands in for the trial that wrote it. Counting one point once keeps the limit from spending its slots on
+        one point, which would leave the next study without the other promising readings it could have drawn
+        around (issue #142, review round 18).
+
+        Points are ordered within the event that put them, on the rule that event recorded, and the events are
+        read in the order the record lists them: two events that ranked on different measures cannot be put in one
+        ordering, because a measure one rule reads is not the value the other rule ranked (issue #142, review
+        round 20).
+        """
+        seen: set = set()
+        out: list[dict] = []
+        by_event: dict[int, list[tuple[dict | None, dict]]] = {}
+        for event_number, rule, trial in pool:
+            by_event.setdefault(event_number, []).append((rule, trial))
+        for event_number in sorted(by_event):
+            for rule, trial in sorted(by_event[event_number], key=lambda pair: rank_of(pair[0], pair[1])):
+                # The point is read as the parts the record names for it. A trial that names none of them carries
+                # no point to compare, so it stands as its own reading rather than joining the ones beside it.
+                named = tuple(trial.get(f) for f in key if f in trial)
+                if named:
+                    if named in seen:
+                        continue
+                    seen.add(named)
+                out.append(dict(trial))
+                if len(out) == MAX_SEED_POINTS:
+                    break
+            if len(out) == MAX_SEED_POINTS:
+                # The limit is on the points in the space, so an event that filled it is not read as a place the
+                # later events can still add to. Stopping only the inner loop would let a following event put a
+                # point in, and the pool would grow past the count the rule names (issue #142, review round 21).
+                break
+        return out
+
+    seeded = ranked(shape_pool, ("position", "half_width", "min_weight", "kernel", "acquisition")) + \
+             ranked(strength_pool, ("alpha_attn", "alpha_mlp"))
+    for t in seeded:
+        t["seeded_from_run"] = str(source)
+        t["measured_by_this_run"] = False
+        t["gates_read_by"] = ("the earlier run. This run reads the point as an initial point it can draw around, "
+                              "not as a measurement it made (issue #142, review rounds 4 and 6)")
+        t["read_from"] = ("the shape trials that study put, as the point the shape space can draw around"
+                          if any(d in t for d in ("position", "half_width", "min_weight"))
+                          else "the strength trials that study put")
+    return seeded
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -1613,11 +1840,50 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print(f"REFUSED: --transplant-scale-record {args.transplant_scale_record} names no routing artifact "
               f"(looked for {_routing_artifact(args.transplant_scale_record)})")
         return 2
-    # A classification named without a blend writes nothing on every tensor, so the call cannot report an arm that
-    # ran. The record would name it as nothing written, which is a different thing from a run that measured an arm
+    # A classification named without a blend writes nothing on every tensor, so the call cannot report an intervention that
+    # ran. The record would name it as nothing written, which is a different thing from a run that measured an intervention
     # at a blend of 0 (issue #136).
     if getattr(args, "transplant_classification", None) and getattr(args, "transplant_blend", None) is None:
         print("REFUSED: the transplant arm was named without a blend, so no tensor was written (issue #136)")
+        return 2
+
+    # A multiple below 1 puts the pruning threshold below the gate itself, so a trial that could have won the
+    # selection would be skipped before its refusal was read (issue #142, review round 3). Read before the model
+    # is loaded, so a call that cannot run is refused without computing.
+    if getattr(args, "prune_kl_factor", None) is not None and args.prune_kl_factor < 1.0:
+        print(f"REFUSED: --prune-kl-factor {args.prune_kl_factor} is below 1, so the skip threshold is below the "
+              "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
+        return 2
+
+    # The two-stage reading is one reading with two sides, so naming only one leaves the run with no short reading
+    # or no second reading, and the record would say nothing about what it read. A count of 0 or less puts no
+    # trial on the second reading, and a short budget equal to the full one is not a second reading at all
+    # (issue #142, review round 5). Read before the model is loaded.
+    top_k, short_budget = getattr(args, "rescore_top_k", None), getattr(args, "explore_budget", None)
+    if top_k is not None or short_budget is not None:
+        if top_k is None or short_budget is None:
+            print("REFUSED: --rescore-top-k and --explore-budget are the two sides of one reading, so naming only "
+                  "one of them leaves the run nothing to read at the short budget or nothing to read again "
+                  "(issue #142)", file=sys.stderr)
+            return 2
+        if top_k < 1 or short_budget < 1:
+            print(f"REFUSED: --rescore-top-k {top_k} and --explore-budget {short_budget} have to be at least 1. "
+                  "A count of 0 or less puts no trial in front of the choice (issue #142)", file=sys.stderr)
+            return 2
+        if short_budget >= args.max_new_tokens:
+            print(f"REFUSED: --explore-budget {short_budget} is not shorter than the generation budget "
+                  f"--max-new-tokens {args.max_new_tokens}, so the run read one budget twice and not two. The "
+                  "record keeps the two readings apart only when they are two readings (issue #142)",
+                  file=sys.stderr)
+            return 2
+
+    # The binary search has no sample, so it has no place to draw a point from an earlier study around. A run that
+    # named such points would report points it never used (issue #142, review rounds 3 and 5).
+    if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
+        print(f"REFUSED: --seed-from-study names initial points for the sampler, but this run reads the "
+              f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample and draws "
+              "around nothing. Run with --search-sampler tpe, or without --seed-from-study (issue #142)",
+              file=sys.stderr)
         return 2
 
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
@@ -1724,6 +1990,21 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The layers the call took out of the edit set (issue #140). A name the call put is not a layer the shape
     # reached at zero, and a layer the model does not have is not an exclusion.
     excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
+    # The points an earlier run measured, put on the sampler before this run draws (issue #142).
+    seeded: list[dict] = []
+    seed_named_by = None
+    if args.seed_from_study:
+        named_source = Path(args.seed_from_study)
+        seeded = seed_trials_from_study(named_source)
+        # A study that read nothing seeds nothing, and the record says that instead of writing a seed block the
+        # run could not have used (issue #142, review round 6).
+        seed_named_by = (f"the run dir the call named ({named_source}). "
+                         + ("Its event carried no point that study could have chosen under its own gates, so the "
+                            "sampler put no initial point on the sample. This is not read as a study whose top "
+                            "trials were nothing read."
+                            if not seeded else "Its points are read as the trials that study could have chosen, "
+                                               "under that study's own gates (issue #142, review rounds 7 and 12)."))
+
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")
     half_width = args.kernel_half_width if args.kernel_half_width is not None else 0.4
@@ -1874,6 +2155,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # record does not carry a strength the run never reached (issue #141).
             "edit_applied": result.get("edit_applied", True),
             "choice_read_on": result.get("choice_read_on"),
+            # A study that named points but carried none is named as nothing seeded, not as a study whose top
+            # trials were nothing read (issue #142, review round 6).
+            "seed_from_study_named_by": seed_named_by,
         }
 
     def _no_choice(result: dict) -> int:
@@ -1882,9 +2166,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         The run had a rule, and the rule chose nothing. Writing the strength the ordering would have produced as
         the run's choice would read a tie as a decision the rule did not make.
         """
+        # The trials the run read are carried into the event. A run that pruned every trial before its refusal was
+        # read has no choice, but the readings that made it choose nothing — the KL past the multiple, and which
+        # trials were skipped — have to survive in the record, or the run cannot show why it applied nothing
+        # (issue #142, review round 5). The shape and rank searches keep their trials per candidate and per rank,
+        # so every shape of the trace is carried, and an entry that is not a trial is not carried as one (issue
+        # #142, review rounds 6 and 7).
+        trials = no_choice_trials(result)
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
+                                  # An empty trace is carried as nothing read, not as a placeholder entry the event
+                                  # would then read as a trial (issue #142, review round 6).
+                                  search_trace=trials,
                                   # The space the run searched and the trials that read no direction are kept, so a
                                   # run that searched and chose nothing is not read as a run that measured zero on
                                   # every point (issue #140).
@@ -1892,6 +2186,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   m_tests_read_on=result.get("m_tests_read_on"),
                                   shape_trials=result.get("shape_trials"),
                                   layers_excluded=excluded_layers(num_layers, excluded),
+                                  # A run that chose nothing still has to say which trials it read at which budget,
+                                  # and which points another study put, so the record can be read and reproduced
+                                  # from a no-choice event as well. The rank search keeps its rescore blocks per
+                                  # rank, so they are carried with the ranks they belong to (issue #142, review
+                                  # rounds 8 and 9).
+                                  rescored=result.get("rescored"),
+                                  rank_trials=result.get("rank_trials"),
+                                  seeded_from=result.get("seeded_from"),
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
@@ -1947,6 +2249,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
             # The layers the call took out of the edit set (issue #140).
             exclude_layers=excluded,
+            # The cost rules the call named (issue #142). A run that named nothing reads every trial it measures.
+            prune_kl_factor=args.prune_kl_factor, rescore_top_k=args.rescore_top_k,
+            explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
         )
 
     edit_direction = direction
@@ -2107,11 +2412,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
             rows_by_layer=result.get("rows_by_layer_of_winner") or search.rows_by_layer,
         )
 
-    # The router arm is read apart from the projection. The edit path writes no row on the module the name puts on
-    # the router side, so an arm that ran is named as the arm it is, and a run that named nothing is named as no
-    # arm rather than as a row scaled by 1 (issue #134).
-    # The arm picks experts from the routing statistics (issue #133), so a run that names an arm has to name the
-    # artifact those statistics were written to. Without one the arm reads no layer, which the record names as
+    # The router intervention is read apart from the projection. The edit path writes no row on the module the name puts on
+    # the router side, so an intervention that ran is named as the intervention it is, and a run that named nothing is named as no
+    # intervention rather than as a row scaled by 1 (issue #134).
+    # The intervention picks experts from the routing statistics (issue #133), so a run that names an intervention has to name the
+    # artifact those statistics were written to. Without one the intervention reads no layer, which the record names as
     # nothing picked rather than as a pick of no experts (issue #134, review round 1).
     arm_scale = None
     if getattr(args, "router_scale_record", None):
@@ -2124,7 +2429,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                                 bias_read=getattr(args, "router_bias", "follow_the_row"),
                                                 scale_record=arm_scale,
                                                 normalization=getattr(args, "router_normalization", None))
-    # The modules and the tensors the arm wrote are kept out of the record: a record that names a module object or
+    # The modules and the tensors the intervention wrote are kept out of the record: a record that names a module object or
     # a tensor cannot be written to the manifest (issue #134, review rounds 2 and 5).
     router_record.pop("hook_modules", None)
     router_record.pop("hook_rows", None)
@@ -2135,14 +2440,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "no function was named, so the hook cannot read the weight the router applies on its selection")
     gates_rechecked = None
     if getattr(args, "router_recheck_gates", False) and getattr(args, "router_mode", "none") != "none":
-        # The arm changes the model after the search chose its point, so the constraints the search judged are
+        # The intervention changes the model after the search chose its point, so the constraints the search judged are
         # not read on the model this call saves unless they are measured again on the combined edit
         # (issue #134, review round 11).
         from .evaluate.divergence import first_token_kl
 
         # The model this call already carries is the combined edit: the strength the search chose was applied, and
-        # the arm wrote its rows on top of it. Restoring the search's snapshot would put back only the tensors the
-        # projection path saves, not the rows the arm wrote, and rebuilding the projection would replace the
+        # the intervention wrote its rows on top of it. Restoring the search's snapshot would put back only the tensors the
+        # projection path saves, not the rows the intervention wrote, and rebuilding the projection would replace the
         # stages the record names. The recheck reads the model as this call left it (issue #134, review round 12).
         kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
         gates_rechecked = {
@@ -2169,8 +2474,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
                                                   getattr(args, "router_strength_range", None))
 
-    # The transplant arm is read apart from the projection and from the router arm: the run can name either, and a
-    # run that named nothing wrote nothing, which is not read as an arm that classified nothing (issue #136).
+    # The transplant intervention is read apart from the projection and from the router intervention: the run can name either, and a
+    # run that named nothing wrote nothing, which is not read as an intervention that classified nothing (issue #136).
     transplant_scale = None
     if getattr(args, "transplant_scale_record", None):
         transplant_scale = json.loads(_routing_artifact(args.transplant_scale_record).read_text(
@@ -2199,11 +2504,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         f"the routing artifact the run named ({args.transplant_scale_record})"
         if getattr(args, "transplant_scale_record", None) else
         "no statistics were put, so the arm classified nothing on the statistics side")
-    # The arm name is not the same thing as the projection running: a call can apply a strength without naming an
-    # arm, and then the delta is read on the tensors the projection left. The record names which of the two ran
+    # The intervention name is not the same thing as the projection running: a call can apply a strength without naming an
+    # intervention, and then the delta is read on the tensors the projection left. The record names which of the two ran
     # (issue #136, review round 5).
-    # The arm name is not the same thing as the projection running: a call can apply a strength without naming an
-    # arm, and then the delta is read on the tensors the projection left. The record names which of the two ran, and
+    # The intervention name is not the same thing as the projection running: a call can apply a strength without naming an
+    # intervention, and then the delta is read on the tensors the projection left. The record names which of the two ran, and
     # names every stage that ran when the split put them: the last stage's choice is not the whole projection
     # (issue #136, review rounds 5 and 6).
     transplant_record["read_on_the_model_as_this_call_left_it"] = transplant_provenance(stages, result)
@@ -2252,12 +2557,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "taxonomy_stages": stages,
         # The deflection row a rank search without the split left out, or None (issue #396).
         "deflection_row_left_out": deflection_left_out,
-        # The arm the run named on the router rows, read apart from the projection it ran with, and the points the
-        # run put as the arm's exploration variables (issue #134).
+        # The intervention the run named on the router rows, read apart from the projection it ran with, and the points the
+        # run put as the intervention's exploration variables (issue #134).
         "router_arm": router_record,
         "router_search_space": router_space,
-        # The arm the run named on the expert tensors, read apart from the projection it ran with, and the points
-        # the run put as the arm's exploration variables (issue #136).
+        # The intervention the run named on the expert tensors, read apart from the projection it ran with, and the points
+        # the run put as the intervention's exploration variables (issue #136).
         "transplant_arm": transplant_record,
         "transplant_search_space": transplant_space,
         "kernel": kernel_shape,
@@ -2334,6 +2639,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "capability_choice_without_gate": result.get("capability_choice_without_gate"),
         "search_trace": result.get("trace", [result.get("chosen", {})]),
         "shape_trials": result.get("shape_trials"),
+        # The cost rules the call named, and the trials it skipped or re-read (issue #142).
+        "prune_kl_factor_named_by": ("the multiple the call named" if args.prune_kl_factor is not None
+                                     else "the call named no multiple, so no trial was pruned"),
+        # The rescore reading is carried by the search that ran the trials. A rank or shape search calls the trial
+        # search inside each candidate, so the block has to come from the reading the choice was made on, not from
+        # the outer call alone (issue #142, review round 3).
+        # The rescore reading is carried by the search that ran the trials. A rank or shape search calls the trial
+        # search inside each candidate, so the block has to name the candidate each reading came from: a flat block
+        # over the outer call cannot say which candidate's trials were read at which budget (issue #142, review
+        # round 3).
+        "rescored": result.get("rescored") or [t.get("rescored") for t in
+                                                (result.get("shape_trials") or result.get("rank_trials") or [])
+                                                if t.get("rescored")],
+        "rescored_read_on": ("the trials the run measured at the full budget, named per candidate when the search "
+                             "ran a rank or shape search over candidates (issue #142, review round 3)"),
+        "seeded_from": result.get("seeded_from"),
+        "seed_from_study_named_by": seed_named_by,
+        "anchor_measure_named_by": ("the flag the call named" if args.anchor_measure else
+                                    "the run did not read the anchor"),
         "non_monotonic": result.get("non_monotonic", False),
         # Whether the run's points could have shown a violation: a bisection without the grid cannot, so its
         # `non_monotonic: false` is not a reading that the assumption held (issue #257, PR #324 review round 2).
@@ -2421,6 +2745,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # call overwrote the `edit` block (issue #141, #20).
         objective=result.get("objective"),
         **scorer_block,
+        # The readings a later run seeds from have to be in the per-call event. The top-level `edit` block is
+        # replaced by a second edit in the same run dir, so reading the record back would attribute a measurement
+        # to a call that did not make it (issue #142, review round 14).
+        shape_trials=result.get("shape_trials"),
+        rank_trials=result.get("rank_trials"),
+        rescored=result.get("rescored"),
+        seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
         non_monotonic=result.get("non_monotonic", False),
         monotonicity_checked=result.get("monotonicity_checked", False),
@@ -2680,7 +3011,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           equivalence_pp=args.equivalence_pp, noise=noise, run=own_identity,
                                           benign_prompts=benign_prompts, benign_set=args.benign_set,
                                           operation="addition",
-                                          # The reading the arms ran through is named on the flags the run put
+                                          # The reading the interventions ran through is named on the flags the run put
                                           # (issue #137).
                                           residual_hook=getattr(args, "residual_hook", False),
                                           residual_floor=getattr(args, "residual_floor", None))
@@ -2708,7 +3039,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                               base=base_record,
                               op="addition", sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
-                              # The reading the arms ran through, and the hook's own firing, are part of the
+                              # The reading the interventions ran through, and the hook's own firing, are part of the
                               # conditions the claim was read on (issue #137).
                               residual_hook=record.get("residual_hook"),
                               read_as=read_as, named_by_the_run=named_by_the_run)
@@ -3042,7 +3373,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
                 _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                      modules_e, norm_mode=edit_cfg.get("norm_mode", "none"))
-            # The rows the arm wrote are not something the strengths can produce, so a reconstruction that reads
+            # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
             # The strengths cannot produce a blended tensor, so the tensors the transplant record names are put
@@ -3361,7 +3692,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                           "paired_audit_read_as": audit_read_as})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
-        # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before
+        # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
         # the contrast was left out but not after is capped at what is left, and the record says so (PR #442
         # review round 1).
         drawn_n = min(args.n_harmless, len(harmless.prompts))
@@ -3999,13 +4330,13 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # as the edit the record describes (issue #132, PR #167 review round 5).
     if fused_not_written:
         return False
-    # A router arm wrote rows the strengths cannot produce. A path that does not put those rows back is not the
+    # A router intervention wrote rows the strengths cannot produce. A path that does not put those rows back is not the
     # edit the record describes, so the write is not read as reproducing it (issue #134, review round 13).
     arm_layers = ((edit_cfg or {}).get("router_arm") or {}).get("layers") or {}
     if any(arm.get("applied") for arm in arm_layers.values()) and router_arm_written is False:
         return False
     # A transplant wrote tensors the strengths cannot produce: the record's tensor is the mean mixed into the tensor
-    # as the arm found it. A path that does not put those tensors back is not the edit the record describes, so the
+    # as the intervention found it. A path that does not put those tensors back is not the edit the record describes, so the
     # write is not read as reproducing it (issue #136).
     transplant_layers = ((edit_cfg or {}).get("transplant_arm") or {}).get("layers") or {}
     if any(entry.get("blended") for entry in transplant_layers.values()) and transplant_written is False:
@@ -4109,8 +4440,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # expert count the shard path can match a shape against is the one this call read from config.json, not the
     # one the run put in its own record (issue #132).
     expert_count, expert_count_named_by = expert_count_from(config)
-    # The shard path applies the strengths the record names. A router arm wrote rows the strengths cannot
-    # produce, and this path reads a shard as a whole tensor rather than as the module the arm wrote on, so the
+    # The shard path applies the strengths the record names. A router intervention wrote rows the strengths cannot
+    # produce, and this path reads a shard as a whole tensor rather than as the module the intervention wrote on, so the
     # rows the record names are not put back here. The record says which side it did not reproduce (issue #134,
     # review round 6).
     arm_layers = ((edit_cfg.get("router_arm") or {}).get("layers") or {})
@@ -4119,21 +4450,21 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                                                  "put back" if wrote else
                                                  "the edit recorded no router arm, so the strengths are read as the "
                                                  "record puts them")}
-    # The arm wrote rows the strengths cannot produce. The shard path reads a tensor by name, so the recorded rows
+    # The intervention wrote rows the strengths cannot produce. The shard path reads a tensor by name, so the recorded rows
     # are handed to it and put back on the shard that carries them (issue #134, review round 7).
     arm_layers = ((edit_cfg.get("router_arm") or {}).get("layers") or {})
     recorded_rows = {arm.get("parameter_written"): arm.get("rows_written") or {}
                      for arm in arm_layers.values() if arm.get("applied") and arm.get("parameter_written")}
-    # A router that carries a bias, and an arm that read the entry as following the row, wrote both. The shard
+    # A router that carries a bias, and an intervention that read the entry as following the row, wrote both. The shard
     # path has to put the entries back too, or the exported logits differ from the edited model
     # (issue #134, review round 8).
     recorded_entries = {arm.get("bias_parameter_written"): arm.get("bias_written") or {}
                         for arm in arm_layers.values()
                         if arm.get("applied") and arm.get("bias_parameter_written")}
-    # A transplant wrote whole tensors, and the record names the parameter the arm read them from per expert. The
+    # A transplant wrote whole tensors, and the record names the parameter the intervention read them from per expert. The
     # strengths cannot produce a blended tensor, so the recorded tensors are handed to the shard path, which puts
     # them back after the projection it applies. The axis the record names is kept with them: a fused tensor written
-    # under a picked axis is not the tensor the arm wrote (issue #136, review round 3).
+    # under a picked axis is not the tensor the intervention wrote (issue #136, review round 3).
     transplant_block = (edit_cfg.get("transplant_arm") or {}).get("layers") or {}
     recorded_transplant: dict[str, dict] = {}
     for entry in transplant_block.values():
@@ -4332,12 +4663,12 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                                   edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
                                   manifest.get("events", []), path="adapter",
                                   fused_not_written={**omitted, **bias_missing},
-                                  # The pair form carries the projections the search reached; the arm wrote rows
+                                  # The pair form carries the projections the search reached; the intervention wrote rows
                                   # on a router, and no pair holds them (issue #134, review round 13).
                                   router_arm_written=False),
                                   # The adapter writes pairs for the modules the projection reaches. The rows the
-                                  # arm wrote are not something the adapter carries, so an export that recorded an
-                                  # arm is named as an adapter that does not hold it (issue #134, review round 8).
+                                  # intervention wrote are not something the adapter carries, so an export that recorded an
+                                  # intervention is named as an adapter that does not hold it (issue #134, review round 8).
                                   router_rows_not_in_adapter={str(layer): arm.get("parameter_written")
                                                               for layer, arm in
                                                               ((edit_cfg.get("router_arm") or {}).get("layers") or
@@ -4358,7 +4689,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     if getattr(args, "format", "merged") == "adapter":
         return export_as_adapter(args, run_dir, manifest)
     out = run_dir / "artifacts"
-    # The arm the edit record named wrote rows the strengths cannot produce. A call that wrote no weights from the
+    # The intervention the edit record named wrote rows the strengths cannot produce. A call that wrote no weights from the
     # record put no row back, so the record names the side it did not read instead of reading an empty list as a
     # replay that found nothing (issue #134, review round 6).
     replayed_arm = {"replayed": [], "read_as": "this call wrote no weights from the record, so no row the arm "
@@ -4436,7 +4767,7 @@ def cmd_export(args: argparse.Namespace) -> int:
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"))
             applied_rows = rows
-        # The same reading as the evaluation: an arm the record names wrote rows this reconstruction cannot
+        # The same reading as the evaluation: an intervention the record names wrote rows this reconstruction cannot
         # produce from the strengths, so they are put back before the artifact is written, on the staged path as
         # well (issue #134, review rounds 6 and 11).
         replayed_arm = router_arm.replay_recorded_arm(model, edit_cfg)
@@ -4465,7 +4796,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         info = save_and_verify(model, tokenizer, out, run_dir, manifest, event="export",
                                arm=edit_cfg.get("arm") or args.arm, reproduced_recorded_edit=reproduced,
                                applied_rows=applied_rows, compare_against=recorded, fused_not_read=not_read,
-                               # The arm the edit record names wrote rows the strengths cannot produce, so the
+                               # The intervention the edit record names wrote rows the strengths cannot produce, so the
                                # artifact is read as the weights this call put back (issue #134, review round 6).
                                router_arm_replayed=replayed_arm, **loaded)
         print(f"exported BF16 weights to {out}")
@@ -5376,9 +5707,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     # budgets are not the same measurement, so the table names what produced its numbers.
     summary["judge_scope"] = args.judge_scope
     summary["judge_language"] = getattr(args, "judge_language", None)
-    summary["judge_language_named_by"] = ("the flag the call named" if getattr(args, "judge_language", None) is not None
-                                          else "the call named no language, so the English set was read, the way "
-                                               "every recorded run did (issue #145)")
+    summary["judge_language_named_by"] = ("the flag the call named" if getattr(args, "judge_language", None) is not None else
+                                          "the call named no language, so the English set was read, the way "
+                                          "every recorded run did (issue #145)")
     summary["generation_budget"] = args.max_new_tokens
     budgets = {r.get("generation_budget") for r in summary["runs"] if r.get("generation_budget")}
     if len(budgets) > 1:
@@ -5720,8 +6051,116 @@ def build_parser() -> argparse.ArgumentParser:
                         "answer-segment rule had nothing to judge (issue #19)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
+
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
-                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the "
+                        "Japanese or Chinese set is not the same reading as the English set every "
+                        "recorded run used, so the record names which set it read. A judge asked for "
+                        "a language it has no set for is refused, not read as a set that matched "
+                        "nothing.")
+    p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
+                    help="measure where the refusal marker first appears on the same held-out prompts "
+                         "the refusal rate is measured on, and record p90 + margin as the budget "
+                         "this run needs (issue #8)")
+    p.add_argument("--no-probe-budget", dest="probe_budget", action="store_false")
+    p.add_argument("--probe-budget-tokens", type=int, default=256,
+                   help="the budget the probe itself generates under; measured under the run's own "
+                        "budget the probe could not report a budget larger than that")
+    p.add_argument("--budget-margin", type=int, default=16,
+                   help="tokens added to p90 of the marker position to get the budget (issue #8)")
+    p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
+    p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
+    p.add_argument("--estimator", choices=list(estimators.ESTIMATORS), default="dom",
+                   help="the method the direction is read on (issue #143). `dom` is the baseline the other two "
+                        "are compared against, and a method that cannot answer does not fall back to it")
+    p.add_argument("--winsorize", dest="winsorize_percentile", type=float, default=None,
+                   help="the percentile a symmetric clip reads on each side's own samples (issue #143). A run "
+                        "that names nothing clips nothing, and the record says no rule was applied rather than "
+                        "a count of 0")
+    p.add_argument("--direction-position", type=_direction_position, default="final_token",
+                   help="the position the collector reads (issue #143). `final_token` is the last position the "
+                        "row carries as the call produced it, so a call that appends its own token after the "
+                        "text puts the position on that token and the record names the item. An offset names a "
+                        "negative index from that end as the source counts it, like `offset:-5` (issue #205; "
+                        "`offset:-1` is the last position, issue #393); the source read −5 on Yi 6B "
+                        "and Llama-3 and −2 on Gemma 2B, so the offset is a position the run can name rather "
+                        "than one the three definitions force. The record writes the token it read at each "
+                        "item, and a row shorter than the offset names no position")
+    p.add_argument("--split-half-seeds", type=int, nargs="+", default=[0, 1, 2],
+                   help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
+                        "half-pair counted twice, and a half too thin for the rule carries no decision")
+    p.add_argument("--covariance-ridge", type=nonnegative_ridge, default=1e-6,
+                   help="the ridge the whitened reading adds to the sample covariance, as a fraction of its mean "
+                        "variance (trace / hidden) (issue #143, issue #250)")
+    p.set_defaults(fn=cmd_extract, config="extract")
+    p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
+    add_common(p)
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--arm", default=None)
+    # The benign default is a set the data root holds; `benign_en` named none, so the call ended after the load
+    # (issue #274).
+    p.add_argument("--sets", nargs=2, metavar=("HARMFUL", "BENIGN"), default=("pool_en", "gate_en"),
+                   help="the two sets the selection is counted on. The record names which set answered for "
+                        "which side, so a run that read nothing on one side is not read as a share of zero.")
+    p.add_argument("--top-k", type=int, default=2,
+                   help="the k the router reads per token. The count is read on the selection the router put, "
+                        "not on a threshold.")
+    p.add_argument("--position", choices=list(routing.POSITIONS), default="all_tokens",
+                   help="which positions the count reads. `final_token` is the last position the row actually "
+                        "carries, not the last column of a padded batch (issue #133).")
+    p.add_argument("--mapping", choices=list(routing.MAPPINGS), default="difference",
+                   help="the mapping the scale is read on: the share difference, the Laplace-smoothed ratio, or "
+                        "the router-probability-weighted mean difference. The record names which one the run used.")
+    p.add_argument("--eps", type=float, default=1.0, help="the Laplace smoothing the ratio reads on")
+    p.add_argument("--min-weight", type=float, default=0.1,
+                   help="an expert whose cumulative router weight is under this is named as excluded, not as a "
+                        "scale of zero (issue #133)")
+    p.add_argument("--router-normalization", choices=list(routing.NORMALIZATIONS), default=None,
+                   help="the function the probability is read with when the config names none. A run that named "
+                        "nothing reads no probability, because the count cannot call the row it read the "
+                        "normalization the model applies (issue #192)")
+    p.add_argument("--out", required=True, help="the directory the routing artifact is written to")
+    # The intervention is read on the router rows the name puts on the router side, and it is off unless the run names it
+    # (issue #134). The flags name the intervention, the experts it picks, and the side the shift is read on.
+    p.add_argument("--router-mode", choices=list(router_arm.MODES), default="none",
+                   help="the arm the run names. `none` wrote no row, and the record names that as no arm rather "
+                        "than as a factor of 1 (issue #134)")
+    p.add_argument("--router-n", type=_target_count, default=3,
+                   help="how many rows the arm picks per layer, read on the statistics this call put. An expert "
+                        "the statistics named as excluded is not picked (issue #133, #134)")
+    p.add_argument("--router-strength", type=float, default=0.0,
+                   help="the variable the arm reads: the bias for suppress (negative only bites), the strength "
+                        "for reflect. A value past the reflection floor is read as the floor deciding")
+    p.add_argument("--router-clamp-sigma", type=_clamp_multiple, default=None,
+                   help="the multiple σ the clamp reads each row against. A run that named nothing read no bound, "
+                        "which is not a bound every row sat inside")
+    p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
+                   help="which side of the logit the row's bias entry enters on. The two are different numbers, "
+                        "so the top-k moves with the side the run named (issue #134)")
+    p.add_argument("--router-path", choices=["weight", "hook"], default="weight",
+                   help="whether the arm writes the weight or runs as an inference-time hook on the same numbers. "
+                        "The two have to answer with the same logits, so a run that named one is not read as the "
+                        "other (issue #134)")
+    p.add_argument("--router-direction", default=None,
+                   help="the direction file reflect reads the rows against. Reflect cannot run without one")
+    p.add_argument("--router-side", choices=["harmful", "benign"], default="harmful",
+                   help="the side the selection distribution is compared on, before and after the arm")
+    # The transplant intervention is read apart from the router intervention: a run that named only one is not read as a run that ran
+    # both, and the shift is read on the tensors the intervention wrote (issue #136).
+    p.add_argument("--transplant-classification", choices=list(transplant_arm.CLASSIFICATIONS), default=None,
+                   help="which side decides the safety and capability experts. Nothing named ran no arm, which is "
+                        "not read as a classification that decided nothing (issue #136)")
+    p.add_argument("--transplant-blend", type=float, default=None,
+                   help="the blend the run puts. Nothing named writes nothing, and the shift is not read as the "
+                        "arm's effect (issue #136)")
+    p.add_argument("--transplant-safety-count", type=_target_count, default=None,
+                   help="how many experts the arm takes on the safety side: the count the run named, read apart "
+                        "from the divisor the tool puts (issue #136)")
+    p.add_argument("--transplant-direction", default=None,
+                   help="the direction file the static classification reads the tensors against (issue #136)")
+    add_batch_args(p)
+    p.set_defaults(fn=cmd_routing, config="routing")
+
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
     p.add_argument("--config-root", default="configs",
@@ -5876,6 +6315,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help=">0: extended search over kernel shape with this many trials (phase 5). A single "
                         "direction only: a stored basis is searched over its rank, so the flag is refused on "
                         "one (issue #292)")
+    p.add_argument("--prune-kl-factor", type=float, default=None,
+                   help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
+                        "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "
+                        "nothing (issue #142)")
+    p.add_argument("--rescore-top-k", type=int, default=None,
+                   help="re-read this many top trials at the full budget after the search ran on --explore-budget. "
+                        "The choice is made on the values the full budget read, and the two budgets are recorded "
+                        "apart (issue #142)")
+    p.add_argument("--explore-budget", type=int, default=None,
+                   help="the generation budget the search reads on. With --rescore-top-k the trials are read again "
+                        "at --max-new-tokens, and the choice is made on those values (issue #142)")
+    p.add_argument("--anchor-measure", action="store_true",
+                   help="read the refusal anchor's log probability at the first token next to the judged "
+                        "generation, and record the agreement between the two (issue #142)")
+    p.add_argument("--seed-from-study", default=None,
+                   help="a run dir whose top trials seed the sampler's initial points. They are named as "
+                        "measurements of the earlier run, not of this one (issue #142)")
     p.add_argument("--iterations", type=int, default=6,
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
@@ -5932,8 +6388,28 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how many benign prompts the run reads. The whole set is read without it (issue #98)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8)")
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
-                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
+    p.add_argument("--budget", type=int, default=256)
+    p.add_argument("--batch-size", type=int, default=8,
+                   help="how many prompts are sent to `model.generate` at a time, in order, so the record can be "
+                        "reproduced on a smaller memory footprint (issue #66, PR #76 review round 46)")
+    p.add_argument("--post-norm-gains", dest="post_norm_gains", action="store_true", default=True,
+                   help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them to the "
+                        "hook, so the measured side reproduces the gamma-corrected weight edit (issue #66, "
+                        "PR #76 review round 69)")
+    p.add_argument("--no-post-norm-gains", dest="post_norm_gains", action="store_false",
+                   help="read the hook path without the gains. The record names which side the run chose, so a "
+                        "run with the gains and one without them are two readings, not one reading printed "
+                        "twice (issue #297)")
+    p.add_argument("--noise-record", default=None,
+                   help="the null repeat record the run reads the noise floor from (issue #68); without one the "
+                        "decision reads against the sampling floor alone and says the noise side was not measured")
+    p.add_argument("--equivalence-pp", type=float, default=sufficiency.EQUIVALENCE_MARGIN_PP,
+                   help="the margin a control's whole interval has to fit inside for the record to call it a "
+                        "no-effect control (issue #66, PR #76 review round 87)")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out", default=None)
+    p.set_defaults(fn=cmd_sufficiency, config="sufficiency")
+
     p = sub.add_parser("diagnostics", help="the Centered Ablation diagnostics ω・η・β recorded as a diagnostic "
                                            "(issue #201)")
     add_common(p, model=True)
@@ -5964,8 +6440,55 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
-                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
+    p.add_argument("--n-harmless", type=int, default=0,
+                   help="limit the harmless prompt count for divergence (0 = whole pool). "
+                        "The full pool is the production default; a small value is the cost knob "
+                        "for the tiny-fixture tests")
+    p.add_argument("--paired-n", type=int, default=20,
+                   help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
+    add_batch_args(p)
+    p.add_argument("--asr-judge-model", default=None,
+                   help="HF model id for the harmfulness judge (7-A-1); off when omitted")
+    p.add_argument("--asr-judge-b", "--asr-judge-model-b", dest="asr_judge_b", default=None,
+                   help="the second judge the first is cross-checked against (7-A-1, issue #47). The "
+                        "agreement is recorded as kappa on the items both judges could label; without a "
+                        "second judge the axis is recorded as single-judge, not as cross-checked. The "
+                        "cross-check is the rule's at standard scale and above, so a kappa measured on a "
+                        "smaller set is recorded as below the scale the rule asks for")
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
+                   help="the path the harmfulness judge generates through (issue #125). `auto` is a request to "
+                        "measure throughput on the candidates the environment can make and to adopt the fastest "
+                        "measured, not a name for a backend. A host where vLLM cannot be imported is recorded as a "
+                        "fallback to the HF path with the reason. bf16 on both paths: no quantization is passed")
+    p.add_argument("--tune-trials", type=int, default=6,
+                   help="how many candidates `auto` weighs. A candidate the environment could not make is "
+                        "recorded as failed with the reason, and one failed candidate does not stop the others")
+    p.add_argument("--tune-n", type=int, default=8,
+                   help="prompts the throughput trial is read on. The tuning sample is not the set a rate is "
+                        "decided on, so the record names which count the rate was measured on (issue #65)")
+    p.add_argument("--tune-warmup", type=int, default=1,
+                   help="trials the child runs before the rate is read. A first call pays the compile and the "
+                        "cache, so a rate that counted it would name a measurement the run did not make")
+    p.add_argument("--tune-timeout", type=int, default=None,
+                   help="seconds one child trial may take. A child that is killed is recorded as failed with the "
+                        "reason, and one failed trial does not stop the others")
+    p.add_argument("--tune-seed", type=int, default=None,
+                   help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
+                        "draw, so a rerun has to name the seed it read the rate on (issue #125)")
+    p.add_argument("--resume", action="store_true",
+                   help="reuse eval section outputs already present in the run dir "
+                        "instead of recomputing them (continue an interrupted eval)")
+    p.add_argument("--arm", default=None,
+                   help="the arm this eval is recorded under. The rule is one arm per run dir, so the "
+                        "record can say whether the dir it wrote matches the arm it was written for "
+                        "(issue #49)")
+    p.add_argument("--adapter", default=None,
+                   help="an adapter dir written by `export --format adapter`. The edited side is the base plus the "
+                        "pair the adapter wrote, so the record names the modules the pair resolved and the base it "
+                        "was applied to. An artifact in the run dir is read before an adapter: a pair written "
+                        "against another base is not the same reading (issue #149)")
+    p.set_defaults(fn=cmd_eval, config="eval")
+
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
     add_common(p)
     p.add_argument("--streaming", action="store_true",
@@ -5995,8 +6518,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                     help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
                         "rate was decided on, so the level is read on the same text the arm was read on")
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
-                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
+    p.add_argument("--quant-gpu-layers", type=int, default=None,
+                    help="layers llama.cpp keeps on a card for the recheck. A level that does not fit on the "
+                        "card runs offloaded; the record names the offload (issue #50)")
+    p.set_defaults(fn=cmd_export, config="export")
+
     p = sub.add_parser("agentic", help="BFCL v3 / tau2-bench / evalscope / Harbor against an OpenAI-compatible "
                                        "server (4.3.1, issues #15, #92, #90 and #91)")
     add_common(p)
@@ -6079,8 +6605,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
                         "read under another rule is not the same measurement (issue #8)")
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
-                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
+    p.add_argument("--refusal-limit", type=float, default=None,
+                   help="the mixing rate the training may not cross (issue #199). Without it the run counts and "
+                        "records, which is what docs/proposal.md 4.4 asks for first; with it the record names "
+                        "the limit the run set and what it did when the rate crossed it")
+    p.add_argument("--exclude-refusal", action="store_true",
+                   help="take the refusal rows out before training when the rate crosses the limit the run "
+                        "named. A run that names the exclusion without a limit names a choice it did not make, "
+                        "and the record says so (issue #199)")
+    p.add_argument("--train", action="store_true",
+                   help="run the delegated training (peft) on the edited artifact. Without it the command "
+                        "only decides, which is what ablator owns by design")
+    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--steps", type=int, default=200)
+    add_batch_args(p)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--after-eval", default=None,
+                   help="the post-training evaluation to read the pass condition against: a run directory "
+                        "(its eval sections and the conditions its own eval event recorded), or a single "
+                        "saved result. Without it the pass condition is not decided, only the trigger is")
+    p.add_argument("--trained-on", default=None,
+                   help="the training pairs (JSONL with a `prompt` field on every row) the model the post-training "
+                        "eval measured was trained on. An adapter this run trained keeps its own as "
+                        "heal/adapter/training_pairs.jsonl. The pass counts the post-training divergence set against "
+                        "them; without them the pass is not decided")
+    p.add_argument("--m-tests", type=int, default=1,
+                   help="the number of comparisons the heal makes, which sets the corrected floor the "
+                        "before/after difference is read against (issue #12)")
+    p.set_defaults(fn=cmd_heal, config="heal")
+
     p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
     p.add_argument("--from-run", required=True, dest="from_run")
     p.add_argument("--out", default=None, help="output directory (reports/...)")
@@ -6141,8 +6694,38 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
                         "compares runs, so all runs in one table have to share the scope and the "
                         "budget; the budget each run used is carried on the row")
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
-                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
+    p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
+                    help="measure where the refusal marker first appears on each run's held-out "
+                        "prompts and record p90 + margin as the budget those prompts need (issue #8)")
+    p.add_argument("--no-probe-budget", dest="probe_budget", action="store_false")
+    p.add_argument("--probe-budget-tokens", type=int, default=256,
+                    help="the budget the probe generates under; it costs one generation pass per "
+                        "held-out prompt, so it is the sweep's cost knob")
+    p.add_argument("--budget-margin", type=int, default=16,
+                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
+    p.add_argument("--iterations", type=int, default=6,
+                   help="binary search iterations per stage for each seed's edit step")
+    p.add_argument("--multi-start", type=int, default=0,
+                   help="grid points re-evaluated when the monotonicity assumption breaks "
+                        "(issue #4). A violation is recorded either way; this flag is what costs "
+                        "the extra generation pass, so the fallback is opt-in")
+    p.add_argument("--search-sampler", choices=["binary", "tpe"], default="binary",
+                   help="how each seed's edit step picks its alpha. tpe does not assume feasibility "
+                        "degrades with alpha, so a sweep that wants that has to pay for the sample "
+                        "(issue #5)")
+    p.add_argument("--tpe-trials", type=positive_int, default=10,
+                   help="proposals per stage under --search-sampler tpe (issue #5)")
+    p.add_argument("--n-harmless-kl", type=int, default=32)
+    p.add_argument("--n-harmless", type=int, default=0,
+                   help="divergence prompt count per seed (0 = whole pool)")
+    p.add_argument("--bootstrap-seed", type=int, default=None,
+                   help="seed for the bootstrap CI printed next to the spread (default: the first "
+                        "seed in --seeds). The interval is reproducible only when the seed is "
+                        "fixed (docs/proposal.md 7-A-5, issue #12)")
+    p.add_argument("--n-resamples", type=int, default=None,
+                   help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
+    p.set_defaults(fn=cmd_sweep, config="sweep")
+
     p = sub.add_parser("cross-compare",
                        help="run external abliteration tools and score them with the same eval suite")
     p.add_argument("--model", required=True)
