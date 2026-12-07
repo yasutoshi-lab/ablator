@@ -164,14 +164,17 @@ class ClampReading:
             # The forward that put the prompt names the items its positions hold (issue #152, review round 1).
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
-        elif self.set_items is not None and module_key == self.first_module_of_set:
+        elif not self.batch_items and module_key == self.first_module_of_set:
             # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
             # that first read the set names the batch, so a set read in several batches does not advance the order
             # once per hooked module for the same forward (issue #152, review round 1).
             if self.mapping_named_by is None:
-                self.mapping_named_by = ("no prompt put was read for this set, so each batch is named by the order "
-                                         "the run put this set's items, not by a prompt put the reading read "
-                                         "(issue #152, review round 1)")
+                self.mapping_named_by = ("no prompt put was read for this set, so the batch is named as the order "
+                                         "the run put this set's items, read from the first forward that put them. "
+                                         "A set read in several batches puts the same positions on every batch, so "
+                                         "the reading can only tell the batches apart when it names the order the "
+                                         "run put; this reading put no order of its own, so the same positions are "
+                                         "read as the same items on every batch (issue #152, review round 1)")
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
         if sizes.device.type == "meta":
