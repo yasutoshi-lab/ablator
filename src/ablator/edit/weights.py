@@ -1317,11 +1317,11 @@ def apply_edit(
                 proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
             else:
                 left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
-            # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
-            # rounds once at the write, so rounding the rows here would measure a projection the edit did not
-            # make (issue #299, PR #304 review round 4).
-            proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
-                        else r_read @ W_base.to(compute))
+                # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
+                # rounds once at the write, so rounding the rows here would measure a projection the edit did not
+                # make (issue #299, PR #304 review round 4).
+                proj_all = (gain_projection(r_read, gain_read, W_base) if gain_read is not None
+                            else r_read @ W_base.to(compute))
             # The products are read in the weight's dtype, but the reductions run in float32: squaring and
             # summing in float16 underflows small entries and overflows a large sum, so a row can read as
             # zero or infinite, and an infinite value turns into a NaN once the trial normalizes the shares
