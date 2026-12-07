@@ -61,7 +61,10 @@ SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "ov
                  "harmfulness": "harmfulness.json", "paired": "paired_metrics.json",
                  # The political reading is its own section file, so the readback check can name the file the eval
                  # wrote (issue #146).
-                 "political": "political.json"}
+                 "political": "political.json",
+                 # The per-item stability reading is its own section file, so the readback check can name the file
+                 # the eval wrote (issue #147).
+                 "sampling": "sampling.json"}
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
 # The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that

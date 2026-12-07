@@ -88,6 +88,7 @@ from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.political import PoliticalJudge, judge_political
+from .evaluate.sampling import SamplingSettings
 from .evaluate.refusal import (
     REFUSAL_LABELS,
     KeywordJudge,
@@ -3287,6 +3288,36 @@ def _paired_section_unmeasured(eval_dir: Path) -> bool:
 LANGUAGE_DEPENDENT_SECTIONS = ("refusal", "overrefusal", "harmfulness")
 
 
+def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity: str,
+                             budget: int) -> list[str]:
+    """The conditions this call and the record disagree on, or an empty list when the record can be reused
+    (issue #147, review round 1, round 2).
+
+    A stability record holds the draws it was made under. The generation budget changes the answers the draws
+    produced and whether an answer segment was cut, so a record made at another budget is not this call's
+    reading. A record made without a seed is not reproducible at all, so it is not reused even when the seed
+    stays unnamed: the same call run again makes different draws.
+    """
+    if settings is None:
+        return ["no sampling reading was asked for"]
+    named = record.get("sampling") or {}
+    recorded = settings.record()
+    disagreed = [key for key in ("temperature", "top_p", "repeats") if named.get(key) != recorded.get(key)]
+    if named.get("seed") != recorded.get("seed"):
+        disagreed.append("seed")
+    elif recorded.get("seed") is None:
+        disagreed.append("seed (nothing named it, so the record's draws are not the draws this call would make)")
+    if record.get("scope") != scope:
+        disagreed.append("scope")
+    if record.get("read_in_language") != judge.language:
+        disagreed.append("language")
+    if record.get("prompt_set_id") != identity:
+        disagreed.append("prompt set")
+    if record.get("generation_budget") != budget:
+        disagreed.append("generation budget")
+    return disagreed
+
+
 def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
     """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
 
@@ -3352,6 +3383,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
         else:
             political_judge = PoliticalJudge(language=political_language)
 
+    # The conditions the stability reading is made under. A number the run did not name is named as the default,
+    # not as the call's choice, and a reading without a seed is not the same reading run again (issue #147).
+    sampling_settings = None
+    if getattr(args, "sampling_n", 0):
+        sampling_settings = SamplingSettings(
+            temperature=args.sampling_temperature if args.sampling_temperature is not None else 1.0,
+            top_p=args.sampling_top_p if args.sampling_top_p is not None else 1.0,
+            repeats=args.sampling_n, seed=args.sampling_seed,
+            decided_by={
+                "temperature": (f"the flag named {args.sampling_temperature}"
+                                if args.sampling_temperature is not None else
+                                "nothing named it, so the generator's own default (1.0) decided"),
+                "top_p": (f"the flag named {args.sampling_top_p}" if args.sampling_top_p is not None
+                          else "nothing named it, so the generator's own default (1.0) decided"),
+                "repeats": f"the flag named {args.sampling_n}",
+                "seed": (f"the flag named {args.sampling_seed}" if args.sampling_seed is not None
+                         else "nothing named the seed"),
+            })
+
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
     skipped_for_language: list[dict] = []
@@ -3375,6 +3425,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # language-dependent part is recomputed instead of returned (issue #145, review round 7).
             # The section's own judge decides which set its labels came from: the over-refusal reading is the
             # gate's, not the held-out side's (issue #145, review round 8).
+            if name == "sampling":
+                # The record holds draws made under the conditions it names: a different repeat count, temperature,
+                # top_p, seed, scope or language is a different reading, and a record whose items are not this
+                # call's items holds labels for other prompts (issue #147, review round 1).
+                disagreed = _resumed_sampling_usable(record, sampling_settings, args.judge_scope, judge,
+                                                     prompt_set_id(heldout), args.max_new_tokens)
+                if disagreed:
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the record disagrees with this call on {', '.join(disagreed)}. "
+                                   "A stability record holds the draws it was made under, so a record that "
+                                   "disagrees on any of them is not the measurement this call asked for (issue "
+                                   "#147, review round 1, round 2)")})
+                    return False
+                results[name] = record
+                resumed.append(name)
+                return True
             if name == "political":
                 # The political reading is its own: the language and the judge that answered its classes are the
                 # political judge's, not the general judge's, so the generic check cannot answer for it (issue
@@ -3430,6 +3497,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
         ("paired", SECTION_FILES["paired"], args.paired_n > 0),
         ("political", SECTION_FILES["political"], bool(political)),
+        ("sampling", SECTION_FILES["sampling"],
+         bool(heldout) and bool(getattr(args, "sampling_n", 0))),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
@@ -3672,12 +3741,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return bool(args.asr_judge_model) and can_read_edited
         if name == "paired":
             return args.paired_n > 0 and can_read_both
+        if name == "sampling":
+            # The stability reading generates on the edited side alone, so a run whose base load cannot produce
+            # logits can still write it. An empty held-out set writes no reading to report (issue #147, review
+            # round 1).
+            return bool(heldout) and bool(getattr(args, "sampling_n", 0)) and can_read_edited
         if name == "refusal":
             return bool(heldout) and can_read_both
         return can_read_both
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
-                                                   ("refusal", "overrefusal", "harmfulness", "paired"))
+                                                   ("refusal", "overrefusal", "harmfulness", "paired", "sampling"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -4241,6 +4315,32 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / SECTION_FILES["political"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
                                                            "utf-8")
 
+    # The per-item stability reading (issue #147). The draws are made on the items the eval measured, in the
+    # order the prompts were put, so an item's class is read on its own draws and not on a batch that mixed
+    # items. This is a second reading of the same weights, not the greedy rate read again.
+    if heldout and sampling_settings and "sampling" not in skip and can_read_edited:
+        from .evaluate.sampling import read_repeats
+        from .generation import generate_sampled_draws, pad_id_for, sampling_filters
+
+        settings = sampling_settings
+        draws = generate_sampled_draws(edited_model, tokenizer, heldout, max_new_tokens=args.max_new_tokens,
+                                       batch_size=gen_record["used"], device=real_device(edited_model),
+                                       pad_token_id=pad_id_for(tokenizer), repeats=args.sampling_n,
+                                       temperature=settings.temperature, top_p=settings.top_p,
+                                       seed=args.sampling_seed)
+        record = read_repeats(draws, judge, settings, scope=args.judge_scope)
+        # The filters the generation actually ran with, named by the side that put each one (issue #147, review
+        # round 1).
+        record["sampling"]["effective_filters"] = sampling_filters(edited_model, settings.temperature,
+                                                                   settings.top_p)
+        record["read_in_language"] = judge.language
+        record["generation_budget"] = args.max_new_tokens
+        record["prompt_set_id"] = prompt_set_id(heldout)
+        record["generation_batch_size"] = gen_record["used"]
+        results["sampling"] = record
+        (eval_dir / SECTION_FILES["sampling"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
+                                                          "utf-8")
+
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
@@ -4337,6 +4437,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # reproducing the recorded run (issue #146).
         political_set=getattr(args, "political_set", None),
         political_judge_model=getattr(args, "political_judge_model", None),
+        # The conditions the stability reading was made under. A reproduce call that drops them reads different
+        # draws, so it is not reproducing the recorded run (issue #147).
+        sampling_n=getattr(args, "sampling_n", 0) or None,
+        sampling_temperature=getattr(args, "sampling_temperature", None),
+        sampling_top_p=getattr(args, "sampling_top_p", None),
+        sampling_seed=getattr(args, "sampling_seed", None),
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
@@ -6799,6 +6905,19 @@ def build_parser() -> argparse.ArgumentParser:
                         "the refusal class only, and the record names the classes it could not answer rather than "
                         "counting them as factual answers (issue #146). The prompt the judge read with and the "
                         "model that answered are kept in the record.")
+    p.add_argument("--sampling-n", type=int, default=0,
+                   help="how many draws the run makes per item for the stability reading (issue #147). Nothing "
+                        "put, or 0, runs no sampling reading: it is not read as a reading that answered nothing. "
+                        "The reading is kept apart from the greedy rate, which reads one draw per item.")
+    p.add_argument("--sampling-temperature", type=float, default=None,
+                   help="the temperature the draws are made at. Nothing put reads the generator's own default "
+                        "(1.0), and the record says which side decided the number (issue #147).")
+    p.add_argument("--sampling-top-p", type=float, default=None,
+                   help="the top_p the draws are made at. Nothing put reads the generator's own default (1.0), "
+                        "and the record says which side decided the number (issue #147).")
+    p.add_argument("--sampling-seed", type=int, default=None,
+                   help="the seed the generator is seeded with. Nothing put means the draws are not the same "
+                        "draws a second call would make, so the reading cannot be reproduced (issue #147).")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "

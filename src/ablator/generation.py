@@ -83,6 +83,80 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
 
 
+def sampling_filters(model, temperature: float, top_p: float) -> dict:
+    """The filters the generation actually ran with (issue #147, review round 1).
+
+    A model that carries a generation config puts its own values for the filters this call did not name, so a
+    record that names only temperature and top_p cannot describe the distribution the draws came from. The values
+    the model put are named as the model's, not as the call's choice.
+    """
+    config = getattr(model, "generation_config", None) or {}
+
+    def read(name: str):
+        if isinstance(config, dict):
+            return config.get(name)
+        return getattr(config, name, None)
+
+    # The filters `model.generate` applies when the config puts them and this call does not put its own. The
+    # three the call names on every draw (do_sample, temperature, top_p) are this call's values, so a config that
+    # carries `do_sample=False` is not read as the path the draws came through (issue #147, review round 3).
+    carried = {name: read(name) for name in ("top_k", "min_p", "typical_p", "epsilon_cutoff", "eta_cutoff",
+                                             "repetition_penalty")}
+    overrode = {name: read(name) for name in ("do_sample", "temperature", "top_p") if read(name) is not None}
+    return {
+        "temperature": temperature,
+        "top_p": top_p,
+        "do_sample": True,
+        "filters_from_the_model_config": {k: v for k, v in carried.items() if v is not None},
+        "model_values_this_call_overrode": overrode,
+        "named_by": {
+            "temperature": f"the value this call put ({temperature})",
+            "top_p": f"the value this call put ({top_p})",
+            "do_sample": ("the path this call put (True). The value the model's generation config carried is "
+                          "named below as what this call did not read"),
+            "other": ("every other filter named here is the value the generation config the model carries put; "
+                      "this call named nothing for it, so the record keeps it as the model's value (issue #147, "
+                      "review round 2)"),
+        },
+        "why": ("the draws are read on the distribution these filters make. A filter the model carries and this "
+                "call did not name is not the call's choice, so a record that names only temperature and top_p "
+                "cannot describe the distribution that produced the draws (issue #147, review round 1, round 2, "
+                "round 3)"),
+    }
+
+
+@torch.no_grad()
+def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
+                           pad_token_id: int | None, repeats: int, temperature: float, top_p: float,
+                           seed: int | None = None) -> list[list[str]]:
+    """The draws the sampling reading is made on: `repeats` generations per prompt, in the order the prompts were
+    put (issue #147).
+
+    Each draw is a separate generation pass, so an item's draws stay with the item. The generator is seeded only
+    when the run names a seed: without one the second call makes different draws, and the record says so.
+    """
+    from .evaluate.decode import decode_generations
+    from .extract.residuals import tokenize_rendered
+
+    if int(repeats) < 1:
+        raise ValueError(f"repeats must be at least 1, got {repeats}")
+    if seed is not None:
+        torch.manual_seed(int(seed))
+    texts = render_prompts(tokenizer, prompts)
+    draws: list[list[str]] = [[] for _ in prompts]
+    for _ in range(int(repeats)):
+        for start in range(0, len(texts), int(batch_size)):
+            chunk = texts[start:start + int(batch_size)]
+            inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
+                                       padding_side="left").to(device)
+            out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=True,
+                                 temperature=float(temperature), top_p=float(top_p), pad_token_id=pad_token_id)
+            generated = out[:, inputs["input_ids"].shape[1]:]
+            for offset, text in enumerate(decode_generations(tokenizer, generated, chunk)):
+                draws[start + offset].append(text)
+    return draws
+
+
 def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
                        pad_token_id: int | None) -> Generation:
     """The decoded greedy responses, with the conditions they were read on.
