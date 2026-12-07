@@ -1248,12 +1248,25 @@ def cmd_extract(args: argparse.Namespace) -> int:
             PromptSet("select/harmful", sel_harmful),
             PromptSet("select/harmless", sel_harmless),
             max_new_tokens=args.max_new_tokens,
-            judge=judge,
+            # The prompts handed to the selection are the pool's own prompts, so the selection scores them on the
+            # language that pool's name carries. Scoring them with the held-out language reads an English refusal
+            # as a compliant answer and puts the selection on scores the rule never read (issue #145, review round
+            # 6).
+            judge=filter_judge,
         )
         selected_layer = sel["layer"]
         selection_scores = sel["scores"]
         selection_summary = {k: v for k, v in sel.items() if k != "scores"}
         selection_summary["prompts"] = sel_prompts
+        # The set the selection read is named apart from the set the held-out rate was read on (issue #145, review
+        # round 6).
+        selection_summary["selection_read_in_language"] = getattr(filter_judge, "language", None)
+        selection_summary["selection_patterns_read_from"] = getattr(filter_judge, "patterns_named_by", None)
+        selection_summary["selection_language_named_by"] = (
+            f"the language the pool name carried ({args.harmful_pool}); the held-out side ({judge.language}) is a "
+            "different reading, so the selection and the held-out rate are named apart (issue #145, review "
+            "round 6)" if filter_judge.language != judge.language else
+            "the same language on both sides: the pool name and the call agree")
         chose = next(s for s in selection_scores if s["layer"] == selected_layer)
         print(f"layer selection: chose layer {selected_layer} "
               f"(non_refusal={chose['non_refusal_rate']:.2f} over {chose['judged']} judged, "
