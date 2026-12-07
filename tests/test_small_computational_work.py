@@ -144,10 +144,15 @@ def test_the_fused_row_write_lands_on_the_parameter_itself():
     axis = 2
     moved = torch.moveaxis(param, axis, 0)
     assert moved.data_ptr() == param.data_ptr(), (moved.data_ptr(), param.data_ptr())
-    moved[0].copy_(torch.ones(3, 4, dtype=torch.float64).T.to(param.dtype))
+    # The row is one expert's slice read from the row side, so its shape is the parameter's shape with the axis
+    # moved to the front: `moved[i]` is the same storage as `param[i]` under the axis the record names (issue
+    # #261).
+    value = torch.full((3, 2), 7.0, dtype=torch.float64)
+    moved[0].copy_(value.to(param.dtype))
     # What the copy would have written is what the storage already holds.
     assert torch.equal(param, torch.moveaxis(moved, 0, axis).to(param.dtype))
-    assert torch.equal(moved[0], torch.ones(3, 4, dtype=torch.float64).T)
+    assert torch.equal(moved[0], value)
+    assert torch.equal(param[1], torch.arange(12, 24, dtype=torch.float64).reshape(3, 4))
 
 
 def test_the_winsorize_bound_is_read_once_and_shared_with_the_clip():
