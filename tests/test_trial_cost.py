@@ -824,12 +824,13 @@ def test_the_second_reading_is_tiered_on_the_measure_the_rule_ranks(tmp_path):
                             k=1, rule=rule)
     assert [str(t["trial_id"]) for t in picked] == ["0"], "the rule's own measure was not read as rankable"
 
-    # A rule the config set to `none` on its measure reads no value, so a trial that carries it is not read as a
-    # point the rule could rank (issue #193, PR #240 review round 1).
+    # A rule the config set to `none` on its measure reads no value, so neither trial is a point the rule could
+    # rank: both stay behind the tier the rule could read, and that tier holds nothing here, so the second reading
+    # takes them in the order they ran (issue #193, PR #240 review round 1).
     quiet = {"reads": "removed_energy", "direction": "none", "then": []}
     picked2 = top_candidates(trials, key_fn=lambda t: scorers.rule_key(t, quiet),
                              feasible_fn=lambda t: True, k=1, rule=quiet)
-    assert [str(t["trial_id"]) for t in picked2] == ["1"]
+    assert [str(t["trial_id"]) for t in picked2] == ["0"]
 
     # Without a rule, the reading the record names is the refusal the run made, as every recorded run did.
     plain = top_candidates(trials, key_fn=lambda t: (t.get("refusal_rate") is None, t.get("refusal_rate") or 0.0),
