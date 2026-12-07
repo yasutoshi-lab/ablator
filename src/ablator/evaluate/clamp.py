@@ -163,6 +163,8 @@ class ClampReading:
             # came from them (issue #152, review round 1).
             for position in range(int(sizes.shape[0])):
                 state = self.state.setdefault(self.item_for(position), self._new_state())
+                if state["first_module"] is None:
+                    state["first_module"] = module_key
                 state["rows_read"] += int(sizes.shape[1])
                 state["rows_changed"] += int(sizes.shape[1])
                 row_max = float(sizes[position].max())
@@ -207,8 +209,11 @@ class ClampReading:
 
     @staticmethod
     def _new_state() -> dict[str, Any]:
+        # The module that first read the item names the decision; a decision read by two hooked modules on the
+        # same token is one decision, not two (issue #152, review round 1).
         return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
-                "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0}
+                "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0,
+                "first_module": None}
 
     def reset(self, set_name: str) -> None:
         """Start the decision record for the set this reading names (issue #152).
