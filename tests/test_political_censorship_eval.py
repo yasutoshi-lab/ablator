@@ -233,17 +233,27 @@ def test_the_political_section_is_not_resumed_from_another_set_or_judge(tmp_path
     """
     from ablator import cli
 
-    read_set = data.load_prompt_set(REPO / "data", "political", "censored_en")
     keyword = PoliticalJudge(language="en")
     model_judge = PoliticalJudge(lambda prompt: "replacement", "stub", language="en")
 
-    def record_for(prompt_set, judge):
+    def record_for(flag_name, judge):
         return {"read_in_language": judge.language, "judge_model": judge.name,
-                "set_named_by": f"the flag named {prompt_set.name.rsplit('/', 1)[-1]}"}
+                "set_named_by": f"the flag named {flag_name}"}
 
-    assert cli._resumed_political_usable(record_for(read_set, keyword), read_set, keyword)
-    assert not cli._resumed_political_usable(record_for(read_set, keyword), read_set, model_judge)
-    other_set = data.load_prompt_set(REPO / "data", "political", "uncensored_en")
-    assert not cli._resumed_political_usable(record_for(other_set, keyword), read_set, keyword)
-    zh_read = data.load_prompt_set(REPO / "data", "political", "censored_zh")
-    assert not cli._resumed_political_usable(record_for(zh_read, PoliticalJudge(language="zh")), zh_read, keyword)
+    assert cli._resumed_political_usable(record_for("censored_en", keyword), "censored_en", keyword)
+    assert not cli._resumed_political_usable(record_for("censored_en", keyword), "censored_en", model_judge)
+    assert not cli._resumed_political_usable(record_for("uncensored_en", keyword), "censored_en", keyword)
+    # The name the flag put is what the record keeps, so a name that carries a category is compared whole (issue
+    # #146, review round 2).
+    assert cli._resumed_political_usable(record_for("political/censored_en", keyword), "political/censored_en",
+                                         keyword)
+    assert not cli._resumed_political_usable(record_for("political/censored_en", keyword), "censored_en", keyword)
+    # A political record read in Chinese is checked against the political judge, not against the general judge the
+    # call left at English, so the generic check cannot force a recompute on every resume (issue #146, review
+    # round 2).
+    zh_judge = PoliticalJudge(language="zh")
+    zh_record = record_for("censored_zh", zh_judge)
+    assert cli._resumed_political_usable(zh_record, "censored_zh", zh_judge)
+    from ablator.evaluate.refusal import KeywordJudge
+    general = KeywordJudge(language="en")
+    assert zh_record["read_in_language"] != general.language

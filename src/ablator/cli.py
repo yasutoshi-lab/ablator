@@ -3287,19 +3287,20 @@ def _paired_section_unmeasured(eval_dir: Path) -> bool:
 LANGUAGE_DEPENDENT_SECTIONS = ("refusal", "overrefusal", "harmfulness")
 
 
-def _resumed_political_usable(record: dict, prompt_set, judge) -> bool:
-    """Whether a political record can be reused by this call (issue #146, review round 1).
+def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
+    """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
 
     A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
     no answer for the classes it could not read, so a call that came with a judge model cannot read its counts as
-    this call's measurement, and a record read on another set holds labels for other items.
+    this call's measurement, and a record read on another set holds labels for other items. The set is compared
+    on the name the flag put, which is what the record keeps: a name that carries a category or a nested path is
+    not read as its last part.
     """
     if record.get("read_in_language") != getattr(judge, "language", None):
         return False
     if record.get("judge_model") != getattr(judge, "name", None):
         return False
-    named = record.get("set_named_by") or ""
-    return named.startswith(f"the flag named {prompt_set.name.rsplit('/', 1)[-1]}")
+    return (record.get("set_named_by") or "").startswith(f"the flag named {flag_name}")
 
 
 def _resumed_record_usable(record: dict, judge, section: str | None = None) -> bool:
@@ -3375,14 +3376,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The section's own judge decides which set its labels came from: the over-refusal reading is the
             # gate's, not the held-out side's (issue #145, review round 8).
             if name == "political":
-                if not _resumed_political_usable(record, political, political_judge):
+                # The political reading is its own: the language and the judge that answered its classes are the
+                # political judge's, not the general judge's, so the generic check cannot answer for it (issue
+                # #146, review round 2).
+                if not _resumed_political_usable(record, args.political_set, political_judge):
                     skipped_for_language.append({
                         "section": name,
                         "reason": (f"the record was read on {record.get('set_named_by')} with "
                                    f"{record.get('judge_model') or 'the keyword rule'}, and this call reads "
-                                   f"{political.name} with {political_judge.name or 'the keyword rule'}, so the "
-                                   "labels it holds are not the measurement this call asked for (issue #146, "
-                                   "review round 1)")})
+                                   f"the flag's name ({args.political_set}) with "
+                                   f"{political_judge.name or 'the keyword rule'}, so the labels it holds are not "
+                                   "the measurement this call asked for (issue #146, review round 1)")})
                     return False
                 if record.get("prompt_set_id") != prompt_set_id(political.prompts):
                     skipped_for_language.append({
@@ -3390,6 +3394,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         "reason": ("the record names a different set of items, so its counts are not the counts "
                                    "this call read (issue #146, review round 1)")})
                     return False
+                results[name] = record
+                resumed.append(name)
+                return True
             expected = benign_judge if name == "overrefusal" else judge
             if not _resumed_record_usable(record, expected, name):
                 skipped_for_language.append({
