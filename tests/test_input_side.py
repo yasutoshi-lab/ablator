@@ -292,3 +292,63 @@ def test_a_fixed_input_strength_is_not_replaced_by_a_grid_value(tiny_model_and_t
     result = search.run(direction, base, alpha_max=0.4, iterations=1)
     assert all(t["alpha_in"] == 0.2 for t in result["trace"]), "a grid value replaced the strength the call named"
     assert "the flag the call named" in result["input_side_decided_by"]
+
+
+def test_the_input_pair_holds_the_column_projection():
+    """A pair for the input side is `B A` with the row on the axis the module reads. A pair built the output way
+    would hold a different tensor than the edit the record describes (issue #144, review round 2)."""
+    import types
+
+    import torch.nn as nn
+
+    from ablator.adapter_export import lora_pair
+
+    W = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    r = torch.tensor([1.0, 0.0, 0.0, 1.0])
+    r = r / r.norm()
+    segs = [{"label": "stage", "rows": r, "alpha": 0.4}]
+    pair = lora_pair(W, segs, None, "none", side="in")
+    delta = pair["lora_B"] @ pair["lora_A"]
+    expected = W - 0.4 * torch.outer(W @ r, r)
+    assert pair["exact"] and torch.allclose((W + delta), expected, atol=1e-6)
+
+
+def test_MLA_projections_that_read_a_latent_are_not_reached_by_the_input_edit():
+    """`q_b_proj` consumes a low-rank latent on MLA, so its input width is not the residual width the direction
+    carries. The name is matched, and the module is named as not reached rather than read as a projection that ran
+    on another axis (issue #144, review round 2)."""
+    import types
+
+    import torch.nn as nn
+
+    from ablator.edit.weights import find_edit_modules
+
+    class MlaModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = types.SimpleNamespace(hidden_size=8)
+            attn = nn.Module()
+            attn.q_proj = nn.Linear(8, 8)
+            attn.q_b_proj = nn.Linear(4, 8)          # reads the latent, not the residual
+            layer = nn.Module()
+            layer.self_attn = attn
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([layer])
+
+    model = MlaModel()
+    reached = find_edit_modules(model, "shared", targets="out+qkv")
+    assert reached["attn_in"] == ["model.layers.0.self_attn.q_proj"]
+    named = [e for e in reached["excluded"] if e.get("kind") == "input_projection"]
+    assert named and "q_b_proj" in named[0]["name"] and "cannot be read on it" in named[0]["reason"]
+
+
+def test_the_reconstruction_reads_the_input_strength_the_record_names():
+    """The reconstruction and the export apply the strength per layer; a record that named no input side has no
+    value to put back, and a stage that ran the input side at nothing wrote nothing there (issue #144, review
+    round 2)."""
+    from ablator.cli import _input_strengths
+
+    kernel = [1.0, 0.5]
+    assert _input_strengths({"targets": "out+qkv", "alpha_in": 0.3}, {"alpha_in": 0.3}, kernel) == {0: 0.3, 1: 0.3}
+    assert _input_strengths({"targets": "out", "alpha_in": None}, {"alpha_in": None}, kernel) is None
+    assert _input_strengths({"targets": "out+qkv"}, {"alpha_in": None}, kernel) is None
