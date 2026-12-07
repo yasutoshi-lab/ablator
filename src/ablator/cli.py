@@ -1642,7 +1642,11 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         ids = {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
         strengths = {(row.get("alpha_attn"), row.get("alpha_mlp")) for row in rows
                      if isinstance(row, dict) and row.get("alpha_attn") is not None}
-        return ids, strengths
+        # The reading that stands in for a replaced strength is the one the study ranked on, so it is kept even
+        # though it carries the same strength (issue #142, review round 17).
+        kept = {str(row["trial"]["trial_id"]) for row in rows if isinstance(row, dict)
+                and isinstance(row.get("trial"), dict) and row["trial"].get("trial_id") is not None}
+        return ids, strengths, kept
 
     for detail in details:
         # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
@@ -1656,9 +1660,9 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             chosen = shape.get("chosen")
             if not isinstance(chosen, dict) or not all(chosen.get(k, True) for k in gates):
                 continue
-            ids, strengths = replaced_of(shape)
-            if (chosen.get("trial_id") is not None and str(chosen["trial_id"]) in ids) or \
-               (chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths:
+            ids, strengths, kept = replaced_of(shape)
+            held = str(chosen.get("trial_id"))
+            if held in ids or ((chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths and held not in kept):
                 continue
             point = dict(shape["point"])
             point["chosen"] = chosen
@@ -1669,12 +1673,13 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         owners = [detail] + [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
                               if isinstance(t, dict)]
         for owner in owners:
-            ids, strengths = replaced_of(owner)
+            ids, strengths, kept = replaced_of(owner)
             for trial in (owner.get("search_trace") or owner.get("trials") or []):
                 if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
                     continue
-                if (trial.get("trial_id") is not None and str(trial["trial_id"]) in ids) or \
-                   (trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths:
+                held = str(trial.get("trial_id"))
+                if held in ids or ((trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths
+                                   and held not in kept):
                     continue
                 strength_pool.append(trial)
 
