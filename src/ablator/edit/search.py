@@ -1608,16 +1608,16 @@ class StrengthSearch:
             "duplicate_work": {
                 "weight_snapshot": {
                     "copies_taken": getattr(self, "_snapshot_takes", 0),
-                    "taken_on": ("the first trial this run measured" if getattr(self, "_snapshot_takes", 0)
-                                 else ("nothing this run: the trials restore from the copy run "
-                                       f"{getattr(self, '_snapshot_taken_by_run', None)} took on its first trial "
-                                       "(issue #194, review round 4)"
-                                       if getattr(self, "_snapshot", None) is not None and
-                                       getattr(self, "_snapshot_taken_by_run", None) is not None else
-                                       ("nothing this run: the copy the trials restore from was put by a call the "
-                                        "caller made outside a run, so no run names it (issue #194, review round "
-                                        "4)" if getattr(self, "_snapshot", None) is not None else
-                                        "nothing: the run measured no trial, so no copy was taken (issue #194)")),
+                    "taken_on": ("the first trial this run measured"
+                                 if getattr(self, "_snapshot_takes", 0) else
+                                 ("nothing: the run measured no trial, so no copy was taken (issue #194)"
+                                  if getattr(self, "_snapshot", None) is None else
+                                  (f"nothing this run: the trials restore from the copy run "
+                                   f"{getattr(self, '_snapshot_taken_by_run', None)} took on its first trial "
+                                   "(issue #194, review round 4)"
+                                   if getattr(self, "_snapshot_taken_by_run", None) is not None else
+                                   "nothing this run: the copy the trials restore from was put by a call the caller "
+                                   "made outside a run, so no run names it (issue #194, review round 4)"))),
                     "read_as": ("the weights the model held before the first trial that took the copy wrote an "
                                 "edit. The trials after it restore from that copy instead of copying again, because "
                                 "each trial edits from the state the previous trial restored, so a copy at every "
