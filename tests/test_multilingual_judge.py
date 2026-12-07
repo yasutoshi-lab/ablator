@@ -371,6 +371,9 @@ def test_the_search_reads_each_dataset_in_the_language_its_name_carries():
     class StubModel:
         config = {"num_hidden_layers": 3}
 
+        def named_modules(self):
+            return []
+
     search = StrengthSearch(StubModel(), None, kernel_weights=[],
                             harmful_dev=PromptSet("harmful/pool_en", ["q"]),
                             harmless=PromptSet("harmless/pool_en", ["q"]),
