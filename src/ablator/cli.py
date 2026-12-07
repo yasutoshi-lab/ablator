@@ -3471,10 +3471,6 @@ def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity
         disagreed.append("prompt set")
     if record.get("generation_budget") != budget:
         disagreed.append("generation budget")
-    if intervention is not None and record.get("intervention") != intervention:
-        # The hook runs on the tensors the edit record names, so a record made under another intervention holds the
-        # shares that intervention read (issue #152, review round 5).
-        disagreed.append("intervention")
     return disagreed
 
 
@@ -3517,6 +3513,11 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
         disagreed.append("prompt set")
     if record.get("generation_budget") != budget:
         disagreed.append("generation budget")
+    if intervention is not None and record.get("intervention") != intervention:
+        # The hook runs on the tensors the edit record names, so a record made under another intervention holds the
+        # shares that intervention read, not the ones this call's intervention would read (issue #152, review
+        # round 5).
+        disagreed.append("intervention")
     return disagreed
 
 
