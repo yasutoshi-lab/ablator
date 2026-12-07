@@ -290,20 +290,27 @@ def test_the_cached_rows_are_held_on_cpu_and_the_numbers_are_the_same(tiny_model
     direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
                                     collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
     search = _search(model, tokenizer, sets, direction, base)
-    first = search._evaluate_trial(0.2, 0.0, alpha_in=0.0)
+    # A run starts its own cache, so the counters name the batches this run forwarded and the batches it read from
+    # the rows it already put (issue #194, review rounds 1 and 3).
+    record = search.run(direction, base, alpha_max=1.0, iterations=2)
     assert search._base_logits_cache, search._base_logits_cache
     held = next(iter(search._base_logits_cache.values()))
     assert held.device.type == "cpu", held.device
-    record = search.run(direction, base, alpha_max=1.0, iterations=1)
     work = record["duplicate_work"]["base_logits"]
     assert work["cached_for_the_run"] is True, work
     assert work["rows_held_on"].startswith("cpu"), work
-    assert work["batches_read_from_cache"] == len(record["trace"]) - 1, work
+    assert work["batches_forwarded"] == 1, work
+    assert work["batches_read_from_cache"] == len(record["trace"]) - 1, (work, record["trace"])
     # The same point on a run that read every batch on the device answers the same number.
     fresh = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
     fresh.eval()
     no_cache = _search(fresh, tokenizer, sets, direction, base, skip=False)
-    assert abs(no_cache._evaluate_trial(0.2, 0.0, alpha_in=0.0)["kl"] - first["kl"]) < 1e-12, no_cache._base_cache_reads
+    no_cache_run = no_cache.run(direction, base, alpha_max=1.0, iterations=2)
+    assert no_cache_run["duplicate_work"]["base_logits"]["batches_forwarded"] == len(no_cache_run["trace"]),         no_cache_run["duplicate_work"]
+    for t in record["trace"]:
+        same = [u for u in no_cache_run["trace"] if u["alpha_attn"] == t["alpha_attn"]]
+        assert same, (t["alpha_attn"], no_cache_run["trace"])
+        assert abs(same[0]["kl"] - t["kl"]) < 1e-12, (t["kl"], same[0]["kl"])
 
 
 def test_the_grid_point_the_run_read_from_the_trace_keeps_its_own_provenance(tiny_model_and_tokenizer):
@@ -326,8 +333,10 @@ def test_the_grid_point_the_run_read_from_the_trace_keeps_its_own_provenance(tin
     assert visited["grid"] is False, visited
     assert "grid read this point for its feasibility check" in visited["grid_visit"], visited
     assert len(search.trace.trials) == 1, search.trace.trials
-    # The grid's visit still puts the point on the range the check reads, so the stage is named as checked on it.
-    assert search._bisection_points.get(1) == [(0.6, True, True)] or search._bisection_points.get(1),         search._bisection_points
+    # The run names the point that made the measurement and the point that only read it as two sides, so the grid's
+    # visit is not read as a measurement it made (issue #194, review round 3).
+    assert search._alpha_reuses[0]["read_from_trial"] == measured["trial_id"], search._alpha_reuses
+    assert len(search.trace.trials) == 1 and search.trace.trials[0]["grid"] is False, search.trace.trials
 
 
 def test_the_shape_record_reads_the_reuses_over_its_candidates(tiny_model_and_tokenizer):
@@ -348,4 +357,7 @@ def test_the_shape_record_reads_the_reuses_over_its_candidates(tiny_model_and_to
     counts = [t["readings_taken_from_the_trace"] for t in result["shape_trials"]]
     assert sum(counts) > 1, counts
     assert result["m_tests_read_on"]["readings_taken_from_the_trace"] == sum(counts), result["m_tests_read_on"]
-    assert len(result["m_tests_read_on"]["readings_taken_from_the_trace"]) != counts[-1], counts
+    # The aggregate is the sum over the candidates, not the last candidate's count: a search that reused nothing on
+    # its last point would read as a search that reused nothing (issue #194, review round 3).
+    assert counts[-1] < sum(counts) or len(counts) > 1, counts
+    assert result["m_tests_read_on"]["readings_taken_from_the_trace"] == sum(counts), result["m_tests_read_on"]
