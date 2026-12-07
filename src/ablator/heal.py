@@ -340,6 +340,17 @@ def training_sequences(tokenizer, batch: list[dict],
     return input_ids, label_ids, attention_mask
 
 
+def _paired_language(record: dict) -> str | None:
+    """The pattern set a record's rate was read on (issue #145, review round 10).
+
+    A record that names none was judged by the keyword rule on the English set, the way every recorded run did, so
+    a heal that pairs it with a run that read another set is pairing two readings. A record whose judge is not the
+    keyword rule read no pattern set, so it names no language to compare.
+    """
+    return record.get("read_in_language") or record.get("judge_language") or (
+        "en" if record.get("judge") in (None, "keyword") else None)
+
+
 def conditions_match(before: dict, after: dict) -> dict:
     """The conditions the two sides share, what differs, and what is missing (issue #8, #14).
 
@@ -350,6 +361,12 @@ def conditions_match(before: dict, after: dict) -> dict:
     shared, differs, missing = {}, [], []
     for key in SHARED_CONDITIONS:
         b, a = before.get(key), after.get(key)
+        if key == "judge_language":
+            b, a = _paired_language(before), _paired_language(after)
+            # A pair where neither side read a pattern set carries no language condition, so its absence is not
+            # something the pairing could have established (issue #145, review round 10).
+            if b is None and a is None:
+                continue
         if b is None or a is None:
             missing.append(key)
             continue

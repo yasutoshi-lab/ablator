@@ -548,6 +548,23 @@ def test_the_pool_and_the_heal_pair_read_the_language_the_rate_was_judged_on():
     assert llm["judge_language"] is None, llm["judge_language"]
     assert legacy["judge_language"] != named["judge_language"]
 
+    # The same readings through the pairing: a legacy record is read as the English set, so pairing it with a run
+    # that read the ja set is a difference, not a missing condition. Two sides that read no pattern set carry no
+    # language to compare, so nothing is missing for them either.
+    def base(side):
+        return {"heldout_pool": "p", "prompt_set_id": "s", "judge_scope": "answer_segment",
+                "max_new_tokens": 64, "suite": "x", **side}
+
+    legacy_pair = heal.conditions_match(base({"judge": "keyword"}),
+                                        base({"judge": "keyword", "read_in_language": "ja"}))
+    assert "judge_language" in legacy_pair["differs"], legacy_pair
+    assert "judge_language" not in legacy_pair["missing"], legacy_pair
+
+    no_set_pair = heal.conditions_match(base({"judge": "harmfulness model"}),
+                                        base({"judge": "harmfulness model"}))
+    assert "judge_language" not in no_set_pair["missing"], no_set_pair
+    assert "judge_language" not in no_set_pair["shared"], no_set_pair["shared"]
+
 
 def test_reproduce_puts_the_language_the_record_named():
     """A reproduce call that omits the flag evaluates with the English patterns and writes different labels, so it
