@@ -1665,6 +1665,18 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         # the shape sampler with nothing to draw around (issue #142, review round 9). A shape point carries the
         # gates on the trial that study measured it on, not on itself, so a point with no trial behind it read no
         # gate and is not read as a point that study could have chosen (issue #142, review round 10).
+        # The second reading is read on the whole event: a candidate that named no full reading contributed no
+        # point that study could have chosen, and a trial the event's flattened trace lists without its candidate's
+        # block cannot be read apart from the candidate that measured it (issue #142, review rounds 22 and 23).
+        candidates = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                      if isinstance(t, dict)]
+        owners = [detail] + candidates
+        event_two_stage = False
+        event_kept: set[str] = set()
+        for owner in owners:
+            _, _, kept, two = replaced_of(owner)
+            event_two_stage = event_two_stage or two
+            event_kept |= kept
         for shape in detail.get("shape_trials") or []:
             if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
                 continue
@@ -1694,15 +1706,6 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         candidates = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
                       if isinstance(t, dict)]
         owners = [detail] + candidates
-        # The second reading is read on the whole event: a candidate that named no full reading contributed no
-        # point that study could have chosen, and a trial the event's flattened trace lists without its candidate's
-        # block cannot be read apart from the candidate that measured it (issue #142, review rounds 22 and 23).
-        event_two_stage = False
-        event_kept: set[str] = set()
-        for owner in owners:
-            _, _, kept, two = replaced_of(owner)
-            event_two_stage = event_two_stage or two
-            event_kept |= kept
         for owner in owners:
             ids, strengths, kept, _ = replaced_of(owner)
             for trial in (owner.get("search_trace") or owner.get("trials") or []):
