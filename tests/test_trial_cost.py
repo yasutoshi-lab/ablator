@@ -938,3 +938,28 @@ def test_each_event_seeds_on_the_rule_that_event_recorded(tmp_path):
     assert [str(t["trial_id"]) for t in picked] == ["1", "0", "1"], picked
     assert len(picked) == 3
     assert picked[1]["read_from"] == "the strength trials that study put"
+
+
+def test_an_event_that_filled_the_limit_leaves_no_room_for_the_next_one(tmp_path):
+    """The limit is on the points in the space, so an event that filled it is not read as a place the later events
+    can add to. Stopping only the ordering inside the event lets a following event put a point in, and the pool
+    grows past the count the rule names (issue #142, review round 21).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import MAX_SEED_POINTS, seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "filled-then-more"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=i, alpha_attn=0.1 * (i + 1), alpha_mlp=0.0,
+                                                 refusal_rate=0.01 * (i + 1)) for i in range(3)])
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="b",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.9, alpha_mlp=0.0, refusal_rate=0.5)])
+    picked = seed_trials_from_study(study)
+    assert MAX_SEED_POINTS == 3
+    assert [str(t["trial_id"]) for t in picked] == ["0", "1", "2"], picked
+    # The points that came from the first event are read as that event's, and the second event put none.
+    assert all(t["seeded_from_run"] == str(study) for t in picked)
+    assert len(picked) == MAX_SEED_POINTS

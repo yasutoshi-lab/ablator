@@ -1739,6 +1739,11 @@ def seed_trials_from_study(source: Path) -> list[dict]:
                 out.append(dict(trial))
                 if len(out) == MAX_SEED_POINTS:
                     break
+            if len(out) == MAX_SEED_POINTS:
+                # The limit is on the points in the space, so an event that filled it is not read as a place the
+                # later events can still add to. Stopping only the inner loop would let a following event put a
+                # point in, and the pool would grow past the count the rule names (issue #142, review round 21).
+                break
         return out
 
     seeded = ranked(shape_pool, ("position", "half_width", "min_weight", "kernel", "acquisition")) + \
