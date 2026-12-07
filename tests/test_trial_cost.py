@@ -198,20 +198,24 @@ def test_seeded_points_put_density_but_are_not_this_runs_choice():
 
 
 def test_the_run_refuses_a_prune_factor_below_the_gate(monkeypatch, tmp_path):
+    from ablator import manifest as manifest_mod
     from ablator.cli import main
 
     run = tmp_path / "run"
     run.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="test", seed=0)
     code = main(["edit", "--model", "m", "--run-dir", str(run), "--device", "cpu",
                  "--prune-kl-factor", "0.5", "--iterations", "1"])
     assert code == 2
 
 
 def test_the_run_refuses_seeding_a_search_that_puts_no_density_on_a_sample(monkeypatch, tmp_path):
+    from ablator import manifest as manifest_mod
     from ablator.cli import main
 
     run = tmp_path / "run"
     run.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="test", seed=0)
     code = main(["edit", "--model", "m", "--run-dir", str(run), "--device", "cpu",
                  "--seed-from-study", str(run), "--search-sampler", "binary", "--iterations", "1"])
     assert code == 2
