@@ -426,20 +426,25 @@ def test_the_anchor_forward_pass_reads_on_the_device_the_data_is_on(tiny_model_a
     states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
     direction = difference_of_means(states_h, states_g)[-1]
 
+    # An offloaded model reports the meta device on its first parameters while its data sits on cpu, so the
+    # device the model reports is not the device the forward pass can read on.
+    model._device = torch.device("meta")
+
     captured = {}
+
     def fake_anchor(*a, **k):
         captured.setdefault("device", k.get("device"))
         return {"per_prompt": [], "n": 0, "mean": None, "read_as": "the test read no forward pass"}
 
     monkeypatch.setattr(anchor_mod, "anchor_refusal", fake_anchor)
-    monkeypatch.setattr(search_mod, "real_device", lambda model: "the device the data is on")
 
     search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                             harmful_dev=harmful, harmless=harmless, benign=benign,
                             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
                             anchor_measure=True)
     search.run(direction, base, alpha_max=0.2, iterations=1)
-    assert captured.get("device") == "the device the data is on"
+    assert captured.get("device") is not None and str(captured["device"]) == "cpu"
+    assert captured["device"] != torch.device("meta"), "the anchor was read on the device the model reports"
 
 
 def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_model_and_tokenizer, mini_data,
