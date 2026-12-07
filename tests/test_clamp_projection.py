@@ -328,8 +328,14 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
     with torch.no_grad():
         out = model(x)
     hook.remove()
-    assert [round(v, 5) for v in out[0][0].tolist()] == [0.4, 2.0, 3.0, 4.0], out
+    # No level was put, so the row that crossed lost the whole component; the row that never crossed kept what
+    # the model wrote. The two are named apart from the clamp reading above (issue #152).
+    assert [round(v, 5) for v in out[0][0].tolist()] == [0.0, 2.0, 3.0, 4.0], out
     assert [round(v, 5) for v in out[1][0].tolist()] == [0.2, 2.0, 3.0, 4.0], out
-    assert firing.record()["items_fired"] == 1, firing.record()
-    assert firing.record()["projection_form"] == "full", firing.record()
+    record = firing.record()
+    assert record["items_fired"] == 1 and record["items_unchanged"] == 1, record
+    assert record["rows_changed"] == 1 and record["rows_read"] == 2, record
+    assert record["projection_form"] == "full", record
+    assert "nothing put a firing level" not in record["fire_above_named_by"], record
+    assert record["fire_above_named_by"].startswith("the flag named 0.4"), record
 
