@@ -1628,8 +1628,11 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
     # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
     # round 15).
-    shape_pool: list[dict] = []
-    strength_pool: list[dict] = []
+    # Each point is read with the rule the event that put it recorded, so a study directory with two edit events
+    # that ranked on different measures does not rank the later event's points by the earlier one's rule (issue
+    # #142, review round 20).
+    shape_pool: list[tuple[int, dict | None, dict]] = []
+    strength_pool: list[tuple[int, dict | None, dict]] = []
     details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
 
     def replaced_of(owner: dict) -> tuple:
@@ -1649,7 +1652,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
                 and isinstance(row.get("trial"), dict) and row["trial"].get("trial_id") is not None}
         return ids, strengths, kept
 
-    for detail in details:
+    for event_number, detail in enumerate(details):
         # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
         # strength trial carries no dimension of this run's space, so reading only the strength trials would leave
         # the shape sampler with nothing to draw around (issue #142, review round 9). A shape point carries the
@@ -1670,7 +1673,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             point["point_id"] = shape.get("trial_number")
             # The measure the ranking reads is the value that study read on the point, not a value this run read.
             point["refusal_rate"] = chosen.get("refusal_rate")
-            shape_pool.append(point)
+            shape_pool.append((event_number, detail.get("selection_rule"), point))
         owners = [detail] + [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
                               if isinstance(t, dict)]
         for owner in owners:
@@ -1682,46 +1685,60 @@ def seed_trials_from_study(source: Path) -> list[dict]:
                 if held in ids or ((trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths
                                    and held not in kept):
                     continue
-                strength_pool.append(trial)
+                strength_pool.append((event_number, detail.get("selection_rule"), trial))
 
     # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
     # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that
     # measured both a shape and a strength would come to (issue #142, review round 11). A study whose trials all
     # failed a gate puts no seed: its failed strengths were never judged as points that study could have chosen
     # (issue #142, review round 12).
-    # The points are ranked on the measure the source study ranked its own choices on. A study that put its
-    # selection rule on another measure, or read no rule, is not read as a study that minimized refusal here:
+    # The points are ranked on the measure the study that put them ranked its own choices on. A study that put
+    # its selection rule on another measure, or read no rule, is not read as a study that minimized refusal here:
     # an energy-maximizing study would seed its lowest-energy points under a refusal ranking, which are not the
-    # points it preferred (issue #142, review round 19). A record that names no rule is read as the rule every
-    # recorded run used.
-    rule = next((d.get("selection_rule") for d in details if d.get("selection_rule")), None)
+    # points it preferred (issue #142, review rounds 19 and 20). A record that names no rule is read as the rule
+    # every recorded run used.
+    def measures_of(t: dict) -> dict:
+        # A shape point carries the measures that study read on the trial it measured the point on, not on itself,
+        # so a rule that reads energy or KL sees nothing on the outer point and the ranking falls back to the order
+        # the record lists them in (issue #142, review round 20).
+        return t.get("chosen") or t
 
-    def ranked(pool: list[dict], key: tuple[str, ...]) -> list[dict]:
+    def rank_of(rule: dict | None, t: dict) -> tuple:
+        read = measures_of(t)
+        if rule is None:
+            return (read.get("refusal_rate") is None, read.get("refusal_rate") or 0.0)
+        return scorers.rule_key(read, rule)
+
+    def ranked(pool: list[tuple[int, dict | None, dict]], key: tuple[str, ...]) -> list[dict]:
         """The best points in the space, read as the points the source study put.
 
         The same point can be put twice: a search reevaluates its stage winner, and a reading the run replaced
         stands in for the trial that wrote it. Counting one point once keeps the limit from spending its slots on
         one point, which would leave the next study without the other promising readings it could have drawn
         around (issue #142, review round 18).
+
+        Points are ordered within the event that put them, on the rule that event recorded, and the events are
+        read in the order the record lists them: two events that ranked on different measures cannot be put in one
+        ordering, because a measure one rule reads is not the value the other rule ranked (issue #142, review
+        round 20).
         """
         seen: set = set()
         out: list[dict] = []
-        def rank(t: dict) -> tuple:
-            if rule is None:
-                return (t.get("refusal_rate") is None, t.get("refusal_rate") or 0.0)
-            return scorers.rule_key(t, rule)
-
-        for trial in sorted(pool, key=rank):
-            # The point is read as the parts the record names for it. A trial that names none of them carries no
-            # point to compare, so it stands as its own reading rather than joining the ones beside it.
-            named = tuple(trial.get(f) for f in key if f in trial)
-            if named:
-                if named in seen:
-                    continue
-                seen.add(named)
-            out.append(dict(trial))
-            if len(out) == MAX_SEED_POINTS:
-                break
+        by_event: dict[int, list[tuple[dict | None, dict]]] = {}
+        for event_number, rule, trial in pool:
+            by_event.setdefault(event_number, []).append((rule, trial))
+        for event_number in sorted(by_event):
+            for rule, trial in sorted(by_event[event_number], key=lambda pair: rank_of(pair[0], pair[1])):
+                # The point is read as the parts the record names for it. A trial that names none of them carries
+                # no point to compare, so it stands as its own reading rather than joining the ones beside it.
+                named = tuple(trial.get(f) for f in key if f in trial)
+                if named:
+                    if named in seen:
+                        continue
+                    seen.add(named)
+                out.append(dict(trial))
+                if len(out) == MAX_SEED_POINTS:
+                    break
         return out
 
     seeded = ranked(shape_pool, ("position", "half_width", "min_weight", "kernel", "acquisition")) + \

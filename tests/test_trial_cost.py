@@ -869,3 +869,72 @@ def test_the_seeds_are_ranked_on_the_rule_the_source_study_used(tmp_path):
                                             dict(good, trial_id=1, alpha_attn=0.5, alpha_mlp=0.5,
                                                  removed_energy=0.5, refusal_rate=0.03)])
     assert [str(t["trial_id"]) for t in seed_trials_from_study(old)] == ["0", "1"]
+
+
+def test_a_shape_point_is_ranked_on_the_measures_its_chosen_trial_carries(tmp_path):
+    """A shape point carries the measures that study read on the trial it measured the point on, not on itself. A
+    rule that reads energy or KL sees nothing on the outer point, so the ranking falls back to the order the record
+    lists the points in, which is not the order that study ranked them on (issue #142, review round 20).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "shape-rule"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              selection_rule={"reads": "removed_energy", "direction": "max", "then": []},
+                              shape_trials=[{"trial_number": 1, "point": {"position": 0.4},
+                                             "chosen": dict(good, refusal_rate=0.01, removed_energy=0.1)},
+                                            {"trial_number": 2, "point": {"position": 0.6},
+                                             "chosen": dict(good, refusal_rate=0.02, removed_energy=0.5)}])
+    picked = seed_trials_from_study(study)
+    # The point the rule preferred is the higher removal, even though its refusal rate is the worse one.
+    assert [t["point_id"] for t in picked] == [2, 1], picked
+    # A rule that reads no measure on the point falls back to the reading the record names, which is the rate the
+    # study read on the trial behind the point, not a value put on the point itself.
+    plain = tmp_path / "shape-plain"
+    plain.mkdir()
+    manifest_mod.init_manifest(plain, model="m", config="test", seed=0)
+    manifest_mod.append_event(plain, manifest_mod.load(plain), "edit", status="ok", arm="a",
+                              shape_trials=[{"trial_number": 1, "point": {"position": 0.4},
+                                             "chosen": dict(good, refusal_rate=0.01)},
+                                            {"trial_number": 2, "point": {"position": 0.6},
+                                             "chosen": dict(good, refusal_rate=0.03)}])
+    assert [t["point_id"] for t in seed_trials_from_study(plain)] == [1, 2]
+
+
+def test_each_event_seeds_on_the_rule_that_event_recorded(tmp_path):
+    """A study directory can hold two edit events that ranked on different measures. The points are ordered within
+    the event that put them, on that event's rule, and the events are read in the order the record lists them: one
+    ordering over two rules cannot be read, because a measure one rule ranks is not the value the other ranked
+    (issue #142, review round 20).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "two-events"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              selection_rule={"reads": "refusal_rate", "direction": "min", "then": []},
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.1, alpha_mlp=0.1,
+                                                 refusal_rate=0.05, removed_energy=0.1),
+                                            dict(good, trial_id=1, alpha_attn=0.2, alpha_mlp=0.2,
+                                                 refusal_rate=0.01, removed_energy=0.2)])
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="b",
+                              selection_rule={"reads": "removed_energy", "direction": "max", "then": []},
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.3, alpha_mlp=0.3,
+                                                 refusal_rate=0.20, removed_energy=0.3),
+                                            dict(good, trial_id=1, alpha_attn=0.4, alpha_mlp=0.4,
+                                                 refusal_rate=0.30, removed_energy=0.9)])
+    picked = seed_trials_from_study(study)
+    # The first event's own rule puts trial 1 first; the second event's rule puts its higher removal first, and the
+    # two events are not put into one ordering.
+    assert [str(t["trial_id"]) for t in picked] == ["1", "0", "1", "0"], picked
+    assert len(picked) == 4
+    # The limit is read on the points each event put, so an event whose own rule put its better point second
+    # cannot be pushed out by the other event's ordering.
+    assert picked[1]["read_from"] == "the strength trials that study put"
