@@ -491,7 +491,7 @@ class ResidualStreamHook:
         d = self.direction
         # The sufficiency path injects the stored vector without renormalizing, so the magnitude the control was
         # matched on is kept: renormalizing here would make every control the same size as the vector and read the
-        # control as the same thing as the arm (issue #66, #137, review round 2).
+        # control as the same thing as the intervention (issue #66, #137, review round 2).
         if self.normalize and d.dim() == 1:
             d = d / d.norm().clamp_min(1e-12)
         r = d.to(torch.float32)

@@ -77,7 +77,7 @@ def puts_down_proj(name: str) -> dict:
     parts = name.split(".")
     last = parts[-1]
     # A parameter that shows up in `named_parameters()` is a weight, so a family that names its fused tensor
-    # `experts.down_proj` puts the down side the arm writes on. A bias on the down side is not that tensor
+    # `experts.down_proj` puts the down side the intervention writes on. A bias on the down side is not that tensor
     # (issue #136, review round 5).
     if last == "bias" or last.endswith("_bias"):
         return {"read_as": f"the name ends on `{last}`, which is no weight the arm can write on", "written": False}
@@ -135,7 +135,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
         for expert, row in sorted(rows.items()):
             if int(row.numel()) != length:
                 # The row has the length the direction was read on. A row of another length cannot be scored
-                # against it, and the arm names it as not scored instead of padding or truncating.
+                # against it, and the intervention names it as not scored instead of padding or truncating.
                 unscored.append(int(expert))
                 continue
             scored[int(expert)] = float(row.detach().reshape(-1) @ direction.to(row.dtype).reshape(-1))
@@ -146,7 +146,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
                 "scored_on": ((rows_named_by or "the router row the name puts for each expert") +
                               ", read against the direction"),
                 # A direction that read nothing answers no score, so every row ties at 0 and the set the count takes
-                # is decided by the order the arm read the experts, not by the direction. The record names that as
+                # is decided by the order the intervention read the experts, not by the direction. The record names that as
                 # the side that decided it (issue #136, review round 5).
                 "ties_named_by": ("the order the arm read the experts decided the set, because every row scored the "
                                    "same against the direction"
@@ -165,7 +165,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
 
     per_layer = (scale_record or {}).get("per_layer") or {}
     if layer is not None:
-        # The statistics put one scale list per layer, so the arm reads the layer the name carries. A layer the
+        # The statistics put one scale list per layer, so the intervention reads the layer the name carries. A layer the
         # artifact read nothing on answers no classification, which is not a classification of zeros
         # (issue #133, #136, review round 3).
         layer_read = per_layer.get(layer) or per_layer.get(str(layer))
@@ -188,7 +188,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
     mapping = (scale_record or {}).get("mapping")
     if mapping != "difference":
         # The sign decides the sides only where the artifact put a difference. A mapping that puts positive ratios
-        # answers no side, so the arm cannot read the whole set as safety (issue #136, review round 4).
+        # answers no side, so the intervention cannot read the whole set as safety (issue #136, review round 4).
         return {"method": method, "safety": [], "capability": [], "read_on_layer": named, "mapping": mapping,
                 "read_as": f"the artifact put {mapping!r}, whose values are ratios rather than a signed difference, "
                            "so the sign answers no side and the arm classified nothing"}
@@ -209,7 +209,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
     if safety_count is not None:
         # The statistics decide the side by the sign, so a count the run named cannot decide which experts sit on
         # which side: it can only shorten the list the sign put. The experts the cap drops stay classified, and the
-        # record names them as dropped from the arm, not as moved to the other side (issue #136).
+        # record names them as dropped from the intervention, not as moved to the other side (issue #136).
         count = int(safety_count)
         kept = sorted(safety, key=lambda e: (-abs(float(values[e])), e))[:count]
         record["safety"] = sorted(kept)
@@ -231,11 +231,11 @@ def transplant(tensors: dict[int, torch.Tensor], mean: torch.Tensor, blend: floa
     if not safety:
         return {"blended": False, "read_as": "the classification named no safety expert, so the arm wrote nothing"}
     out = {int(e): tensors[int(e)].clone() for e in safety if int(e) in tensors}
-    # An expert the arm has no tensor for answers no delta, and is named apart from a tensor it wrote nothing on
+    # An expert the intervention has no tensor for answers no delta, and is named apart from a tensor it wrote nothing on
     # (issue #136, review round 4).
     delta: dict[int, float] = {int(e): None for e in safety}
     for expert in sorted(out):
-        # The difference is read against the tensor as the arm found it, not as the tensor after the write
+        # The difference is read against the tensor as the intervention found it, not as the tensor after the write
         # (issue #136, review round 1).
         before = out[int(expert)].clone()
         out[int(expert)] = (1.0 - float(blend)) * before + float(blend) * mean
@@ -243,7 +243,7 @@ def transplant(tensors: dict[int, torch.Tensor], mean: torch.Tensor, blend: floa
         # A blend of 0 writes nothing on the tensor, which is not a change of zero to report as a delta.
         delta[int(expert)] = None if difference == 0.0 else difference
 
-    # A classification can name an expert the arm has no tensor for. The arm writes nothing on a tensor it does not
+    # A classification can name an expert the intervention has no tensor for. The intervention writes nothing on a tensor it does not
     # have, so the record names the expert as nothing written, apart from a tensor it wrote nothing on
     # (issue #136, review round 3).
     past = [int(e) for e in safety if int(e) not in tensors]
@@ -275,7 +275,7 @@ def mean_of(tensors: dict[int, torch.Tensor], experts: list[int]) -> tuple[torch
         return None, {"read_as": "the experts the classification named are past the tensors this arm read, so no "
                                  "mean was read"}
     if any(tuple(int(s) for s in t.shape) != tuple(int(s) for s in picked[0].shape) for t in picked):
-        # The mean is read on tensors of one shape. A tensor of another shape cannot be added to the sum, so the arm
+        # The mean is read on tensors of one shape. A tensor of another shape cannot be added to the sum, so the intervention
         # names the side it left out instead of reading a mean of the shapes that fit (issue #136, review round 3).
         return None, {"read_as": f"the tensors the arm read for these experts are not one shape "
                                  f"({[list(t.shape) for t in picked]}), so no mean was read"}
@@ -349,7 +349,7 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         writes = puts_down_proj(name)
         if not writes["written"]:
             # Every entry of `parameters_not_read` is read the same way: the parameter, the reading, the side that
-            # decided it, and the shape the arm looked at (issue #132, #136, review rounds 2 and 4).
+            # decided it, and the shape the intervention looked at (issue #132, #136, review rounds 2 and 4).
             not_read.append({"parameter": name, "read_as": writes["read_as"],
                              "named_by": f"the name, against the expert count {count_named_by or 'nothing put'}",
                              "shape": [int(s) for s in param.shape]})
@@ -366,7 +366,7 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         if axis is None or int(param.dim()) > 3:
             # The entry keeps the reading and the side that decided it, so the record can say which shape failed to
             # match the expert count the record put. A tensor of more than three dims answers no per-expert reading
-            # even when a dim happens to equal the count: the arm reads one tensor per expert only from a shape the
+            # even when a dim happens to equal the count: the intervention reads one tensor per expert only from a shape the
             # name or the shape itself puts as such (issue #132, #136, review rounds 1 and 5).
             not_read.append({"parameter": name, "read_as": (note["read_as"] if axis is None else
                                                              f"the name puts no expert number, and the {param.dim()}-dim "
@@ -386,10 +386,10 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
     for mod_name, module in model.named_modules():
         last = mod_name.split(".")[-1]
         # The router side is the module the name puts as the chooser, the same side `is_gate` keeps out of the
-        # weight edit. The arm scores its rows against the direction but writes nothing on them (issue #134, #136).
+        # weight edit. The intervention scores its rows against the direction but writes nothing on them (issue #134, #136).
         if last not in ("router", "gate"):
             continue
-        # The chooser puts its rows on its own weight or on the projection it holds (`router.proj`), so the arm
+        # The chooser puts its rows on its own weight or on the projection it holds (`router.proj`), so the intervention
         # reads whichever the model puts, and names which one answered. A chooser that puts no weight answers no
         # row, which the record reports instead of reading the layer as scored on nothing (issue #134, #136, review
         # round 5).
@@ -417,7 +417,7 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
                                                               "named_by": note["named_by"]}
 
     if not down:
-        # The arm looked at the parameters and named each shape it could not read as one expert's down projection.
+        # The intervention looked at the parameters and named each shape it could not read as one expert's down projection.
         # That side has to be reported even when nothing was classified (issue #132, #136, review round 1).
         return {"blended": False, "classification": classification, "parameters_not_read": not_read,
                 "read_as": "no routed expert the arm can read as one tensor was found, so nothing was classified"}
@@ -452,7 +452,7 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         entry.update({k: v for k, v in result.items() if not torch.is_tensor(v)})
         wrote_any = wrote_any or bool(result["blended"])
         if write_weights and result["blended"]:
-            # The tensors are put back on the parameter the arm read: a module's own weight, or the slice the fused
+            # The tensors are put back on the parameter the intervention read: a module's own weight, or the slice the fused
             # parameter carries for that expert. Writing through the slice keeps the answer on the same tensor the
             # model measures (issue #132, #136, review round 3).
             for expert, values in result["tensors_written"].items():
@@ -512,7 +512,7 @@ def replay_recorded_transplant(model, edit_block: dict) -> dict:
             else:
                 tensor = torch.moveaxis(parameter, int(axis), 0)[number]
             if int(tensor.numel()) != int(len(values)):
-                # A recorded tensor is put back on the shape the arm read it as. A parameter of another size cannot
+                # A recorded tensor is put back on the shape the intervention read it as. A parameter of another size cannot
                 # carry it, and the read-back is named as not the same weights (issue #136, review round 3).
                 not_replayed.append({"layer": entry.get("layer"), "expert": number,
                                      "named_as": f"the record puts {len(values)} values, not the "

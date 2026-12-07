@@ -564,7 +564,7 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
     makes, so they are counted before either set is read (issue #98, PR #108 review round 1).
     """
     sides = {}
-    # The hook records are kept next to the sides they produced, so the reading that fired is named per arm
+    # The hook records are kept next to the sides they produced, so the reading that fired is named per intervention
     # (issue #137).
     hook_records: list[dict] = []
     for arm in arms:
