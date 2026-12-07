@@ -127,7 +127,13 @@ class AblationHook:
                                      targets=("out+qkv" if hook_targets == "in" else "out"))
         found: dict[str, torch.nn.Module] = {}
         for kind in ("attn", "mlp", "attn_in"):
-            if kind == "attn_in" and hook_targets != "in":
+            # A call that named only the input side reaches only the projections that read the residual. Adding the
+            # output side would project parts of the model the record did not name, and the input hook fails on a
+            # `down_proj`, whose input width is the intermediate size rather than the direction the run read (issue
+            # #144, review round 1).
+            if hook_targets == "in" and kind != "attn_in":
+                continue
+            if kind == "attn_in" and hook_targets not in ("in", "out+qkv"):
                 continue
             # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention
             # output. The arm it compares against edits only the MLP side, and a hook that also projected the
@@ -182,13 +188,19 @@ class AblationHook:
         def pre_hook(_module, inputs):
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
+            # The arithmetic runs in the precision the projection uses and the result is put back into the input's
+            # dtype once, so a half-precision forward does not multiply a float32 direction with a bf16 input
+            # (issue #144, review round 1, the same rule as issue #299). The sign follows the operation the run
+            # named: an add-back reads as an add-back on the input side too.
+            x32 = x.to(torch.float32)
             if r_local.dim() == 0:
-                return (x - alpha * (r_local * r_local) * x, *inputs[1:])
-            if r_local.dim() == 1:
-                projected = x - alpha * (x @ r_local).unsqueeze(-1) * r_local
+                delta = alpha * (r_local * r_local) * x32
+            elif r_local.dim() == 1:
+                delta = alpha * (x32 @ r_local).unsqueeze(-1) * r_local
             else:
-                projected = x - alpha * (x @ r_local.T) @ r_local
-            return (projected, *inputs[1:])
+                delta = alpha * (x32 @ r_local.T) @ r_local
+            sign = -1.0 if self.operation == "removal" else 1.0
+            return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
 
         return pre_hook
 

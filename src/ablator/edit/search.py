@@ -340,7 +340,11 @@ class StrengthSearch:
         snapshot holds the whole tensor because the trial restores what the parameter held before the slice was
         projected; reading one expert's slice as the restored side would name a partial restore as a restore.
         """
-        return self.modules["attn"] + self.modules["mlp"] + sorted(self._fused_names)
+        # The input side writes weights too, so the trial has to put them back before the next trial. A search that
+        # left them on the model would compound its edits, and the model the gates were measured on would not be the
+        # model the record describes (issue #144, review round 1).
+        return (self.modules["attn"] + self.modules["mlp"] + list(self.modules.get("attn_in") or [])
+                + sorted(self._fused_names))
 
     def _weight_of(self, name: str):
         from .weights import edit_param
@@ -1111,8 +1115,13 @@ class StrengthSearch:
                 best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
                                              alpha_max, iterations, stage=3)
                 self._input_side_decided_by = "the rule the run reads, not a value the call named"
-            best_in = self._grid_check(3, alpha_max, best_in,
-                                       lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True, alpha_in=a))
+            if self.alpha_in is None:
+                # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
+                # selection reads, so the choice could land on a value the record says the run never searched
+                # (issue #144, review round 1).
+                best_in = self._grid_check(3, alpha_max, best_in,
+                                           lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
+                                                                         alpha_in=a))
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
@@ -1714,7 +1723,8 @@ class StrengthSearch:
 def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_mlp: float,
                      kernel_weights: torch.Tensor, modules: dict[str, list[str]],
                      norm_mode: str = "none", excluded: list[int] | None = None,
-                     rows_by_layer: dict[int, int] | None = None) -> dict:
+                     rows_by_layer: dict[int, int] | None = None,
+                     input_alphas: dict[int, float] | None = None) -> dict:
     """Apply the chosen alphas (after the search restores the base weights).
 
     A layer the run excluded from the search is not written here either. The model the gates were measured on and
@@ -1732,4 +1742,10 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         attn_modules=modules["attn"], mlp_modules=modules["mlp"],
         fused_modules=modules.get("fused"), norm_mode=norm_mode,
         gammas=resolve_gammas(model, modules), rows_by_layer=rows_by_layer,
+        input_modules=modules.get("attn_in") or [],
+        # The saved weights have to carry the strength the choice reached on the input side; a run that searched it
+        # and saved without the value would leave an artifact that is not the intervention the gates were measured
+        # on (issue #144, review round 1).
+        input_alphas=({i: float(kernel_weights[i] * (input_alphas.get(i) or 0.0)) for i in range(num_layers)
+                       if i not in skip} if input_alphas else None),
     )

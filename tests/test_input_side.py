@@ -161,3 +161,132 @@ def test_a_run_that_named_no_input_side_names_no_strength_for_it(tiny_model_and_
     # The strength the run named for the input side is recorded apart from the two output strengths.
     assert "input side" in trial.get("alpha_in_named_by", "")
 
+
+
+def test_the_input_hook_reaches_only_the_projections_the_run_named(tiny_model_and_tokenizer):
+    """A call that named only the input side reaches only the projections that read the residual. The output side is
+    not part of the intervention the record named, and the input hook cannot read a `down_proj`, whose input width is
+    the intermediate size rather than the direction the run read (issue #144, review round 1)."""
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    q = model.get_submodule("model.layers.0.self_attn.q_proj")
+    r = torch.zeros(int(q.in_features), dtype=torch.float32)
+    r[0] = 1.0
+
+    hook = AblationHook(model, [0], r, {0: 0.5}, targets="in", input_alphas={0: 0.5})
+    found = hook._resolve_submodules()
+    assert found, "the input side named no module to reach"
+    assert all(name.split(".")[-1] in ("q_proj", "k_proj", "v_proj") for name in found), \
+        "the input hook registered a module the call did not name"
+    # The same hook on the `out+qkv` target reaches both sides, so the two names are not read as one call.
+    both = AblationHook(model, [0], r, {0: 0.5}, targets="out+qkv", input_alphas={0: 0.5})
+    assert any(name.split(".")[-1] == "down_proj" for name in both._resolve_submodules())
+
+
+def test_the_trial_puts_the_input_weights_back_before_the_next_one(tiny_model_and_tokenizer):
+    """The input side writes weights, so the trial has to put them back. A search that left them on the model would
+    compound its edits, and the model the gates were measured on would not be the model the record describes (issue
+    #144, review round 1)."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.edit.search import StrengthSearch
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    q = model.get_submodule("model.layers.0.self_attn.q_proj")
+    r = torch.zeros(int(q.in_features), dtype=torch.float32)
+    r[0] = 1.0
+    search = StrengthSearch(model, None, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=None, harmless=None, benign=None, kl_budget=1.0,
+                            overrefusal_gate=20, max_new_tokens=4, batch_size=1,
+                            targets="out+qkv")
+    names = search._editable_names()
+    assert "model.layers.0.self_attn.q_proj" in names, "the input side was not put back between trials"
+
+
+def test_the_input_side_energy_is_read_on_the_axis_the_edit_took(tiny_model_and_tokenizer):
+    """The energy is read on the projection the edit actually took. On a square weight the row-side product and the
+    column-side one give different numbers, and on a grouped-query `k_proj` the row-side product cannot be formed
+    at all, so the recorded number has to name the axis it was read on (issue #144, review round 1)."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.edit.weights import apply_edit, find_edit_modules
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    name = "model.layers.0.self_attn.q_proj"
+    q = model.get_submodule(name)
+    W = q.weight.detach().to(torch.float32)
+    r = torch.zeros(int(q.in_features), dtype=torch.float32)
+    r[0] = 1.0
+    modules = find_edit_modules(model, "shared", targets="out+qkv")
+    stats = apply_edit(model, r, attn_alphas={}, mlp_alphas={}, attn_modules=[], mlp_modules=[],
+                       rows_by_layer={0: 0}, input_modules=[name], input_alphas={0: 0.5},
+                       norm_mode="full", gammas={k: {} for k in modules})
+    expected = 0.5 ** 2 * float((W @ r).pow(2).sum()) * float((r ** 2).sum())
+    assert abs(stats["by_row"]["input"][0] - expected) < 1e-6, "the energy was read on the other axis"
+    # A full-model norm that `full` names cannot be read on the input side: the rule reads the output columns, and
+    # this edit took a column out on the side the module reads. The record says so instead of running a factor it
+    # never read (issue #144, review round 1).
+    assert stats["input"][name]["rescale_read_as"]
+    # An input edit leaves the bias as it is, so the bias is not read as the projection's effect.
+    assert "bias_read_as" in stats["input"][name] and not stats["input"][name].get("bias_projected")
+
+
+def test_the_input_hook_keeps_the_input_dtype_and_the_operation_the_run_named(tiny_model_and_tokenizer):
+    """A half-precision forward cannot multiply a float32 direction with a bf16 input, and an add-back hook has to
+    add on the input side as it does on the output side (issue #144, review round 1)."""
+    from transformers import AutoModelForCausalLM
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    q = model.get_submodule("model.layers.0.self_attn.q_proj")
+    r = torch.zeros(int(q.in_features), dtype=torch.float32)
+    r[0] = 1.0
+    x = torch.ones((1, 3, int(q.in_features)), dtype=torch.bfloat16)
+
+    added = AblationHook(model, [0], r, {0: 0.5}, targets="in", input_alphas={0: 0.5}, operation="addition")
+    out_add = added._make_input_hook(0)(q, (x,))
+    removed = AblationHook(model, [0], r, {0: 0.5}, targets="in", input_alphas={0: 0.5})
+    out_remove = removed._make_input_hook(0)(q, (x,))
+
+    assert out_add[0].dtype == torch.bfloat16 and out_remove[0].dtype == torch.bfloat16
+    moved_add = (out_add[0].to(torch.float32) - x.to(torch.float32)) @ r
+    moved_remove = (out_remove[0].to(torch.float32) - x.to(torch.float32)) @ r
+    assert float(moved_add) > 0.0 and float(moved_remove) < 0.0, "the input hook ignored the operation it named"
+
+
+def test_a_fixed_input_strength_is_not_replaced_by_a_grid_value(tiny_model_and_tokenizer):
+    """A strength the caller named is not searched, so no trial may run at another value: the grid would put values
+    the caller never named into the pool the selection reads, and the chosen edit could land on one of them while the
+    record says the value was not searched (issue #144, review round 1)."""
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:2])
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=3)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=6, batch_size=3,
+                            targets="out+qkv", alpha_in=0.2)
+    result = search.run(direction, base, alpha_max=0.4, iterations=1)
+    assert all(t["alpha_in"] == 0.2 for t in result["trace"]), "a grid value replaced the strength the call named"
+    assert "the flag the call named" in result["input_side_decided_by"]

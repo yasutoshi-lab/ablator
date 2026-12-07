@@ -974,8 +974,13 @@ def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch
     different scale and get a strength that is not the one the record names.
     """
     r32 = r.to(W.dtype)
-    col = W @ r32.reshape(-1)
-    return W - alpha * torch.outer(col, r32.reshape(-1))
+    rows = r32.reshape(1, -1) if r32.dim() == 1 else r32
+    delta = torch.zeros_like(W)
+    for row in rows:
+        # Each basis row is projected on its own: flattening the stack would ask the weight to multiply a vector of
+        # `rank * hidden`, which is not the shape a rank search reads (issue #144, review round 1).
+        delta = delta + torch.outer(W @ row, row)
+    return W - alpha * delta
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
@@ -1302,7 +1307,15 @@ def apply_edit(
             # row out of the device synchronizes it for every row of every module on every trial — hundreds
             # of serial synchronizations across a rank search, including runs that never asked for a
             # stability record.
-            left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
+            if side == "in":
+                # The input side takes a column out on the residual read on the way in, so the projection the edit
+                # made is `W r_j` per row. `r_j W` is the output side's product: on a square weight it measures a
+                # different projection, and on a grouped-query `k_proj` or `v_proj` the residual width is not the
+                # second axis, so it cannot be formed at all (issue #144, review round 1).
+                left_all = r_read
+                proj_all = W_base.to(compute) @ r_read.to(compute).transpose(-1, -2)
+            else:
+                left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
             # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
             # rounds once at the write, so rounding the rows here would measure a projection the edit did not
             # make (issue #299, PR #304 review round 4).
@@ -1329,7 +1342,11 @@ def apply_edit(
             # the weight on every trial.
             # Under `full` the rescale is `(factor_k - 1)` times the projected column, whose norm is
             # `n_k / factor_k`. `pre` restores each column's norm, so it adds no term (issue #258).
-            if norm_mode == "full":
+            # The input side has no rescale factor: the norm rule reads the output columns, and this side took a
+            # column out on the axis the module reads, so the row list is the whole change this call made to the
+            # tensor. The record names that instead of running the rescale on a factor it never read (issue #144,
+            # review round 1).
+            if norm_mode == "full" and factor is not None:
                 factor_cpu = factor.to(torch.float32).cpu()
                 norms_cpu = col_norms.to(torch.float32).cpu()
                 # The projected column's norm is `n_k / factor_k` except where the factor was guarded: a column the
@@ -1349,6 +1366,19 @@ def apply_edit(
                 "removed_energy_by_row": [round(v, 6) for v in values],
                 "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
+            if side == "in":
+                stats[kind][name]["rescale_read_as"] = ("the input side is not rescaled. The norm rule reads the "
+                                                        "output columns, and this edit took a column out on the side "
+                                                        "the module reads, so the row list is the whole change this "
+                                                        "call made to the tensor (issue #144, review round 1)")
+                # The input edit is `W (I - alpha r rᵀ)` and the bias is added after the module reads its input, so
+                # the bias takes no projection here; a bias whose output width is not the residual width cannot be
+                # read against the row at all (issue #144, review round 1).
+                stats[kind][name]["bias_read_as"] = ("the input side leaves the bias as it is. The projection runs on "
+                                                     "the input the module reads, and the bias is added after it, so "
+                                                     "the energy this call took is the weight's alone (issue #144, "
+                                                     "review round 1)")
+                continue
             # The hook projects the output with the bias in it, so the bias takes the same projection; the energy
             # it gives up is recorded apart from the weight's rows (issue #262).
             b = edit_bias(model, name)

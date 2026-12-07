@@ -117,7 +117,7 @@ def test_the_target_list_cannot_pick_an_expert_the_statistics_named_as_excluded(
     assert target_experts({"mapping": "difference", "per_layer": {}}, LAYER, 3)["experts"] == []
     assert "read no layer" in target_experts({"mapping": "difference", "per_layer": {}}, LAYER, 3)["read_as"]
 
-    # The statistics put no value for one expert, so the arm's list is shorter than the number the run named.
+    # The statistics put no value for one expert, so the intervention's list is shorter than the number the run named.
     shorter = target_experts({"mapping": "difference", "per_layer": {LAYER: {"scale": [None, 0.5], "excluded": []}}},
                              LAYER, 3)
     assert shorter["experts"] == [1] and shorter["shorter_than_n"]
@@ -260,7 +260,7 @@ def test_the_selection_shift_is_read_on_the_rows_both_sides_put():
     assert layer["l1_share_distance"] > 0
 
     # A row the arm did not scale keeps its set, so the agreement is read on the rows that changed. The target is
-    # still selected there, so it is not named as moved off: the arm's effect is read apart from the agreement.
+    # still selected there, so it is not named as moved off: the intervention's effect is read apart from the agreement.
     partial = RouterSelectionLog(_counters(2, "softmax"), "after")
     partial.record(LAYER, torch.tensor([[[0.2, 0.5, 0.1, 0.2], [0.1, 0.2, 0.4, 0.3]]]), mask)
     layer = selection_shift(before.table(), partial.table(), [1])["per_layer"][LAYER]
@@ -321,7 +321,7 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     assert [s["module"] for s in record["modules_skipped"]] == ["layers.0.shared_expert_gate"]
     assert "scales an expert instead of choosing one" in record["modules_skipped"][0]["read_as"]
 
-    # The hook path runs the same numbers without touching the model, so the two paths cannot be two arms
+    # The hook path runs the same numbers without touching the model, so the two paths cannot be two interventions
     # (issue #134).
     # The hook path reads the weights as the model put them, so the model it runs on has to be the same one the
     # weight path started from.
@@ -340,7 +340,7 @@ def test_the_arm_writes_the_module_the_name_puts_on_the_router_side_and_skips_th
     weight_logits = model.layers[0].router(x)
     assert torch.allclose(hook_logits, weight_logits, atol=1e-6)
     assert hook_record["path"].startswith("the hook")
-    # The record carries the numbers as lists, so the arm's record can be read without the tensor it wrote on.
+    # The record carries the numbers as lists, so the intervention's record can be read without the tensor it wrote on.
     # The record names the rows the arm wrote by expert number, not the whole matrix.
     picked = hook_record["layers"]["layers.0.router"]["targets"][0]
     assert hook_record["layers"]["layers.0.router"]["rows_written"][picked] == [0.0, 0.0, 0.0]
@@ -515,7 +515,7 @@ def test_the_hook_is_attached_on_the_module_that_carries_the_rows():
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
     assert record["hook_modules"]["layers.0.router.proj"] is router.proj
 
-    # The record keeps the arm's numbers as lists, so a hook that rebuilds them has to put them on the device the
+    # The record keeps the intervention's numbers as lists, so a hook that rebuilds them has to put them on the device the
     # forward reads. The test reads the device the input carries, not the device the record came from.
     arm_key = "layers.0.router.proj"
     arm = record["layers"][arm_key]
