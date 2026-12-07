@@ -51,24 +51,31 @@ class ClampReading:
         self.lookahead_tokens = int(lookahead_tokens) if lookahead_tokens is not None else None
         self.reference = {int(layer): float(value) for layer, value in (reference or {}).items()}
         self.gate = {int(layer): float(value) for layer, value in (gate or {}).items()}
-        named = named_by or {}
-        self.named_by = {
-            "projection_form": named.get("projection_form") or (
-                "the run named no form, so the whole component on the direction is taken out. That is the "
-                "projection the weight edit writes, not a clamp (issue #152)"),
-            "percentile": named.get("percentile") or ("nothing put the percentile, so the level the clamp reads "
-                                                       "from is not a number this run decided"),
-            "read_on": named.get("read_on") or ("nothing named the set the level was read on, so the record cannot "
-                                                 "say which items the percentile came from"),
-            "fire_above": named.get("fire_above") or ("nothing put a firing level, so the hook writes on every row "
-                                                       "it reads. That is not a conditional intervention (issue "
-                                                       "#152)"),
-            "lookahead_tokens": named.get("lookahead_tokens") or ("nothing put a window, so the hook decides at the "
-                                                                   "first row that crosses the level and keeps "
-                                                                   "deciding for the rest of the answer (issue #152)"),
-            "gate": named.get("gate") or ("the strength the run named for each layer is the multiplier. It is not "
-                                          "a gate constant the engine puts (issue #152)"),
+        # A phrase that names a flag is not the record's name for a condition the call did not put: a condition
+        # left unnamed is named as the default, not as the call's choice (issue #152, review round 1).
+        defaults = {
+            "projection_form": ("the run named no form, so the whole component on the direction is taken out. "
+                                "That is the projection the weight edit writes, not a clamp (issue #152)"),
+            "percentile": "nothing put the percentile, so the level the clamp reads from is not a number this "
+                          "run decided",
+            "read_on": "nothing named the set the level was read on, so the record cannot say which items the "
+                       "percentile came from",
+            "fire_above": ("nothing put a firing level, so the hook writes on every row it reads. That is not a "
+                           "conditional intervention (issue #152)"),
+            "lookahead_tokens": ("nothing put a window, so the hook decides at the first row that crosses the "
+                                 "level and keeps deciding for the rest of the answer (issue #152)"),
+            "gate": ("the strength the run named for each layer is the multiplier. It is not a gate constant the "
+                     "engine puts (issue #152)"),
         }
+        for key, value in (("percentile", self.percentile), ("fire_above", self.fire_above),
+                           ("lookahead_tokens", self.lookahead_tokens)):
+            if value is not None and (named_by or {}).get(key):
+                defaults[key] = named_by[key]
+        if self.projection_form != "full" and (named_by or {}).get("projection_form"):
+            defaults["projection_form"] = named_by["projection_form"]
+        if self.read_on and (named_by or {}).get("read_on"):
+            defaults["read_on"] = named_by["read_on"]
+        self.named_by = defaults
         # The rows the hook read and the rows it changed, kept apart: a row under the level, a row before the
         # decision, and a row past a window that closed without a crossing all wrote nothing.
         self.state: dict[int, dict[str, Any]] = {}
