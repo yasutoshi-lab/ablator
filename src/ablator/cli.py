@@ -1649,9 +1649,12 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # A shape point carries the gates on the trial that study measured it on, not on itself. A shape point with no
     # trial behind it read no gate, so it is not read as a point that study could have chosen (issue #142, review
     # round 10).
+    # A study whose trials all failed a gate puts no seed. Its failed strengths were never judged as points that
+    # study could have chosen, so reading them as promising points would steer proposals around a region that study
+    # knew violated its own budget (issue #142, review round 12).
     shape_pool = [p for p in shapes if isinstance(p.get("chosen"), dict)
                   and all(p["chosen"].get(k, True) for k in gates)]
-    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)] or trials
+    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)]
     # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
     # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that
     # measured both a shape and a strength would come to (issue #142, review round 11).
@@ -1854,10 +1857,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # A study that read nothing seeds nothing, and the record says that instead of writing a seed block the
         # run could not have used (issue #142, review round 6).
         seed_named_by = (f"the run dir the call named ({named_source}). "
-                         + ("Its event carried no trial this run could read, so the sampler put no initial point on "
-                            "the sample. This is not read as a study whose top trials were nothing."
-                            if not seeded else "Its trials are read as the points that study measured, under that "
-                                               "study's own gates (issue #142)."))
+                         + ("Its event carried no point that study could have chosen under its own gates, so the "
+                            "sampler put no initial point on the sample. This is not read as a study whose top "
+                            "trials were nothing read."
+                            if not seeded else "Its points are read as the trials that study could have chosen, "
+                                               "under that study's own gates (issue #142, review rounds 7 and 12)."))
 
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")

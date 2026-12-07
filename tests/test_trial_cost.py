@@ -455,6 +455,30 @@ def test_a_shape_study_seeds_the_points_that_study_put_on_the_shape_space(tmp_pa
     picked = seed_trials_from_study(failed)
     assert [t["point_id"] for t in picked] == [3]
 
+    # A study whose trials all failed a gate puts no seed: the failed strengths were never judged as points that
+    # study could have chosen, so reading them as promising points would steer proposals around a region that study
+    # knew violated its own budget (issue #142, review round 12).
+    all_failed = tmp_path / "allfailed"
+    all_failed.mkdir()
+    manifest_mod.init_manifest(all_failed, model="m", config="test", seed=0)
+    manifest_mod.append_event(all_failed, manifest_mod.load(all_failed), "edit", status="ok", arm="a",
+                              search_trace=[{"trial_id": i, "refusal_rate": 0.01 * i, "kl_ok": False,
+                                             "over_ok": True, "capability_ok": True, "energy_ok": True,
+                                             "degeneration_ok": True} for i in range(3)])
+    assert seed_trials_from_study(all_failed) == []
+
+    # A successful shape run writes its shape trials into the event, so a later run can read them from the event as
+    # well (issue #142, review round 12).
+    shape_ok = tmp_path / "shapeok"
+    shape_ok.mkdir()
+    manifest_mod.init_manifest(shape_ok, model="m", config="test", seed=0)
+    manifest_mod.append_event(shape_ok, manifest_mod.load(shape_ok), "edit", status="ok", arm="a",
+                              shape_trials=[{"trial_number": 0, "point": {"position": 0.4},
+                                             "chosen": {"refusal_rate": 0.05, "kl_ok": True, "over_ok": True,
+                                                        "capability_ok": True, "energy_ok": True,
+                                                        "degeneration_ok": True}}])
+    assert [t.get("point_id") for t in seed_trials_from_study(shape_ok)] == [0]
+
     # A shared top-three limit would let the strength trials take every slot and leave the shape sampler with
     # nothing to draw, so each space is ranked and limited apart (issue #142, review round 11).
     both = tmp_path / "both"
