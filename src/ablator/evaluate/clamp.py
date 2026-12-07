@@ -97,8 +97,9 @@ class ClampReading:
         self.batch_started = False
         # Which forward the reading is on, for the whole batch. The prompt is a forward, not a module call, so a
         # module that runs after the one that named the prompt has to read the same forward as the prompt too
-        # (issue #152, review round 10).
-        self.forward_is_prompt = False
+        # (issue #152, review round 10). How many forwards each module put for this batch is what tells a call in
+        # the prompt forward from a call that came after it (issue #152, review round 11).
+        self.calls_for_batch: dict[str, int] = {}
 
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
@@ -150,7 +151,7 @@ class ClampReading:
         self.next_item += int(n_items)
         self.batch_opened = True
         self.batch_started = False
-        self.forward_is_prompt = False
+        self.calls_for_batch = {}
         if self.mapping_named_by is None:
             self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
                                      "this set's items (issue #152, review round 7)")
@@ -187,6 +188,9 @@ class ClampReading:
         before the tokens it names (issue #152, review round 1).
         """
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
+        # The module that first read the batch names its prompt, so this has to be put before the phase below is
+        # read: the first call for the batch is the module's first call, and that call is the forward that put the
+        # prompt (issue #152, review round 11).
         if self.first_module_of_set is None:
             self.first_module_of_set = module_key
         # The prompt is named by the forward that put it, and by the module that first read the set. A run that
@@ -198,19 +202,21 @@ class ClampReading:
         # prompt. A caller that named the forward as a generated token is read as it named it (issue #152, review
         # round 7).
         if is_prefill is None:
-            # The first forward the hook saw for the batch is its prompt. The flag names the forward, not the call:
-            # the module that first read the batch opens each forward it sees, and a module that runs later in the
-            # same forward reads the same prompt. A flag flipped per call would let the second module read the
-            # prompt as a generated token and write on a position the window names as the prompt (issue #152,
-            # review round 10).
-            if module_key == self.first_module_of_set and self.batch_started:
-                self.forward_is_prompt = False
-            elif module_key == self.first_module_of_set:
-                self.forward_is_prompt = True
+            # The first forward the hook saw for the batch is its prompt, for every hooked module that was present
+            # at it. The phase closes at a call that cannot be that module's first call for the batch, so a module
+            # that was absent at the prompt forward does not name a second prompt for the same batch (issue #152,
+            # review round 11).
+            calls = self.calls_for_batch[module_key] = self.calls_for_batch.get(module_key, 0) + 1
+            is_prompt = self.batch_opened and not self.batch_started and calls == 1
+            if calls > 1:
                 self.batch_started = True
-            is_prompt = self.batch_opened and self.forward_is_prompt
         else:
             is_prompt = bool(is_prefill)
+            # A caller that named the forward as a generated token is read as it named it, and the name it put
+            # closes the batch's prompt phase for the modules that run later in that forward (issue #152, review
+            # round 11).
+            if self.batch_opened and not is_prompt:
+                self.batch_started = True
         if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
@@ -223,8 +229,10 @@ class ClampReading:
             if self.prompt_named_by is None:
                 self.prompt_named_by = (("the first forward the hook saw for the batch this reading opened, which "
                                          "named its prompt for the whole forward: the modules that run later in that "
-                                         "forward read the same positions as the prompt, not as a generated token "
-                                         "(issue #152, review round 10)") if self.batch_opened else
+                                         "forward read the same positions as the prompt, not as a generated token. "
+                                         "A module that put more calls for the batch than its first call, or that "
+                                         "was absent when the prompt was named, does not name a second prompt "
+                                         "(issue #152, review round 11).") if self.batch_opened else
                                         ("the prompt put by the module that first read this set, which named the "
                                          "items the batch holds (issue #152, review round 4)"))
         elif module_key == self.first_module_of_set and not self.batch_items:
@@ -338,7 +346,7 @@ class ClampReading:
         self.prompt_named_by = None
         self.batch_opened = False
         self.batch_started = False
-        self.forward_is_prompt = False
+        self.calls_for_batch = {}
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).

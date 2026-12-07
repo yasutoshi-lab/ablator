@@ -652,7 +652,8 @@ def test_a_crossing_at_a_later_module_still_decides_the_item():
     decision = record["decisions"][0]
     assert decision["decided_by"] == "down_proj", decision
     assert "begins at the module that decided" in decision["passed_before_the_decision"], decision
-    # The window was advanced by the module that first read the item, not by each module that read the same token.
+    # The window was advanced once for the token, by the module that first read the item. The later module decided
+    # on the state that module left, so it did not advance the window again (issue #152, review round 11).
     assert reading.state[0]["window_rows"] == 1, reading.state
 
 def test_the_prompt_names_the_forward_not_the_module_that_read_it_first():
@@ -679,3 +680,33 @@ def test_the_prompt_names_the_forward_not_the_module_that_read_it_first():
     assert reading.mask(crossed, is_prefill=None, module_key="o_proj").any(), "the first generated token"
     assert reading.state[0]["window_rows"] == 1, reading.state
     assert reading.record()["items_fired"] == 1, reading.record()
+
+def test_a_module_that_was_absent_at_the_prompt_does_not_name_a_second_prompt():
+    """The batch's prompt is the first forward the hook saw for it, and the phase is named for the whole forward. A
+    module that skipped that forward cannot be read as naming a second prompt, because the forward that closed the
+    phase already came through: its first call for the batch is a generated token (issue #152, review round 11). The
+    window is still advanced once per generated token, by the module that first read the item.
+    """
+    reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
+                           fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    reading.reset("harmful", ["x1"])
+    reading.open_batch(1)
+    crossed = torch.tensor([[0.6]], dtype=torch.float32)
+    under = torch.tensor([[0.1]], dtype=torch.float32)
+    absent = torch.tensor([[0.2]], dtype=torch.float32)
+    # The prompt forward, put by the module that first read the set. The second module reads the same forward.
+    assert not reading.mask(crossed, is_prefill=None, module_key="o_proj").any(), "the prompt writes nothing"
+    assert not reading.mask(crossed, is_prefill=None, module_key="down_proj").any(), "the same forward, later module"
+    assert reading.state[0]["prompt_rows"] == 2, reading.state
+    # The next forward came through, put by the module that read the prompt, so the phase is closed for this batch.
+    reading.mask(under, is_prefill=None, module_key="o_proj")
+    assert reading.state[0]["window_rows"] == 1, reading.state
+    # A module that was absent at the prompt forward cannot name a second prompt: the phase is closed, so its first
+    # call for the batch is read as the generated token that put it.
+    reading.mask(absent, is_prefill=None, module_key="gate_proj")
+    assert reading.state[0]["prompt_rows"] == 2, reading.state
+    assert reading.record()["decisions"][0]["prompt_rows"] == 2, reading.record()
+    # A new batch starts its own phase, so the first call by a module for that batch names its prompt again.
+    reading.open_batch(1)
+    assert not reading.mask(crossed, is_prefill=None, module_key="gate_proj").any(), "the second batch's prompt"
+    assert reading.record()["prompt_named_by"].startswith("the first forward the hook saw for the batch"),         reading.record()
