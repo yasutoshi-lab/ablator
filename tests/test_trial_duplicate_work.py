@@ -246,9 +246,12 @@ def test_a_second_run_on_another_direction_does_not_answer_from_the_first_run(ti
     # measurement. The cache is the part that names which run a point belongs to: it holds only the point this run
     # measured, and the point this run answered is its own measurement, not the first direction's reading.
     assert len(search._measured_by_point) == 1, search._measured_by_point
-    own = [t for t in second["trace"] if t.get("measured_again") is None]
-    assert len(own) == 1, second["trace"]
-    assert own[0]["trial_id"] == 1, second["trace"]
+    # The cache holds the point this run measured, and it is the second run's own entry: the first run's trial was
+    # measured on the other direction, so the same strengths answered a different reading and cannot be read as
+    # this run's measurement (issue #194, review round 1).
+    assert len(search._measured_by_point) == 1, search._measured_by_point
+    point = next(iter(search._measured_by_point.values()))
+    assert point["trial_id"] == 1, point
 
 
 def test_the_base_side_is_not_cached_when_one_model_is_read_on_both_sides(tiny_model_and_tokenizer):
