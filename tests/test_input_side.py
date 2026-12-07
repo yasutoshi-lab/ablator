@@ -430,7 +430,8 @@ def test_the_energy_record_names_the_input_side_it_reached():
     energy = both._trial_energy(0.0, 0.0, row, 1.0)
     assert energy["input"] == 1.0, "the input side was left out of the removal the budget reads"
     # The mean is read over the sides the kernel reaches, so a side that acted on nothing is still in it.
-    assert abs(energy["mean"] - 0.5) < 1e-9, energy["mean"]
+    # The stub has all three sides, so the mean is read over the same kinds the breakdown averages over.
+    assert abs(energy["mean"] - 1.0 / 3.0) < 1e-9, energy["mean"]
     # The breakdown places the removal on the row the input side took, on the same mean.
     assert abs(sum(energy["by_component"]) - energy["mean"]) < 1e-6, energy["by_component"]
 
