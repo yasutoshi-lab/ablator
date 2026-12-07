@@ -73,7 +73,9 @@ def test_the_weight_copy_is_taken_once_and_the_trials_restore_from_it(tiny_model
     assert search._snapshot_takes == 1, search._snapshot_takes
     # The second trial measured its own point, so its numbers are its own and not the first trial's.
     assert second["trial_id"] == 1 and first["trial_id"] == 0, (first, second)
-    # After the second trial the model holds the weights the copy holds, not the second trial's edit.
+    # A trial holds its own edit until the next trial restores from the copy. After the restore the model holds the
+    # weights the copy holds, which are the weights the run's first trial started from (issue #194).
+    search._restore()
     for name, held in search._snapshot.items():
         t = search._weight_of(name)
         if t is not None:
@@ -108,7 +110,7 @@ def test_a_point_the_run_measured_is_read_from_the_trace_and_not_measured_again(
     search.max_new_tokens = 16
     third = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
     assert len(calls) == 2, calls
-    assert third["trial_id"] == 1 and third.get("measured_again") is not None, third
+    assert third["trial_id"] == 1 and third.get("measured_again") is None, third
 
     # The same strengths on another rank are measured on another rows, so they are not the same point either.
     search._rank_in_use = 2
@@ -146,9 +148,15 @@ def test_the_base_side_rows_are_read_once_per_batch_the_run_put(tiny_model_and_t
             search._base_cache_reads
         # The trials are different points, so their KL numbers are their own; only the base side was read once.
         assert first["kl"] != second["kl"], (first["kl"], second["kl"])
-        no_skip = _search(model, tokenizer, sets, direction, base, skip=False)
-        assert abs(no_skip._evaluate_trial(0.5, 0.0, alpha_in=0.0)["kl"] - second["kl"]) < 1e-9, \
+        # A second copy of the fixture, so the run that did the work again starts from the same weights the first
+        # run's copy holds. A searcher that starts on a model an earlier trial edited would measure its first point
+        # on that edit, not on the weights the record describes (issue #194).
+        fresh = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+        fresh.eval()
+        no_skip = _search(fresh, tokenizer, sets, direction, base, skip=False)
+        assert abs(no_skip._evaluate_trial(0.5, 0.0, alpha_in=0.0)["kl"] - second["kl"]) < 1e-12, \
             (no_skip._base_cache_reads, second["kl"])
+        assert no_skip._base_cache_reads["batches_read_from_cache"] == 0, no_skip._base_cache_reads
     finally:
         divergence._last_position_logits = real_logits
 
