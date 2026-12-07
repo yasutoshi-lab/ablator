@@ -137,11 +137,13 @@ class AblationHook:
                 continue
             if kind == "attn_in" and hook_targets not in ("in", "out+qkv"):
                 continue
-            # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention
-            # output. The arm it compares against edits only the MLP side, and a hook that also projected the
-            # attention output would be a different intervention than the one the record is about (issue #203,
-            # PR #214 review round 2).
-            if self.frozen_ega and kind == "attn":
+            # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention output.
+            # The side it compares against edits only the MLP side, and a hook that also projected the attention
+            # output would be a different intervention than the one the record is about (issue #203, PR #214
+            # review round 2). The projections that read the residual are on the attention side too, so a run that
+            # named both sides and ran in this mode would add an attention intervention the record does not name
+            # (issue #144, review round 13).
+            if self.frozen_ega and kind in ("attn", "attn_in"):
                 continue
             for name in editable[kind]:
                 if any(w in name for w in wanted):

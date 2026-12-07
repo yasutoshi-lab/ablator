@@ -758,3 +758,54 @@ def test_a_fused_parameter_on_an_excluded_layer_is_not_named_as_an_omitted_edit(
     # A strength of zero puts nothing on the weight, so there is nothing to name as missing either.
     zero = [dict(s, alpha_mlp=0.0) for s in segments]
     assert fused_omitted(model, zero, modules, kernel) == {}
+
+
+def test_frozen_ega_reads_the_expert_side_and_no_attention_projection():
+    """Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention side: neither the
+    projections that write the output back nor the ones that read the residual. A run that named both sides would
+    otherwise add an attention intervention the record does not name (issue #203, PR #214 review round 2, issue
+    #144 review round 13).
+    """
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.hooks import AblationHook
+
+    class Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = nn.Parameter(torch.randn(4, 8, 6))
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+            self.self_attn.o_proj = nn.Linear(8, 8, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.experts = Experts()
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+            self.config = SimpleNamespace(num_hidden_layers=1, model_type="qwen3_moe", hidden_size=8,
+                                          num_experts=4)
+
+    model = Stub()
+    r = torch.ones(8)
+    r = r / r.norm()
+
+    both_sides = AblationHook(model, [0], r, {0: 0.5}, targets="out+qkv", input_alphas={0: 0.5},
+                              moe_experts="all", frozen_ega=True)
+    found = both_sides._resolve_submodules()
+    assert found, "the summed module the mode reads is not found"
+    assert not any("q_proj" in name or "o_proj" in name for name in found), found
+    assert any("experts" in name for name in found), found
+
+    # Without the mode, the same call reaches the projections that read the residual, which is the intervention the
+    # record names.
+    not_frozen = AblationHook(model, [0], r, {0: 0.5}, targets="out+qkv", input_alphas={0: 0.5}, moe_experts="all")
+    assert any("q_proj" in name for name in not_frozen._resolve_submodules())
