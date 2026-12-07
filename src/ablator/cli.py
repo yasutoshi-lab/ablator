@@ -1629,6 +1629,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # round 15).
     shape_pool: list[dict] = []
     strength_pool: list[dict] = []
+    details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
 
     def replaced_ids_of(owner: dict) -> set:
         # The replaced readings belong to the candidate that wrote them: trial ids restart at zero across events,

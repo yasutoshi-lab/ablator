@@ -369,7 +369,7 @@ def test_a_run_whose_every_trial_was_pruned_has_no_reading_to_choose_on(tiny_mod
     second = pruned_rescore.run(direction, base, alpha_max=0.5, iterations=1)
     assert second["rescored"] and second["rescored"]["rescored"] == []
     assert "nothing was put on the second reading" in second["rescored"]["named_by"]
-    assert "no reading to rank" in second["rescored"]["pool_ranked_on"]
+    assert "has no reading at all to rank" in second["rescored"]["pool_ranked_on"]
     assert second["chosen"] is None
 
 
