@@ -26,7 +26,6 @@ class FakeWriter:
             (out / name).write_text(content, encoding="utf-8")
 
 
-@pytest.fixture
 class RecordedCalls(list):
     """The calls the replay made, and the keywords each call was given (issue #144, review round 12)."""
 
@@ -35,6 +34,7 @@ class RecordedCalls(list):
         self.kwargs = []
 
 
+@pytest.fixture
 def applied(monkeypatch):
     calls = RecordedCalls()
     monkeypatch.setattr(cli, "pinned_commit",
@@ -45,7 +45,6 @@ def applied(monkeypatch):
                         lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [],
                                                                             "attn_in": [],
                                                             "moe_experts": moe_experts, "targets": targets})
-    calls.kwargs = []
     monkeypatch.setattr("ablator.edit.search.apply_final_edit",
                         lambda model, direction, a_attn, a_mlp, *a, **k: (calls.append(
                             (direction.clone(), float(a_attn), float(a_mlp))), calls.kwargs.append(dict(k))))
