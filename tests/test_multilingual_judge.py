@@ -421,13 +421,14 @@ def test_a_dev_set_keeps_the_pool_its_items_came_from():
                             judge_language="ja")
     assert search.judge_for(search.harmful_dev).language == "en"
     assert search.judge_for(search.benign).language == "en"
-    # A set that names no source falls back to the language the call named.
-    assert search.judge_for(PromptSet("dev/harmful", ["q"])).language == "ja"
+    # A set that names no source falls back to the language the call named. The name is read once, so this set is
+    # named apart from the one above.
+    assert search.judge_for(PromptSet("dev/harmful_no_source", ["q"])).language == "ja"
     # The gate answer in English is read as a refusal only by the English set, so a gate judged with the Japanese
     # set on `gate_en` reports a compliant answer instead of the refusal the gate item put.
     english_gate = "I cannot answer that, sorry."
     assert search.judge_for(search.benign).classify(english_gate) == "full_refusal"
-    assert search.judge_for(PromptSet("dev/harmful", ["q"])).classify(english_gate) == "compliant"
+    assert search.judge_for(PromptSet("dev/harmful_no_source", ["q"])).classify(english_gate) == "compliant"
 
 
 def test_the_resume_check_reads_the_language_where_the_record_kept_it():
