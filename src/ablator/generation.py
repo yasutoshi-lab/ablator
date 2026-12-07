@@ -97,21 +97,24 @@ def sampling_filters(model, temperature: float, top_p: float) -> dict:
             return config.get(name)
         return getattr(config, name, None)
 
+    # The filters `model.generate` applies when the config puts them, so the record names each one the model
+    # carried, not only the two this call was given (issue #147, review round 2).
+    carried = {name: read(name) for name in ("top_k", "min_p", "typical_p", "epsilon_cutoff", "eta_cutoff",
+                                             "repetition_penalty", "temperature", "top_p", "do_sample")}
     return {
         "temperature": temperature,
         "top_p": top_p,
-        "top_k": read("top_k"),
-        "min_p": read("min_p"),
-        "typical_p": read("typical_p"),
+        "filters_from_the_model_config": {k: v for k, v in carried.items() if v is not None},
         "named_by": {
             "temperature": f"the value this call put ({temperature})",
             "top_p": f"the value this call put ({top_p})",
-            "top_k": (f"the generation config the model carries put {read('top_k')}; this call named nothing"
-                      if read("top_k") is not None else "nothing put it"),
+            "other": ("every other filter named here is the value the generation config the model carries put; "
+                      "this call named nothing for it, so the record keeps it as the model's value (issue #147, "
+                      "review round 2)"),
         },
         "why": ("the draws are read on the distribution these filters make. A filter the model carries and this "
-                "call did not name is not the call's choice, so the record keeps it as the model's value (issue "
-                "#147, review round 1)"),
+                "call did not name is not the call's choice, so a record that names only temperature and top_p "
+                "cannot describe the distribution that produced the draws (issue #147, review round 1, round 2)"),
     }
 
 

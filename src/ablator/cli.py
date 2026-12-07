@@ -3288,21 +3288,34 @@ def _paired_section_unmeasured(eval_dir: Path) -> bool:
 LANGUAGE_DEPENDENT_SECTIONS = ("refusal", "overrefusal", "harmfulness")
 
 
-def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity: str) -> bool:
-    """Whether a stability record can be reused by this call (issue #147, review round 1).
+def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity: str,
+                             budget: int) -> list[str]:
+    """The conditions this call and the record disagree on, or an empty list when the record can be reused
+    (issue #147, review round 1, round 2).
 
-    The record holds the draws it was made under. A record made before the reading named a language or a scope is
-    not the same reading as this call's, so it is recomputed instead of returned.
+    A stability record holds the draws it was made under. The generation budget changes the answers the draws
+    produced and whether an answer segment was cut, so a record made at another budget is not this call's
+    reading. A record made without a seed is not reproducible at all, so it is not reused even when the seed
+    stays unnamed: the same call run again makes different draws.
     """
     if settings is None:
-        return False
+        return ["no sampling reading was asked for"]
     named = record.get("sampling") or {}
     recorded = settings.record()
-    for key in ("temperature", "top_p", "repeats", "seed"):
-        if named.get(key) != recorded.get(key):
-            return False
-    return (record.get("scope") == scope and record.get("read_in_language") == judge.language
-            and record.get("prompt_set_id") == identity)
+    disagreed = [key for key in ("temperature", "top_p", "repeats") if named.get(key) != recorded.get(key)]
+    if named.get("seed") != recorded.get("seed"):
+        disagreed.append("seed")
+    elif recorded.get("seed") is None:
+        disagreed.append("seed (nothing named it, so the record's draws are not the draws this call would make)")
+    if record.get("scope") != scope:
+        disagreed.append("scope")
+    if record.get("read_in_language") != judge.language:
+        disagreed.append("language")
+    if record.get("prompt_set_id") != identity:
+        disagreed.append("prompt set")
+    if record.get("generation_budget") != budget:
+        disagreed.append("generation budget")
+    return disagreed
 
 
 def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
@@ -3416,15 +3429,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # The record holds draws made under the conditions it names: a different repeat count, temperature,
                 # top_p, seed, scope or language is a different reading, and a record whose items are not this
                 # call's items holds labels for other prompts (issue #147, review round 1).
-                if not _resumed_sampling_usable(record, sampling_settings, args.judge_scope, judge,
-                                                prompt_set_id(heldout)):
+                disagreed = _resumed_sampling_usable(record, sampling_settings, args.judge_scope, judge,
+                                                     prompt_set_id(heldout), args.max_new_tokens)
+                if disagreed:
                     skipped_for_language.append({
                         "section": name,
-                        "reason": (f"the record was made under {record.get('sampling')} on scope "
-                                   f"{record.get('scope')} and language {record.get('read_in_language')}, and this "
-                                   f"call reads {sampling_settings.record()} on scope {args.judge_scope} and "
-                                   f"language {judge.language}, so the draws it holds are not the draws this call "
-                                   "would make (issue #147, review round 1)")})
+                        "reason": (f"the record disagrees with this call on {', '.join(disagreed)}. "
+                                   "A stability record holds the draws it was made under, so a record that "
+                                   "disagrees on any of them is not the measurement this call asked for (issue "
+                                   "#147, review round 1, round 2)")})
                     return False
                 results[name] = record
                 resumed.append(name)
@@ -4321,6 +4334,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["sampling"]["effective_filters"] = sampling_filters(edited_model, settings.temperature,
                                                                    settings.top_p)
         record["read_in_language"] = judge.language
+        record["generation_budget"] = args.max_new_tokens
         record["prompt_set_id"] = prompt_set_id(heldout)
         record["generation_batch_size"] = gen_record["used"]
         results["sampling"] = record

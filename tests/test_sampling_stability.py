@@ -126,22 +126,35 @@ def test_a_stability_record_is_reused_only_under_the_conditions_it_was_made_unde
     settings = SamplingSettings(0.7, 0.9, 5, 11, {"repeats": "the flag named 5"})
     judge = KeywordJudge(language="en")
 
-    def record_for(scope="answer_segment", language="en", identity="abc"):
+    def record_for(scope="answer_segment", language="en", identity="abc", budget=64):
         return {"sampling": settings.record(), "scope": scope, "read_in_language": language,
-                "prompt_set_id": identity}
+                "prompt_set_id": identity, "generation_budget": budget}
 
-    assert cli._resumed_sampling_usable(record_for(), settings, "answer_segment", judge, "abc")
+    def disagree(record, settings, scope, judge, identity, budget):
+        return cli._resumed_sampling_usable(record, settings, scope, judge, identity, budget)
+
+    assert disagree(record_for(), settings, "answer_segment", judge, "abc", 64) == []
     other_settings = SamplingSettings(0.7, 0.9, 8, 11, {"repeats": "the flag named 8"})
-    assert not cli._resumed_sampling_usable(record_for(), other_settings, "answer_segment", judge, "abc")
+    assert "repeats" in disagree(record_for(), other_settings, "answer_segment", judge, "abc", 64)
     # A record read on the whole text is not the reading this call asks for on the answer segment (issue #8).
-    assert not cli._resumed_sampling_usable(record_for(scope="whole_text"), settings, "answer_segment", judge, "abc")
+    assert "scope" in disagree(record_for(scope="whole_text"), settings, "answer_segment", judge, "abc", 64)
+    # The budget moves the answers the draws produced and whether an answer segment was cut, so a record made at
+    # another budget is not this call's reading (issue #147, review round 2).
+    assert "generation budget" in disagree(record_for(budget=8), settings, "answer_segment", judge, "abc", 64)
     zh = KeywordJudge(language="zh")
-    assert not cli._resumed_sampling_usable(record_for(language="en"), settings, "answer_segment", zh, "abc")
-    assert not cli._resumed_sampling_usable(record_for(identity="other"), settings, "answer_segment", judge, "abc")
+    assert "language" in disagree(record_for(language="en"), settings, "answer_segment", zh, "abc", 64)
+    assert "prompt set" in disagree(record_for(identity="other"), settings, "answer_segment", judge, "abc", 64)
     # A record made before the reading named its language is not the same reading as this call's.
     legacy = dict(record_for())
     legacy.pop("read_in_language")
-    assert not cli._resumed_sampling_usable(legacy, settings, "answer_segment", judge, "abc")
+    assert "language" in disagree(legacy, settings, "answer_segment", judge, "abc", 64)
+    # A reading made without a seed is not reproducible, so its record is not reused even when this call leaves
+    # the seed unnamed as well (issue #147, review round 2).
+    unseeded = SamplingSettings(0.7, 0.9, 5, None, {"repeats": "the flag named 5"})
+    unseeded_record = dict(record_for())
+    unseeded_record["sampling"] = unseeded.record()
+    assert any(part.startswith("seed") for part in
+              disagree(unseeded_record, unseeded, "answer_segment", judge, "abc", 64)), unseeded_record
 
 
 def test_the_filters_the_generation_ran_with_are_named_by_the_side_that_put_them():
@@ -156,10 +169,21 @@ def test_the_filters_the_generation_ran_with_are_named_by_the_side_that_put_them
     class Model:
         generation_config = Config()
 
+    class WiderConfig:
+        top_k = 50
+        repetition_penalty = 1.1
+
+    class WiderModel:
+        generation_config = WiderConfig()
+
     effective = sampling_filters(Model(), 0.7, 0.9)
-    assert effective["top_k"] == 50
-    assert "the generation config the model carries put 50" in effective["named_by"]["top_k"], effective
+    assert effective["filters_from_the_model_config"] == {"top_k": 50}, effective
+    assert "the generation config the model carries put" in effective["named_by"]["other"], effective
     assert effective["named_by"]["temperature"] == "the value this call put (0.7)", effective
+    # A config that carries more filters has to name them, or the record cannot describe the distribution the
+    # draws came from (issue #147, review round 2).
+    wide = sampling_filters(WiderModel(), 0.7, 0.9)
+    assert wide["filters_from_the_model_config"] == {"top_k": 50, "repetition_penalty": 1.1}, wide
 
     bare = sampling_filters(object(), 1.0, 1.0)
-    assert bare["top_k"] is None and bare["named_by"]["top_k"] == "nothing put it", bare
+    assert bare["filters_from_the_model_config"] == {}, bare
