@@ -95,11 +95,11 @@ class ClampReading:
         # review round 7).
         self.batch_opened = False
         self.batch_started = False
-        # Which forward the reading is on, for the whole batch. The prompt is a forward, not a module call, so a
-        # module that runs after the one that named the prompt has to read the same forward as the prompt too
-        # (issue #152, review round 10). How many forwards each module put for this batch is what tells a call in
-        # the prompt forward from a call that came after it (issue #152, review round 11).
-        self.calls_for_batch: dict[str, int] = {}
+        # Which forward the reading is on, for the whole batch. The prompt is named by the first call the hook saw
+        # for the batch; a hook fires at most once per forward, so the module that put that name cannot be in a
+        # later call of the same forward. A row read by another module after the name was put cannot be told from
+        # a generated token, so the reading names it as not read (issue #152, review round 12).
+        self.batch_prompt_named_by = None
 
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
@@ -151,7 +151,7 @@ class ClampReading:
         self.next_item += int(n_items)
         self.batch_opened = True
         self.batch_started = False
-        self.calls_for_batch = {}
+        self.batch_prompt_named_by = None
         if self.mapping_named_by is None:
             self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
                                      "this set's items (issue #152, review round 7)")
@@ -201,22 +201,33 @@ class ClampReading:
         # position answers no name, so the reading uses the batch it opened: the first forward for that batch is its
         # prompt. A caller that named the forward as a generated token is read as it named it (issue #152, review
         # round 7).
-        # The calls are counted per module for the batch, so the reading can tell a call that is still in the
-        # forward that put the prompt from a call that came after it (issue #152, review round 11).
-        calls = self.calls_for_batch[module_key] = self.calls_for_batch.get(module_key, 0) + 1
         if is_prefill is None:
-            # The first forward the hook saw for the batch is its prompt, for every hooked module that was present
-            # at it. The phase closes at a call that cannot be that module's first call for the batch, so a module
-            # that was absent at the prompt forward does not name a second prompt for the same batch (issue #152,
-            # review round 11).
-            is_prompt = self.batch_opened and not self.batch_started and calls == 1
+            # The forward answered one position, so the shape names no side. The first call the hook saw for the
+            # batch names its prompt, and the module that put that call cannot put a second call in the same
+            # forward, so its later calls are read as generated tokens. A call by another module after the prompt
+            # was named cannot be told: that module may have skipped the forward that put the prompt, so the rows
+            # it read are named as not read (issue #152, review round 12). Without an opened batch the reading has
+            # no name for the forward, so it reads the call as the caller read it.
+            if not self.batch_opened:
+                is_prompt = False
+            elif not self.batch_started:
+                is_prompt = True
+                self.batch_started = True
+                self.batch_prompt_named_by = module_key
+            elif module_key == self.batch_prompt_named_by:
+                is_prompt = False
+            else:
+                is_prompt = None
         else:
-            # A caller that named the forward as a generated token is read as it named it, and the name it put
-            # closes the batch's prompt phase for the modules that run later in that forward (issue #152, review
-            # round 11).
+            # A caller that named the forward read it as it named it (issue #152, review round 7). The name it put
+            # for a generated-token forward closes the batch's prompt phase for the modules that run later in that
+            # forward (issue #152, review round 11).
             is_prompt = bool(is_prefill)
-        if self.batch_opened and (calls > 1 or not is_prompt):
-            self.batch_started = True
+            if self.batch_opened:
+                if is_prompt:
+                    self.batch_prompt_named_by = module_key
+                else:
+                    self.batch_started = True
         if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
@@ -227,12 +238,12 @@ class ClampReading:
                 self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
                 self.next_item += int(sizes.shape[0])
             if self.prompt_named_by is None:
-                self.prompt_named_by = (("the first forward the hook saw for the batch this reading opened, which "
-                                         "named its prompt for the whole forward: the modules that run later in that "
-                                         "forward read the same positions as the prompt, not as a generated token. "
-                                         "A module that put more calls for the batch than its first call, or that "
-                                         "was absent when the prompt was named, does not name a second prompt "
-                                         "(issue #152, review round 11).") if self.batch_opened else
+                self.prompt_named_by = (("the first call the hook saw for the batch this reading opened, by the "
+                                         "module that named its prompt. A hook fires at most once per forward, so a "
+                                         "call by another module after that name was put cannot be told from a "
+                                         "generated token: those rows are named as not read, and the prompt name "
+                                         "belongs to the call that put it (issue #152, review round 12).") if
+                                        self.batch_opened else
                                         ("the prompt put by the module that first read this set, which named the "
                                          "items the batch holds (issue #152, review round 4)"))
         elif module_key == self.first_module_of_set and not self.batch_items:
@@ -292,6 +303,15 @@ class ClampReading:
                 state["rows_read"] += 1
                 if state["largest_component"] is None or size > state["largest_component"]:
                     state["largest_component"] = size
+                if is_prompt is None:
+                    # This row cannot be told from a generated token, so no decision is read on it and the window is
+                    # not advanced on it. The decision the module that first read the item made is still applied,
+                    # so the row is not read as a decision this module made (issue #152, review round 12).
+                    state["cannot_tell_rows"] += 1
+                    if state["decided"] and state["fired"]:
+                        changed[position, token] = True
+                        state["rows_changed"] += 1
+                    continue
                 if is_prompt:
                     state["prompt_rows"] += 1
                     continue
@@ -322,7 +342,7 @@ class ClampReading:
         # same token is one decision, not two (issue #152, review round 1).
         return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
                 "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0,
-                "first_module": None, "decided_by": None}
+                "first_module": None, "decided_by": None, "cannot_tell_rows": 0}
 
     def reset(self, set_name: str, items: list | None = None) -> None:
         """Start the decision record for the set this reading names (issue #152).
@@ -347,7 +367,7 @@ class ClampReading:
         self.prompt_named_by = None
         self.batch_opened = False
         self.batch_started = False
-        self.calls_for_batch = {}
+        self.batch_prompt_named_by = None
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
@@ -465,6 +485,14 @@ class ClampReading:
                            "window_closed": self.state[p]["window_closed"],
                            "decided_at_token": self.state[p]["decided_at_token"],
                            "window_rows_read": self.state[p]["window_rows"],
+                           "cannot_tell_rows": self.state[p]["cannot_tell_rows"],
+                           "cannot_tell_named_by": (None if self.state[p]["cannot_tell_rows"] == 0 else
+                                                    "the rows this module read after another module named the batch's "
+                                                    "prompt. A hook fires at most once per forward, so this module may "
+                                                    "have skipped the forward that put the prompt, and the reading "
+                                                    "names these rows as not read: neither as the prompt nor as a "
+                                                    "generated token the window answered (issue #152, review round "
+                                                    "12)"),
                            "largest_component": self.state[p]["largest_component"],
                            "largest_component_named_by": ("the size of the component on the direction (its "
                                                           "absolute value), not its sign: a component that points the "

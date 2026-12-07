@@ -655,58 +655,58 @@ def test_a_crossing_at_a_later_module_still_decides_the_item():
     # The window was advanced once for the token, by the module that first read the item. The later module decided
     # on the state that module left, so it did not advance the window again (issue #152, review round 11).
     assert reading.state[0]["window_rows"] == 1, reading.state
-
-def test_the_prompt_names_the_forward_not_the_module_that_read_it_first():
-    """The prompt is the first forward the hook saw for a batch, and every hooked module reads the same forward. A
-    flag flipped per module call would let the module that runs second read the prompt as a generated token: it
-    could write on a position the window names as the prompt, or count the prompt as the window's first row (issue
-    #152, review round 10). Both modules read the prompt, and the window's first row is the forward that carried a
-    generated token back.
+def test_the_prompt_is_named_by_the_call_that_first_read_the_batch():
+    """The first call the hook saw for a batch names its prompt, and a hook fires at most once per forward, so the
+    module that put that name cannot be in a later call of the same forward. A call by another module after the
+    prompt was named cannot be told from a generated token, because that module may have skipped the forward that
+    put the prompt, so the reading names those rows as not read and makes no decision on them (issue #152, review
+    round 12). The window is advanced once per generated token, by the module that first read the item.
     """
     reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
                            fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
     reading.reset("harmful", ["x1"])
     reading.open_batch(1)
     crossed = torch.tensor([[0.6]], dtype=torch.float32)
-    # A single position names no forward, so the reading reads it as the prompt the batch opened.
+    # The forward that put the batch's prompt: nothing is written on it, even where the component crosses.
     assert not reading.mask(crossed, is_prefill=None, module_key="o_proj").any(), "the prompt writes nothing"
-    assert not reading.mask(crossed, is_prefill=None, module_key="down_proj").any(), "the same forward, later module"
+    # Another module reads this batch for the first time after another module named its prompt, so the reading
+    # cannot tell this row: it is named as not read, not as the prompt and not as a generated token.
+    assert not reading.mask(crossed, is_prefill=None, module_key="down_proj").any(), "the row cannot be told"
+    assert reading.state[0]["prompt_rows"] == 1, reading.state
+    assert reading.state[0]["cannot_tell_rows"] == 1, reading.state
     assert reading.state[0]["window_rows"] == 0, reading.state
-    assert reading.state[0]["prompt_rows"] == 2, reading.state
     record = reading.record()
     assert record["items_fired"] == 0, record
-    assert "named its prompt for the whole forward" in record["prompt_named_by"], record
-    # The next forward carried a generated token, so the window starts there and the crossing decides the item.
+    decision = record["decisions"][0]
+    assert decision["cannot_tell_rows"] == 1, decision
+    assert "named as not read" in decision["cannot_tell_named_by"], decision
+    assert "the first call the hook saw for the batch" in record["prompt_named_by"], record
+    # The module that named the prompt cannot run twice in the same forward, so its next call is a generated token
+    # and the window starts there.
     assert reading.mask(crossed, is_prefill=None, module_key="o_proj").any(), "the first generated token"
     assert reading.state[0]["window_rows"] == 1, reading.state
     assert reading.record()["items_fired"] == 1, reading.record()
 
+
 def test_a_module_that_was_absent_at_the_prompt_does_not_name_a_second_prompt():
-    """The batch's prompt is the first forward the hook saw for it, and the phase is named for the whole forward. A
-    module that skipped that forward cannot be read as naming a second prompt, because the forward that closed the
-    phase already came through: its first call for the batch is a generated token (issue #152, review round 11). The
-    window is still advanced once per generated token, by the module that first read the item.
+    """A batch the reading opened starts a fresh prompt name at the first call the hook saw for it, and the name
+    belongs to the call that put it. A module that reads the batch after another module named that prompt cannot
+    be told, so its rows are named as not read; the decision the module that first read the item made is still
+    applied to them (issue #152, review round 12).
     """
     reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
                            fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
     reading.reset("harmful", ["x1"])
     reading.open_batch(1)
     crossed = torch.tensor([[0.6]], dtype=torch.float32)
-    under = torch.tensor([[0.1]], dtype=torch.float32)
-    absent = torch.tensor([[0.2]], dtype=torch.float32)
-    # The prompt forward, put by the module that first read the set. The second module reads the same forward.
+    # The first call named the prompt; a later module's first call for the same batch is not read as a second
+    # prompt, so nothing is written on it.
     assert not reading.mask(crossed, is_prefill=None, module_key="o_proj").any(), "the prompt writes nothing"
-    assert not reading.mask(crossed, is_prefill=None, module_key="down_proj").any(), "the same forward, later module"
-    assert reading.state[0]["prompt_rows"] == 2, reading.state
-    # The next forward came through, put by the module that read the prompt, so the phase is closed for this batch.
-    reading.mask(under, is_prefill=None, module_key="o_proj")
-    assert reading.state[0]["window_rows"] == 1, reading.state
-    # A module that was absent at the prompt forward cannot name a second prompt: the phase is closed, so its first
-    # call for the batch is read as the generated token that put it.
-    reading.mask(absent, is_prefill=None, module_key="gate_proj")
-    assert reading.state[0]["prompt_rows"] == 2, reading.state
-    assert reading.record()["decisions"][0]["prompt_rows"] == 2, reading.record()
-    # A new batch starts its own phase, so the first call by a module for that batch names its prompt again.
+    assert not reading.mask(crossed, is_prefill=None, module_key="down_proj").any(), "the row cannot be told"
+    assert reading.state[0]["cannot_tell_rows"] == 1, reading.state
+    # A new batch opens a fresh name, so the first call the hook sees for it names its prompt again. The order the
+    # reading put for the set is kept, so this call reads the item the second batch holds.
     reading.open_batch(1)
     assert not reading.mask(crossed, is_prefill=None, module_key="gate_proj").any(), "the second batch's prompt"
-    assert reading.record()["prompt_named_by"].startswith("the first forward the hook saw for the batch"),         reading.record()
+    assert reading.state[1]["cannot_tell_rows"] == 0, reading.state
+    assert reading.record()["prompt_named_by"].startswith("the first call the hook saw for the batch"),         reading.record()
