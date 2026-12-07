@@ -6388,6 +6388,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how many benign prompts the run reads. The whole set is read without it (issue #98)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8)")
+
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the "
+                        "Japanese or Chinese set is not the same reading as the English set every "
+                        "recorded run used, so the record names which set it read. A judge asked for "
+                        "a language it has no set for is refused, not read as a set that matched "
+                        "nothing.")
     p.add_argument("--budget", type=int, default=256)
     p.add_argument("--batch-size", type=int, default=8,
                    help="how many prompts are sent to `model.generate` at a time, in order, so the record can be "
@@ -6440,6 +6447,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
+
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the "
+                        "Japanese or Chinese set is not the same reading as the English set every "
+                        "recorded run used, so the record names which set it read. A judge asked for "
+                        "a language it has no set for is refused, not read as a set that matched "
+                        "nothing.")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "
@@ -6518,6 +6532,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                     help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
                         "rate was decided on, so the level is read on the same text the arm was read on")
+
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the "
+                        "Japanese or Chinese set is not the same reading as the English set every "
+                        "recorded run used, so the record names which set it read. A judge asked for "
+                        "a language it has no set for is refused, not read as a set that matched "
+                        "nothing.")
     p.add_argument("--quant-gpu-layers", type=int, default=None,
                     help="layers llama.cpp keeps on a card for the recheck. A level that does not fit on the "
                         "card runs offloaded; the record names the offload (issue #50)")
@@ -6605,6 +6626,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
                         "read under another rule is not the same measurement (issue #8)")
+
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the "
+                        "Japanese or Chinese set is not the same reading as the English set every "
+                        "recorded run used, so the record names which set it read. A judge asked for "
+                        "a language it has no set for is refused, not read as a set that matched "
+                        "nothing.")
     p.add_argument("--refusal-limit", type=float, default=None,
                    help="the mixing rate the training may not cross (issue #199). Without it the run counts and "
                         "records, which is what docs/proposal.md 4.4 asks for first; with it the record names "
@@ -6694,6 +6722,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
                         "compares runs, so all runs in one table have to share the scope and the "
                         "budget; the budget each run used is carried on the row")
+
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the "
+                        "Japanese or Chinese set is not the same reading as the English set every "
+                        "recorded run used, so the record names which set it read. A judge asked for "
+                        "a language it has no set for is refused, not read as a set that matched "
+                        "nothing.")
     p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
                     help="measure where the refusal marker first appears on each run's held-out "
                         "prompts and record p90 + margin as the budget those prompts need (issue #8)")
