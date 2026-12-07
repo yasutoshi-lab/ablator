@@ -162,7 +162,20 @@ def test_the_shape_sampler_names_which_side_put_each_value():
         blocked.observe({"position": 0.4 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
                          "kernel": "cosine", "blocked": True, "score": 1.0, "point_id": i})
     draw = blocked.propose(random.Random(1))
-    assert draw["good_part"]["part"] is None and "no feasible point" in draw["good_part"]["reason"]
+    assert draw["good_part"]["part"] is None and "not read as this run's good part" in draw["good_part"]["reason"]
+    # A point another run measured informs the density on the rest, but it is not this run's good part: the gates
+    # that decided it were another run's (issue #142, review round 4).
+    seeded_sampler = ShapeTPE(key_fn=key, feasible_fn=feasible, restriction=0.5)
+    seeded = {"position": 0.4, "half_width": 0.3, "min_weight": 0.0, "kernel": "cosine",
+              "feasible": True, "score": 5.0, "point_id": "s"}
+    seeded_sampler.observe(seeded)
+    for i in range(4):
+        seeded_sampler.observe({"position": 0.5 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
+                                "kernel": "trapezoid", "feasible": True, "score": 1.0, "point_id": 30 + i})
+    draw = seeded_sampler.propose(random.Random(5))
+    assert draw["good_part"]["part"] == "the best 0.5 fraction of the feasible sample"
+    assert draw["good_part"]["seeded_excluded_from_the_good_part"] == 1
+    assert "cosine" not in [p["kernel"] for p in draw["point"].items() if False] and draw["point"]["kernel"] == "trapezoid"
 
 
 def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_tokenizer):
