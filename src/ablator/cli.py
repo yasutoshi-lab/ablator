@@ -145,14 +145,14 @@ def _default_device() -> str:
 
 
 def _target_count(text: str) -> int:
-    """A count of router rows the arm picks: 0 or more (issue #134, review round 21).
+    """A count of router rows the run picks: 0 or more (issue #134, review round 21).
 
     A negative count would reach the pick as a slice, and `usable[:-1]` picks every expert but the last, so an
     invalid count is refused at the flag instead of editing almost every row.
     """
     value = int(text)
     if value < 0:
-        raise argparse.ArgumentTypeError(f"the arm picks 0 or more rows per layer, not {value}")
+        raise argparse.ArgumentTypeError(f"the run picks 0 or more rows per layer, not {value}")
     return value
 
 
