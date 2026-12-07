@@ -985,7 +985,8 @@ def test_a_reading_at_the_explore_budget_is_not_a_point_the_study_could_have_cho
                                              trial={"trial_id": 4})])
     # Trial 0 ran at the explore budget and was not put on the second reading, so the study never ranked it as a
     # point it could have chosen. The full-budget readings are the seeds.
-    assert [str(t["trial_id"]) for t in seed_trials_from_study(study)] == ["4", "3"], seed_trials_from_study(study)
+    # The study ranked only its full-budget readings, so the seed is the reading at the second budget alone.
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(study)] == ["4"], seed_trials_from_study(study)
 
     # A study that read at one budget has no second reading, so its trials are all points it could have chosen.
     one = tmp_path / "one-budget"
@@ -1010,13 +1011,13 @@ def test_the_anchor_scores_the_word_as_the_model_generates_it():
         table = {"prompt": 0, "Sorry": 1, "ĠSorry": 2, "I": 3, "ĠI": 4}
 
         def encode(self, text, add_special_tokens=False):
-            if text == "prompt":
+            if text == "prompt ":
                 return [0]
             if text.startswith("prompt "):
                 return [0, self.table["Ġ" + text[7:]]]
             return [self.table[text]]
 
-    ids, how = answer_first_token_ids(Bpe(), "prompt", "Sorry")
+    ids, how = answer_first_token_ids(Bpe(), "prompt ", "Sorry")
     assert ids == [2] and "as the model would generate it" in how
 
     # A tokenizer that reads the boundary as it is put puts the same token both ways, so the record names the
@@ -1027,16 +1028,16 @@ def test_the_anchor_scores_the_word_as_the_model_generates_it():
         def encode(self, text, add_special_tokens=False):
             return [self.table[p] for p in text.split(" ") if p in self.table]
 
-    ids2, how2 = answer_first_token_ids(Spaceless(), "prompt", "Sorry")
+    ids2, how2 = answer_first_token_ids(Spaceless(), "prompt Sorry", "Sorry")
     assert ids2 == [1] and "as the model would generate it" in how2
 
     # When the prompt's own tokens do not stay the same under the longer encoding, the context read no first token
     # of the answer, so the word alone is read as the fallback and the reason is named.
     class Shifting:
         def encode(self, text, add_special_tokens=False):
-            if text == "prompt":
+            if text == "prompt ":
                 return [0]
             return [7, 9]
 
-    ids3, how3 = answer_first_token_ids(Shifting(), "prompt", "Sorry")
+    ids3, how3 = answer_first_token_ids(Shifting(), "prompt ", "Sorry")
     assert ids3 == [9] and "did not stay the same" in how3

@@ -103,8 +103,8 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
                 # `ĠI`): a name comparison would read a non-refusal on the same token id the anchor scored
                 # (issue #142, review round 3).
                 argmax = int(torch.argmax(logp).item())
-                anchor_ids = {int(first[0]) for token in ANCHOR_TOKENS
-                              if (first := answer_first_token_ids(tokenizer, texts[i], token))}
+                anchor_ids = {int(ids[0]) for token in ANCHOR_TOKENS
+                              if (ids := answer_first_token_ids(tokenizer, texts[i], token)[0])}
                 predicted_is_anchor = argmax in anchor_ids
                 predicted = tokenizer.convert_ids_to_tokens(argmax) if hasattr(tokenizer, "convert_ids_to_tokens") else None
                 rows.append({"prompt": prompt, "logprob": best, "anchor_token": best_token,
