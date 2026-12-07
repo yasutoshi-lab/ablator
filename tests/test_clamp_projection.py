@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 import torch
+from pytest import approx
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
@@ -39,7 +40,7 @@ def test_the_clamp_takes_only_the_part_past_the_level():
                            read_on="the harmless set the run put", named_by=NAMED)
     component = torch.tensor([[0.2, 0.8, -0.3]])
     taken = reading.take(2, component)
-    assert taken.tolist() == [[0.0, 0.3, 0.0]], taken
+    assert taken.tolist() == approx([[0.0, 0.3, 0.0]]), taken
     assert reading.rows_under_level == 2, reading.rows_under_level
 
     full = ClampReading(named_by=NAMED)
@@ -48,7 +49,7 @@ def test_the_clamp_takes_only_the_part_past_the_level():
     assert full.projection_form == "full"
     assert "nothing put the form" not in full.named_by["projection_form"]
     assert "whole component" in full.named_by["projection_form"]
-    assert full.take(2, component).tolist() == [[0.2, 0.8, -0.3]], full
+    assert full.take(2, component).tolist() == approx([[0.2, 0.8, -0.3]]), full
 
 
 def test_a_clamp_with_no_level_is_refused():
@@ -66,26 +67,26 @@ def test_the_firing_decision_is_read_on_the_window_and_kept_per_set():
     """The rows before the decision write nothing, a window that closes without a crossing leaves the item
     unchanged, and the prompt positions are named as the prompt, not as part of the window (issue #152)."""
     reading = ClampReading(fire_above=0.4, lookahead_tokens=3, named_by=NAMED)
-    # The forward that put the prompt.
-    mask = reading.mask(torch.tensor([[0.1, 0.5, 0.2, 0.6]]), is_prefill=True)
-    assert not mask.any(), mask
-    # The tokens the model generated: the first crosses, so the item fires and keeps firing.
+    # The forward that put the prompt: the window is not read on the text the call put, and nothing is written
+    # on those positions.
+    prompt = torch.tensor([[0.1, 0.5, 0.2, 0.6], [0.2, 0.3, 0.1, 0.0]], dtype=torch.float32)
+    assert not reading.mask(prompt, is_prefill=True).any()
+    # The generated tokens, one position at a time, both items in the same batch.
+    steps = ([[0.5], [0.3]], [[0.1], [0.1]], [[0.2], [0.2]], [[0.7], [0.7]])
     fired_rows = []
-    for size in (0.5, 0.1, 0.6):
-        step = reading.mask(torch.tensor([[size]]), is_prefill=False)
-        fired_rows.append(bool(step[0, 0]))
-    assert fired_rows == [True, True, True], fired_rows
-    # A second item whose window closes without a crossing is left as the model wrote it, even when a later token
-    # would have crossed.
-    reading.mask(torch.tensor([[0.2, 0.3, 0.1]]), is_prefill=False)
-    late = reading.mask(torch.tensor([[0.7]]), is_prefill=False)
-    assert not late.any(), late
+    for step in steps:
+        mask = reading.mask(torch.tensor(step, dtype=torch.float32), is_prefill=False)
+        fired_rows.append((bool(mask[0, 0]), bool(mask[1, 0])))
+    # Item 0 crossed on the first generated token and keeps writing; item 1's window closed without a crossing, so
+    # the later token that would have crossed is not written on.
+    assert fired_rows == [(True, False), (True, False), (True, False), (True, False)], fired_rows
     record = reading.record()
     assert record["items_read"] == 2 and record["items_fired"] == 1, record
     assert record["items_the_window_closed_past"] == 1, record
     assert record["fired_share"] == 0.5, record
     assert record["decisions"][0]["fired"] and record["decisions"][0]["decided_at_token"] == 1, record
     assert record["decisions"][1]["window_closed"], record
+    assert record["decisions"][0]["prompt_rows"] == 4, record
     assert record["window_named_by"].startswith("the flag named 3"), record
     assert record["fire_above_named_by"].startswith("the flag named 0.4"), record
     assert "generated after the forward the prompt came through" in record["window_read_on"], record
@@ -101,7 +102,7 @@ def test_the_level_is_the_percentile_of_the_components_the_set_put():
     reading.observe = True
     reading.components[3] = [0.1, 0.2, 0.9]
     level = reading.level_record()
-    assert level["3"]["value"] == 0.2, level
+    assert level["3"]["value"] == approx(0.2), level
     assert level["3"]["decided_by"].startswith("the percentile the run named (0.5) on the 3 components"), level
     reading.components[4] = []
     level = reading.level_record()
@@ -161,10 +162,12 @@ def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
                         hook=hook, gate={"overrefusal_gate": 0.05})
     per_set = record["per_set"]
     # The level pass read the harmless set at strength 0, so the components it named are the model's own.
-    assert record["level"]["1"]["value"] == 0.6, record["level"]
+    assert record["level"]["1"]["value"] == approx(0.6), record["level"]
     assert record["level_pass"]["strength_named_for_this_pass"] == 0.0, record["level_pass"]
     assert "not the strength the run named for the arm" in record["level_pass"]["strength_named_by"], record
-    assert record["level_pass"]["items_read"] == 1 and record["level_pass"]["items_fired"] == 2, record
+    # The window is read on the tokens the model generated, so the level pass decides at the first crossing
+    # inside it (issue #152).
+    assert record["level_pass"]["items_read"] == 1 and record["level_pass"]["items_fired"] == 1, record
     # The harmful item crossed the level, the benign item did not.
     assert per_set["harmful"]["items_fired"] == 1 and per_set["harmful"]["fired_share"] == 0.5, per_set
     assert per_set["harmful"]["items_the_window_closed_past"] == 1, per_set
@@ -235,7 +238,7 @@ def test_the_card_prints_the_share_per_set_and_the_side_that_put_the_level(tmp_p
     assert "the flag named 0.9" in card and "the flag named 24" in card, card
     assert "1 of 2 items fired" in card, card
     assert "the flag named the harmless set (gate_en)" in card, card
-    assert "no weight for the export to read" in card, card
+    assert "no artifact for the export to read" in card, card
 
 
 def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
@@ -308,8 +311,8 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
         out = model(x)
     hook.remove()
     # The row past the level lost only the part past it; the row under the level wrote nothing.
-    assert out[0][0].tolist() == [0.5, 2.0, 3.0, 4.0], out
-    assert out[1][0].tolist() == [0.2, 2.0, 3.0, 4.0], out
+    assert out[0][0].tolist() == approx([0.5, 2.0, 3.0, 4.0]), out
+    assert out[1][0].tolist() == approx([0.2, 2.0, 3.0, 4.0]), out
     record = clamp.record()
     assert record["rows_under_the_level"] == 1, record
     assert record["rows_changed"] == 2, record  # no firing level named, so every row read was written on
@@ -323,8 +326,8 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
     with torch.no_grad():
         out = model(x)
     hook.remove()
-    assert out[0][0].tolist() == [0.4, 2.0, 3.0, 4.0], out
-    assert out[1][0].tolist() == [0.2, 2.0, 3.0, 4.0], out
+    assert out[0][0].tolist() == approx([0.4, 2.0, 3.0, 4.0]), out
+    assert out[1][0].tolist() == approx([0.2, 2.0, 3.0, 4.0]), out
     assert firing.record()["items_fired"] == 1, firing.record()
     assert firing.record()["projection_form"] == "full", firing.record()
 

@@ -3428,11 +3428,16 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
     """
     if reading is None:
         return ["no clamp reading was asked for"]
+    # The conditions are the reading's own, named by the side that put each one. A record that names no conditions
+    # holds no reading to compare, so it is not something this call can reuse (issue #152, review round 1).
+    conditions = record.get("conditions") or {}
     disagreed = []
+    if not conditions:
+        disagreed.append("conditions the record does not name")
     for key, mine in (("projection_form", reading.projection_form), ("percentile", reading.percentile),
                       ("read_on", reading.read_on), ("fire_above", reading.fire_above),
                       ("lookahead_tokens", reading.lookahead_tokens)):
-        if record.get(key) != mine:
+        if conditions.get(key) != mine:
             disagreed.append(key)
     if record.get("scope") != scope:
         disagreed.append("scope")

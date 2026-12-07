@@ -62,7 +62,7 @@ def test_a_set_that_labeled_too_few_items_estimates_no_row():
     assert record["enabled"] is False, record
     assert record["row_index"] is None, record
     assert "below the 3" in record["estimated_by"], record
-    assert "not read as a row of zeros" in record["estimated_by"], record
+    assert "does not read a row of zeros as a direction" in record["estimated_by"], record
     assert record["minimum_items_named"] == 3, record
 
 
