@@ -415,6 +415,39 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
     assert seed_trials_from_study(empty) == []
 
 
+def test_a_shape_study_seeds_the_points_that_study_put_on_the_shape_space():
+    """A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
+    strength trial carries no dimension of this run's space, so reading only the strength trials would leave the
+    shape sampler with nothing to draw around (issue #142, review round 9)."""
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+    from ablator.edit.search import StrengthSearch
+
+    shape_study = tmp_path / "shape"
+    shape_study.mkdir()
+    manifest_mod.init_manifest(shape_study, model="m", config="test", seed=0)
+    manifest_mod.append_event(shape_study, manifest_mod.load(shape_study), "edit", status="ok", arm="a",
+                              search_trace=[{"trial_id": 0, "refusal_rate": 0.1, "kl_ok": True, "over_ok": True,
+                                             "capability_ok": True, "energy_ok": True, "degeneration_ok": True}],
+                              shape_trials=[{"trial_number": 3,
+                                             "point": {"position": 0.4, "half_width": 0.3, "min_weight": 0.0,
+                                                       "kernel": "cosine"},
+                                             "chosen": {"refusal_rate": 0.05, "kl_ok": True, "over_ok": True,
+                                                        "capability_ok": True, "energy_ok": True,
+                                                        "degeneration_ok": True}}])
+    got = seed_trials_from_study(shape_study)
+    assert got and "position" in got[0] and got[0]["point_id"] == 3
+    assert "shape trials" in got[0]["read_from"]
+    assert "the earlier run" in got[0]["gates_read_by"]
+
+    # A shape trial that read no direction has no trial behind its point, so the point is not read as a feasible
+    # point of this run's sample.
+    search = object.__new__(StrengthSearch)
+    search._feasible = lambda t: bool(t.get("kl_ok"))
+    assert search._shape_point_feasible({"chosen": {"kl_ok": True}})
+    assert not search._shape_point_feasible({"point": {"position": 0.4}})
+
+
 def test_the_second_reading_fills_the_count_from_the_trials_the_run_read():
     """Fewer trials passed the gates than the count asks for, so the rest fill the slots: a longer generation can
     change a gate decision. A trial that read no refusal cannot take a slot (issue #142, review round 8)."""
@@ -424,7 +457,10 @@ def test_the_second_reading_fills_the_count_from_the_trials_the_run_read():
               {"trial_id": 1, "alpha_attn": 0.4, "alpha_mlp": 0.0, "ok": False, "refusal_rate": 0.1},
               {"trial_id": 2, "alpha_attn": 0.3, "alpha_mlp": 0.0, "ok": False, "refusal_rate": 0.3},
               {"trial_id": 3, "alpha_attn": 0.6, "alpha_mlp": 0.0, "ok": True, "refusal_rate": None,
-               "pruned_from_generation": {"skipped": "the refusal generation"}}]
+               "pruned_from_generation": {"skipped": "the refusal generation"}},
+              # The generation ran, but the judge labelled nothing: the trial has no reading on the measure the rule
+              # ranks, so it cannot take a slot either (issue #142, review round 9).
+              {"trial_id": 4, "alpha_attn": 0.7, "alpha_mlp": 0.0, "ok": True, "refusal_rate": None}]
     picked = top_candidates(trials, key_fn=lambda t: (t["refusal_rate"] is None, t["refusal_rate"] or 0.0),
                             feasible_fn=lambda t: t["ok"], k=3)
     assert [t["trial_id"] for t in picked] == [0, 1, 2]
@@ -528,6 +564,9 @@ def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_mo
     details = edit["details"]
     assert edit["status"] == "not applied"
     assert "nothing" in details["choice_read_on"]
+    # The rank search keeps its trials per rank, so the event carries them with the ranks they belong to
+    # (issue #142, review round 9).
+    assert details.get("rank_trials")
     # The pruned readings survive: which trials were skipped, and by how much the KL was past the multiple.
     trace = details["search_trace"]
     assert trace and all(t.get("pruned_from_generation") for t in trace)

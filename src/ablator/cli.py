@@ -1618,13 +1618,29 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     one, and an event that read nothing seeds nothing.
     """
     events = manifest_mod.load(source).get("events") or []
-    trials = [t for e in events if e.get("event") == "edit"
-              for t in (e.get("details") or {}).get("search_trace") or [] if isinstance(t, dict)]
+    details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
+    trials = [t for d in details for t in d.get("search_trace") or [] if isinstance(t, dict)]
+    # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
+    # strength trial carries no dimension of this run's space, so reading only the strength trials would leave the
+    # shape sampler with nothing to draw around (issue #142, review round 9).
+    # The shape point is read with the trial that study measured it on, so the gates that decided it stay with it.
+    # A shape trial that read no direction has no trial behind the point, so it is not read as a feasible point.
+    shapes: list[dict] = []
+    for detail in details:
+        for shape in detail.get("shape_trials") or []:
+            if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
+                continue
+            point = dict(shape["point"])
+            point["chosen"] = shape.get("chosen")
+            point["point_id"] = shape.get("trial_number")
+            # The measure the ranking reads is the value that study read on the point, not a value this run read.
+            point["refusal_rate"] = (shape.get("chosen") or {}).get("refusal_rate")
+            shapes.append(point)
     # The gates are the ones that study recorded, degeneration among them: a trial that passed four flags but
     # failed the degeneration gate there is not a point that study could have chosen (issue #142, review round 7).
     # A flag the source never wrote is not read as a gate this run decided, so it does not count against the trial.
     gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
-    pool = [t for t in trials if all(t.get(k, True) for k in gates)] or trials
+    pool = [t for t in trials + shapes if all(t.get(k, True) for k in gates)] or trials + shapes
     seeded = [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
                                                            t.get("refusal_rate") or 0.0))[:3]]
     for t in seeded:
@@ -1632,6 +1648,9 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         t["measured_by_this_run"] = False
         t["gates_read_by"] = ("the earlier run. This run reads the point as an initial point it can draw around, "
                               "not as a measurement it made (issue #142, review rounds 4 and 6)")
+        t["read_from"] = ("the shape trials that study put, as the point the shape space can draw around"
+                          if any(d in t for d in ("position", "half_width", "min_weight"))
+                          else "the strength trials that study put")
     return seeded
 
 
@@ -2007,8 +2026,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   layers_excluded=excluded_layers(num_layers, excluded),
                                   # A run that chose nothing still has to say which trials it read at which budget,
                                   # and which points another study put, so the record can be read and reproduced
-                                  # from a no-choice event as well (issue #142, review round 8).
+                                  # from a no-choice event as well. The rank search keeps its rescore blocks per
+                                  # rank, so they are carried with the ranks they belong to (issue #142, review
+                                  # rounds 8 and 9).
                                   rescored=result.get("rescored"),
+                                  rank_trials=result.get("rank_trials"),
                                   seeded_from=result.get("seeded_from"),
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")

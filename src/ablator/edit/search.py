@@ -121,11 +121,13 @@ def top_candidates(trials: list[dict], *, key_fn, feasible_fn, k: int) -> list[d
     """The trials to put on the second reading, filling the count the run was asked for (issue #142, review round 8).
 
     The gate-passing trials come first, then the trials the run read a refusal on. A trial whose generation was
-    skipped has no reading on the measure the rule ranks, so it cannot take a slot. The count is not cut short when
-    fewer trials passed the gates: a longer generation can change a gate decision, so the trials the run did read
-    are the ones the second budget can say something about.
+    skipped, or whose answers the judge could not label, has no reading on the measure the rule ranks, so it cannot
+    take a slot: for an energy rule such a trial can rank ahead of a trial the run actually judged and spend a
+    full-budget reading on a point the rule could not read (issue #142, review round 9). The count is not cut short
+    when fewer trials passed the gates: a longer generation can change a gate decision, so the trials the run did
+    read are the ones the second budget can say something about.
     """
-    readable = [t for t in trials if not t.get("pruned_from_generation")]
+    readable = [t for t in trials if not t.get("pruned_from_generation") and t.get("refusal_rate") is not None]
     feasible = [t for t in readable if feasible_fn(t)]
     rest = [t for t in readable if not feasible_fn(t)]
     return distinct_strength(sorted(feasible, key=key_fn) + sorted(rest, key=key_fn))[:k]
@@ -852,6 +854,15 @@ class StrengthSearch:
         """
         return scorers.rule_key(t, self.selection_rule)
 
+    def _shape_point_feasible(self, point: dict) -> bool:
+        """Whether a shape point passes the gates on the trial that study measured it on.
+
+        A point with no trial behind it read no gate, so it cannot be read as a feasible point of this run's
+        sample (issue #142, review round 9).
+        """
+        chosen = point.get("chosen")
+        return chosen is not None and self._feasible(chosen)
+
     def _seeded_record(self) -> dict | None:
         """The points the run took from another study, read as the initial points it drew around (issue #142).
 
@@ -1223,9 +1234,9 @@ class StrengthSearch:
                                  k=self.rescore_top_k)
             rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first and the "
                                       "rest filling the count the call named, one slot per strength. A trial whose "
-                                      "generation was skipped has no reading to rank, and a strength the run read "
-                                      "twice is one point, not two candidates (issue #142, review rounds 2, 6, 7 "
-                                      "and 8)")
+                                      "generation was skipped, or whose answers the judge could not label, has no "
+                                      "reading to rank, and a strength the run read twice is one point, not two "
+                                      "candidates (issue #142, review rounds 2, 6, 7, 8 and 9)")
             self.max_new_tokens = self._full_budget
             # The capability and degeneration references were cached on the readings the short budget produced.
             # Switching the budget has to invalidate them, or a full-budget trial is judged against a short
@@ -1261,9 +1272,10 @@ class StrengthSearch:
                               "and the choice is made on the values the full budget read. The two budgets are kept "
                               "apart because a rate read on a short answer is not the same measurement as the one "
                               "the report compares (issue #142, issue #8)") if rescored else
-                             ("nothing was put on the second reading: the run read no refusal on any trial, so the "
-                              "choice is read on the values the generation budget the call produced "
-                              "(issue #142, review round 6)")),
+                             ("nothing was put on the second reading: the run read no refusal on any trial — every "
+                              "trial was pruned before its generation, or the judge could not label its answers — "
+                              "so the choice is read on the values the generation budget the call produced "
+                              "(issue #142, review rounds 6 and 9)")),
                 "short_budget_readings": sorted(ids),
                 "full_budget_readings": sorted(new_ids),
                 "not_rescored": sorted(t["trial_id"] for t in self.trace.trials
@@ -1523,7 +1535,7 @@ class StrengthSearch:
             categoricals["acquisition"] = tuple(a for a in acquisitions if "acquisition" not in fixed_values)
         sampler = (ShapeTPE(dims=dims, ranges=SHAPE_RANGES, categoricals=categoricals,
                             key_fn=lambda p: self._select_key(p["chosen"]),
-                            feasible_fn=lambda p: self._feasible(p.get("chosen")),
+                            feasible_fn=self._shape_point_feasible,
                             front_fn=(lambda sample: self._front_of_sample([p["chosen"] for p in sample]))
                             if len([o for o in self.scorers["objectives"] if o["direction"] != "none"]) > 1
                             else None, fixed=fixed_values)
