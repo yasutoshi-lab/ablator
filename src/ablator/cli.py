@@ -1699,10 +1699,13 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         seen: set = set()
         out: list[dict] = []
         for trial in sorted(pool, key=lambda t: (t.get("refusal_rate") is None, t.get("refusal_rate") or 0.0)):
-            mark = tuple(trial.get(f) for f in key)
-            if mark in seen:
-                continue
-            seen.add(mark)
+            # The point is read as the parts the record names for it. A trial that names none of them carries no
+            # point to compare, so it stands as its own reading rather than joining the ones beside it.
+            named = tuple(trial.get(f) for f in key if f in trial)
+            if named:
+                if named in seen:
+                    continue
+                seen.add(named)
             out.append(dict(trial))
             if len(out) == MAX_SEED_POINTS:
                 break
