@@ -149,7 +149,7 @@ def test_the_run_records_which_sampler_produced_its_trials(tiny_model_and_tokeni
                             benign=PromptSet("b", ["p1"]),
                             search_sampler="tpe", tpe_trials=6, tpe_seed=7)
 
-    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False) -> dict:
+    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False, alpha_in=0.0) -> dict:
         # Feasibility is not an interval over the range here, which is exactly the case the sampler
         # is for: the search's bisection could not have found the second region.
         # Feasibility is not an interval over the range here: the gates are what the sampler reads, so
@@ -200,7 +200,7 @@ def test_binary_search_stays_the_default_and_says_so(tiny_model_and_tokenizer, m
                             harmful_dev=PromptSet("h", ["p1"]), harmless=PromptSet("g", ["p1"]),
                             benign=PromptSet("b", ["p1"]))
 
-    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False) -> dict:
+    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False, alpha_in=0.0) -> dict:
         t = {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp, "kl": 0.0,
              "refusal_rate": 0.0, "overrefusal": 0, "kl_ok": True, "over_ok": True,
              "capability_ok": True, "energy_ok": True, "at_ceiling": alpha_attn >= 1.0,
