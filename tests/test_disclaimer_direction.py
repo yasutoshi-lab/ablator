@@ -123,3 +123,6 @@ def test_a_split_edit_that_named_the_disclaimer_reading_applies_both_stages(tiny
     assert "not one of the rows the K was decided on" in order, edit
     assert "1..2 (deflection stage)" in order, edit
     assert "then 2..3 (disclaimer stage)" in order, edit
+    # The rank the record names belongs to the stage that searched it, not to the row this stage put on top
+    # (issue #152, review round 2).
+    assert "the stage that searched the rank" in disclaimer_stage.get("kept_apart_from", ""), disclaimer_stage

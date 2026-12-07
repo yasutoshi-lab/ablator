@@ -160,10 +160,13 @@ class ClampReading:
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
         if self.first_module_of_set is None:
             self.first_module_of_set = module_key
-        if is_prefill:
-            # The forward that put the prompt names the items its positions hold (issue #152, review round 1).
-            self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
-            self.next_item += int(sizes.shape[0])
+        if is_prefill and module_key == self.first_module_of_set:
+            # The forward that put the prompt names the items its positions hold. Several hooked modules read the
+            # same prompt, so the mapping is put once per batch by the module that first saw it; a mapping put by
+            # each module would move the items and split the decision between them (issue #152, review round 2).
+            if not self.batch_items:
+                self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
+                self.next_item += int(sizes.shape[0])
         elif not self.batch_items and module_key == self.first_module_of_set:
             # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
             # that first read the set names the batch, so a set read in several batches does not advance the order
@@ -404,11 +407,15 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         clamp.measuring = True
         generate(model, tokenizer, sets[level_set])
         level = clamp.level_record()
-        # The level the reading answered is what the clamp can apply from here on. A layer the set answered nothing
-        # on keeps no level, and the record names it as nothing read instead of running the clamp on an empty level.
-        for key, entry in level.items():
-            if entry.get("value") is not None:
-                clamp.reference[int(key)] = float(entry["value"])
+        # A reading that put no percentile read no level, so the level pass puts nothing to apply and the record
+        # names it as no level read. A firing-only reading is not a clamp (issue #152, review round 2).
+        if clamp.percentile is not None:
+            # The level the reading answered is what the clamp can apply from here on. A layer the set answered
+            # nothing on keeps no level, and the record names it as nothing read instead of running the clamp on an
+            # empty level.
+            for key, entry in level.items():
+                if isinstance(entry, dict) and entry.get("value") is not None:
+                    clamp.reference[int(key)] = float(entry["value"])
         clamp.measuring = False
         level_pass = clamp.record()
         level_pass["strength_named_for_this_pass"] = 0.0
@@ -446,6 +453,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         hook.remove()
 
     return {
+        # The scope the judge read the answers on is one of the conditions the record can be reused under, so it
+        # stays with the record and not only with the call that made it (issue #152, review round 2).
+        "scope": scope,
         "conditions": {
             "projection_form": clamp.projection_form,
             "form_named_by": clamp.named_by["projection_form"],

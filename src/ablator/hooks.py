@@ -40,18 +40,24 @@ from .evaluate.clamp import ClampReading
 OPERATIONS = ("removal", "addition")
 
 
-def component_rows(t: torch.Tensor) -> torch.Tensor:
+def component_rows(t: torch.Tensor, basis_rows: int = 1, has_batch: bool = True) -> torch.Tensor:
     """The component read as one row per position, so the decision is read per item (issue #152).
 
-    A forward that put no batch axis, or a rank-1 direction that answers one number per position, is read as one
-    row of positions. A multi-row basis is read on its rows, and the size that decides is the largest of them, so
-    a run that reads three rows counts one decision, not three.
+    `basis_rows` is the number of rows the direction holds, which the hook knows and the shape alone does not: a
+    multi-row basis answers one number per item at a decode step, and reading that axis as positions would count
+    one token as several (issue #152, review round 2). `has_batch` is the axis the input came in on: the rows are
+    the items when the forward put a batch axis, and positions when it put none.
     """
     if t.dim() == 0:
         return t.reshape(1, 1)
-    if t.dim() == 1:
-        return t.reshape(1, -1)
-    return t.max(dim=-1).values if t.dim() == 3 else t
+    # The size that decides is the largest of the basis rows, so a run that reads three rows counts one decision,
+    # not three (issue #152).
+    decided = t.max(dim=-1) if basis_rows > 1 else t
+    if decided.dim() == 1:
+        # The axis is the items when the forward came in with a batch axis, and the positions when it did not
+        # (issue #152, review round 2).
+        return decided.reshape(-1, 1) if has_batch else decided.reshape(1, -1)
+    return decided
 
 
 def apply_change(taken: torch.Tensor, changed: torch.Tensor) -> torch.Tensor:
@@ -247,21 +253,28 @@ class AblationHook:
             x32 = x.to(torch.float32)
             if r_local.dim() == 0:
                 delta = alpha * (r_local * r_local) * x32
-            elif self.clamp is None:
-                # No clamp was put, so the input side runs the whole projection, which is the path the weight edit
-                # takes (issue #152, review round 1).
-                component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
-                delta = alpha * ((component @ r_local) if component.dim() == 3
-                                 else component.unsqueeze(-1) * r_local)
             else:
-                component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
-                sizes = component_rows(component.abs())
-                self.clamp.observe_components(int(layer), component)
-                taken = apply_change(self.clamp.take(int(layer), component),
-                    self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
-                                    module_key=self._module_key(module_name, layer)))
-                delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
-                         else alpha * taken @ r_local)
+                if self.clamp is None:
+                    # No clamp was put, so the input side runs the whole projection, which is the path the weight
+                    # edit takes (issue #152, review round 1). The shape follows the direction's rank, not the
+                    # component's, so a multi-row basis is multiplied as a matrix (issue #152, review round 2).
+                    if r_local.dim() == 1:
+                        delta = alpha * (x32 @ r_local).unsqueeze(-1) * r_local
+                    else:
+                        delta = alpha * (x32 @ r_local.T) @ r_local
+                else:
+                    component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
+                    sizes = component_rows(component.abs(),
+                                           basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
+                                           has_batch=x.dim() >= 2)
+                    self.clamp.observe_components(int(layer), component)
+                    # The forward that put the token axis is the prompt, so the window is read on the tokens the
+                    # model generated after it (issue #152).
+                    taken = apply_change(self.clamp.take(int(layer), component),
+                                         self.clamp.mask(sizes, is_prefill=x.dim() == 3,
+                                                         module_key=self._module_key(module_name, layer)))
+                    delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
+                             else alpha * taken @ r_local)
             sign = -1.0 if self.operation == "removal" else 1.0
             return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
 
@@ -324,10 +337,14 @@ class AblationHook:
                     taken = component
                 else:
                     component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
-                    sizes = component_rows(component.abs())
+                    sizes = component_rows(component.abs(),
+                                           basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
+                                           has_batch=y_eff.dim() >= 2)
                     self.clamp.observe_components(int(layer), component)
                     taken = self.clamp.take(int(layer), component)
-                    changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                    # The forward that put the token axis is the prompt; a decode step answers one number per item
+                    # per row, so the basis rows are not read as positions (issue #152, review round 2).
+                    changed = self.clamp.mask(sizes, is_prefill=y_eff.dim() == 3,
                                               module_key=self._module_key(module_name, layer))
                     taken = apply_change(taken, changed)
                 if r_local.dim() == 1:

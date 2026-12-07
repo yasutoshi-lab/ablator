@@ -2621,6 +2621,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
                       "post_norm_correction": bool(dis_stats.get("post_norm_correction")),
                       "stages": stages,
                       "stage_order_named_by": order}
+        # The rank, the trials and the strengths the record names belong to the stage that searched them. The
+        # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
+        # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
+        # numbers the last stage read.
+        for key in ("rank", "rank_trials", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
+                    "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
+            if key in result:
+                dis_result[key] = result[key]
+        dis_stage["kept_apart_from"] = ("the stage that searched the rank. The top-level rank, trials and strengths "
+                                        "the record names are that stage's choice, not this stage's, because this "
+                                        "stage searched its strength on the disclaimer row alone (issue #152, "
+                                        "review round 2)")
         result = dis_result  # the last stage's KL and refusal, read against the original base
         # The top-level energy numbers come from the stage that ran last, so a run that put the disclaimer row on top
         # names them as the disclaimer stage's (issue #152, review round 1).
@@ -4609,10 +4621,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
                            "rows_named_by": ("the flag named the disclaimer split, so the reading runs on the row "
                                              f"the estimate put on the items the {judge.language} disclaimer set "
                                              "labeled (issue #152)")}
-        elif edit_cfg.get("rank"):
+        elif edit_cfg.get("rank") and rows.dim() == 2:
             rows = rows[: int(edit_cfg["rank"])]
             row_reading["rows_read"] = f"the first {int(edit_cfg['rank'])} rows, the rank the record names"
             row_reading["rows_named_by"] = "the rank the edit's record put, not a rank this call chose (issue #152)"
+        elif edit_cfg.get("rank"):
+            # A stored single-row direction has no rows to slice: the rank names a count of rows, so cutting a
+            # one-dimensional vector would cut the hidden dimension and leave a vector the hook cannot read as a
+            # direction (issue #152, review round 2).
+            row_reading["rows_named_by"] = ("the rank the edit's record put names a number of rows, and the stored "
+                                            "direction holds one row, so the reading runs on the whole row. The "
+                                            "rank is not read as a slice of the hidden dimension (issue #152, "
+                                            "review round 2)")
         gammas = (sufficiency.gains_for(base_model, layers) if getattr(args, "post_norm_gains", False) else None)
 
         def generate(model, tokenizer, prompts):

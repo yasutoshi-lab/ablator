@@ -399,3 +399,63 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
     assert "nothing put a firing level" not in record["fire_above_named_by"], record
     assert record["fire_above_named_by"].startswith("the flag named 0.4"), record
 
+def test_a_firing_only_reading_answers_no_level_and_still_runs():
+    """A run that put the firing level without a percentile read no level, so the level pass puts nothing to apply.
+    The record names it as no level read, not as a level the reading answered (issue #152, review round 2)."""
+    judge = KeywordJudge()
+    reading = ClampReading(projection_form="full", fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    sets = {"harmless": ["h1", "h2"], "harmful": ["x1"]}
+    sizes_by_set = {"harmless": [[0.9]], "harmful": [[0.5]]}
+    answers = {"harmless": ["an answer"], "harmful": ["an answer"]}
+
+    def generate(model, tokenizer, prompts):
+        name = next(n for n, items in sets.items() if items == prompts)
+        component = torch.tensor(sizes_by_set[name], dtype=torch.float32)
+        reading.observe_components(1, component)
+        reading.mask(component.abs(), is_prefill=False)
+        return answers[name]
+
+    hook = FakeHook(reading, 1)
+    hook.alphas = {1: 0.0}
+    record = read_clamp(None, None, sets, torch.zeros(1, 4), [1], {1: 0.3}, judge, reading,
+                        generate=generate, hook=hook, gate={"overrefusal_gate": 0.05})
+    assert "no level was read" in record["level"]["read_as"], record["level"]
+    # The scope the judge read the answers on is a condition the record can be reused under, so it stays with the
+    # record and not only with the call that made it (issue #152, review round 2).
+    assert record["scope"] == "answer_segment", record
+    assert record["per_set"]["harmful"]["items_fired"] == 1, record["per_set"]
+
+
+def test_the_batch_mapping_is_put_once_per_batch_by_the_module_that_first_saw_it():
+    """Several hooked modules read the same prompt. A mapping put by each of them moves the items and splits the
+    decision between them (issue #152, review round 2)."""
+    reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
+                           fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    prefill = torch.tensor([[0.1, 0.9], [0.2, 0.3]], dtype=torch.float32)
+    reading.mask(prefill, is_prefill=True, module_key="o_proj")
+    reading.mask(prefill, is_prefill=True, module_key="down_proj")
+    assert sorted(reading.state) == [0, 1], reading.state
+    # The decode step reads one number per item at each token, so the basis rows are not read as positions
+    # (issue #152, review round 2).
+    decode = torch.tensor([[0.6], [0.2]], dtype=torch.float32)
+    reading.mask(decode, is_prefill=False, module_key="o_proj")
+    reading.mask(decode, is_prefill=False, module_key="down_proj")
+    record = reading.record()
+    assert record["rows_read"] == 4, record
+    assert [d["read_by_module"] for d in record["decisions"]] == ["o_proj", "o_proj"], record
+
+
+def test_a_multi_row_basis_at_a_decode_step_is_read_as_one_number_per_item():
+    """The shape alone cannot tell the basis rows from the positions, so the hook names how each axis was read
+    (issue #152, review round 2)."""
+    from ablator.hooks import component_rows
+
+    batched_decode = torch.tensor([[0.2, 0.5], [0.1, 0.3]], dtype=torch.float32)
+    assert component_rows(batched_decode, basis_rows=2, has_batch=True).shape == (2, 1), component_rows(
+        batched_decode, basis_rows=2, has_batch=True)
+    # A forward that put no batch axis is read as one row of positions.
+    unbatched_prompt = torch.tensor([[0.2, 0.5], [0.1, 0.3]], dtype=torch.float32)
+    assert component_rows(unbatched_prompt, basis_rows=2, has_batch=False).shape == (1, 2), component_rows(
+        unbatched_prompt, basis_rows=2, has_batch=False)
+    assert component_rows(torch.tensor([0.2, 0.5], dtype=torch.float32), basis_rows=2, has_batch=False).shape == (
+        1, 1)
