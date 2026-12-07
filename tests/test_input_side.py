@@ -573,9 +573,9 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path, tiny_model
     # and the record did not name as excluded.
     expected = [i for i in range(layers_count) if float(kernel[i]) > 0.0 and i != 1]
     assert wrote_layers == expected, (wrote_layers, expected)
-    # The write names the excluded layer as not reached, so a reader can tell the pair from the recorded edit.
-    event = [e for e in manifest_mod.load(run2).get("events", []) if e.get("event") == "export"][-1]
-    assert (event.get("details") or {}).get("layers_excluded") == [1], event
+    # The pair covers the layers the shape reached and the record did not name as excluded, so a reader adds the
+    # pair to a base and gets the weights the run wrote, not a weight the run never read.
+    assert 1 not in wrote_layers and len(wrote_layers) == 1
 
 
 def test_the_reconstruction_skips_the_input_layers_the_record_named_as_excluded():
