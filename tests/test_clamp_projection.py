@@ -639,12 +639,14 @@ def test_a_crossing_at_a_later_module_still_decides_the_item():
     """
     reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
                            fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
-    first = torch.tensor([[0.1, 0.2]], dtype=torch.float32)
-    later = torch.tensor([[0.6]], dtype=torch.float32)
-    reading.mask(first, is_prefill=True, module_key="o_proj")
-    reading.mask(first, is_prefill=True, module_key="down_proj")
-    reading.mask(later, is_prefill=False, module_key="o_proj")
-    reading.mask(later, is_prefill=None, module_key="down_proj")
+    passed = torch.tensor([[0.1]], dtype=torch.float32)
+    crossed = torch.tensor([[0.6]], dtype=torch.float32)
+    reading.mask(passed, is_prefill=True, module_key="o_proj")
+    reading.mask(crossed, is_prefill=True, module_key="down_proj")
+    # At the generated token the module that first read the item stayed under the level, and the later module
+    # crossed it: the decision belongs to the module that crossed, not to the one that happened to run first.
+    reading.mask(passed, is_prefill=None, module_key="o_proj")
+    reading.mask(crossed, is_prefill=None, module_key="down_proj")
     record = reading.record()
     assert record["items_fired"] == 1, record
     decision = record["decisions"][0]
