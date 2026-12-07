@@ -27,7 +27,7 @@ class FakeWriter:
 
 
 @pytest.fixture
-class Applied(list):
+class RecordedCalls(list):
     """The calls the replay made, and the keywords each call was given (issue #144, review round 12)."""
 
     def __init__(self):
@@ -36,7 +36,7 @@ class Applied(list):
 
 
 def applied(monkeypatch):
-    calls = Applied()
+    calls = RecordedCalls()
     monkeypatch.setattr(cli, "pinned_commit",
                         lambda edit_cfg, prov, model, revision: ({"loaded_by_this_call": True}, "test-revision"))
     monkeypatch.setattr(cli, "same_base_as_recorded", lambda loaded, edit_cfg, prov: True)
