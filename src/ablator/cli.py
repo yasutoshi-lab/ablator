@@ -6487,6 +6487,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="proposals per stage under --search-sampler tpe. Each proposal is a full "
                         "trial, so this is the cost knob the iterations flag is for binary search "
                         "(issue #5)")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
+                   help="the pattern set the trials are judged on. The search rates are what the rule reads, so "
+                        "a run that names another language cannot report them as the English set every recorded "
+                        "run used (issue #145, review round 2). Nothing named reads the English set, and the "
+                        "trial record says the set it read.")
     p.set_defaults(fn=cmd_edit, config="edit")
 
     p = sub.add_parser("sufficiency", help="the sufficiency arms read through the engine addition hook (issue #206)")
