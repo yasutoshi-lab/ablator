@@ -4691,7 +4691,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         covered = [i for i, k in enumerate(kernel) if float(k) > 0]
         layers = covered or [int(layer)]
         if covered and int(layer) not in covered:
-            row_reading_layers = ("the layers the kernel covers, not the layer the direction was read at",)
+            row_reading_layers = "the layers the kernel covers, not the layer the direction was read at"
         else:
             row_reading_layers = (f"the layers the kernel covers, which include the layer the direction was read "
                                   f"at ({int(layer)})")
@@ -4711,6 +4711,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                            "rows_named_by": ("the flag named the disclaimer split, so the reading runs on the row "
                                              f"the estimate put on the items the {judge.language} disclaimer set "
                                              "labeled (issue #152)")}
+        elif edit_cfg.get("taxonomy_stages") and rows.dim() == 2:
+            # The stages name their own row ranges, so the reading slices inside the stage loop. Cutting the basis to
+            # the top-level rank here would give the later stages an empty direction (issue #152, review round 8).
+            row_reading["rows_named_by"] = ("the whole stored basis. Each stage's own row range is applied inside the "
+                                           "stage loop, as the edit record names it (issue #152, review round 8)")
         elif edit_cfg.get("rank") and rows.dim() == 2:
             rows = rows[: int(edit_cfg["rank"])]
             row_reading["rows_read"] = f"the first {int(edit_cfg['rank'])} rows, the rank the record names"
@@ -4792,6 +4797,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 record["rows"] = {"rows_read": ("the rows each stage projected onto, kept per stage (issue #152, "
                                                 "review round 7)"),
                                   "rows_named_by": "the stages the edit record put (issue #152, review round 7)"}
+                record["compared_with"] = {"read_as": ("the weight-edit side on the same items under the same "
+                                                       "conditions, read per stage. The hook wrote no weight, so the "
+                                                       "numbers the weight-edit side would put are held apart from "
+                                                       "this reading (issue #152, review round 8)"),
+                                           "arm_numbers": None,
+                                           "kept_apart_from": ("the pooled per-set column. A staged run ran each "
+                                                               "stage on its own rows at its own strengths, so one "
+                                                               "column would read several readings as one (issue "
+                                                               "#152, review round 8)")}
             else:
                 record = read_clamp(base_model, tokenizer, sets, rows, layers,
                                     {int(l): float(strength[int(l)]) for l in layers},
@@ -4815,7 +4829,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         stage_strengths = "; ".join(f"{stage.get('role')} stage: attn {stage.get('alpha_attn')}, "
                                     f"mlp {stage.get('alpha_mlp')}, in {stage.get('alpha_in')}"
                                     for stage in recorded_stages)
-        record["layers_named_by"] = (row_reading_layers[0] + (
+        record["layers_named_by"] = (row_reading_layers + (
             f". Each stage ran at the strength the edit record named for it ({stage_strengths}). The reading ran the "
             "stages apart because a single strength over the whole basis is not the intervention the edit record "
             "describes (issue #152, review round 7)."
