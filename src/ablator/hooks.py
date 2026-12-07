@@ -52,7 +52,7 @@ def component_rows(t: torch.Tensor, basis_rows: int = 1, has_batch: bool = True)
         return t.reshape(1, 1)
     # The size that decides is the largest of the basis rows, so a run that reads three rows counts one decision,
     # not three (issue #152).
-    decided = t.max(dim=-1) if basis_rows > 1 else t
+    decided = t.max(dim=-1).values if basis_rows > 1 else t
     if decided.dim() == 1:
         # The axis is the items when the forward came in with a batch axis, and the positions when it did not
         # (issue #152, review round 2).
