@@ -334,6 +334,10 @@ class StrengthSearch:
         # The reuses are counted per search and kept across the shape trials, because the record that reads them
         # describes the whole shape search (issue #194, review round 1).
         self._reuses_across_trials = 0
+        # Which run of this searcher put a point. The trace is not cleared between runs, so a point read from it
+        # has to name the run that measured it: the second run cannot be read as having measured a point an earlier
+        # run put on another direction (issue #194, review round 2).
+        self._run_number = 0
         # The paths that leave work out can be read against the paths that do not: the trace and the choice have to
         # match either way, so the suite can turn the skips off and compare them (issue #194).
         self.skip_duplicate_work = True
@@ -538,14 +542,24 @@ class StrengthSearch:
             # #194). What the run left out is named here, not read as a measurement it made.
             reused = dict(earlier)
             reused["measured_again"] = False
+            source = earlier.get("put_by_run_named_by")
+            reused["read_from_run"] = earlier.get("put_by_run")
             reused["read_as"] = (f"the point trial {earlier['trial_id']} already measured, at the same strengths, "
                                   f"on the same rows and the same generation budget ({self.max_new_tokens}). The "
-                                  "run did not measure it again (issue #194)")
+                                  f"point was made on {source} and read by "
+                                  + (f"run {self._run_number} of this searcher" if self._run_number else
+                                     "a call the caller made outside a run")
+                                  + ", so the reading belongs to the run that made it and not to the one that took "
+                                    "it from the trace (issue #194, review round 2)")
             self._alpha_reuses.append({"point": [float(alpha_attn), float(alpha_mlp),
                                                  (None if alpha_in is None else float(alpha_in))],
                                        "read_from_trial": earlier["trial_id"],
-                                       "read_as": "the reading was taken from the trace, not made again "
-                                                  "(issue #194)"})
+                                       "read_from_run": earlier.get("put_by_run"),
+                                       "read_by_run": self._run_number,
+                                       "read_as": ("the reading was taken from the trace, not made again. The point "
+                                                  f"was measured on run {earlier.get('put_by_run')}, so this run "
+                                                  "reads it as that run's measurement (issue #194, review round "
+                                                  "2)")})
             self._reuses_across_trials += 1
             return reused
         if self._snapshot is None:
@@ -671,6 +685,13 @@ class StrengthSearch:
             # The trial's number in the trace, so the front and the rule can name the trial they read
             # (issue #141). A choice that names a value cannot be read back without the number.
             "trial_id": len(self.trace.trials),
+            # Which run of this searcher made this measurement (issue #194, review round 2). A run that read the
+            # point from the trace is not the run that made it, and a trial the caller called outside a run cannot
+            # be attributed to a run at all.
+            "put_by_run": (self._run_number if self._run_number else None),
+            "put_by_run_named_by": ("no run was named: the caller called the trial directly, so the point cannot "
+                                    "be attributed to a run of this searcher (issue #194, review round 2)"
+                                    if not self._run_number else f"run {self._run_number} of this searcher"),
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
             # The strength the run named for the input side is kept apart from the two output strengths,
             # so the record can say how much of the change came from reading the residual (issue #144).
@@ -1375,6 +1396,9 @@ class StrengthSearch:
         # measurement (issue #194, review round 1).
         self._base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
+        # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
+        # run while the trace keeps what the runs before it put (issue #194, review round 2).
+        self._run_number += 1
         self._measured_by_point = {}
         self._alpha_reuses = []
         self._reuses_across_trials = 0
@@ -1579,7 +1603,10 @@ class StrengthSearch:
                                 "the same strengths on the same rows at the same generation budget answer the same "
                                 "numbers, and the reading is taken from the trial the trace already put (issue "
                                 "#194). A point that only put a number on the range and was never measured is not "
-                                "read as a measurement."),
+                                "read as a measurement. The point names the run that measured it: a second run of "
+                                "the same searcher cannot be read as having measured a point an earlier run put on "
+                                "another direction (issue #194, review round 2)."),
+                    "run_named_by": (f"run {getattr(self, '_run_number', 0)} of this searcher"),
                 },
                 "base_logits": {
                     "batches_forwarded": getattr(self, "_base_cache_reads", {}).get("batches_forwarded", 0),
