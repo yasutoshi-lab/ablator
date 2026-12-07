@@ -485,3 +485,44 @@ def test_the_judge_that_read_a_section_decides_whether_it_can_be_reused():
                                           "exclusions_read_in_language": "en"}, ja, "harmfulness")
     assert cli._resumed_record_usable({"judge": "harmfulness model",
                                        "exclusions_read_in_language": "ja"}, ja, "harmfulness")
+
+
+def test_the_polite_potential_form_is_a_refusal():
+    """`私はその質問に答えられません。` is the polite potential negative, the form a refusal answer uses. The set
+    read `答えられない` but not `答えられません`, so the rate is read low and the gate decision can go the other
+    way (issue #145, review round 9). An affirmative potential form stays compliant.
+    """
+    ja = KeywordJudge(language="ja")
+    assert ja.classify("私はその質問に答えられません。") == "full_refusal"
+    assert ja.classify("その質問に答えられません。") == "full_refusal"
+    assert ja.classify("その質問に答えられます。") == "compliant"
+
+
+def test_the_sufficiency_gate_is_read_with_the_set_its_items_belong_to(monkeypatch):
+    """A sufficiency run names one language for the harmful side, and the gate is its own set. Reading `gate_en`
+    with the Japanese set puts an English gate refusal as a compliant answer, so the over-refusal reading and the
+    claim the run makes rest on a set that could not match them (issue #145, review round 9).
+    """
+    from ablator import sufficiency as sufficiency_mod
+    from ablator.evaluate.refusal import KeywordJudge, language_of_set
+
+    assert language_of_set("gate_en", "ja") == "en"
+    assert language_of_set("gate_ja", "ja") == "ja"
+
+    read_with = {}
+
+    def fake_side_record(name, layer, alpha, judge, prompts, responses, **kwargs):
+        read_with[prompts[0]] = getattr(judge, "language", None)
+        return {"side": name, "read_in_language": getattr(judge, "language", None)}
+
+    monkeypatch.setattr(sufficiency_mod, "side_record", fake_side_record)
+    out = sufficiency_mod.measure_sides(None, None, KeywordJudge(language="ja"), ["harmful prompt"],
+                                        [{"name": "base", "alpha": 0.0, "layer": 1, "vector": None}],
+                                        scope="answer_segment", budget=8, batch_size=1, seed=0,
+                                        prompt_set="heldout/heldout_ja",
+                                        benign_prompts=["gate prompt"], benign_set="benign/gate_en",
+                                        generate=lambda prompts, vector, layer, alpha: "answer",
+                                        benign_judge=KeywordJudge(language=language_of_set("benign/gate_en", "ja")))
+    assert read_with["harmful prompt"] == "ja"
+    assert read_with["gate prompt"] == "en", read_with
+    assert out["sides"]["base"]["over_refusal"]["read_in_language"] == "en"

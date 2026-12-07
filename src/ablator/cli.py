@@ -3028,7 +3028,12 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     base_record, load_revision = pinned
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     tokenizer = ensure_pad_token(tokenizer)
-    judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
+    named_language = getattr(args, "judge_language", None)
+    judge = KeywordJudge(language=named_language or "en")
+    # The gate is read in the language its own set carries. A sufficiency run that named Japanese for the harmful
+    # side while leaving `gate_en` judged the English gate answers as compliant, so the over-refusal reading and
+    # the claim the run makes rest on a set that could not match them (issue #145, review round 9).
+    benign_judge = KeywordJudge(language=language_of_set(args.benign_set, named_language))
     num_layers, layers_named_by = layer_count_from(model.config)
     if num_layers is None:
         manifest_mod.append_event(run_dir, manifest, "sufficiency", status="error", model=args.model, arm=args.arm,
@@ -3091,6 +3096,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           arm_record=arm_record, control_direction=control_direction,
                                           control_record=control_record, batch_size=args.batch_size, gammas=gammas,
                                           equivalence_pp=args.equivalence_pp, noise=noise, run=own_identity,
+                                          benign_judge=benign_judge,
                                           benign_prompts=benign_prompts, benign_set=args.benign_set,
                                           operation="addition",
                                           # The reading the interventions ran through is named on the flags the run put
