@@ -679,7 +679,7 @@ def test_the_prompt_is_named_by_the_call_that_first_read_the_batch():
     assert record["items_fired"] == 0, record
     decision = record["decisions"][0]
     assert decision["cannot_tell_rows"] == 1, decision
-    assert "named as not read" in decision["cannot_tell_named_by"], decision
+    assert "names these rows as not read" in decision["cannot_tell_named_by"], decision
     assert "the first call the hook saw for the batch" in record["prompt_named_by"], record
     # The module that named the prompt cannot run twice in the same forward, so its next call is a generated token
     # and the window starts there.

@@ -224,15 +224,13 @@ class ClampReading:
             # forward (issue #152, review round 11).
             is_prompt = bool(is_prefill)
             if self.batch_opened:
-                if is_prompt:
-                    # The caller read the shape and named this forward as the prompt, so every hooked module that
-                    # ran in it read the prompt. The name still belongs to the call that put it first, and the
-                    # phase is closed by this name: a module that reads a single-position call after it cannot be
-                    # told from a generated token (issue #152, review round 12).
-                    if self.batch_prompt_named_by is None:
-                        self.batch_prompt_named_by = module_key
-                else:
-                    self.batch_started = True
+                # A name the caller put for a prompt forward belongs to the call that put it first, and it closes
+                # the phase for the forwards after it: a module that reads a single-position call after the name
+                # cannot be told from a generated token, so those rows are named as not read (issue #152, review
+                # round 12).
+                if is_prompt and self.batch_prompt_named_by is None:
+                    self.batch_prompt_named_by = module_key
+                self.batch_started = True
         if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
