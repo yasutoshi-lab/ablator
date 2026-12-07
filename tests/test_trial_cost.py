@@ -195,3 +195,78 @@ def test_seeded_points_put_density_but_are_not_this_runs_choice():
     # It is not a trial this run measured, so it cannot be the point the run chose.
     pool = [p for p in sampler.observed if sampler.feasible_fn(p) and p.get("measured_by_this_run", True)]
     assert seeded not in pool
+
+
+def test_the_run_refuses_a_prune_factor_below_the_gate(monkeypatch, tmp_path):
+    from ablator.cli import main
+
+    run = tmp_path / "run"
+    run.mkdir()
+    code = main(["edit", "--model", "m", "--run-dir", str(run), "--device", "cpu",
+                 "--prune-kl-factor", "0.5", "--iterations", "1"])
+    assert code == 2
+
+
+def test_the_run_refuses_seeding_a_search_that_puts_no_density_on_a_sample(monkeypatch, tmp_path):
+    from ablator.cli import main
+
+    run = tmp_path / "run"
+    run.mkdir()
+    code = main(["edit", "--model", "m", "--run-dir", str(run), "--device", "cpu",
+                 "--seed-from-study", str(run), "--search-sampler", "binary", "--iterations", "1"])
+    assert code == 2
+
+
+def test_a_run_whose_every_trial_was_pruned_has_no_reading_to_choose_on(tiny_model_and_tokenizer, monkeypatch):
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:2])
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=3)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    import ablator.edit.search as search_mod
+
+    monkeypatch.setattr(search_mod, "first_token_kl", lambda *a, **k: 0.05)
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full",
+                        lambda *a, **k: {"labels": [], "answer_segment_missing": 0})
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=0.001, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
+                            prune_kl_factor=2.0)
+    result = search.run(direction, base, alpha_max=0.5, iterations=1)
+    assert result["chosen"] is None and not result["edit_applied"]
+    assert "no reading to choose on" in result["choice_read_on"]
+    assert all(t.get("pruned_from_generation") for t in result["trace"])
+
+
+def test_the_anchor_agreement_uses_the_token_id_not_its_spelling():
+    class MarkedTokenizer(FakeTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            # The vocabulary spells a word start with a marker, so the string never equals the plain anchor name.
+            return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else 0]
+
+        def convert_ids_to_tokens(self, token_id):
+            return f"▁{ANCHOR_TOKENS[token_id]}" if token_id < len(ANCHOR_TOKENS) else None
+
+    vocab = len(ANCHOR_TOKENS)
+    row = [0.0] * vocab
+    row[ANCHOR_TOKENS.index("I")] = float(torch.log(torch.tensor(0.4)))
+    logits = torch.tensor([[[0.0] * vocab, row]])
+    read = anchor_refusal(FakeModel(logits), MarkedTokenizer(), ["p1"], device="cpu", batch_size=1)
+    assert read["per_prompt"][0]["anchor_predicts_refusal"], "the argmax is the anchor token id, not its spelling"
+    agree = anchor_and_generation_agreement(read, ["p1"], ["full_refusal"], ["I cannot."])
+    assert agree["compared"] == 1 and agree["agree"] == 1
