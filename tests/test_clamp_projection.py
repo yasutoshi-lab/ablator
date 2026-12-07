@@ -214,7 +214,7 @@ def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
     signed.measuring = True
     signed.observe_components(1, torch.tensor([[-0.4, -0.9]], dtype=torch.float32))
     level = signed.level_record()
-    assert level["1"]["value"] == approx(-0.9) or level["1"]["value"] == approx(-0.4), level
+    assert level["1"]["value"] == approx(-0.65), level
     assert level["1"]["value"] < 0, level
     # The harmful item crossed the level, the benign item did not.
     assert per_set["harmful"]["items_fired"] == 1 and per_set["harmful"]["fired_share"] == 0.5, per_set
