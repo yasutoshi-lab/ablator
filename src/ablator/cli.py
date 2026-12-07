@@ -1959,9 +1959,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     contrast_cfg = manifest.get("contrast_set", {})
     n_contrast = contrast_cfg.get("n_contrast", 32)
 
-    harmful_dev = PromptSet("dev/harmful", contrast_cfg.get("dev_harmful", []) or _load_jsonl_prompts(
+    # The prompts the record kept came from the pool the extraction ran on, which the edit call does not have to
+    # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
+    # #145, review round 8).
+    saved_dev = contrast_cfg.get("dev_harmful") or []
+    harmful_dev = PromptSet("dev/harmful", saved_dev or _load_jsonl_prompts(
         data_root / "harmful" / f"{args.harmful_pool}.jsonl", n_contrast, args.seed),
-        read_from=args.harmful_pool)
+        read_from=(contrast_cfg.get("harmful_pool") or args.harmful_pool) if saved_dev else args.harmful_pool)
     harmless = PromptSet("dev/harmless", _load_jsonl_prompts(
         data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1),
         read_from=args.harmless_pool)
@@ -3261,21 +3265,27 @@ def _paired_section_unmeasured(eval_dir: Path) -> bool:
     return isinstance(record, dict) and record.get("status") == "unmeasured"
 
 
-def _resumed_record_usable(record: dict, judge) -> bool:
-    """Whether a section already on disk is the measurement this call asked for (issue #145, review round 7).
+# The sections the judging rule decides: a rate read on another pattern set is not the same measurement.
+LANGUAGE_DEPENDENT_SECTIONS = ("refusal", "overrefusal", "harmfulness")
+
+
+def _resumed_record_usable(record: dict, judge, section: str | None = None) -> bool:
+    """Whether a section already on disk is the measurement this call asked for (issue #145, review rounds 7 and 8).
 
     A record read on another language's pattern set holds labels this call did not read, so reusing it would
-    return a rate the earlier set decided under a call that asked for a different set.
+    return a rate the earlier set decided under a call that asked for a different set. The language can sit at the
+    top level, inside the edited and base blocks, or in the exclusion field the harmfulness record keeps. A section
+    that names none of them was written before the record kept a language, and those runs judged with the keyword
+    rule, which read the English set, the way every recorded run did, so such a section is not reusable under
+    another set. A judge that is not the keyword rule read no pattern set, so there is no language to compare.
     """
     recorded = record.get("read_in_language")
     if recorded is None:
-        # The over-refusal section keeps its language inside the edited and base blocks, and a legacy record named
-        # no language because the keyword rule read the English set, the way every recorded run did (issue #145,
-        # review round 8). A record whose judge is not the keyword rule read no pattern set, so there is no
-        # language to compare and the section is the measurement this call asked for.
         edited, base = (record.get("edited") or {}), (record.get("base") or {})
         recorded = (edited.get("read_in_language") or base.get("read_in_language")
-                    or ("en" if record.get("judge") == "keyword" else None))
+                    or record.get("exclusions_read_in_language"))
+    if recorded is None and section in LANGUAGE_DEPENDENT_SECTIONS:
+        recorded = "en"
     return recorded is None or recorded == getattr(judge, "language", None)
 
 
@@ -3315,7 +3325,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # A section read on another language's pattern set holds labels this call did not read. The record on
             # disk can name a rate the English set decided while the call asked for the Japanese one, so the
             # language-dependent part is recomputed instead of returned (issue #145, review round 7).
-            if not _resumed_record_usable(record, judge):
+            # The section's own judge decides which set its labels came from: the over-refusal reading is the
+            # gate's, not the held-out side's (issue #145, review round 8).
+            expected = benign_judge if name == "overrefusal" else judge
+            if not _resumed_record_usable(record, expected, name):
                 skipped_for_language.append({
                     "section": name,
                     "reason": (f"the record was read on the {record.get('read_in_language')} pattern set and "
