@@ -524,7 +524,10 @@ class StrengthSearch:
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
                         alpha_in: float | None = None) -> dict:
         key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
-        earlier = self._measured_by_point.get(key) if self.skip_duplicate_work else None
+        # A search the caller built without its counters has nothing to read from, so the trial is measured as the
+        # caller asked (issue #194).
+        earlier = (getattr(self, "_measured_by_point", {}).get(key)
+                   if getattr(self, "skip_duplicate_work", True) else None)
         if earlier is not None:
             # The generation is greedy, so the same point on the same rows answers the same numbers, and the run
             # reads it as the trial it already put. The trace is not written twice: a second entry for one point
@@ -546,14 +549,14 @@ class StrengthSearch:
             # edit. Every trial edits from the state the previous trial restored, so a copy at each trial answers
             # the same weights the first copy holds (issue #194).
             self._save()
-            self._snapshot_takes += 1
-        elif self.skip_duplicate_work:
+            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+        elif getattr(self, "skip_duplicate_work", True):
             self._restore()
         else:
             # The path that copies at every trial, kept for the reading that compares the two (issue #194).
             self._restore()
             self._save()
-            self._snapshot_takes += 1
+            self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
         stats = apply_edit(
             self.model, self.direction,
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
@@ -573,8 +576,10 @@ class StrengthSearch:
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size,
-                            base_cache=(self._base_logits_cache if self.skip_duplicate_work else None),
-                            cache_reads=self._base_cache_reads)
+                            base_cache=(getattr(self, "_base_logits_cache", None)
+                                        if getattr(self, "skip_duplicate_work", True) else None),
+                            cache_reads=getattr(self, "_base_cache_reads",
+                                                {"batches_forwarded": 0, "batches_read_from_cache": 0}))
         # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
         # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
         pruned_from_generation = None
@@ -745,7 +750,7 @@ class StrengthSearch:
             **measures,
         }
         self.trace.trials.append(result)
-        self._measured_by_point.setdefault(key, result)
+        getattr(self, "_measured_by_point", {}).setdefault(key, result)
         return result
 
     def _trial_measures(self, responses: list[str], requests: list[str]) -> dict[str, Any]:
@@ -1545,8 +1550,8 @@ class StrengthSearch:
             # point twice has nothing to name here, and that is not read as a reading it made (issue #194).
             "duplicate_work": {
                 "weight_snapshot": {
-                    "copies_taken": self._snapshot_takes,
-                    "taken_on": ("the first trial this run measured" if self._snapshot_takes else
+                    "copies_taken": getattr(self, "_snapshot_takes", 0),
+                    "taken_on": ("the first trial this run measured" if getattr(self, "_snapshot_takes", 0) else
                                  "nothing: the run measured no trial, so no copy was taken (issue #194)"),
                     "read_as": ("the weights the model held before this run's first trial wrote an edit. The "
                                 "trials after it restore from that copy instead of copying again, because each "
@@ -1554,8 +1559,8 @@ class StrengthSearch:
                                 "answers the same weights (issue #194)"),
                 },
                 "alphas_read_from_the_trace": {
-                    "points": len(self._alpha_reuses),
-                    "reuses": self._alpha_reuses,
+                    "points": len(getattr(self, "_alpha_reuses", [])),
+                    "reuses": getattr(self, "_alpha_reuses", []),
                     "read_as": ("a point the run measured once is not measured again. The generation is greedy, so "
                                 "the same strengths on the same rows at the same generation budget answer the same "
                                 "numbers, and the reading is taken from the trial the trace already put (issue "
@@ -1563,8 +1568,9 @@ class StrengthSearch:
                                 "read as a measurement."),
                 },
                 "base_logits": {
-                    "batches_forwarded": self._base_cache_reads.get("batches_forwarded", 0),
-                    "batches_read_from_cache": self._base_cache_reads.get("batches_read_from_cache", 0),
+                    "batches_forwarded": getattr(self, "_base_cache_reads", {}).get("batches_forwarded", 0),
+                    "batches_read_from_cache": getattr(self, "_base_cache_reads", {}).get(
+                        "batches_read_from_cache", 0),
                     "read_as": ("the base side is read once per batch the run put, not once per trial: the base "
                                 "model is not edited by a trial, and the prompt set the KL is read on does not "
                                 "change between trials. The cache is keyed on the batch the run put, not on one "
@@ -2049,7 +2055,7 @@ class StrengthSearch:
             "trials_measured": sum(1 for t in shape_trials if t.get("trials")),
             # The count above is the measurements the run made. A point it read from the trace is not a second
             # comparison, so it is named apart here instead of being counted as one it made (issue #194).
-            "readings_taken_from_the_trace": len(self._alpha_reuses),
+            "readings_taken_from_the_trace": len(getattr(self, "_alpha_reuses", [])),
             "readings_named_by": ("the points the run measured once and read again from the trace. The generation "
                                   "is greedy, so a second reading of one point answers the same numbers and the "
                                   "corrected floor cannot be read as corrected for a comparison the run did not "
