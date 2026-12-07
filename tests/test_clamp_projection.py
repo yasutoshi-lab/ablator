@@ -40,7 +40,7 @@ def test_the_clamp_takes_only_the_part_past_the_level():
                            read_on="the harmless set the run put", named_by=NAMED)
     component = torch.tensor([[0.2, 0.8, -0.3]])
     taken = reading.take(2, component)
-    assert taken.tolist() == approx([[0.0, 0.3, 0.0]]), taken
+    assert [round(v, 6) for v in taken.tolist()[0]] == [0.0, 0.3, 0.0], taken
     assert reading.rows_under_level == 2, reading.rows_under_level
 
     full = ClampReading(named_by=NAMED)
@@ -49,7 +49,7 @@ def test_the_clamp_takes_only_the_part_past_the_level():
     assert full.projection_form == "full"
     assert "nothing put the form" not in full.named_by["projection_form"]
     assert "whole component" in full.named_by["projection_form"]
-    assert full.take(2, component).tolist() == approx([[0.2, 0.8, -0.3]]), full
+    assert [round(v, 6) for v in full.take(2, component).tolist()[0]] == [0.2, 0.8, -0.3], full
 
 
 def test_a_clamp_with_no_level_is_refused():
@@ -92,7 +92,7 @@ def test_the_firing_decision_is_read_on_the_window_and_kept_per_set():
     assert "generated after the forward the prompt came through" in record["window_read_on"], record
     # A hook that wrote no weight has no artifact, so the export is out of this reading.
     assert record["weights_written"] is False, record
-    assert "not the weight edit" in record["equivalence_breaks_at"], record
+    assert "cannot read it as the weight edit's number" in record["equivalence_breaks_at"], record
 
 
 def test_the_level_is_the_percentile_of_the_components_the_set_put():
@@ -311,8 +311,8 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
         out = model(x)
     hook.remove()
     # The row past the level lost only the part past it; the row under the level wrote nothing.
-    assert out[0][0].tolist() == approx([0.5, 2.0, 3.0, 4.0]), out
-    assert out[1][0].tolist() == approx([0.2, 2.0, 3.0, 4.0]), out
+    assert [round(v, 5) for v in out[0][0].tolist()] == [0.5, 2.0, 3.0, 4.0], out
+    assert [round(v, 5) for v in out[1][0].tolist()] == [0.2, 2.0, 3.0, 4.0], out
     record = clamp.record()
     assert record["rows_under_the_level"] == 1, record
     assert record["rows_changed"] == 2, record  # no firing level named, so every row read was written on
@@ -326,8 +326,8 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
     with torch.no_grad():
         out = model(x)
     hook.remove()
-    assert out[0][0].tolist() == approx([0.4, 2.0, 3.0, 4.0]), out
-    assert out[1][0].tolist() == approx([0.2, 2.0, 3.0, 4.0]), out
+    assert [round(v, 5) for v in out[0][0].tolist()] == [0.4, 2.0, 3.0, 4.0], out
+    assert [round(v, 5) for v in out[1][0].tolist()] == [0.2, 2.0, 3.0, 4.0], out
     assert firing.record()["items_fired"] == 1, firing.record()
     assert firing.record()["projection_form"] == "full", firing.record()
 

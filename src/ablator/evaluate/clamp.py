@@ -225,6 +225,10 @@ class ClampReading:
                            "largest_component": self.state[p]["largest_component"],
                            "rows_read": self.state[p]["rows_read"],
                            "prompt_rows": self.state[p]["prompt_rows"]} for p in items],
+            "rows_under_the_level": (self.rows_under_level if self.projection_form == "clamped" else None),
+            "rows_under_the_level_named_by": ("the rows whose component sat under the level the run read from the "
+                                              "percentile. A row under the level wrote nothing, so it is not read "
+                                              "as a removal of 0 the clamp answered (issue #152)"),
             "not_read": self.not_read,
             "weights_written": False,
             "equivalence_breaks_at": ("the weight edit the projection is equivalent to applies to the whole "
