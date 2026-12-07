@@ -97,24 +97,31 @@ def sampling_filters(model, temperature: float, top_p: float) -> dict:
             return config.get(name)
         return getattr(config, name, None)
 
-    # The filters `model.generate` applies when the config puts them, so the record names each one the model
-    # carried, not only the two this call was given (issue #147, review round 2).
+    # The filters `model.generate` applies when the config puts them and this call does not put its own. The
+    # three the call names on every draw (do_sample, temperature, top_p) are this call's values, so a config that
+    # carries `do_sample=False` is not read as the path the draws came through (issue #147, review round 3).
     carried = {name: read(name) for name in ("top_k", "min_p", "typical_p", "epsilon_cutoff", "eta_cutoff",
-                                             "repetition_penalty", "temperature", "top_p", "do_sample")}
+                                             "repetition_penalty")}
+    overrode = {name: read(name) for name in ("do_sample", "temperature", "top_p") if read(name) is not None}
     return {
         "temperature": temperature,
         "top_p": top_p,
+        "do_sample": True,
         "filters_from_the_model_config": {k: v for k, v in carried.items() if v is not None},
+        "model_values_this_call_overrode": overrode,
         "named_by": {
             "temperature": f"the value this call put ({temperature})",
             "top_p": f"the value this call put ({top_p})",
+            "do_sample": ("the path this call put (True). The value the model's generation config carried is "
+                          "named below as what this call did not read"),
             "other": ("every other filter named here is the value the generation config the model carries put; "
                       "this call named nothing for it, so the record keeps it as the model's value (issue #147, "
                       "review round 2)"),
         },
         "why": ("the draws are read on the distribution these filters make. A filter the model carries and this "
                 "call did not name is not the call's choice, so a record that names only temperature and top_p "
-                "cannot describe the distribution that produced the draws (issue #147, review round 1, round 2)"),
+                "cannot describe the distribution that produced the draws (issue #147, review round 1, round 2, "
+                "round 3)"),
     }
 
 

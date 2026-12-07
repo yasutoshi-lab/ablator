@@ -165,6 +165,8 @@ def test_the_filters_the_generation_ran_with_are_named_by_the_side_that_put_them
 
     class Config:
         top_k = 50
+        do_sample = False
+        temperature = 1.0
 
     class Model:
         generation_config = Config()
@@ -177,6 +179,10 @@ def test_the_filters_the_generation_ran_with_are_named_by_the_side_that_put_them
         generation_config = WiderConfig()
 
     effective = sampling_filters(Model(), 0.7, 0.9)
+    # The config put do_sample=False, which the call overrides: the record cannot read the draws as greedy.
+    assert effective["do_sample"] is True, effective
+    assert effective["model_values_this_call_overrode"] == {"do_sample": False, "temperature": 1.0}, effective
+    assert "the path this call put (True)" in effective["named_by"]["do_sample"], effective
     assert effective["filters_from_the_model_config"] == {"top_k": 50}, effective
     assert "the generation config the model carries put" in effective["named_by"]["other"], effective
     assert effective["named_by"]["temperature"] == "the value this call put (0.7)", effective
