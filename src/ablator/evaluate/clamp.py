@@ -173,7 +173,7 @@ class ClampReading:
             if module_key == self.first_module_of_set:
                 self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
                 self.next_item += int(sizes.shape[0])
-        elif module_key == self.first_module_of_set:
+        elif module_key == self.first_module_of_set and not self.batch_items:
             # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
             # that first read the set names the batch, so a set read in several batches does not advance the order
             # once per hooked module for the same forward (issue #152, review round 1).
