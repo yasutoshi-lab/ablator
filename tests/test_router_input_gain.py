@@ -24,7 +24,7 @@ def test_factor_zero_takes_out_the_component_the_router_reads():
                       input_gain=gain, input_gain_read_from="the test")
     assert arm["factor"] == 0.0 and arm["input_gain"]["applied"] is True
     assert abs(float(arm["hook_rows"][0] @ (gain * r))) < 1e-5
-    # The rows the arm did not pick are left as they were.
+    # The rows the intervention did not pick are left as they were.
     assert torch.equal(arm["hook_rows"][1:], rows[1:])
     # Without the gain the record names that the router's input gain was not read.
     plain = edit_router(rows, None, "reflect", 1, 1.0, direction=r, layer=0, scale_record=_scale_record(experts, 1))

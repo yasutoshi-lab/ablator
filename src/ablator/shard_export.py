@@ -354,7 +354,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         stored = stored_dtypes(artifact, shard)
         tensors = load_file(artifact / shard)
         wrote: list[str] = []
-        # The rows the arm wrote are put back here, the way the whole-model path writes them. A parameter the
+        # The rows the intervention wrote are put back here, the way the whole-model path writes them. A parameter the
         # record names but this shard does not carry is named as not put back (issue #134, review round 7).
         for name in sorted(router_names):
             tensor = tensors[name]
@@ -472,7 +472,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             tensors[name] = new
             wrote.append(name)
         # The recorded tensors are put back after the projection, because the record's tensor is the mean mixed
-        # into the tensor as the arm found it: putting it back before the projection would project the arm's own
+        # into the tensor as the intervention found it: putting it back before the projection would project the intervention's own
         # write a second time (issue #136, review round 3).
         for name in sorted(transplant_names):
             block = (transplant_tensors or {}).get(name) or {}
@@ -553,8 +553,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "norm_mode": norm_mode, "model_type": model_type,
             "index": index_name, "index_written": bool(index_name),
             "tensors_named_by_the_index": len(mapping),
-            # The rows the arm wrote are put back on the shard that carries them. A name the record put that this
-            # path does not carry is named as not put back, so the artifact is not read as the arm's edit
+            # The rows the intervention wrote are put back on the shard that carries them. A name the record put that this
+            # path does not carry is named as not put back, so the artifact is not read as the intervention's edit
             # (issue #134, review round 7).
             "router_rows_written": {k: {"rows": sorted(v["rows"]), "entries": sorted(v["entries"])}
                                     for k, v in router_rows_written.items()},
@@ -565,7 +565,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                                                if name not in mapping),
             "router_rows_skipped": router_rows_skipped,
             # The tensors the transplant wrote are put back after the projection this path applies, because the
-            # record's tensor is the mean mixed into the tensor as the arm found it. A name the record put that no
+            # record's tensor is the mean mixed into the tensor as the intervention found it. A name the record put that no
             # shard carries, and an expert past the axis the record named, are named as not put back (issue #136,
             # review round 3).
             "transplant_written": {k: {"experts": sorted(v["experts"]), "axis_named_by": v.get("axis_named_by")}

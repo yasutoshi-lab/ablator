@@ -23,7 +23,7 @@ def _measure(arm_refuses: bool, operation: str = "addition"):
     on, off = (R, C) if arm_refuses else (C, R)
 
     def gen(prompts, vec, layer, alpha):
-        # The arm's side is at 90% `on`; the base and the controls are at 90% `off`.
+        # The intervention's side is at 90% `on`; the base and the controls are at 90% `off`.
         if vec is target:
             return [on if i % 10 else off for i in range(len(prompts))]
         return [off if i % 10 else on for i in range(len(prompts))]
