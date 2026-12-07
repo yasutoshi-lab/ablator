@@ -117,6 +117,16 @@ def distinct_strength(trials: list[dict]) -> list[dict]:
     return out
 
 
+def strength_seeds(points: list[dict]) -> list[dict]:
+    """The points that carry the strength the strength sampler reads (issue #142, review round 10).
+
+    A shape point from another study carries the shape, not the strength. Putting it in the strength sampler would
+    score a density on a value the study never measured, and the point has no alpha to read. The shape search reads
+    the same point on the shape space it searched.
+    """
+    return [p for p in points if "alpha_attn" in p and "alpha_mlp" in p]
+
+
 def top_candidates(trials: list[dict], *, key_fn, feasible_fn, k: int) -> list[dict]:
     """The trials to put on the second reading, filling the count the run was asked for (issue #142, review round 8).
 
@@ -877,7 +887,10 @@ class StrengthSearch:
                     "around, not as measurements it made, so a choice made here is not a choice these "
                     "points earned, and they are not read against the good density either (issue #142, "
                     "review rounds 4 and 5)")
-        block = {"points": [dict(t) for t in seeds], "n": len(seeds), "named_by": named_by}
+        block = {"points": [dict(t) for t in seeds], "n": len(seeds), "named_by": named_by,
+                 "strength_seeds_read": ("the points that carry a strength are read by the strength sampler. A shape "
+                                         "point carries no strength, so the strength sampler does not read it "
+                                         "(issue #142, review round 10)")}
         if getattr(self, "_seeds_read_as", None):
             block["points_read_as"] = self._seeds_read_as
         return block
@@ -1861,9 +1874,11 @@ class StrengthSearch:
         # The points an earlier run measured enter the density, but they are not trials this run measured, so the
         # stage cannot choose on them (issue #142, review round 1 of this issue).
         # A point from an earlier study carries that study's gate decisions. This run cannot read them as its own,
-        # so the seeded points inform the density on the rest of the sample only, and the good part stays the set
-        # this run measured under its own gates (issue #142, review round 4).
-        for point in self.seed_from:
+        # so the sampler reads them as the initial points it draws around, and the good part stays the set this run
+        # measured under its own gates (issue #142, review rounds 4 and 5). Only the points that carry a strength
+        # enter the strength sampler: a shape point carries the shape, not the strength, so scoring a density on it
+        # would read a value the study never measured (issue #142, review round 10).
+        for point in strength_seeds(self.seed_from):
             sampler.observe(point)
             sampler.seeded_ids.add(id(point))
         for _ in range(self.tpe_trials):

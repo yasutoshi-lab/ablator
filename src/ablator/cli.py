@@ -1640,7 +1640,13 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # failed the degeneration gate there is not a point that study could have chosen (issue #142, review round 7).
     # A flag the source never wrote is not read as a gate this run decided, so it does not count against the trial.
     gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
-    pool = [t for t in trials + shapes if all(t.get(k, True) for k in gates)] or trials + shapes
+    # A shape point carries the gates on the trial that study measured it on, not on itself. A shape point with no
+    # trial behind it read no gate, so it is not read as a point that study could have chosen (issue #142, review
+    # round 10).
+    shape_pool = [p for p in shapes if isinstance(p.get("chosen"), dict)
+                  and all(p["chosen"].get(k, True) for k in gates)]
+    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)]
+    pool = shape_pool + strength_pool or trials + shapes
     seeded = [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
                                                            t.get("refusal_rate") or 0.0))[:3]]
     for t in seeded:

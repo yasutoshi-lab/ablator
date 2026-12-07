@@ -216,6 +216,7 @@ def test_a_shape_run_records_the_points_it_took_from_another_study():
     assert block and block["n"] == 1
     assert "the initial points it drew around" in block["named_by"]
     assert "this run's shape space" in block["points_read_as"]
+    assert "the strength sampler" in block["strength_seeds_read"]
 
     # A study that searched no shape puts no shape, so its points carry nothing this run can draw.
     plain = object.__new__(StrengthSearch)

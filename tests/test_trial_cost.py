@@ -440,6 +440,27 @@ def test_a_shape_study_seeds_the_points_that_study_put_on_the_shape_space(tmp_pa
     assert "shape trials" in got[0]["read_from"]
     assert "the earlier run" in got[0]["gates_read_by"]
 
+    # The gates that decided a shape point are on the trial that study measured it on. A shape point with no trial
+    # behind it read no gate, so it is not read as a point that study could have chosen, and a shape point whose
+    # trial failed a gate there cannot outrank a point that study could have chosen (issue #142, review round 10).
+    failed = tmp_path / "failed"
+    failed.mkdir()
+    manifest_mod.init_manifest(failed, model="m", config="test", seed=0)
+    manifest_mod.append_event(failed, manifest_mod.load(failed), "edit", status="ok", arm="a",
+                              shape_trials=[{"trial_number": 1, "point": {"position": 0.4}, "chosen": None},
+                                            {"trial_number": 2, "point": {"position": 0.5},
+                                             "chosen": {"kl_ok": False, "refusal_rate": 0.0}},
+                                            {"trial_number": 3, "point": {"position": 0.6},
+                                             "chosen": {"kl_ok": True, "refusal_rate": 0.2}}])
+    picked = seed_trials_from_study(failed)
+    assert [t["point_id"] for t in picked] == [3]
+
+    # The shape point does not enter the strength sampler, which reads a density on the alpha the study measured.
+    from ablator.edit.search import strength_seeds
+    assert [p for p in strength_seeds([{"alpha_attn": 0.3, "alpha_mlp": 0.1, "trial_id": 0},
+                                       {"position": 0.4, "point_id": "s"}])] == [{"alpha_attn": 0.3,
+                                                                                "alpha_mlp": 0.1, "trial_id": 0}]
+
     # A shape trial that read no direction has no trial behind its point, so the point is not read as a feasible
     # point of this run's sample.
     search = object.__new__(StrengthSearch)
