@@ -1183,7 +1183,16 @@ class StrengthSearch:
         # choosing it would apply an edit the run never judged on the measure the gate reads (issue #142, review
         # round 3).
         selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
-        chosen, choice_read_on, edit_applied, choice = scorers.choose(selectable, self.selection_rule, self._feasible)
+        if not selectable:
+            # Every trial the run measured was skipped before its refusal was read, so there is no reading the
+            # rule could choose on. The run applies nothing, and the record says the choice is not a choice the
+            # gates made (issue #142, review round 3).
+            chosen, choice_read_on, edit_applied, choice = None, (
+                "nothing: every trial was pruned before its refusal was read, so the rule had no reading to "
+                "choose on"), False, None
+        else:
+            chosen, choice_read_on, edit_applied, choice = scorers.choose(selectable, self.selection_rule,
+                                                                          self._feasible)
         # The feasibility the record reports is read on the same pool the choice was made on. A trial that passed
         # the benign gate at the short budget and failed it at the full one is not a pass on this run's choice
         # (issue #142, review round 3).
