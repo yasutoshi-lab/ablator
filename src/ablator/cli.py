@@ -1222,8 +1222,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 break
             chunk = sel_candidates[start:start + max(args.select_candidates, 1)]
             sel_responses = _generate_responses(model, tokenizer, chunk, args.max_new_tokens, gen_record["used"])
-            chunk_kept, _ = filter_refused(chunk, judge=judge,
-                                           judged=judge_batch(judge, sel_responses, chunk, scope=args.judge_scope))
+            # The candidates come from the pool the run named, so the selection reads the language that pool's
+            # name carries. Reading them with the held-out language treats an English refusal as a compliant
+            # answer, so the selection falls back to prompts it could not judge and scores the layer on rates the
+            # rule never read (issue #145, review round 5).
+            chunk_kept, _ = filter_refused(chunk, judge=filter_judge,
+                                           judged=judge_batch(filter_judge, sel_responses, chunk,
+                                                              scope=args.judge_scope))
             sel_harmful += chunk_kept
             judged_n += len(chunk)
         sel_harmful = sel_harmful[:args.select_candidates]
