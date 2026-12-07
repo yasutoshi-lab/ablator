@@ -292,7 +292,7 @@ def test_the_shard_size_is_named_for_the_model_the_call_loaded(monkeypatch, tmp_
     fake_direction = SimpleNamespace(dim=lambda: 1, shape=[0])
     fake_direction.to = lambda device: fake_direction
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: fake_direction)
-    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr(cli, "real_device", lambda model: "cpu")
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: None)
     monkeypatch.setattr(cli, "kernel_weights", lambda n, cfg: [])

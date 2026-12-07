@@ -1237,7 +1237,7 @@ class StrengthSearch:
             self._restore()
             return {
                 "alpha_attn": None, "alpha_mlp": None, "rank": None, "rank_trials": rank_trials,
-            "alpha_in": None, "targets": self.targets,
+            "alpha_in": None, "targets": getattr(self, "targets", "out"),
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no rank's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
@@ -1264,7 +1264,7 @@ class StrengthSearch:
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
             # The winning trial carries the strength the input side was read at, so the saved model can be
             # rebuilt with the intervention the gates were measured on (issue #144, review round 2).
-            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": self.targets,
+            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "rank": best["rank"], "rank_trials": rank_trials,
             # The basis of the rank choice, kept next to the per-rank trials so an undecided
             # selection is readable as undecided (issue #18).
@@ -1449,7 +1449,7 @@ class StrengthSearch:
             self._restore()
             return {
                 "alpha_attn": None, "alpha_mlp": None, "kernel": None, "shape_trials": shape_trials,
-            "alpha_in": None, "targets": self.targets,
+            "alpha_in": None, "targets": getattr(self, "targets", "out"),
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no shape trial's rule reached a point",
                 "trace": [], "non_monotonic": any(t.get("non_monotonic", False) for t in shape_trials),
@@ -1479,7 +1479,7 @@ class StrengthSearch:
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],
-            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": self.targets,
+            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "kernel": {"position": best["point"].get("position"), "half_width": best["point"].get("half_width"),
                        "min_weight": best["point"].get("min_weight"), "kernel": best["point"].get("kernel"),
                        "read_as": best.get("shape_read_as")},
