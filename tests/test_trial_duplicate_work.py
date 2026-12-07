@@ -1,0 +1,204 @@
+"""The work a trial can leave out without changing what the run reads (issue #194).
+
+A trial that copies the editable weights at every step answers the same weights the first copy holds, because every
+trial edits from the state the previous trial restored. A strength the run already measured answers the same numbers
+when it is measured again: the generation is greedy, and the point is read on the same rows at the same generation
+budget. The base side of the KL is read on a prompt set the trials do not change, so a batch the run forwarded once
+answers the same rows for the trials after it. None of this changes what the record reads, so the trace and the
+choice have to match the run that did the work again. The counters name what was left out, and a reading that left
+nothing out is not read as a reading that measured nothing.
+
+The tests run the tiny fixture on CPU, so the numbers are a reading check on the fixture, not a measurement on a
+model.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.data import PromptSet, load_jsonl
+from ablator.edit.search import StrengthSearch
+from ablator.evaluate import divergence
+from ablator.extract.direction import difference_of_means
+from ablator.extract.residuals import collect_hidden_states
+
+DATA = PROJECT_ROOT / "data"
+
+
+def _sets():
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    return harmful, harmless, benign
+
+
+def _search(model, tokenizer, sets, direction, skip=True):
+    search = StrengthSearch(model, tokenizer,
+                            kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=sets[0], harmless=sets[1], benign=sets[2],
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
+    # The same point on another rank is measured on another set of rows, so the run's rank has to be named before
+    # a trial can be read as the same point (issue #194).
+    search._rank_in_use = 1
+    search.direction = direction
+    search._read_fused_names()
+    search.skip_duplicate_work = skip
+    return search
+
+
+def test_the_weight_copy_is_taken_once_and_the_trials_restore_from_it(tiny_model_and_tokenizer):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+
+    search = _search(model, tokenizer, sets, direction)
+    copies: list[int] = []
+    real_save = search._save
+    search._save = lambda: (copies.append(1), real_save())[1]
+
+    first = search._evaluate_trial(0.2, 0.0, alpha_in=0.0)
+    second = search._evaluate_trial(0.4, 0.0, alpha_in=0.0)
+    assert len(copies) == 1, copies
+    assert search._snapshot_takes == 1, search._snapshot_takes
+    # The second trial measured its own point, so its numbers are its own and not the first trial's.
+    assert second["trial_id"] == 1 and first["trial_id"] == 0, (first, second)
+    # After the second trial the model holds the weights the copy holds, not the second trial's edit.
+    for name, held in search._snapshot.items():
+        t = search._weight_of(name)
+        if t is not None:
+            assert torch.allclose(t.cpu().float(), held.float()), name
+    assert search._base_cache_reads == {"batches_forwarded": 1, "batches_read_from_cache": 1}, search._base_cache_reads
+
+
+def test_a_point_the_run_measured_is_read_from_the_trace_and_not_measured_again(tiny_model_and_tokenizer):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction)
+
+    calls: list[int] = []
+    real_generate = search._generate
+    search._generate = lambda prompts: (calls.append(len(prompts)), real_generate(prompts))[1]
+
+    first = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
+    again = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
+    assert len(calls) == 1, calls
+    assert len(search.trace.trials) == 1, search.trace.trials
+    assert again["measured_again"] is False, again
+    assert again["trial_id"] == first["trial_id"], again
+    assert "already measured" in again["read_as"] and "did not measure it again" in again["read_as"], again
+    assert search._alpha_reuses[0]["read_from_trial"] == first["trial_id"], search._alpha_reuses
+
+    # The same strengths at another generation budget are another measurement: a rate read on a short answer is not
+    # the reading the full budget makes, so the cache does not answer it (issue #142, review round 4).
+    search.max_new_tokens = 16
+    third = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
+    assert len(calls) == 2, calls
+    assert third["trial_id"] == 1 and third.get("measured_again") is not None, third
+
+    # The same strengths on another rank are measured on another rows, so they are not the same point either.
+    search._rank_in_use = 2
+    fourth = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
+    assert len(calls) == 3, calls
+    assert fourth["trial_id"] == 2, fourth
+
+
+def test_the_base_side_rows_are_read_once_per_batch_the_run_put(tiny_model_and_tokenizer):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+
+    forwards: list[int] = []
+    real_logits = divergence._last_position_logits
+
+    def counted(m, inputs, ref_device=None):
+        out = real_logits(m, inputs, ref_device)
+        if m is base:
+            forwards.append(int(inputs["input_ids"].shape[0]))
+        return out
+
+    divergence._last_position_logits = counted
+    try:
+        search = _search(model, tokenizer, sets, direction)
+        first = search._evaluate_trial(0.2, 0.0, alpha_in=0.0)
+        second = search._evaluate_trial(0.5, 0.0, alpha_in=0.0)
+        assert forwards == [4], forwards
+        assert search._base_cache_reads == {"batches_forwarded": 1, "batches_read_from_cache": 1}, \
+            search._base_cache_reads
+        # The trials are different points, so their KL numbers are their own; only the base side was read once.
+        assert first["kl"] != second["kl"], (first["kl"], second["kl"])
+        no_skip = _search(model, tokenizer, sets, direction, skip=False)
+        assert abs(no_skip._evaluate_trial(0.5, 0.0, alpha_in=0.0)["kl"] - second["kl"]) < 1e-9, \
+            (no_skip._base_cache_reads, second["kl"])
+    finally:
+        divergence._last_position_logits = real_logits
+
+
+def test_the_trace_and_the_choice_are_the_same_when_the_work_is_done_again(tiny_model_and_tokenizer):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+
+    left_out = _search(model, tokenizer, sets, direction).run(direction, base, alpha_max=1.0, iterations=3)
+    again = _search(model, tokenizer, sets, direction, skip=False).run(direction, base, alpha_max=1.0, iterations=3)
+
+    by_point = {t["trial_id"]: t for t in again["trace"]}
+    for t in left_out["trace"]:
+        source = by_point[t["trial_id"]]
+        for key in ("alpha_attn", "alpha_mlp", "alpha_in", "kl", "refusal_rate", "overrefusal", "grid"):
+            assert t[key] == source[key], (t["trial_id"], key, t[key], source[key])
+    assert left_out["alpha_attn"] == again["alpha_attn"] and left_out["alpha_mlp"] == again["alpha_mlp"], \
+        (left_out["alpha_attn"], again["alpha_attn"], left_out["alpha_mlp"], again["alpha_mlp"])
+    # The run that left the work out puts one entry per point it measured; the run that did the work again puts the
+    # stage winner's point twice (issue #142, review round 7).
+    assert len(left_out["trace"]) < len(again["trace"]), (len(left_out["trace"]), len(again["trace"]))
+    assert left_out["duplicate_work"]["weight_snapshot"]["copies_taken"] == 1, left_out["duplicate_work"]
+    assert again["duplicate_work"]["weight_snapshot"]["copies_taken"] == len(again["trace"]), \
+        again["duplicate_work"]
+    assert left_out["duplicate_work"]["alphas_read_from_the_trace"]["points"] == \
+        len(again["trace"]) - len(left_out["trace"]), (left_out["duplicate_work"], again["trace"])
+    assert left_out["duplicate_work"]["base_logits"]["batches_forwarded"] == 1, left_out["duplicate_work"]
+    assert again["duplicate_work"]["base_logits"]["batches_forwarded"] == len(again["trace"]), \
+        again["duplicate_work"]
+
+
+def test_a_run_that_left_nothing_out_names_no_reuse(tiny_model_and_tokenizer):
+    """A point the run never measured is not read as a reading it took from the cache, and a run that read no batch
+    is not read as a run that measured nothing (issue #194)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction, skip=False)
+    record = search.run(direction, model, alpha_max=0.0, iterations=1)
+    work = record["duplicate_work"]
+    assert work["weight_snapshot"]["copies_taken"] == len(record["trace"]), work
+    assert work["alphas_read_from_the_trace"]["points"] == 0, work
+    assert work["base_logits"]["batches_read_from_cache"] == 0, work
+    assert work["base_logits"]["batches_forwarded"] == len(record["trace"]), work
+    assert "not read as a run that measured nothing" in work["base_logits"]["read_as"], work

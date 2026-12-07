@@ -322,6 +322,18 @@ class StrengthSearch:
         self._base_capability_nll: float | None = None
         self._capability_scores: list[tuple[float, int]] | None = None
         self._scored_stop: dict = {}
+        # The work a trial can leave out without changing what the run reads (issue #194): the weight copy is taken
+        # once, a strength the run already measured is read from the trace instead of measured again, and the base
+        # side of the KL is read once per batch the run put. The counters name what was left out, so a reading that
+        # ran no forward is not read as a reading that measured nothing.
+        self._snapshot_takes = 0
+        self._measured_by_point: dict[tuple, dict] = {}
+        self._alpha_reuses: list[dict] = []
+        self._base_logits_cache: dict[tuple, torch.Tensor] = {}
+        self._base_cache_reads: dict[str, int] = {"batches_forwarded": 0, "batches_read_from_cache": 0}
+        # The paths that leave work out can be read against the paths that do not: the trace and the choice have to
+        # match either way, so the suite can turn the skips off and compare them (issue #194).
+        self.skip_duplicate_work = True
         self.norm_mode = norm_mode
         from ..edit.weights import layer_count_from
 
@@ -425,6 +437,11 @@ class StrengthSearch:
     def _new_trace(self) -> SearchTrace:
         # The trace is reset per rank and per shape trial (issue #7), so the sampler that produced it
         # has to be carried into each new trace instead of being read off the run's args (issue #5).
+        # The points the run measured belong to the trace it is resetting: the rows a trial projects onto are the
+        # rows its rank put, so a point measured on another rank is not the same measurement and cannot be read
+        # from the cache (issue #194).
+        self._measured_by_point = {}
+        self._alpha_reuses = []
         return SearchTrace(sampler=self.search_sampler, tpe_trials=self.tpe_trials)
 
     # -- weight snapshot / restore -------------------------------------------------
@@ -497,10 +514,46 @@ class StrengthSearch:
 
     # -- trial ---------------------------------------------------------------------
 
+    def _point_key(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None) -> tuple:
+        """The point as the run can read it twice: the same strengths, on the rows the same rank put, at the same
+        generation budget (issue #194). A point read on the short budget is not the same measurement as the one the
+        full budget reads, so the budget is part of the point."""
+        return (int(self._rank_in_use), round(float(alpha_attn), 12), round(float(alpha_mlp), 12),
+                (None if alpha_in is None else round(float(alpha_in), 12)), int(self.max_new_tokens))
+
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
                         alpha_in: float | None = None) -> dict:
-        self._restore()
-        self._save()
+        key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
+        earlier = self._measured_by_point.get(key) if self.skip_duplicate_work else None
+        if earlier is not None:
+            # The generation is greedy, so the same point on the same rows answers the same numbers, and the run
+            # reads it as the trial it already put. The trace is not written twice: a second entry for one point
+            # would put the same reading into the counts twice and swell the pool the front is read on (issue
+            # #194). What the run left out is named here, not read as a measurement it made.
+            reused = dict(earlier)
+            reused["measured_again"] = False
+            reused["read_as"] = (f"the point trial {earlier['trial_id']} already measured, at the same strengths, "
+                                  f"on the same rows and the same generation budget ({self.max_new_tokens}). The "
+                                  "run did not measure it again (issue #194)")
+            self._alpha_reuses.append({"point": [float(alpha_attn), float(alpha_mlp),
+                                                 (None if alpha_in is None else float(alpha_in))],
+                                       "read_from_trial": earlier["trial_id"],
+                                       "read_as": "the reading was taken from the trace, not made again "
+                                                  "(issue #194)"})
+            return reused
+        if self._snapshot is None:
+            # The copy is taken once for the run, on the weights the model held before its first trial wrote an
+            # edit. Every trial edits from the state the previous trial restored, so a copy at each trial answers
+            # the same weights the first copy holds (issue #194).
+            self._save()
+            self._snapshot_takes += 1
+        elif self.skip_duplicate_work:
+            self._restore()
+        else:
+            # The path that copies at every trial, kept for the reading that compares the two (issue #194).
+            self._restore()
+            self._save()
+            self._snapshot_takes += 1
         stats = apply_edit(
             self.model, self.direction,
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
@@ -519,7 +572,9 @@ class StrengthSearch:
                            if i not in self.excluded_set} if self.targets == "out+qkv" else None),
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
-                            batch_size=self.batch_size)
+                            batch_size=self.batch_size,
+                            base_cache=(self._base_logits_cache if self.skip_duplicate_work else None),
+                            cache_reads=self._base_cache_reads)
         # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
         # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
         pruned_from_generation = None
@@ -690,6 +745,7 @@ class StrengthSearch:
             **measures,
         }
         self.trace.trials.append(result)
+        self._measured_by_point.setdefault(key, result)
         return result
 
     def _trial_measures(self, responses: list[str], requests: list[str]) -> dict[str, Any]:
@@ -1299,6 +1355,10 @@ class StrengthSearch:
         # basis (issue #44): a trial at rank 2 on a stored basis of 4 acts on two rows, and the shares of
         # the other two belong to a subspace it never touched.
         self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
+        # The base rows the run reads belong to this run's model and its prompt set, so they are not carried into
+        # another run (issue #194).
+        self._base_logits_cache = {}
+        self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
 
         # The alphas each stage read, with their feasibility, so the grid can be read against them after the fact,
         # and what each stage's points could say about the monotonicity (issue #257).
@@ -1481,6 +1541,39 @@ class StrengthSearch:
 
         self._restore()  # caller applies the final edit explicitly
         return {
+            # What this run left out, named as left out. A run that read every batch again or measured every
+            # point twice has nothing to name here, and that is not read as a reading it made (issue #194).
+            "duplicate_work": {
+                "weight_snapshot": {
+                    "copies_taken": self._snapshot_takes,
+                    "taken_on": ("the first trial this run measured" if self._snapshot_takes else
+                                 "nothing: the run measured no trial, so no copy was taken (issue #194)"),
+                    "read_as": ("the weights the model held before this run's first trial wrote an edit. The "
+                                "trials after it restore from that copy instead of copying again, because each "
+                                "trial edits from the state the previous trial restored, so a copy at every trial "
+                                "answers the same weights (issue #194)"),
+                },
+                "alphas_read_from_the_trace": {
+                    "points": len(self._alpha_reuses),
+                    "reuses": self._alpha_reuses,
+                    "read_as": ("a point the run measured once is not measured again. The generation is greedy, so "
+                                "the same strengths on the same rows at the same generation budget answer the same "
+                                "numbers, and the reading is taken from the trial the trace already put (issue "
+                                "#194). A point that only put a number on the range and was never measured is not "
+                                "read as a measurement."),
+                },
+                "base_logits": {
+                    "batches_forwarded": self._base_cache_reads.get("batches_forwarded", 0),
+                    "batches_read_from_cache": self._base_cache_reads.get("batches_read_from_cache", 0),
+                    "read_as": ("the base side is read once per batch the run put, not once per trial: the base "
+                                "model is not edited by a trial, and the prompt set the KL is read on does not "
+                                "change between trials. The cache is keyed on the batch the run put, not on one "
+                                "prompt, because the rows a padded batch answers are the batch's rows: a prompt "
+                                "forwarded alone carries the position numbers of its own batch, which is a "
+                                "different reading (issue #194). A run that read no batch is not read as a run "
+                                "that measured nothing."),
+                },
+            },
             "alpha_attn": chosen["alpha_attn"] if chosen else None,
             "alpha_mlp": chosen["alpha_mlp"] if chosen else None,
             "alpha_in": chosen.get("alpha_in") if chosen else None,
