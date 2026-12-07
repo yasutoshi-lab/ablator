@@ -1380,7 +1380,11 @@ class StrengthSearch:
             # did, the caller still applies the fallback choice, so the record has to say which of the
             # two it is (issue #45).
             "no_feasible_trial": not feasible,
-            **self._gate_record(self.trace.trials, chosen),
+            # The gate decision and its counterfactual are read on the pool the choice was made on. A trial the run
+            # measured on the short budget is not a candidate the rule could have chosen, so counting it as an
+            # excluded candidate, or putting the choice without the gate on it, describes a pool the run did not
+            # choose over (issue #142, review rounds 6 and 15).
+            **self._gate_record(selectable, chosen),
             "binding": self._binding(chosen),
             # The rank as recorded, next to the K the stability rule decided (issue #44).
             "rank_against_decided_k": self._rank_record(self._rank_in_use),

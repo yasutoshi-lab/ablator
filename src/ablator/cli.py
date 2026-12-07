@@ -1620,60 +1620,62 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     The seeds are the points that study could have chosen under its own gates: a trial that failed a gate there is
     not a promising point of its range, so ranking on the refusal rate alone can put a failed point ahead of every
     feasible one (issue #142, review round 6). The gate flags read here are that run's readings, not this run's, so
-    the record keeps them apart. A no-choice event carries its trials; an entry that is not a trial is not read as
-    one, and an event that read nothing seeds nothing.
+    the record keeps them apart. An event that read nothing seeds nothing.
     """
     events = manifest_mod.load(source).get("events") or []
-    details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
-    trials = [t for d in details for t in d.get("search_trace") or [] if isinstance(t, dict)]
-    # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
-    # strength trial carries no dimension of this run's space, so reading only the strength trials would leave the
-    # shape sampler with nothing to draw around (issue #142, review round 9).
-    # The shape point is read with the trial that study measured it on, so the gates that decided it stay with it.
-    # A shape trial that read no direction has no trial behind the point, so it is not read as a feasible point.
-    shapes: list[dict] = []
-    for detail in details:
-        for shape in detail.get("shape_trials") or []:
-            if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
-                continue
-            point = dict(shape["point"])
-            point["chosen"] = shape.get("chosen")
-            point["point_id"] = shape.get("trial_number")
-            # The measure the ranking reads is the value that study read on the point, not a value this run read.
-            point["refusal_rate"] = (shape.get("chosen") or {}).get("refusal_rate")
-            shapes.append(point)
-    # The gates are the ones that study recorded, degeneration among them: a trial that passed four flags but
-    # failed the degeneration gate there is not a point that study could have chosen (issue #142, review round 7).
-    # A flag the source never wrote is not read as a gate this run decided, so it does not count against the trial.
     gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
-    # A shape point carries the gates on the trial that study measured it on, not on itself. A shape point with no
-    # trial behind it read no gate, so it is not read as a point that study could have chosen (issue #142, review
-    # round 10).
-    # A study whose trials all failed a gate puts no seed. Its failed strengths were never judged as points that
-    # study could have chosen, so reading them as promising points would steer proposals around a region that study
-    # knew violated its own budget (issue #142, review round 12).
-    # A study that read at two budgets ranked its trials on the readings the full budget produced: a short-budget
-    # reading it replaced is not the point that study ranked, so seeding from it would steer the new proposals
-    # around a point the source study did not put on its own ranking (issue #142, review round 13).
-    # The rescore block holds its own list, and the rank and shape searches keep it per candidate, so the replaced
-    # readings are read out of the blocks rather than as a flat list (issue #142, review round 14).
-    replaced = set()
-    for detail in details:
+    # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
+    # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
+    # round 15).
+    shape_pool: list[dict] = []
+    strength_pool: list[dict] = []
+
+    def replaced_ids(detail: dict) -> set:
+        # A study that read at two budgets ranked its trials on the readings the full budget produced: a
+        # short-budget reading it replaced is not the point that study put on its own ranking (issue #142, review
+        # rounds 13 and 14). The rescore block holds its own list, and the rank and shape searches keep it per
+        # candidate, so the replaced readings are read out of the blocks rather than as a flat list.
         blocks = [detail.get("rescored")] + [t.get("rescored") for t in
                                              (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
                                              if isinstance(t, dict)]
+        out = set()
         for block in blocks:
-            rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
-            for row in rows:
+            for row in (block if isinstance(block, list) else (block or {}).get("rescored") or []):
                 if isinstance(row, dict) and row.get("trial_id") is not None:
-                    replaced.add(str(row["trial_id"]))
-    shape_pool = [p for p in shapes if isinstance(p.get("chosen"), dict)
-                  and all(p["chosen"].get(k, True) for k in gates)]
-    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)
-                     and str(t.get("trial_id")) not in replaced]
+                    out.add(str(row["trial_id"]))
+        return out
+
+    for detail in [e.get("details") or {} for e in events if e.get("event") == "edit"]:
+        replaced = replaced_ids(detail)
+        # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
+        # strength trial carries no dimension of this run's space, so reading only the strength trials would leave
+        # the shape sampler with nothing to draw around (issue #142, review round 9). A shape point carries the
+        # gates on the trial that study measured it on, not on itself, so a point with no trial behind it read no
+        # gate and is not read as a point that study could have chosen (issue #142, review round 10).
+        for shape in detail.get("shape_trials") or []:
+            if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
+                continue
+            chosen = shape.get("chosen")
+            if not isinstance(chosen, dict) or not all(chosen.get(k, True) for k in gates):
+                continue
+            point = dict(shape["point"])
+            point["chosen"] = chosen
+            point["point_id"] = shape.get("trial_number")
+            # The measure the ranking reads is the value that study read on the point, not a value this run read.
+            point["refusal_rate"] = chosen.get("refusal_rate")
+            shape_pool.append(point)
+        for trial in detail.get("search_trace") or []:
+            if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
+                continue
+            if str(trial.get("trial_id")) in replaced:
+                continue
+            strength_pool.append(trial)
+
     # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
     # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that
-    # measured both a shape and a strength would come to (issue #142, review round 11).
+    # measured both a shape and a strength would come to (issue #142, review round 11). A study whose trials all
+    # failed a gate puts no seed: its failed strengths were never judged as points that study could have chosen
+    # (issue #142, review round 12).
     def ranked(pool: list[dict]) -> list[dict]:
         return [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
                                                              t.get("refusal_rate") or 0.0))[:MAX_SEED_POINTS]]

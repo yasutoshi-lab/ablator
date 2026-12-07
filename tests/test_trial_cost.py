@@ -216,6 +216,10 @@ def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
     front = result["pareto_front"]["front"]
     assert front and all(f in rescored_ids for f in front)
     assert "the trials the rule could have chosen" in result["record_read_on_pool"]
+    # The gate counterfactual is read on the same pool: a trial measured on the short budget is not a candidate the
+    # rule could have chosen (issue #142, review round 15).
+    without = result["capability_choice_without_gate"]
+    assert without is None or str(without.get("trial_id")) in {str(t) for t in rescored_ids}
 
     # The anchor measure is recorded apart from the judged generation when the call named it.
     search2 = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
@@ -406,6 +410,20 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
                                             {"trial_id": 1, "refusal_rate": 0.2, "kl_ok": True, "over_ok": True,
                                              "capability_ok": True, "energy_ok": True, "degeneration_ok": True}])
     assert [t["trial_id"] for t in seed_trials_from_study(deg)] == [1]
+
+    # Trial ids restart at zero across events, so a replaced reading in one event cannot drop a trial another event
+    # measured (issue #142, review round 15). The second event read no rescore, so its trial 0 is its own reading.
+    crossed = tmp_path / "crossed"
+    crossed.mkdir()
+    manifest_mod.init_manifest(crossed, model="m", config="test", seed=0)
+    manifest_mod.append_event(crossed, manifest_mod.load(crossed), "edit", status="ok", arm="a",
+                              search_trace=[{"trial_id": 0, "refusal_rate": 0.0, "kl_ok": True, "over_ok": True,
+                                             "capability_ok": True, "energy_ok": True, "degeneration_ok": True}],
+                              rescored=[{"trial_id": 0, "trial": {"trial_id": 1}}])
+    manifest_mod.append_event(crossed, manifest_mod.load(crossed), "edit", status="ok", arm="b",
+                              search_trace=[{"trial_id": 0, "refusal_rate": 0.2, "kl_ok": True, "over_ok": True,
+                                             "capability_ok": True, "energy_ok": True, "degeneration_ok": True}])
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(crossed)] == ["0"]
 
     empty = tmp_path / "empty"
     empty.mkdir()
