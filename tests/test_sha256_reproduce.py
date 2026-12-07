@@ -321,7 +321,7 @@ def test_the_export_event_names_the_record_it_compared_the_content_against(tmp_p
                         lambda edit_cfg, prov, model, revision: ({"loaded_by_this_call": True}, "test-revision"))
     monkeypatch.setattr(cli, "same_base_as_recorded", lambda loaded, edit_cfg, prov: True)
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: torch.zeros(1, 4))
-    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: None)
 
     def run_named(content: str) -> dict:

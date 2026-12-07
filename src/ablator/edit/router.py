@@ -76,12 +76,12 @@ def target_experts(scale_record: dict, layer: int, n: int) -> dict:
     A layer the statistics read nothing on cannot be picked at all, which is not a pick of no experts.
     """
     # The artifact is read back from JSON, where a layer key is text. The record accepts the key as it was put
-    # in memory and as the file serialized it, so an arm that named a layer is not read as a layer that answered
+    # in memory and as the file serialized it, so an intervention that named a layer is not read as a layer that answered
     # nothing (issue #133, #134, review round 2).
     # A negative count reaches the slice below as "all but the last", which edits almost every row; it is refused
     # here as well as at the flag (issue #134, review round 21).
     if n < 0:
-        raise ValueError(f"the arm picks 0 or more rows per layer, not {n}")
+        raise ValueError(f"the run picks 0 or more rows per layer, not {n}")
     layer_read = (scale_record.get("per_layer") or {}).get(layer) or (scale_record.get("per_layer") or {}).get(str(layer))
     if layer_read is None:
         return {"layer": layer, "experts": [],
@@ -217,7 +217,7 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # round 14).
         basis_rows, basis_named_by = _orthogonalized(raw)
         if not basis_rows:
-            # A direction that answers no direction writes nothing, so the arm is named as not applied rather than
+            # A direction that answers no direction writes nothing, so the intervention is named as not applied rather than
             # as a row read with a factor the run named. The hook still reads the rows as the model put them
             # (issue #134, review round 15).
             entry["applied"] = False
@@ -263,19 +263,19 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                               "plus the bias the arm did not write"))
     entry["clamp"] = (clamp_rows(out, clamp_multiple, picked) if clamp_multiple is not None else
                       {"named_as": "the run named no clamp, so no row was read against a bound"})
-    # The numbers the record keeps are the ones the arm ended with, after the clamp the run named, so the hook
+    # The numbers the record keeps are the ones the intervention ended with, after the clamp the run named, so the hook
     # path reads the same rows the weight path wrote (issue #134, review round 1).
     entry["hook_rows"] = out
     entry["hook_bias"] = wrote_bias
-    # The record names the rows the arm wrote, not every row of the router: a 128-row matrix read as Python
-    # floats per entry puts millions of numbers in the manifest, and the rows the arm left alone are named as a
+    # The record names the rows the intervention wrote, not every row of the router: a 128-row matrix read as Python
+    # floats per entry puts millions of numbers in the manifest, and the rows the intervention left alone are named as a
     # count instead of as rows the test cannot tell apart (issue #134, review round 4).
     valid = [int(j) for j in picked if int(j) < int(out.shape[0])]
     # The rows go to the host in one transfer: a float() per entry synchronizes a CUDA model once per number, which
     # is hundreds of thousands of separate reads across the layers (issue #134, review round 20).
     host_rows = out.detach()[valid].to("cpu").tolist() if valid else []
     entry["rows_written"] = {j: row for j, row in zip(valid, host_rows)}
-    # An artifact that names more experts than this router carries cannot be put back as rows: the arm skipped
+    # An artifact that names more experts than this router carries cannot be put back as rows: the intervention skipped
     # those targets, and the record names the side it left out (issue #134, review round 6).
     entry["targets_recorded"] = valid
     entry["targets_out_of_range"] = [int(j) for j in picked if int(j) >= int(out.shape[0])]
@@ -304,10 +304,10 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
     """
     handles, not_read = [], []
     for key, arm in arms.items():
-        # The hook reads the rows the arm wrote. When the caller has the tensor the arm held it uses that; a hook
-        # that reads the record rebuilds the rows it named, which are the rows the arm wrote, so the rows the arm
+        # The hook reads the rows the intervention wrote. When the caller has the tensor the intervention held it uses that; a hook
+        # that reads the record rebuilds the rows it named, which are the rows the intervention wrote, so the rows the intervention
         # left alone are read as the module put them (issue #134, review round 4).
-        # The record and the hook state are keyed by the module the arm wrote on, because a layer can hold more
+        # The record and the hook state are keyed by the module the intervention wrote on, because a layer can hold more
         # than one module the name puts on the router side (issue #134, review round 18).
         rows = (rows_by_layer or {}).get(key)
         if rows is None:
@@ -482,7 +482,7 @@ def layers_the_edit_did_not_reach(arm_layers: dict, hook_not_read: list[dict], c
     for module_key, arm in arm_layers.items():
         if arm.get("layer") is not None:
             modules_by_layer.setdefault(arm.get("layer"), []).append(module_key)
-    # A layer another arm wrote on (the transplant, issue #136) carries that edit, so it is reached too.
+    # A layer another intervention wrote on (the transplant, issue #136) carries that edit, so it is reached too.
     elsewhere = {str(layer) for layer in reached_elsewhere}
     reached = [layer for layer, keys in modules_by_layer.items() if any(k not in unread for k in keys)]
     reached += [int(layer) for layer in elsewhere if str(layer).lstrip("-").isdigit()]
@@ -531,8 +531,8 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
     # from the record as if both sides had answered.
     layers = sorted(set(before.get("per_layer", {})) | set(after.get("per_layer", {})))
     out: dict[int, dict] = {}
-    # Each layer is compared against the experts that layer's arm wrote. An expert targeted on another layer is
-    # not something this layer's arm changed, so a change there cannot be named as the arm's effect (issue #134,
+    # Each layer is compared against the experts that layer's intervention wrote. An expert targeted on another layer is
+    # not something this layer's intervention changed, so a change there cannot be named as the intervention's effect (issue #134,
     # review round 4).
     not_applied = {str(k): v for k, v in (not_applied or {}).items()}
     unread = {key for key, entry in not_applied.items()
@@ -590,7 +590,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
         elif entry is not None:
             # The edit did not reach this layer's routers, so what moved here is what the earlier layers' edit
             # carried down, not this layer's own (PR #444 review round 1). A target that left the selection here
-            # left it because the input changed, so it is named apart from the arm's own effect (PR #444 review
+            # left it because the input changed, so it is named apart from the intervention's own effect (PR #444 review
             # round 3).
             out[layer].update({"edit_not_applied": True, "shift_carried_from_upstream": True,
                                "edit_not_applied_reason": entry.get("reason"),
@@ -732,7 +732,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
     looked_at, skipped = [], []
     written_params: set[int] = set()
     count, count_named_by = expert_count_from(getattr(model, "config", None))
-    # A run that named no arm wrote no row, so it does not look at the routers at all. A model that puts its
+    # A run that named no intervention wrote no row, so it does not look at the routers at all. A model that puts its
     # chooser outside a `layers.<index>` path cannot be read for a layer number, and an ordinary edit that asked
     # for no intervention should not fail on that (issue #134, review round 9).
     if mode == "none":
@@ -753,7 +753,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
             layer = _layer_index(name)
         except ValueError as exc:
             # A chooser the name puts on the router side but outside a `layers.<index>` path cannot be read for a
-            # layer number, so the arm names the name it looked at instead of failing on it (issue #134, #208,
+            # layer number, so the intervention names the name it looked at instead of failing on it (issue #134, #208,
             # review round 9).
             skipped.append({"module": name, "read_as": f"the name puts this on the router side but not on a layer "
                                                        f"number the arm can read: {exc}"})
@@ -766,7 +766,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
             seen.append({"parameter": wrote_param, "read_as": "the weight the module itself carries"})
         else:
             # A router that carries its rows on a module it contains is still read by the name the router put. The
-            # arm writes the contained module whose first axis is the expert count; a one-number-per-expert
+            # intervention writes the contained module whose first axis is the expert count; a one-number-per-expert
             # parameter is the scale the router keeps, not a row, and a parameter whose expert count sits on the
             # other axis is not one row per expert. Each side is named apart (issue #134, #261).
             picked = None
@@ -798,7 +798,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
             seen.append({"parameter": wrote_param, "read_as": "the first axis is the expert count the config put, "
                                                                "so the arm read this as one row per expert"})
         if count is not None and int(rows.shape[0]) != int(count):
-            # The arm picks rows by expert number, so the rows have to be one per expert. A router whose rows are
+            # The intervention picks rows by expert number, so the rows have to be one per expert. A router whose rows are
             # not the expert set cannot be written by name: the record says which side failed to match.
             skipped.append({"module": name, "parameters_named": seen,
                             "read_as": (f"the module carries {int(rows.shape[0])} rows, not the expert count "
@@ -806,7 +806,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                         "expert")})
             continue
         # A router can hold a child the name also puts on the router side (`router.gate` inside `router`). The
-        # parent's walk already wrote the child's parameter, so the child's own turn would apply the arm a second
+        # parent's walk already wrote the child's parameter, so the child's own turn would apply the intervention a second
         # time on the weight path while the hook path applies it once. A parameter is written once (issue #134,
         # review round 22).
         owner_param = getattr(target, param_name_on_target)
@@ -836,25 +836,25 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                           bias_read=bias_read, scale_record=scale_record, normalization=normalization,
                           input_gain=gain, input_gain_read_from=gain_read_from)
         # The replay reads the location from the record, so the layer entry names the module and the parameter the
-        # arm wrote on, not only the module the arm looked at (issue #134, review round 7).
+        # intervention wrote on, not only the module the intervention looked at (issue #134, review round 7).
         entry = {k: v for k, v in arm.items() if not torch.is_tensor(v)}
         entry["wrote_on"], entry["parameter_written"] = wrote_on, wrote_param
         # A layer can hold more than one module the name puts on the router side, so the record and the hook state
-        # are keyed by the module the arm wrote on, not by the layer number alone. Keying by layer would keep only
+        # are keyed by the module the intervention wrote on, not by the layer number alone. Keying by layer would keep only
         # the last router the walk reached, and the replay and the hook would read one model while the weight path
         # edited another (issue #134, review round 18).
         arms[wrote_on] = entry
-        # The entries the arm named live on the module's bias parameter, not on the parameter that carries the
+        # The entries the intervention named live on the module's bias parameter, not on the parameter that carries the
         # rows. A name that is not `weight` still has its own bias on the module that owns it, so the record names
         # both sides apart (issue #134, review rounds 9 and 13).
         entry["bias_parameter_written"] = f"{wrote_on}.bias" if arm.get("bias_written") else None
-        # A run that named no arm wrote no rows, so there is nothing for the hook to read. Reading the key as if
+        # A run that named no intervention wrote no rows, so there is nothing for the hook to read. Reading the key as if
         # it were put would fail on an ordinary `edit` call that asked for no intervention (issue #134, review
         # round 5).
         hook_rows_by_layer[wrote_on] = arm.get("hook_rows")
         hook_bias_by_layer[wrote_on] = arm.get("hook_bias")
         # The hook reads the rows, so it is attached on the module that carries them. A router that keeps its
-        # projection inside itself is not the module the arm wrote on, and hooking the enclosing module would
+        # projection inside itself is not the module the intervention wrote on, and hooking the enclosing module would
         # replace the router's whole output rather than the projection's (issue #134, review round 2).
         hook_modules[wrote_on] = target
         looked_at.append({"module": name, "wrote_on": wrote_on, "parameter_written": wrote_param,
@@ -916,8 +916,8 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
                                            "strengths as the record puts them"}
     modules = dict(model.named_modules())
     replayed, not_replayed = [], []
-    # The record is keyed by the module the arm wrote on, because a layer can hold more than one. The layer number
-    # the arm recorded is read from the entry, so a key like `layers.0.router` is not turned into a number
+    # The record is keyed by the module the intervention wrote on, because a layer can hold more than one. The layer number
+    # the intervention recorded is read from the entry, so a key like `layers.0.router` is not turned into a number
     # (issue #134, review round 19).
     for key, arm in layers.items():
         if not arm.get("applied"):
@@ -957,7 +957,7 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
             with torch.no_grad():
                 parameter[int(j)] = torch.tensor(values, dtype=parameter.dtype, device=parameter.device)
             put.append(int(j))
-        # The arm's reading of the bias entry is part of the edit it made, so the replay puts the entries it named
+        # The intervention's reading of the bias entry is part of the edit it made, so the replay puts the entries it named
         # as well. A record that named the entry as untouched put nothing there (issue #134, review round 7).
         put_entries = []
         for j, value in entries.items():

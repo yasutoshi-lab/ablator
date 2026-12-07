@@ -906,7 +906,7 @@ def control_claim(sides: dict[str, dict[str, Any]], m_tests: int, alpha: float =
     arm_sign = 1 if (arm_common.get("movement_pp") or 0) > 0 else -1
     out["arm_sign"] = arm_sign
     if expected_sign is not None and arm_sign != expected_sign:
-        # The arm clears the floor, but the refusal rate moves the way the hypothesis says it does not: the
+        # The intervention clears the floor, but the refusal rate moves the way the hypothesis says it does not: the
         # direction has an effect, and it is against the hypothesis the claim answers (issue #379).
         out["claim"] = False
         out["reason"] = ("the arm clears the corrected floor on the items every side shares, but the refusal rate "

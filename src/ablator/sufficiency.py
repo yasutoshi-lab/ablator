@@ -564,7 +564,7 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
     makes, so they are counted before either set is read (issue #98, PR #108 review round 1).
     """
     sides = {}
-    # The hook records are kept next to the sides they produced, so the reading that fired is named per arm
+    # The hook records are kept next to the sides they produced, so the reading that fired is named per intervention
     # (issue #137).
     hook_records: list[dict] = []
     for arm in arms:
@@ -602,7 +602,7 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
             # it. A movement the other way is not read as support (issue #379).
             "claim": control_claim(sides, tests, equivalence_pp=equivalence_pp, noise=noise, run=run,
                                    expected_sign=1 if operation == "addition" else -1),
-            # The reading the arms ran through is part of the conditions the claim was read on, so the record keeps
+            # The reading the interventions ran through is part of the conditions the claim was read on, so the record keeps
             # it with the claim: a residual reading and a sublayer reading on the same items are not the same
             # intervention (issue #137).
             "residual_hook": ({"named_by": "the run named the residual reading",

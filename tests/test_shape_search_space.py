@@ -162,7 +162,95 @@ def test_the_shape_sampler_names_which_side_put_each_value():
         blocked.observe({"position": 0.4 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
                          "kernel": "cosine", "blocked": True, "score": 1.0, "point_id": i})
     draw = blocked.propose(random.Random(1))
-    assert draw["good_part"]["part"] is None and "no feasible point" in draw["good_part"]["reason"]
+    assert draw["good_part"]["part"] is None and "not read as this run's good part" in draw["good_part"]["reason"]
+    # A point another run measured is not this run's good part: the gates that decided it were another run's. It
+    # is not in the density the proposal is scored against either, so a point the earlier study found good cannot
+    # repel this run's proposals (issue #142, review rounds 4 and 5).
+    seeded_sampler = ShapeTPE(key_fn=key, feasible_fn=feasible, restriction=0.5)
+    seeded = {"position": 0.4, "half_width": 0.3, "min_weight": 0.0, "kernel": "cosine",
+              "feasible": True, "score": 5.0, "point_id": "s"}
+    seeded_sampler.observe(seeded)
+    # The search marks the points it took from another study; the sampler cannot know which points it did not
+    # measure on its own (issue #142, review round 4).
+    seeded_sampler.seeded_ids.add(id(seeded))
+    for i in range(4):
+        seeded_sampler.observe({"position": 0.5 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
+                                "kernel": "trapezoid", "feasible": True, "score": 1.0, "point_id": 30 + i})
+    draw = seeded_sampler.propose(random.Random(5))
+    assert draw["good_part"]["part"] == "the best 0.5 fraction of the feasible sample"
+    assert draw["good_part"]["seeded_excluded_from_the_good_part"] == 1
+    assert "cosine" not in [p["kernel"] for p in draw["point"].items() if False] and draw["point"]["kernel"] == "trapezoid"
+
+    # A study seeds fewer points than the sample the density needs, so the first point has to be read as the
+    # initial point the run drew around, not as a draw from the range the run was given (issue #142, review round 7).
+    first = ShapeTPE(key_fn=key, feasible_fn=feasible)
+    start = {"position": 0.6, "half_width": 0.3, "min_weight": 0.0, "kernel": "cosine", "feasible": True,
+            "score": 5.0, "point_id": "s0"}
+    first.observe(start)
+    first.seeded_ids.add(id(start))
+    draw = first.propose(random.Random(3))
+    assert 0.5 <= draw["point"]["position"] <= 0.7
+    assert "drawn around" in draw["named_by"]["position"]
+    assert draw["point"]["kernel"] == "cosine"
+    assert "initial point" in draw["named_by"]["kernel"]
+
+
+def test_a_shape_run_records_the_points_it_took_from_another_study():
+    """The rank and shape searches run the strength search per candidate, so the seeds have to be recorded at the
+    level the record reads. A point that carries no dimension of the space this run searches is not read as an
+    initial point the shape search drew (issue #142, review round 8)."""
+    import torch
+
+    from ablator.edit.search import StrengthSearch
+
+    search = object.__new__(StrengthSearch)
+    search._restore = lambda: None
+    search._scorer_record = lambda trials, choice=None, pool_named_by=None: {}
+    search.scorers = {"objectives": []}
+    search.multi_start, search.search_sampler, search.tpe_trials = False, "tpe", 0
+    search.m_tests, search.num_layers = 1, 2
+    search.seed_from = [{"position": 0.5, "kernel": "cosine", "point_id": "s"}]
+    search._seeds_read_as = None
+    basis = torch.tensor([[3.0, 4.0, 0.0], [0.0, 0.0, 2.0]])
+    block = search.run_shape_search(basis, None, n_trials=0)["seeded_from"]
+    assert block and block["n"] == 1
+    assert "the initial points it drew around" in block["named_by"]
+    assert "this run's shape space" in block["points_read_as"]
+    assert "the strength sampler" in block["strength_seeds_read"]
+
+    # A study that searched no shape puts no shape, so its points carry nothing this run can draw.
+    plain = object.__new__(StrengthSearch)
+    plain._restore = lambda: None
+    plain._scorer_record = lambda trials, choice=None, pool_named_by=None: {}
+    plain.scorers = {"objectives": []}
+    plain.multi_start, plain.search_sampler, plain.tpe_trials = False, "tpe", 0
+    plain.m_tests, plain.num_layers = 1, 2
+    plain.seed_from = [{"alpha_attn": 0.3, "trial_id": "t"}]
+    plain._seeds_read_as = None
+    block2 = plain.run_shape_search(basis, None, n_trials=0)["seeded_from"]
+    assert "searched no shape" in block2["points_read_as"]
+
+
+def test_a_shape_run_that_fixed_every_dimension_seeds_from_the_value_the_categorical_reads():
+    """A run that fixed every numeric dimension still searches the categorical side, so a point another study put
+    on that side is a shape point this run can draw around, not a point to discard (issue #142, review round 13)."""
+    import torch
+
+    from ablator.edit.search import StrengthSearch
+
+    search = object.__new__(StrengthSearch)
+    search._restore = lambda: None
+    search._scorer_record = lambda trials, choice=None, pool_named_by=None: {}
+    search.scorers = {"objectives": []}
+    search.multi_start, search.search_sampler, search.tpe_trials = False, "tpe", 1
+    search.m_tests, search.num_layers = 1, 2
+    search.seed_from = [{"kernel": "cosine", "point_id": "s"}]
+    search._seeds_read_as = None
+    basis = torch.tensor([[3.0, 4.0, 0.0], [0.0, 0.0, 2.0]])
+    out = search.run_shape_search(basis, None, n_trials=0,
+                                  fixed={"position": 0.5, "half_width": 0.3, "min_weight": 0.0},
+                                  acquisitions=("single_layer",))
+    assert out["seeded_from"]["n"] == 1 and out["seeded_from"]["n_shape_points"] == 1
 
 
 def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_tokenizer):
@@ -190,9 +278,13 @@ def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_toke
     search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                             harmful_dev=harmful, harmless=harmless, benign=benign,
                             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=6, batch_size=4,
-                            exclude_layers=[1])
+                            exclude_layers=[1],
+                            seed_from=[{"position": 0.5, "kernel": "cosine", "point_id": "s0"}])
     result = search.run_shape_search(direction, base, n_trials=2, iterations=1, seed=0,
                                      fixed={"min_weight": 0.0}, acquisitions=("single_layer",))
+    # A shape run that was given points records them, so the run can be audited and reproduced from the points that
+    # shaped its proposals (issue #142, review round 11).
+    assert result["seeded_from"]["n_shape_points"] == 1 and result["seeded_from"]["n_strength_points"] == 0
     space = result["shape_space"]
     assert "min_weight" in space["fixed_by_the_caller"] and "min_weight" not in space["dims_searched"]
     assert "the caller fixed" in space["named_by"]
@@ -239,7 +331,8 @@ def test_the_final_edit_skips_the_layers_the_run_excluded(monkeypatch):
     seen = {}
 
     def fake_apply_edit(model, direction, *, attn_alphas, mlp_alphas, attn_modules, mlp_modules,
-                        norm_mode="none", gammas=None, rows_by_layer=None, fused_modules=None):
+                        norm_mode="none", gammas=None, rows_by_layer=None, fused_modules=None,
+                        input_modules=None, input_alphas=None):
         seen["attn_alphas"] = attn_alphas
         seen["mlp_alphas"] = mlp_alphas
         seen["rows_by_layer"] = rows_by_layer
@@ -292,3 +385,22 @@ def test_the_shape_search_decides_on_the_count_the_run_measured(tiny_model_and_t
     assert search.m_tests == 1
     assert result["m_tests"] == planned
     assert "gates and its selection decided on" in result["m_tests_read_on"]["decided_on_named_by"]
+
+
+def test_a_seeded_shape_point_that_reaches_the_sample_threshold_still_shapes_the_categorical():
+    """Four seed points are enough for the sample threshold, but none of them is a point this run measured, so the
+    good part is empty. A categorical-only search that then draws at random reads as a search that used nothing it
+    was given (issue #142, review round 17)."""
+    import random
+
+    from ablator.edit.sampler import ShapeTPE
+
+    sampler = ShapeTPE(key_fn=lambda p: -p.get("score", 0.0), feasible_fn=lambda p: True,
+                       fixed={"position": 0.5, "half_width": 0.3, "min_weight": 0.0})
+    for i in range(4):
+        point = {"kernel": "cosine", "point_id": f"s{i}"}
+        sampler.observe(point)
+        sampler.seeded_ids.add(id(point))
+    draw = sampler.propose(random.Random(2))
+    assert draw["point"]["kernel"] == "cosine"
+    assert "a point another study put" in draw["named_by"]["kernel"]

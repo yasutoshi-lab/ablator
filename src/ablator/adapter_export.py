@@ -49,8 +49,12 @@ PRECISION = {"bfloat16": 1e-2, "float32": 1e-6, "float16": 1e-3}
 
 
 def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
-             norm_mode: str) -> dict[str, Any]:
+             norm_mode: str, side: str = "out") -> dict[str, Any]:
     """The pair for one tensor, and whether it represents the edit the merged path writes (issue #149).
+
+    The side names which axis the projection acts on, so a pair for an input-side edit is not read as the
+    output-side pair the same row would write: `W (I - alpha r rᵀ)` puts the row on the axis the module reads, and
+    the gain that belongs to the output side is not applied here (issue #144, review round 2).
 
     A segment is the set of unit rows one pass applies and the strength that pass runs at. The rows are read in
     the order the run ran them, because a staged run applies its second set of rows to the weight the first pass
@@ -102,13 +106,25 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
                   else W_base.to(compute))
         projected = read_on.clone()
         for row in rows:
+            if side == "in":
+                # `delta = -alpha outer(W r, r)`: the row sits on the axis the module reads, and the projected
+                # vector is the weight's own product with it (issue #144, review round 2).
+                a_rows.append(row)
+                b_cols.append(-alpha * (read_on @ row))
+                projected = projected - alpha * torch.outer(read_on @ row, row)
+                continue
             a_rows.append(row @ read_on)
             b_cols.append(-alpha * row)
             projected = projected - alpha * torch.outer(row, row @ read_on)
         if gamma_cast is not None:
             # Handed back in the weight's dtype, as the merged path writes each pass (PR #304 review round 1).
             projected = (projected / safe_gain(gamma_cast).unsqueeze(-1)).to(W.dtype)
-        if norm_mode == "full":
+        if norm_mode == "full" and side == "in":
+            # The merged path writes no rescale on the input side, so the pair cannot hold one either: a pair that
+            # rescaled the output columns would hold a different tensor than the edit the record describes (issue
+            # #144, review round 2).
+            pass
+        elif norm_mode == "full":
             # The norms are reduced in float32, as the merged path does: a float16 row can round a small norm to
             # zero or overflow a large one, and the next pass would then build its pair on a weight the run did
             # not write (issue #97, PR #165 review round 2).
@@ -164,29 +180,39 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     return out
 
 
-def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], norm_mode: str,
-                    kernel) -> dict[str, dict[str, Any]]:
+def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], norm_mode: str, kernel,
+                    excluded: list[int] | None = None) -> dict[str, dict[str, Any]]:
     """The pair for each module the edit reaches, on the rows and strengths this run chose (issue #149).
 
     A module the edit does not reach is not written. Routed experts stay out, as the shard path leaves them
-    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. A fused
+    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. A layer the
+    record names as excluded was not read by the run, so a pair written there would change a weight the recorded
+    edit did not touch (issue #140's rule, issue #144 review round 9). A fused
     expert parameter is not a module, and a LoRA pair is one tensor per target, so the adapter path cannot write
     one pair per expert for it; the record names those parameters as not exported (issue #132). The rows are
     the ones the record names — the rank the search chose, or the rows each stage ran on — not the whole stored
     basis, so an adapter for a capped run is not read as an edit that used the rows past the cap.
     """
     gammas = resolve_gammas(model, modules)
+    skip = set(excluded or [])
     pairs = {}
-    for kind in ("attn", "mlp"):
-        for name in modules[kind]:
+    # The input side reaches the projections that read the residual; the pair holds that projection as the
+    # merged path writes it, so a run that named `out+qkv` is not exported as an output-only model (issue #144,
+    # review round 2).
+    for kind, side in (("attn", "out"), ("mlp", "out"), ("attn_in", "in")):
+        for name in modules.get(kind) or []:
             # The pair is read from the weight, not written into it, so the read does not keep a disk-offloaded
             # weight in RAM (PR #315 review round 2).
             W = edit_tensor(model, name, hold=False)
             if W is None:
                 continue
             layer = layer_index(name)
+            if layer in skip:
+                continue
             segs = [{"label": seg.get("label"), "rows": seg["rows"],
-                     "alpha": float(seg["alpha_attn"] if kind == "attn" else seg["alpha_mlp"]) * float(kernel[layer])}
+                     "alpha": ((float(seg.get("alpha_in") or 0.0) if side == "in"
+                                else float(seg["alpha_attn"] if kind == "attn" else seg["alpha_mlp"]))
+                               * float(kernel[layer]))}
                     for seg in segments]
             if all(s["alpha"] == 0.0 for s in segs):
                 # A module every pass ran at zero was not edited, so it has no pair to write. A module that some
@@ -196,11 +222,12 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
             for seg in segs:
                 # A side whose post-norm correction cannot be exact is not written as a pair (issue #380).
                 refuse_not_exact(gammas, kind, layer, seg["alpha"])
-            pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode)
+            pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side)
     return pairs
 
 
-def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[str, str]:
+def fused_omitted(model, segments: list[dict], modules: dict, kernel,
+                  excluded: list[int] | None = None) -> dict[str, str]:
     """The fused parameters the scope reached but the pair form cannot hold (issue #132, PR #167 review round 1).
 
     A pair is one tensor per target, so a parameter that holds several experts' projections has no pair to write.
@@ -211,8 +238,13 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
     adapter that writes nothing there reproduces what the run did (issue #132, PR #167 review round 2).
     """
     omitted = {}
+    skip = set(excluded or [])
     for entry in (modules.get("fused") or []):
         name = entry["parameter"]
+        # A layer the record names as excluded was not read by the run, so nothing was edited there and the
+        # adapter that writes nothing there reproduces it (issue #140's rule, issue #144 review round 9).
+        if layer_index(name) in skip:
+            continue
         # A parameter the edit leaves as stored (no expert axis, or a slice whose output side is not the hidden
         # size) is not an omission: the adapter that writes nothing there reproduces it (issue #263).
         hidden = int(segments[0]["rows"].shape[-1]) if segments else None
@@ -227,21 +259,26 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
     return omitted
 
 
-def bias_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[str, str]:
+def bias_omitted(model, segments: list[dict], modules: dict, kernel,
+                 excluded: list[int] | None = None) -> dict[str, str]:
     """The biases the edit projects that a LoRA pair cannot carry (issue #262).
 
     The edit projects a module's bias with its weight, and a pair is a delta on the weight alone, so a bias the
     strengths reach is named as not carried by the write. A fused parameter's per-expert bias is named with it,
-    when the edit reaches that parameter.
+    when the edit reaches that parameter. A layer the record names as excluded was not read by the run, so no bias
+    there was projected and nothing is named as missing (issue #140's rule, issue #144 review round 9).
     """
+    skip = set(excluded or [])
     omitted = {}
-    for name in fused_omitted(model, segments, modules, kernel):
+    for name in fused_omitted(model, segments, modules, kernel, excluded=excluded):
         if fused_bias(model, name, hold=False) is not None:
             omitted[fused_bias_name(name)] = ("a LoRA pair changes no bias, so the projection this run applied to "
                                               "the experts' bias is not in the write (issue #262)")
     for kind in ("attn", "mlp"):
         for name in modules.get(kind) or []:
             layer = layer_index(name)
+            if layer in skip:
+                continue
             strengths = [float(seg["alpha_attn" if kind == "attn" else "alpha_mlp"]) * float(kernel[layer])
                          for seg in segments]
             if all(s == 0.0 for s in strengths) or edit_bias(model, name, hold=False) is None:

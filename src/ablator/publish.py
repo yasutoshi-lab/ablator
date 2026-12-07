@@ -333,8 +333,8 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
     agreement = record.get("agreement") or {}
     measured = agreement.get("n")
     run_arm = (manifest.get("edit") or {}).get("arm")
-    # The audit is this arm's only when it measured the weights of the edit the gate reads the criteria from,
-    # the way the eval decision reads its sections: an audit of the weights an earlier edit of the same arm made
+    # The audit is this intervention's only when it measured the weights of the edit the gate reads the criteria from,
+    # the way the eval decision reads its sections: an audit of the weights an earlier edit of the same intervention made
     # is not the audit of the edit that replaced them (PR #309, issue #389).
     attribution = attribute_arm(events, "harmfulness", arm, run_arm,
                                 edit_event=current_edit_event(manifest, arm, artifact_on_disk(run_dir)),

@@ -149,7 +149,7 @@ def test_the_run_records_which_sampler_produced_its_trials(tiny_model_and_tokeni
                             benign=PromptSet("b", ["p1"]),
                             search_sampler="tpe", tpe_trials=6, tpe_seed=7)
 
-    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False) -> dict:
+    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False, alpha_in=0.0) -> dict:
         # Feasibility is not an interval over the range here, which is exactly the case the sampler
         # is for: the search's bisection could not have found the second region.
         # Feasibility is not an interval over the range here: the gates are what the sampler reads, so
@@ -177,8 +177,12 @@ def test_the_run_records_which_sampler_produced_its_trials(tiny_model_and_tokeni
     # 0.9 is feasible although 0.6 failed: the assumption binary search needs does not hold on this
     # sample, and the record says so with the alpha where feasibility came back.
     assert result["non_monotonic"] is True
-    assert result["monotonic_violations"] == [
-        {"stage": 1, "alpha": 0.9, "below_infeasible_at": 0.6, "post_hoc": True}]
+    violation = result["monotonic_violations"][0]
+    assert violation["stage"] == 1 and violation["alpha"] == 0.9 and violation["below_infeasible_at"] == 0.6
+    assert violation["post_hoc"] is True
+    # The violation is read on the points this run measured. A point another study put carries that study's gate
+    # flags, so it cannot put a violation here on a point this run never measured (issue #142, review round 5).
+    assert "the points this run measured" in violation["read_on"]
     # The choice is the selection rule over the recorded trials, unchanged by the sampler: the best
     # feasible trial in the sample is the one at 0.95.
     assert result["chosen"]["alpha_attn"] == 0.95
@@ -200,7 +204,7 @@ def test_binary_search_stays_the_default_and_says_so(tiny_model_and_tokenizer, m
                             harmful_dev=PromptSet("h", ["p1"]), harmless=PromptSet("g", ["p1"]),
                             benign=PromptSet("b", ["p1"]))
 
-    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False) -> dict:
+    def fake_trial(alpha_attn, alpha_mlp, from_grid: bool = False, alpha_in=0.0) -> dict:
         t = {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp, "kl": 0.0,
              "refusal_rate": 0.0, "overrefusal": 0, "kl_ok": True, "over_ok": True,
              "capability_ok": True, "energy_ok": True, "at_ceiling": alpha_attn >= 1.0,
