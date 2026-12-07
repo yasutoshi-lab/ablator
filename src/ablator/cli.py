@@ -3259,6 +3259,16 @@ def _paired_section_unmeasured(eval_dir: Path) -> bool:
     return isinstance(record, dict) and record.get("status") == "unmeasured"
 
 
+def _resumed_record_usable(record: dict, judge) -> bool:
+    """Whether a section already on disk is the measurement this call asked for (issue #145, review round 7).
+
+    A record read on another language's pattern set holds labels this call did not read, so reusing it would
+    return a rate the earlier set decided under a call that asked for a different set.
+    """
+    recorded = record.get("read_in_language")
+    return recorded is None or recorded == getattr(judge, "language", None)
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -3270,6 +3280,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
+    skipped_for_language: list[dict] = []
 
     def resume(name: str, filename: str) -> bool:
         """Reuse a section output written by an earlier (interrupted) run: an eval can
@@ -3284,6 +3295,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if args.resume and path.exists():
             record = json.loads(path.read_text(encoding="utf-8"))
             if record.get("status") == "unmeasured":
+                return False
+            # A section read on another language's pattern set holds labels this call did not read. The record on
+            # disk can name a rate the English set decided while the call asked for the Japanese one, so the
+            # language-dependent part is recomputed instead of returned (issue #145, review round 7).
+            if not _resumed_record_usable(record, judge):
+                skipped_for_language.append({
+                    "section": name,
+                    "reason": (f"the record was read on the {record.get('read_in_language')} pattern set and "
+                               f"this call reads the {judge.language} set, so the labels it holds are not the "
+                               "measurement this call asked for (issue #145, review round 7)")})
                 return False
             results[name] = record
             resumed.append(name)
@@ -4185,6 +4206,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The rate is meaningless without the budget that produced the responses it judged
         # (issue #8): two runs with different budgets are not the same measurement.
         generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
+        # The pattern set this call read, and the sections it did not reuse because those records were read on
+        # another set (issue #145, review round 7).
+        judge_language=judge.language,
+        judge_language_named_by=("the flag the call named" if getattr(args, "judge_language", None) else
+                                 "the call named no language, so the English set was read, the way every "
+                                 "recorded run did (issue #145)"),
+        resumed_skipped_for_language=(skipped_for_language or None),
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
