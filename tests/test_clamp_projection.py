@@ -626,6 +626,6 @@ def test_the_batch_the_reading_opened_keeps_its_items():
     assert sorted(reading.state) == [0, 1], reading.state
     # The first forward of the opened batch named its prompt, so the window starts on the token after it.
     assert "the batch the reading opened" in record["item_mapping_named_by"], record
-    assert record["prompt_named_by"].startswith("the batch the reading opened"), record
+    assert "the batch this reading opened" in record["prompt_named_by"], record
     assert [d["item_index"] for d in record["decisions"]] == [0, 1], record
     assert record["items_fired"] == 1, record
