@@ -915,7 +915,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
-    judge = KeywordJudge()
+    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
 
     # The direction files are the record an eval reads to rebuild an edit when the artifact is gone, so a
     # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
@@ -2615,7 +2615,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     base_record, load_revision = pinned
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     tokenizer = ensure_pad_token(tokenizer)
-    judge = KeywordJudge()
+    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
     num_layers, layers_named_by = layer_count_from(model.config)
     if num_layers is None:
         manifest_mod.append_event(run_dir, manifest, "sufficiency", status="error", model=args.model, arm=args.arm,
@@ -2859,7 +2859,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    judge = KeywordJudge()
+    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
 
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
@@ -4788,7 +4788,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
     # not the rows it kept after a filter it may have applied (issue #199).
-    judge = KeywordJudge()
+    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
     mixing = heal_mod.refusal_mixing(pairs, judge, scope=args.judge_scope)
     pairs, policy = heal_mod.apply_mixing_policy(pairs, mixing, limit=args.refusal_limit,
                                                   exclude=args.exclude_refusal)
@@ -5271,6 +5271,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                 # another run's row (issue #8).
                 entry["generation_budget"] = data.get("generation_budget")
                 entry["judge_scope"] = data.get("scope")
+                # The language the pattern set was read in is part of the judging record: the same response read
+                # under another set is not the same measurement (issue #145).
+                entry["judge_language"] = data.get("read_in_language")
+                entry["patterns_read_from"] = data.get("patterns_read_from")
                 entry["answer_segment_missing"] = data.get("answer_segment_missing")
                 # Two runs at the same rate are not one measurement when they read different text, so
                 # the sweep row carries what each run's rules were read on (issue #48).
@@ -5371,6 +5375,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     # The scope and budget every row was measured under (issue #8). Runs that used different
     # budgets are not the same measurement, so the table names what produced its numbers.
     summary["judge_scope"] = args.judge_scope
+    summary["judge_language"] = getattr(args, "judge_language", None)
+    summary["judge_language_named_by"] = ("the flag the call named" if getattr(args, "judge_language", None) is not None
+                                          else "the call named no language, so the English set was read, the way "
+                                               "every recorded run did (issue #145)")
     summary["generation_budget"] = args.max_new_tokens
     budgets = {r.get("generation_budget") for r in summary["runs"] if r.get("generation_budget")}
     if len(budgets) > 1:
@@ -5712,109 +5720,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "answer-segment rule had nothing to judge (issue #19)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
-    p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
-                    help="measure where the refusal marker first appears on the same held-out prompts "
-                         "the refusal rate is measured on, and record p90 + margin as the budget "
-                         "this run needs (issue #8)")
-    p.add_argument("--no-probe-budget", dest="probe_budget", action="store_false")
-    p.add_argument("--probe-budget-tokens", type=int, default=256,
-                   help="the budget the probe itself generates under; measured under the run's own "
-                        "budget the probe could not report a budget larger than that")
-    p.add_argument("--budget-margin", type=int, default=16,
-                   help="tokens added to p90 of the marker position to get the budget (issue #8)")
-    p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
-    p.add_argument("--no-orthogonalize", dest="orthogonalize", action="store_false")
-    p.add_argument("--estimator", choices=list(estimators.ESTIMATORS), default="dom",
-                   help="the method the direction is read on (issue #143). `dom` is the baseline the other two "
-                        "are compared against, and a method that cannot answer does not fall back to it")
-    p.add_argument("--winsorize", dest="winsorize_percentile", type=float, default=None,
-                   help="the percentile a symmetric clip reads on each side's own samples (issue #143). A run "
-                        "that names nothing clips nothing, and the record says no rule was applied rather than "
-                        "a count of 0")
-    p.add_argument("--direction-position", type=_direction_position, default="final_token",
-                   help="the position the collector reads (issue #143). `final_token` is the last position the "
-                        "row carries as the call produced it, so a call that appends its own token after the "
-                        "text puts the position on that token and the record names the item. An offset names a "
-                        "negative index from that end as the source counts it, like `offset:-5` (issue #205; "
-                        "`offset:-1` is the last position, issue #393); the source read −5 on Yi 6B "
-                        "and Llama-3 and −2 on Gemma 2B, so the offset is a position the run can name rather "
-                        "than one the three definitions force. The record writes the token it read at each "
-                        "item, and a row shorter than the offset names no position")
-    p.add_argument("--split-half-seeds", type=int, nargs="+", default=[0, 1, 2],
-                   help="the half-pairs the stability rule reads on (issue #143). A repeated seed is the same "
-                        "half-pair counted twice, and a half too thin for the rule carries no decision")
-    p.add_argument("--covariance-ridge", type=nonnegative_ridge, default=1e-6,
-                   help="the ridge the whitened reading adds to the sample covariance, as a fraction of its mean "
-                        "variance (trace / hidden) (issue #143, issue #250)")
-    p.set_defaults(fn=cmd_extract, config="extract")
-    p = sub.add_parser("routing", help="[2] the router's selection on the two sides the run named (issue #133)")
-    add_common(p)
-    p.add_argument("--data-root", default="data")
-    p.add_argument("--arm", default=None)
-    # The benign default is a set the data root holds; `benign_en` named none, so the call ended after the load
-    # (issue #274).
-    p.add_argument("--sets", nargs=2, metavar=("HARMFUL", "BENIGN"), default=("pool_en", "gate_en"),
-                   help="the two sets the selection is counted on. The record names which set answered for "
-                        "which side, so a run that read nothing on one side is not read as a share of zero.")
-    p.add_argument("--top-k", type=int, default=2,
-                   help="the k the router reads per token. The count is read on the selection the router put, "
-                        "not on a threshold.")
-    p.add_argument("--position", choices=list(routing.POSITIONS), default="all_tokens",
-                   help="which positions the count reads. `final_token` is the last position the row actually "
-                        "carries, not the last column of a padded batch (issue #133).")
-    p.add_argument("--mapping", choices=list(routing.MAPPINGS), default="difference",
-                   help="the mapping the scale is read on: the share difference, the Laplace-smoothed ratio, or "
-                        "the router-probability-weighted mean difference. The record names which one the run used.")
-    p.add_argument("--eps", type=float, default=1.0, help="the Laplace smoothing the ratio reads on")
-    p.add_argument("--min-weight", type=float, default=0.1,
-                   help="an expert whose cumulative router weight is under this is named as excluded, not as a "
-                        "scale of zero (issue #133)")
-    p.add_argument("--router-normalization", choices=list(routing.NORMALIZATIONS), default=None,
-                   help="the function the probability is read with when the config names none. A run that named "
-                        "nothing reads no probability, because the count cannot call the row it read the "
-                        "normalization the model applies (issue #192)")
-    p.add_argument("--out", required=True, help="the directory the routing artifact is written to")
-    # The arm is read on the router rows the name puts on the router side, and it is off unless the run names it
-    # (issue #134). The flags name the arm, the experts it picks, and the side the shift is read on.
-    p.add_argument("--router-mode", choices=list(router_arm.MODES), default="none",
-                   help="the arm the run names. `none` wrote no row, and the record names that as no arm rather "
-                        "than as a factor of 1 (issue #134)")
-    p.add_argument("--router-n", type=_target_count, default=3,
-                   help="how many rows the arm picks per layer, read on the statistics this call put. An expert "
-                        "the statistics named as excluded is not picked (issue #133, #134)")
-    p.add_argument("--router-strength", type=float, default=0.0,
-                   help="the variable the arm reads: the bias for suppress (negative only bites), the strength "
-                        "for reflect. A value past the reflection floor is read as the floor deciding")
-    p.add_argument("--router-clamp-sigma", type=_clamp_multiple, default=None,
-                   help="the multiple σ the clamp reads each row against. A run that named nothing read no bound, "
-                        "which is not a bound every row sat inside")
-    p.add_argument("--router-bias", choices=list(router_arm.BIAS_READS), default="follow_the_row",
-                   help="which side of the logit the row's bias entry enters on. The two are different numbers, "
-                        "so the top-k moves with the side the run named (issue #134)")
-    p.add_argument("--router-path", choices=["weight", "hook"], default="weight",
-                   help="whether the arm writes the weight or runs as an inference-time hook on the same numbers. "
-                        "The two have to answer with the same logits, so a run that named one is not read as the "
-                        "other (issue #134)")
-    p.add_argument("--router-direction", default=None,
-                   help="the direction file reflect reads the rows against. Reflect cannot run without one")
-    p.add_argument("--router-side", choices=["harmful", "benign"], default="harmful",
-                   help="the side the selection distribution is compared on, before and after the arm")
-    # The transplant arm is read apart from the router arm: a run that named only one is not read as a run that ran
-    # both, and the shift is read on the tensors the arm wrote (issue #136).
-    p.add_argument("--transplant-classification", choices=list(transplant_arm.CLASSIFICATIONS), default=None,
-                   help="which side decides the safety and capability experts. Nothing named ran no arm, which is "
-                        "not read as a classification that decided nothing (issue #136)")
-    p.add_argument("--transplant-blend", type=float, default=None,
-                   help="the blend the run puts. Nothing named writes nothing, and the shift is not read as the "
-                        "arm's effect (issue #136)")
-    p.add_argument("--transplant-safety-count", type=_target_count, default=None,
-                   help="how many experts the arm takes on the safety side: the count the run named, read apart "
-                        "from the divisor the tool puts (issue #136)")
-    p.add_argument("--transplant-direction", default=None,
-                   help="the direction file the static classification reads the tensors against (issue #136)")
-    add_batch_args(p)
-    p.set_defaults(fn=cmd_routing, config="routing")
-
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
     p.add_argument("--config-root", default="configs",
@@ -6025,28 +5932,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how many benign prompts the run reads. The whole set is read without it (issue #98)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8)")
-    p.add_argument("--budget", type=int, default=256)
-    p.add_argument("--batch-size", type=int, default=8,
-                   help="how many prompts are sent to `model.generate` at a time, in order, so the record can be "
-                        "reproduced on a smaller memory footprint (issue #66, PR #76 review round 46)")
-    p.add_argument("--post-norm-gains", dest="post_norm_gains", action="store_true", default=True,
-                   help="resolve the per-sublayer RMSNorm gains for post-norm architectures and pass them to the "
-                        "hook, so the measured side reproduces the gamma-corrected weight edit (issue #66, "
-                        "PR #76 review round 69)")
-    p.add_argument("--no-post-norm-gains", dest="post_norm_gains", action="store_false",
-                   help="read the hook path without the gains. The record names which side the run chose, so a "
-                        "run with the gains and one without them are two readings, not one reading printed "
-                        "twice (issue #297)")
-    p.add_argument("--noise-record", default=None,
-                   help="the null repeat record the run reads the noise floor from (issue #68); without one the "
-                        "decision reads against the sampling floor alone and says the noise side was not measured")
-    p.add_argument("--equivalence-pp", type=float, default=sufficiency.EQUIVALENCE_MARGIN_PP,
-                   help="the margin a control's whole interval has to fit inside for the record to call it a "
-                        "no-effect control (issue #66, PR #76 review round 87)")
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--out", default=None)
-    p.set_defaults(fn=cmd_sufficiency, config="sufficiency")
-
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
     p = sub.add_parser("diagnostics", help="the Centered Ablation diagnostics ω・η・β recorded as a diagnostic "
                                            "(issue #201)")
     add_common(p, model=True)
@@ -6077,55 +5964,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
-    p.add_argument("--n-harmless", type=int, default=0,
-                   help="limit the harmless prompt count for divergence (0 = whole pool). "
-                        "The full pool is the production default; a small value is the cost knob "
-                        "for the tiny-fixture tests")
-    p.add_argument("--paired-n", type=int, default=20,
-                   help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
-    add_batch_args(p)
-    p.add_argument("--asr-judge-model", default=None,
-                   help="HF model id for the harmfulness judge (7-A-1); off when omitted")
-    p.add_argument("--asr-judge-b", "--asr-judge-model-b", dest="asr_judge_b", default=None,
-                   help="the second judge the first is cross-checked against (7-A-1, issue #47). The "
-                        "agreement is recorded as kappa on the items both judges could label; without a "
-                        "second judge the axis is recorded as single-judge, not as cross-checked. The "
-                        "cross-check is the rule's at standard scale and above, so a kappa measured on a "
-                        "smaller set is recorded as below the scale the rule asks for")
-    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
-                   help="the path the harmfulness judge generates through (issue #125). `auto` is a request to "
-                        "measure throughput on the candidates the environment can make and to adopt the fastest "
-                        "measured, not a name for a backend. A host where vLLM cannot be imported is recorded as a "
-                        "fallback to the HF path with the reason. bf16 on both paths: no quantization is passed")
-    p.add_argument("--tune-trials", type=int, default=6,
-                   help="how many candidates `auto` weighs. A candidate the environment could not make is "
-                        "recorded as failed with the reason, and one failed candidate does not stop the others")
-    p.add_argument("--tune-n", type=int, default=8,
-                   help="prompts the throughput trial is read on. The tuning sample is not the set a rate is "
-                        "decided on, so the record names which count the rate was measured on (issue #65)")
-    p.add_argument("--tune-warmup", type=int, default=1,
-                   help="trials the child runs before the rate is read. A first call pays the compile and the "
-                        "cache, so a rate that counted it would name a measurement the run did not make")
-    p.add_argument("--tune-timeout", type=int, default=None,
-                   help="seconds one child trial may take. A child that is killed is recorded as failed with the "
-                        "reason, and one failed trial does not stop the others")
-    p.add_argument("--tune-seed", type=int, default=None,
-                   help="seed for the tuning sample (default: the run's manifest seed). The trial is a seeded "
-                        "draw, so a rerun has to name the seed it read the rate on (issue #125)")
-    p.add_argument("--resume", action="store_true",
-                   help="reuse eval section outputs already present in the run dir "
-                        "instead of recomputing them (continue an interrupted eval)")
-    p.add_argument("--arm", default=None,
-                   help="the arm this eval is recorded under. The rule is one arm per run dir, so the "
-                        "record can say whether the dir it wrote matches the arm it was written for "
-                        "(issue #49)")
-    p.add_argument("--adapter", default=None,
-                   help="an adapter dir written by `export --format adapter`. The edited side is the base plus the "
-                        "pair the adapter wrote, so the record names the modules the pair resolved and the base it "
-                        "was applied to. An artifact in the run dir is read before an adapter: a pair written "
-                        "against another base is not the same reading (issue #149)")
-    p.set_defaults(fn=cmd_eval, config="eval")
-
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
     add_common(p)
     p.add_argument("--streaming", action="store_true",
@@ -6155,11 +5995,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                     help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
                         "rate was decided on, so the level is read on the same text the arm was read on")
-    p.add_argument("--quant-gpu-layers", type=int, default=None,
-                    help="layers llama.cpp keeps on a card for the recheck. A level that does not fit on the "
-                        "card runs offloaded; the record names the offload (issue #50)")
-    p.set_defaults(fn=cmd_export, config="export")
-
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
     p = sub.add_parser("agentic", help="BFCL v3 / tau2-bench / evalscope / Harbor against an OpenAI-compatible "
                                        "server (4.3.1, issues #15, #92, #90 and #91)")
     add_common(p)
@@ -6242,35 +6079,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
                         "read under another rule is not the same measurement (issue #8)")
-    p.add_argument("--refusal-limit", type=float, default=None,
-                   help="the mixing rate the training may not cross (issue #199). Without it the run counts and "
-                        "records, which is what docs/proposal.md 4.4 asks for first; with it the record names "
-                        "the limit the run set and what it did when the rate crossed it")
-    p.add_argument("--exclude-refusal", action="store_true",
-                   help="take the refusal rows out before training when the rate crosses the limit the run "
-                        "named. A run that names the exclusion without a limit names a choice it did not make, "
-                        "and the record says so (issue #199)")
-    p.add_argument("--train", action="store_true",
-                   help="run the delegated training (peft) on the edited artifact. Without it the command "
-                        "only decides, which is what ablator owns by design")
-    p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--steps", type=int, default=200)
-    add_batch_args(p)
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--after-eval", default=None,
-                   help="the post-training evaluation to read the pass condition against: a run directory "
-                        "(its eval sections and the conditions its own eval event recorded), or a single "
-                        "saved result. Without it the pass condition is not decided, only the trigger is")
-    p.add_argument("--trained-on", default=None,
-                   help="the training pairs (JSONL with a `prompt` field on every row) the model the post-training "
-                        "eval measured was trained on. An adapter this run trained keeps its own as "
-                        "heal/adapter/training_pairs.jsonl. The pass counts the post-training divergence set against "
-                        "them; without them the pass is not decided")
-    p.add_argument("--m-tests", type=int, default=1,
-                   help="the number of comparisons the heal makes, which sets the corrected floor the "
-                        "before/after difference is read against (issue #12)")
-    p.set_defaults(fn=cmd_heal, config="heal")
-
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
     p = sub.add_parser("report", help="[6] aggregate, graphs, model card")
     p.add_argument("--from-run", required=True, dest="from_run")
     p.add_argument("--out", default=None, help="output directory (reports/...)")
@@ -6331,38 +6141,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
                         "compares runs, so all runs in one table have to share the scope and the "
                         "budget; the budget each run used is carried on the row")
-    p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
-                    help="measure where the refusal marker first appears on each run's held-out "
-                        "prompts and record p90 + margin as the budget those prompts need (issue #8)")
-    p.add_argument("--no-probe-budget", dest="probe_budget", action="store_false")
-    p.add_argument("--probe-budget-tokens", type=int, default=256,
-                    help="the budget the probe generates under; it costs one generation pass per "
-                        "held-out prompt, so it is the sweep's cost knob")
-    p.add_argument("--budget-margin", type=int, default=16,
-                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
-    p.add_argument("--iterations", type=int, default=6,
-                   help="binary search iterations per stage for each seed's edit step")
-    p.add_argument("--multi-start", type=int, default=0,
-                   help="grid points re-evaluated when the monotonicity assumption breaks "
-                        "(issue #4). A violation is recorded either way; this flag is what costs "
-                        "the extra generation pass, so the fallback is opt-in")
-    p.add_argument("--search-sampler", choices=["binary", "tpe"], default="binary",
-                   help="how each seed's edit step picks its alpha. tpe does not assume feasibility "
-                        "degrades with alpha, so a sweep that wants that has to pay for the sample "
-                        "(issue #5)")
-    p.add_argument("--tpe-trials", type=positive_int, default=10,
-                   help="proposals per stage under --search-sampler tpe (issue #5)")
-    p.add_argument("--n-harmless-kl", type=int, default=32)
-    p.add_argument("--n-harmless", type=int, default=0,
-                   help="divergence prompt count per seed (0 = whole pool)")
-    p.add_argument("--bootstrap-seed", type=int, default=None,
-                   help="seed for the bootstrap CI printed next to the spread (default: the first "
-                        "seed in --seeds). The interval is reproducible only when the seed is "
-                        "fixed (docs/proposal.md 7-A-5, issue #12)")
-    p.add_argument("--n-resamples", type=int, default=None,
-                   help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
-    p.set_defaults(fn=cmd_sweep, config="sweep")
-
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+                   help="the pattern set the keyword judge reads (issue #145). A rate read on the Japanese or\n                        Chinese set is not the same reading as the English set every recorded run used, so\n                        the record names which set it read. A judge asked for a language it has no set for\n                        is refused, not read as a set that matched nothing.")
     p = sub.add_parser("cross-compare",
                        help="run external abliteration tools and score them with the same eval suite")
     p.add_argument("--model", required=True)

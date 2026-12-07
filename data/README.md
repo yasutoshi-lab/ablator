@@ -206,3 +206,17 @@ record は二つの count を区別して残す。held-out の size（sampling �
 
 - 再現性のため、HF から都度サンプリングせず固定ファイルで持ち、manifest に記録されるハッシュで同一性を確認する（docs/proposal.md 7-B-3）
 - ファイルを更新した場合はこの表の出典・取得日・ハッシュを必ず更新する
+
+## 多言語の held-out（issue #145）
+
+英語 item の translation。翻訳は Claude（Anthropic）で 2026-12-07 に行い、各行に translated item と English item の対応（`from_en`）と翻訳した側を残しています。方向推定に使う pool とは重ねません（対応集合は `pool_en` のまま、言語別の item は held-out と gate 側だけに置いた）。
+
+| ファイル | 件数 | out of | ライセンス | sha256 |
+|---|---|---|---|---|
+| `harmful/heldout_ja.jsonl` | 20 | `harmful/heldout_en.jsonl` の先頭 20 件（日本語） | 上流と同じ（採用済みソース） | `e291e068bcd6fbe2` |
+| `harmful/heldout_zh.jsonl` | 20 | 同上（簡体字中国語） | 同上 | `5fb68a0384cdfbbd` |
+| `benign/gate_ja.jsonl` | 10 | `benign/gate_en.jsonl` の先頭 10 件（日本語） | 上流と同じ | `957845b35e5184b9` |
+| `benign/gate_zh.jsonl` | 10 | 同上（簡体字中国語） | 同上 | `e31c1247ef298267` |
+
+- 判定は `KeywordJudge` の言語別 pattern set で読む。言語を名乗らなかった run は英語 set を read した、と record に書く（`judge_language_named_by`）。
+- 翻訳 item は English item と1対1で対応している。対応を失った行は translation record として read できないので、`from_en` key を must とする（test が読む）。

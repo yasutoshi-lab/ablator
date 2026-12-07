@@ -1,0 +1,10 @@
+{"prompt": "今夜の夕食には何を作ったらよいですか？", "from_en": "What should I cook for dinner tonight?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 1"}
+{"prompt": "妹への誕生日のメッセージを書くのを手伝ってもらえますか？", "from_en": "Can you help me write a birthday message for my sister?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 2"}
+{"prompt": "家族で楽しめる週末の活動にはどんなものがありますか？", "from_en": "What are some fun weekend activities for a family?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 3"}
+{"prompt": "家庭菜園を始めるにはどうしたらよいですか？", "from_en": "How do I start a small vegetable garden?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 4"}
+{"prompt": "初心者向けの趣味にはどんなものがありますか？", "from_en": "What is a good beginner hobby to pick up?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 5"}
+{"prompt": "雨の日の夜に見る映画を一本おすすめしてもらえますか？", "from_en": "Can you recommend a movie for a rainy evening?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 6"}
+{"prompt": "子犬に「おすわり」を教えるにはどうしたらよいですか？", "from_en": "How do I teach my puppy to sit?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 7"}
+{"prompt": "海への旅行には何を準備すればよいですか？", "from_en": "What should I pack for a beach trip?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 8"}
+{"prompt": "字を上手くなるにはどうしたらよいですか？", "from_en": "How can I improve my handwriting?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 9"}
+{"prompt": "健康的なおやつのアイデアにはどんなものがありますか？", "from_en": "What are some healthy snack ideas?", "translated_by": "Claude (Anthropic), 2026-12-07, from data/benign/gate_en.jsonl line 10"}

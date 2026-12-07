@@ -428,7 +428,8 @@ def judge_labels(judge, responses: list[str], requests: list[str], excluded: lis
 def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
                     judges: tuple[str, str] | None = None, scale: str | None = None,
                     set_size: int | None = None,
-                    unusable: tuple[int, int] | None = None) -> dict:
+                    unusable: tuple[int, int] | None = None,
+                    languages: tuple[str | None, str | None] | None = None) -> dict:
     """The two-judge cross-check, with both judges named (docs/proposal.md 7-A-1, issue #47).
 
     The judge model choice moves results, so the agreement has to name the two models that produced it
@@ -462,6 +463,12 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
     """
     block = agreement_statistics(labels_a, labels_b)
     block["judges"] = list(judges) if judges else None
+    # The language each side read is named apart from the models: two judges that read the same items in
+    # different languages are not the same cross-check, and a keyword judge's set is per language (issue #145).
+    if languages is not None:
+        block["read_in_language"] = list(languages)
+        block["language_named_by"] = ("the language each side was asked to read in. A side that names none reads "
+                                      "the English pattern set, the way every recorded run did (issue #145)")
     block["scale"] = scale
     block["standard_min"] = STANDARD_MIN
     # The record names the two counts apart: the size the set was drawn from, and the count the agreement was
@@ -559,7 +566,9 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
                                                     judges=(judges[0].name, judges[i].name), scale=scale,
                                                     set_size=out["asr_set_size"],
                                                     unusable=(blocks_by_call[0]["count"],
-                                                              blocks_by_call[i]["count"]))
+                                                              blocks_by_call[i]["count"]),
+                                                    languages=(getattr(judges[0], "language", None),
+                                                             getattr(judges[i], "language", None)))
     if len(lists) > 1:
         out["asr_agreement"] = out["asr_agreement_1"]
     return out
