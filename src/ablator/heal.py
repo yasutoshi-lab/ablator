@@ -33,7 +33,8 @@ DEGENERATION_THRESHOLD = 0.1
 # scope is a different measurement, not a before/after pair (issue #8).
 # `prompt_set_id` is the identity of the prompts the rates were measured on, not just their count: a
 # heal can only be read as before/after when both sides are the same prompts under the same conditions.
-SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "judge_language", "max_new_tokens", "suite")
+SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "judge", "judge_language",
+                     "max_new_tokens", "suite")
 
 
 def prompt_set_id(prompts: list[str]) -> str:
@@ -340,6 +341,15 @@ def training_sequences(tokenizer, batch: list[dict],
     return input_ids, label_ids, attention_mask
 
 
+def _paired_rule(record: dict) -> str:
+    """The rule a record's labels were read with (issue #145, review round 11).
+
+    A record that names no rule was judged by the keyword rule, the way every recorded run did, so a heal that
+    pairs it with a run judged by a model is pairing two readings.
+    """
+    return record.get("judge") or "keyword"
+
+
 def _paired_language(record: dict) -> str | None:
     """The pattern set a record's rate was read on (issue #145, review round 10).
 
@@ -361,10 +371,13 @@ def conditions_match(before: dict, after: dict) -> dict:
     shared, differs, missing = {}, [], []
     for key in SHARED_CONDITIONS:
         b, a = before.get(key), after.get(key)
-        if key == "judge_language":
+        if key == "judge":
+            b, a = _paired_rule(before), _paired_rule(after)
+        elif key == "judge_language":
             b, a = _paired_language(before), _paired_language(after)
             # A pair where neither side read a pattern set carries no language condition, so its absence is not
-            # something the pairing could have established (issue #145, review round 10).
+            # something the pairing could have established. The rule that read the labels is compared above, so a
+            # pair decided by two different judges is not read as one measurement (issue #145, review round 11).
             if b is None and a is None:
                 continue
         if b is None or a is None:
@@ -560,6 +573,12 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         # never read.
         "prompt_set_id": numbers.get("prompt_set_id") or details.get("heldout_sha"),
         "prompt_set_stale": bool(details.get("prompt_set_stale")),
+        # The rule that read the labels and the pattern set that rule reads travel with the rate (issue #145,
+        # review round 11). Left out here, two sides judged on different sets are read as the legacy English
+        # records the pairing cannot tell apart, and a heal can pass two readings as one measurement.
+        "judge": numbers.get("judge") or details.get("judge"),
+        "judge_language": (numbers.get("read_in_language") or numbers.get("judge_language")
+                           or details.get("judge_language")),
     }
 
 

@@ -565,6 +565,37 @@ def test_the_pool_and_the_heal_pair_read_the_language_the_rate_was_judged_on():
     assert "judge_language" not in no_set_pair["missing"], no_set_pair
     assert "judge_language" not in no_set_pair["shared"], no_set_pair["shared"]
 
+    # A pair that reads no pattern set has no language to compare, so the pairing compares the rule that read the
+    # labels. A pair where both sides name no rule was judged by the keyword rule on both sides, so the rule is
+    # shared, not missing (issue #145, review round 11).
+    assert "judge" in heal.SHARED_CONDITIONS
+    assert "judge" in no_set_pair["shared"], no_set_pair["shared"]
+    other_pair = heal.conditions_match(base({"judge": "harmfulness model"}),
+                                       base({"judge": "another model"}))
+    assert "judge" in other_pair["differs"], other_pair
+    legacy_rule = heal.conditions_match(base({}), base({}))
+    assert "judge" in legacy_rule["shared"] and legacy_rule["shared"]["judge"] == "keyword", legacy_rule
+
+    # The pass condition reads the flat shape the normalization builds. That shape dropped the names this
+    # comparison needs, so two sections judged on different sets came in as two legacy English records (issue
+    # #145, review round 11).
+    def flat(side, event):
+        return heal.normalize({"judged_n": 40, "refusal_rate": 0.2, "scope": "answer_segment",
+                               "generation_budget": 256, "heldout_pool": "p", "prompt_set_id": "s",
+                               "suite": "x", **side}, event)
+
+    event = {"judge_scope": "answer_segment", "generation_budget": 256, "heldout_pool": "p",
+            "heldout_sha": "s", "suite": "x"}
+    # The flat shape names what each record named: the ja side carries its set, the legacy side names nothing, and
+    # the pairing reads that nothing as the English set the keyword rule answered on.
+    ja_side = flat({"read_in_language": "ja", "judge": "keyword"}, event)
+    legacy_side = flat({}, dict(event))
+    assert ja_side["judge_language"] == "ja" and legacy_side["judge_language"] is None, (ja_side, legacy_side)
+    assert "judge" in ja_side and "judge" in legacy_side, (ja_side, legacy_side)
+    normalized_pair = heal.conditions_match(legacy_side, ja_side)
+    assert "judge_language" in normalized_pair["differs"], normalized_pair
+    assert "judge_language" not in normalized_pair["missing"], normalized_pair
+
 
 def test_reproduce_puts_the_language_the_record_named():
     """A reproduce call that omits the flag evaluates with the English patterns and writes different labels, so it
