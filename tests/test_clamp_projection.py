@@ -225,7 +225,10 @@ def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
     assert per_set["harmful"]["read_on_set"] == "harmful", per_set
     assert record["weights_written"] is False, record
     assert "no artifact for the export" in record["export_out_of_scope"], record
-    assert "same items under the same conditions" in record["compared_with"], record
+    assert "same items under the same conditions" in record["compared_with"]["read_as"], record
+    # The hook side holds no weight-edit numbers, so the comparison cannot be read as a number this run measured
+    # (issue #152, review round 1).
+    assert record["compared_with"]["arm_numbers"] is None, record
     assert record["gate_named_by"].startswith("the criteria the run put"), record
 
 
@@ -278,7 +281,8 @@ def test_the_card_prints_the_share_per_set_and_the_side_that_put_the_level(tmp_p
                                 "refusal_share": 0.5,
                                 "refusal_share_named_by": "the answers the judge could label, on this set"}},
         "export_out_of_scope": ("the hook writes no weight, so there is no artifact for the export to read"),
-        "compared_with": "the weight-edit arm on the same items under the same conditions",
+        "compared_with": {"read_as": "the weight-edit side on the same items under the same conditions",
+                          "arm_numbers": None},
     }
     (run / "eval" / "clamp.json").write_text(json.dumps(record), encoding="utf-8")
     card = report.render_model_card(run, arm="projected")
@@ -287,6 +291,7 @@ def test_the_card_prints_the_share_per_set_and_the_side_that_put_the_level(tmp_p
     assert "1 of 2 items fired" in card, card
     assert "the flag named the harmless set (gate_en)" in card, card
     assert "no artifact for the export to read" in card, card
+    assert "the numbers the weight-edit side would put are None" in card, card
 
 
 def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
@@ -314,6 +319,9 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
     assert "language" in disagree(record_for(language="ja"))
     assert "prompt set" in disagree(record_for(identity="other"))
     assert "generation budget" in disagree(record_for(budget=8))
+    # The level was read from a set the record names; a different set is a different reading (issue #152,
+    # review round 1).
+    assert "reference_read_on" in disagree(record_for() | {"conditions": {"reference_read_on": "another set"}})
     # A record that names no conditions cannot be read as this call's reading.
     assert "no clamp reading was asked for" in cli._resumed_clamp_usable(record_for(), None, "answer_segment",
                                                                         judge, "abc", 64)

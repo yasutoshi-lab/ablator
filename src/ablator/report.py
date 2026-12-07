@@ -1344,8 +1344,17 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                  f"rows changed {entry.get('rows_changed')} of {entry.get('rows_read')} read, "
                                  f"rows under the level {entry.get('rows_under_the_level')}, refusal share "
                                  f"{entry.get('refusal_share')} ({entry.get('refusal_share_named_by')})")
-                lines.append(f"  - kept apart from the weight edit: {payload.get('compared_with')}. The hook wrote "
-                             f"no weight, so the export is out: {payload.get('export_out_of_scope')} (issue #152)")
+                compared = payload.get("compared_with")
+                # The comparison is the record's own shape: the reading it names, and the numbers the weight-edit
+                # side would put, which the hook side holds as nothing read (issue #152, review round 1).
+                if isinstance(compared, dict):
+                    lines.append(f"  - kept apart from the weight edit: {compared.get('read_as')}. The numbers the "
+                                 f"weight-edit side would put are {compared.get('arm_numbers')}, so this card does "
+                                 f"not read them as the clamp's. The hook wrote no weight, so the export is out: "
+                                 f"{payload.get('export_out_of_scope')} (issue #152, review round 1)")
+                else:
+                    lines.append(f"  - kept apart from the weight edit: {compared}. The hook wrote no weight, so "
+                                 f"the export is out: {payload.get('export_out_of_scope')} (issue #152)")
             # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge model choice moves results, so
             # the card names the judge that produced the number, prints the labels it gave, and prints the
             # agreement the second judge produced against it on the items both could label. An axis that
