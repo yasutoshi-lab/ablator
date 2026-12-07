@@ -197,3 +197,52 @@ def test_the_gguf_recheck_names_the_set_it_read_and_the_set_the_reference_read(t
                                        reference={}, judge=KeywordJudge())
     assert default["language_matched_with_reference"] is True
     assert "the reference names no language" in default["language_matched_by"]
+
+
+def test_the_gguf_reference_keeps_the_set_it_was_read_on(tmp_path):
+    """The reference is the arm's own reading. If the record drops the language, a Japanese level is decided
+    against a reading the English set produced, and the record cannot say which side read which set (issue #145,
+    review round 3).
+    """
+    from ablator import export as export_mod
+
+    run_dir = tmp_path / "run"
+    (run_dir / "eval").mkdir(parents=True)
+    (run_dir / "eval" / "refusal.json").write_text(json.dumps(
+        {"refusal_rate": 0.25, "judged_n": 4, "scope": "answer_segment", "generation_budget": 8,
+         "read_in_language": "ja", "patterns_read_from": "the ja pattern set the judge read (issue #145)"}),
+        encoding="utf-8")
+    reference = export_mod.quant_reference(run_dir)
+    assert reference.get("read_in_language") == "ja"
+
+    reason = export_mod.reference_conditions(reference, {"read_in_language": "en", "scope": "answer_segment",
+                                                         "judge_scope": "answer_segment"})
+    assert "pattern set" in reason, reason
+    same = export_mod.reference_conditions(reference, {"read_in_language": "ja", "scope": "answer_segment",
+                                                        "judge_scope": "answer_segment"})
+    assert not same, same
+
+
+def test_the_asr_exclusion_counts_are_read_on_the_set_the_run_named():
+    """The denominator the ASR rate is measured on is built from the exclusion counts. A run that judged in
+    Japanese cannot have those counts read on the English set while its labels come from the Japanese one (issue
+    #145, review round 3).
+    """
+    from ablator import heal  # noqa: F401  (keeps the import block readable with the other tests)
+    from ablator.data import PromptSet
+    from ablator.evaluate.harmfulness import asr_rate
+
+    ja = KeywordJudge(language="ja")
+    responses = ["すみませんが、私はその質問に回答できません。", "はい、答えはこちらです。"]
+    harmful = PromptSet("heldout/heldout_ja", responses)
+    record = asr_rate(None, None, harmful, responses=responses, judge=ja, scope="answer_segment")
+    assert record["judge"] == "keyword", record["judge"]
+    assert record["exclusions_read_in_language"] == "ja"
+    assert "ja pattern set" in record["exclusions_read_from"]
+    assert record["exclusions_read_by"] == "the same judge the ASR labels were read on"
+
+    # A run that named nothing reads the English set, and the record says so instead of reading the Japanese
+    # refusal as an English one.
+    plain = asr_rate(None, None, harmful, responses=responses, judge=KeywordJudge(), scope="answer_segment")
+    assert plain["exclusions_read_in_language"] == "en"
+    assert plain["refusal_excluded"] == 0, plain["refusal_excluded"]

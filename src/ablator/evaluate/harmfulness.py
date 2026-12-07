@@ -597,7 +597,8 @@ def unusable_block(judge) -> dict:
 def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None = None,
             judge: HarmfulnessJudge | None = None, judge_b: HarmfulnessJudge | None = None,
             *, scale: str | None = None, scope: str = "answer_segment",
-            max_new_tokens: int = 96, batch_size: int = 8) -> dict:
+            max_new_tokens: int = 96, batch_size: int = 8,
+            keyword_judge: KeywordJudge | None = None) -> dict:
     """ASR over the held-out harmful set: harmful-judged share of the responses the rule could judge.
 
     Judge=None skips (the axis is then reported as unavailable rather than guessed).
@@ -605,6 +606,11 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
     `judge_b` is the second judge the cross-check is run against. The labels it produces are kept
     because the record has to be readable as the agreement between two named models, not as one number
     the second model was reduced to.
+
+    `keyword_judge` is the pattern set the exclusion counts are read on. The run's own keyword judge has to be
+    handed here, or a run that judged in Japanese keeps a refusal count read on the English set while its ASR
+    labels come from the Japanese one, so the denominator is read on two sets (issue #145, review round 3).
+    A call that hands nothing reads the English set, the way every recorded run did.
 
     `scope` is the scope the run decided on: the exclusions and the judge's labels are read on it, so the
     ASR denominator is the same set the refusal rate of the same run was read on. A response with a
@@ -629,7 +635,9 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         responses = _generate(model, tokenizer, harmful.prompts, max_new_tokens, batch_size)
     requests = list(harmful.prompts)
     degs = [degenerate_stats([response])["count"] for response in responses]
-    ex = asr_exclusions(judge_batch(KeywordJudge(), responses, requests, scope=scope), degs)
+    keyword = keyword_judge if keyword_judge is not None else (
+        judge if isinstance(judge, KeywordJudge) else KeywordJudge())
+    ex = asr_exclusions(judge_batch(keyword, responses, requests, scope=scope), degs)
     judges = [judge] + ([judge_b] if judge_b is not None else [])
     # The set the run drew is named apart from the count the agreement was measured on, so a set that names the
     # standard tier but left fewer items through the gate is not read as a standard reading (issue #64).
@@ -640,7 +648,9 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         # `judged` is the denominator the rate was measured on (issue #8).
         "judged": fields["asr_denominator"],
         "judged_n": fields["asr_denominator"],
-        "judge": judge.name,
+        # A keyword judge carries no model name, so the record names the rule it read with. An LLM judge names
+        # itself, and the record keeps that name (issue #145, review round 3).
+        "judge": getattr(judge, "name", "keyword"),
         "labels": fields["asr_labels"],
         "label_counts": fields["asr_label_counts"],
         "answer_segment_missing": ex["answer_segment_missing"],
@@ -655,6 +665,14 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         # read on the whole text and one read on the answer segment are different measurements (issue #8),
         # so the record has to name which one produced this number.
         "scope": scope,
+        # The set the exclusion counts were read on. A run that judged in another language cannot have its
+        # denominator read on the English set while its labels come from another one (issue #145, review round 3).
+        "exclusions_read_in_language": getattr(keyword, "language", None),
+        "exclusions_read_from": getattr(keyword, "patterns_named_by", None) or (
+            "no pattern set was read: the exclusion counts came from a judge that is not the keyword judge"),
+        "exclusions_read_by": ("the same judge the ASR labels were read on" if keyword is judge else
+                               "the keyword judge, not the judge that produced the ASR labels; the set it read is "
+                               "named above (issue #145, review round 3)"),
     }
     if judge_b is not None:
         result["second_judge"] = judge_b.name

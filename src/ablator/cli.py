@@ -3971,7 +3971,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         asr = asr_rate(edited_model, tokenizer, PromptSet("heldout/harmful", heldout),
                        responses=asr_responses, judge=asr_judge, judge_b=asr_judge_b,
                        scale=args.suite, scope=args.judge_scope, max_new_tokens=args.max_new_tokens,
-                       batch_size=gen_record["used"])
+                       batch_size=gen_record["used"],
+                       # The pattern set the run named, so the exclusion counts and the labels read the same set
+                       # (issue #145, review round 3).
+                       keyword_judge=judge)
         # Whether this reading is on the same text the refusal rate was decided on, and if not, why.
         # A resumed refusal section keeps its numbers but not its generations, so the two can come from
         # different generations with different budgets (issue #47, review round 4); the record has to say
@@ -4982,7 +4985,7 @@ def cmd_export(args: argparse.Namespace) -> int:
                                      n_tokens=budget, scope=args.judge_scope,
                                      reference=reference, gpu_layers=args.quant_gpu_layers,
                                      prompt_set=manifest.get("contrast_set", {}).get("heldout_pool"),
-                                     judge=KeywordJudge(language=getattr(args, "judge_language", "en")))
+                                     judge=KeywordJudge(language=getattr(args, "judge_language", None) or "en"))
         unmeasured = [lvl for lvl in levels if results["levels"][lvl]["status"] == "unmeasured"]
         manifest_mod.append_event(run_dir, manifest, "export-gguf",
                                   levels=levels, measured=results["levels_measured"],

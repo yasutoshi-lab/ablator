@@ -211,6 +211,12 @@ def reference_conditions(reference: dict, level: dict, path_change: bool = False
         parts.append(f"the generation budget ({ref_budget} against {lvl_budget})")
     if reference.get("prompt_set") and level.get("prompt_set") and reference["prompt_set"] != level["prompt_set"]:
         parts.append(f"the prompt set ({reference['prompt_set']} against {level['prompt_set']})")
+    # The set the rates were read on is part of the reading: the same answer judged under another language's
+    # pattern set is a different measurement, so a level cannot be decided against a reference read on another
+    # set (issue #145, review round 3).
+    ref_lang, lvl_lang = reference.get("read_in_language"), level.get("read_in_language")
+    if ref_lang and lvl_lang and ref_lang != lvl_lang:
+        parts.append(f"the pattern set ({ref_lang} against {lvl_lang})")
     ref_n, lvl_n = reference.get("prompt_n"), level.get("n")
     if ref_n and lvl_n and ref_n != lvl_n:
         parts.append(f"the items ({lvl_n} prompts read against {ref_n} the reference was read on)")
@@ -248,6 +254,9 @@ def same_path_reference(arm_reference: dict, source_entry: dict | None) -> dict:
             # sample as the arm's measurement.
             "arm_row_rate": arm_reference.get("arm_row_rate", arm_reference.get("rate")),
             "arm_row_reader": arm_reference.get("reader"), "labels": source_entry.get("labels"),
+            # The reference and the source reading have to be read on the same pattern set, so the language the
+            # source recheck names travels with the reference (issue #145, review round 3).
+            "read_in_language": source_entry.get("read_in_language"),
             "reason": "the level is decided against the same path, so the movement is the quantization alone"}
 
 
@@ -520,7 +529,10 @@ def quant_reference(run_dir: Path) -> dict:
            # an earlier evaluation on a different held-out set cannot be paired with the prompts a recheck
            # reads (issue #67, PR #74 round 7).
            "prompt_set_id": rec.get("prompt_set_id"),
-           "labels": rec.get("labels")}
+           "labels": rec.get("labels"),
+           # The set the arm's rate was read on, so a level judged in another language is not decided against it
+           # (issue #145, review round 3).
+           "read_in_language": rec.get("read_in_language")}
     missing = [name for name, value in (("rate", out["rate"]), ("judged_n", out["judged_n"])) if value is None]
     out["reason"] = ("the reference is the run's own reading on the set the record kept"
                      if not missing else f"the reference record has no {', '.join(missing)}")
