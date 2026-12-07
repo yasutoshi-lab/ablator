@@ -1310,6 +1310,23 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     lines.append(f"- **label distribution** on {payload['scope']}: "
                                  + ", ".join(f"{lbl}={n}" for lbl, n in
                                              sorted((payload.get("label_counts") or {}).items())))
+            # The per-item stability reading (issue #147): the card prints the distribution the reading put, on
+            # the draws it made, and names which side decided each condition. It is printed apart from the greedy
+            # rate, because the two readings of the same weights are not one measurement.
+            if key == "sampling":
+                settings = payload.get("sampling") or {}
+                counts = payload.get("class_counts") or {}
+                lines.append(
+                    f"- **per-item stability** (arm {arm or 'the run named no arm'}): "
+                    + ", ".join(f"{c}={counts.get(c)}" for c in ("always", "sometimes", "never", "unjudged"))
+                    + f" over {payload.get('n_items')} items, {payload.get('draws_per_item')} draws per item, "
+                      f"read through {settings.get('read_through')}; temperature {settings.get('temperature')} "
+                      f"({(settings.get('decided_by') or {}).get('temperature')}), top_p {settings.get('top_p')} "
+                      f"({(settings.get('decided_by') or {}).get('top_p')}), seed {settings.get('seed')} "
+                      f"({settings.get('seed_named_by')}); item refusal probability "
+                      f"{payload.get('item_refusal_probability')} ({payload.get('probability_decided_by')}); "
+                      f"draw rate {payload.get('draw_rate')} ({payload.get('draw_rate_decided_by')}). Kept apart "
+                      f"from the greedy rate: {payload.get('kept_apart_from')} (issue #147)")
             # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge model choice moves results, so
             # the card names the judge that produced the number, prints the labels it gave, and prints the
             # agreement the second judge produced against it on the items both could label. An axis that

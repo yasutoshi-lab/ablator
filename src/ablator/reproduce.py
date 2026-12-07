@@ -109,6 +109,9 @@ INPUTS: dict[str, set[str]] = {
             # different set of items and answers a different class set, so it is not reproducing the recorded run
             # (issue #146).
             "political_set", "political_judge_model",
+            # A reproduce call that drops the sampling conditions reads different draws, so the per-item
+            # distribution it writes is not the one the record holds (issue #147).
+            "sampling_n", "sampling_temperature", "sampling_top_p", "sampling_seed",
             "data_root", "device", "edited_device"},
     "export": {"model", "revision", "device", "data_root"},
 }

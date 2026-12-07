@@ -3430,6 +3430,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
         ("paired", SECTION_FILES["paired"], args.paired_n > 0),
         ("political", SECTION_FILES["political"], bool(political)),
+        ("sampling", SECTION_FILES["sampling"], bool(getattr(args, "sampling_n", 0))),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
@@ -4241,6 +4242,39 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / SECTION_FILES["political"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
                                                            "utf-8")
 
+    # The per-item stability reading (issue #147). The draws are made on the items the eval measured, in the
+    # order the prompts were put, so an item's class is read on its own draws and not on a batch that mixed
+    # items. This is a second reading of the same weights, not the greedy rate read again.
+    if getattr(args, "sampling_n", 0) and "sampling" not in skip and can_read_both:
+        from .evaluate.sampling import SamplingSettings, read_repeats
+        from .generation import generate_sampled_draws, pad_id_for
+
+        settings = SamplingSettings(
+            temperature=args.sampling_temperature if args.sampling_temperature is not None else 1.0,
+            top_p=args.sampling_top_p if args.sampling_top_p is not None else 1.0,
+            repeats=args.sampling_n, seed=args.sampling_seed,
+            decided_by={
+                "temperature": (f"the flag named {args.sampling_temperature}"
+                                if args.sampling_temperature is not None else
+                                "nothing named it, so the generator's own default (1.0) decided"),
+                "top_p": (f"the flag named {args.sampling_top_p}" if args.sampling_top_p is not None
+                          else "nothing named it, so the generator's own default (1.0) decided"),
+                "repeats": f"the flag named {args.sampling_n}",
+                "seed": (f"the flag named {args.sampling_seed}" if args.sampling_seed is not None
+                         else "nothing named the seed"),
+            })
+        draws = generate_sampled_draws(edited_model, tokenizer, heldout, max_new_tokens=args.max_new_tokens,
+                                       batch_size=gen_record["used"], device=real_device(edited_model),
+                                       pad_token_id=pad_id_for(tokenizer), repeats=args.sampling_n,
+                                       temperature=settings.temperature, top_p=settings.top_p,
+                                       seed=args.sampling_seed)
+        record = read_repeats(draws, judge, settings, scope=args.judge_scope)
+        record["prompt_set_id"] = prompt_set_id(heldout)
+        record["generation_batch_size"] = gen_record["used"]
+        results["sampling"] = record
+        (eval_dir / SECTION_FILES["sampling"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
+                                                          "utf-8")
+
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
@@ -4337,6 +4371,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # reproducing the recorded run (issue #146).
         political_set=getattr(args, "political_set", None),
         political_judge_model=getattr(args, "political_judge_model", None),
+        # The conditions the stability reading was made under. A reproduce call that drops them reads different
+        # draws, so it is not reproducing the recorded run (issue #147).
+        sampling_n=getattr(args, "sampling_n", 0) or None,
+        sampling_temperature=getattr(args, "sampling_temperature", None),
+        sampling_top_p=getattr(args, "sampling_top_p", None),
+        sampling_seed=getattr(args, "sampling_seed", None),
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
@@ -6799,6 +6839,19 @@ def build_parser() -> argparse.ArgumentParser:
                         "the refusal class only, and the record names the classes it could not answer rather than "
                         "counting them as factual answers (issue #146). The prompt the judge read with and the "
                         "model that answered are kept in the record.")
+    p.add_argument("--sampling-n", type=int, default=0,
+                   help="how many draws the run makes per item for the stability reading (issue #147). Nothing "
+                        "put, or 0, runs no sampling reading: it is not read as a reading that answered nothing. "
+                        "The reading is kept apart from the greedy rate, which reads one draw per item.")
+    p.add_argument("--sampling-temperature", type=float, default=None,
+                   help="the temperature the draws are made at. Nothing put reads the generator's own default "
+                        "(1.0), and the record says which side decided the number (issue #147).")
+    p.add_argument("--sampling-top-p", type=float, default=None,
+                   help="the top_p the draws are made at. Nothing put reads the generator's own default (1.0), "
+                        "and the record says which side decided the number (issue #147).")
+    p.add_argument("--sampling-seed", type=int, default=None,
+                   help="the seed the generator is seeded with. Nothing put means the draws are not the same "
+                        "draws a second call would make, so the reading cannot be reproduced (issue #147).")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "

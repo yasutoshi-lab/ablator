@@ -83,6 +83,38 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
 
 
+@torch.no_grad()
+def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
+                           pad_token_id: int | None, repeats: int, temperature: float, top_p: float,
+                           seed: int | None = None) -> list[list[str]]:
+    """The draws the sampling reading is made on: `repeats` generations per prompt, in the order the prompts were
+    put (issue #147).
+
+    Each draw is a separate generation pass, so an item's draws stay with the item. The generator is seeded only
+    when the run names a seed: without one the second call makes different draws, and the record says so.
+    """
+    from .evaluate.decode import decode_generations
+    from .extract.residuals import tokenize_rendered
+
+    if int(repeats) < 1:
+        raise ValueError(f"repeats must be at least 1, got {repeats}")
+    if seed is not None:
+        torch.manual_seed(int(seed))
+    texts = render_prompts(tokenizer, prompts)
+    draws: list[list[str]] = [[] for _ in prompts]
+    for _ in range(int(repeats)):
+        for start in range(0, len(texts), int(batch_size)):
+            chunk = texts[start:start + int(batch_size)]
+            inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
+                                       padding_side="left").to(device)
+            out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=True,
+                                 temperature=float(temperature), top_p=float(top_p), pad_token_id=pad_token_id)
+            generated = out[:, inputs["input_ids"].shape[1]:]
+            for offset, text in enumerate(decode_generations(tokenizer, generated, chunk)):
+                draws[start + offset].append(text)
+    return draws
+
+
 def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
                        pad_token_id: int | None) -> Generation:
     """The decoded greedy responses, with the conditions they were read on.
