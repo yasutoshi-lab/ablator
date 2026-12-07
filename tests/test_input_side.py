@@ -547,7 +547,9 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path, tiny_model
     W = model.get_submodule(f"model.layers.{number}.self_attn.q_proj").weight.to(torch.float32)
     expected = -0.5 * float(kernel[number]) * (W @ r)
     assert float(kernel[number]) > 0.0, "the pair was written on a layer the shape put no weight on"
-    assert torch.allclose(wrote[col].to(torch.float32).reshape(-1), expected.reshape(-1), atol=1e-5), wrote[col]
+    # The pair is stored at the precision the weight is stored at, so the comparison is read on that width, not
+    # on the precision the arithmetic ran in (issue #97's reading of precision).
+    assert torch.allclose(wrote[col].to(torch.float32).reshape(-1), expected.reshape(-1), atol=1e-4), wrote[col]
     assert torch.allclose(wrote[row].to(torch.float32).reshape(-1), r.reshape(-1), atol=1e-6)
 
 
