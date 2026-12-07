@@ -161,9 +161,9 @@ def test_every_parser_that_judges_takes_the_language_it_judges_on():
             with_language += 1
     assert with_language == 6, with_language
 
-    args = parser.parse_args(["sweep", "--tag", "t", "--model", "m", "--run-dir", "r", "--judge-language", "ja"])
+    args = parser.parse_args(["sweep", "--tag", "t", "--model", "m", "--runs-root", "r", "--judge-language", "ja"])
     assert args.judge_language == "ja"
-    plain = parser.parse_args(["sweep", "--tag", "t", "--model", "m", "--run-dir", "r"])
+    plain = parser.parse_args(["sweep", "--tag", "t", "--model", "m", "--runs-root", "r"])
     assert plain.judge_language is None, plain.judge_language
 
 
