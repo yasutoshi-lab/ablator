@@ -255,7 +255,8 @@ def test_a_second_run_on_another_direction_does_not_answer_from_the_first_run(ti
     # #194, review round 2).
     assert first["trace"][0]["put_by_run"] == 1, first["trace"]
     assert second["trace"][1]["put_by_run"] == 2, second["trace"]
-    assert second["duplicate_work"]["run_named_by"] == "run 2 of this searcher", second["duplicate_work"]
+    assert (second["duplicate_work"]["alphas_read_from_the_trace"]["run_named_by"]
+            == "run 2 of this searcher"), second["duplicate_work"]
 
 
 def test_the_base_side_is_not_cached_when_one_model_is_read_on_both_sides(tiny_model_and_tokenizer):
