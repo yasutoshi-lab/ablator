@@ -2420,10 +2420,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # the refusal rows stage 1 took out puts part of it back. A direction extracted before the deflection row
         # was put orthogonal to them is stopped here rather than edited; the rows a cap leaves out are not checked,
         # since neither stage edits them (issue #396, PR #435 review round 2).
-        refuse_not_orthonormal(normalize_direction(torch.cat([direction[:refusal_rows],
-                                                              direction[defl_row:defl_row + 1]])),
+        checked_rows = [direction[:refusal_rows], direction[defl_row:defl_row + 1]]
+        dis_row = dis_cfg.get("row_index") if dis_cfg.get("enabled") else None
+        if dis_row is not None:
+            # The disclaimer row is put orthogonal to the refusal rows at extract, and this run edits it as its own
+            # stage on top of the rows the split wrote, so the check reaches it as well (issue #152, review round 1).
+            checked_rows.append(direction[int(dis_row):int(dis_row) + 1])
+        refuse_not_orthonormal(normalize_direction(torch.cat(checked_rows)),
                                "edit --taxonomy-split (re-extract the direction so the deflection row is put "
-                               "orthogonal to the refusal rows)")
+                               "orthogonal to the refusal rows"
+                               + (", and so the disclaimer row is put orthogonal to them as well (issue #152, review "
+                                  "round 1)" if dis_row is not None else ""))
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
@@ -2569,29 +2576,55 @@ def cmd_edit(args: argparse.Namespace) -> int:
             excluded=search.excluded["excluded"],
             rows_by_layer=result.get("rows_by_layer_of_winner") or search.rows_by_layer,
         )
-        if args.disclaimer_split and dis_cfg.get("enabled"):
-            row = int(dis_cfg["row_index"])
-            # The row the disclaimer reading estimated is projected as its own stage, on the weights the stage above
-            # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
-            # on the refusal rows (issue #152).
-            dis_search = _make_search(None, row_offset=row)
-            dis_result = dis_search.run(direction[row:row + 1], base_model, alpha_max=args.alpha_max,
-                                        iterations=args.iterations)
-            if not dis_result.get("edit_applied", True):
-                return _no_choice(dis_result)
-            dis_stats = apply_final_edit(model, direction[row:row + 1], dis_result["alpha_attn"],
-                                         dis_result["alpha_mlp"], kernel, final_modules(),
-                                         norm_mode=args.norm_mode,
-                                         input_alphas=final_input_alphas(dis_result, dis_search.excluded["excluded"]),
-                                         excluded=dis_search.excluded["excluded"])
-            edit_stats = {"norm_mode": args.norm_mode,
-                          "post_norm_correction": bool(edit_stats.get("post_norm_correction")),
-                          "stages": [{"role": "refusal", "rows": [0, int(result.get("rank") or row)],
-                                      "stats": edit_stats},
-                                     {"role": "disclaimer", "rows": [row, row + 1], "stats": dis_stats}],
-                          "stage_order_named_by": ("the rows the run read, in the order the stages applied them "
-                                                    "(issue #152)")}
-            result = dis_result  # the last stage's KL and refusal, read against the original base
+    if args.disclaimer_split and dis_cfg.get("enabled"):
+        # The stage runs after whichever stage wrote the weights, so a run that asked for the taxonomy split and the
+        # disclaimer reading applies both, in the order the stages ran (issue #152, review round 1).
+        row = int(dis_cfg["row_index"])
+        # The row the disclaimer reading estimated is projected as its own stage, on the weights the stage above
+        # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
+        # on the refusal rows (issue #152).
+        dis_search = _make_search(None, row_offset=row)
+        dis_result = dis_search.run(direction[row:row + 1], base_model, alpha_max=args.alpha_max,
+                                    iterations=args.iterations)
+        if not dis_result.get("edit_applied", True):
+            return _no_choice(dis_result)
+        dis_stats = apply_final_edit(model, direction[row:row + 1], dis_result["alpha_attn"],
+                                     dis_result["alpha_mlp"], kernel, final_modules(),
+                                     norm_mode=args.norm_mode,
+                                     input_alphas=final_input_alphas(dis_result, dis_search.excluded["excluded"]),
+                                     excluded=dis_search.excluded["excluded"])
+        earlier = edit_stats.get("stages")
+        named_before = (", ".join(f"{int(stage['rows'][0])}..{int(stage['rows'][1])} ({stage['role']} stage)"
+                                  for stage in earlier)
+                        if earlier else f"0..{int(result.get('rank') or row)} (the rank search)")
+        order = (f"the rows the run read, in the order the stages applied them: {named_before}, then "
+                 f"{row}..{row + 1} (disclaimer stage). The disclaimer row is not one of the rows the K was "
+                 "decided on, so the stage ran at its own searched strength (issue #152, review round 1)")
+        dis_stage = {"role": "disclaimer", "rows": [row, row + 1], "stats": dis_stats,
+                     "alpha_attn": dis_result["alpha_attn"], "alpha_mlp": dis_result["alpha_mlp"],
+                     "alpha_in": dis_result.get("alpha_in"),
+                     # The row's activation share was estimated on the items the reading labeled, so only the
+                     # weight-side breakdown is recorded here, as the deflection row's is (issue #44, issue #152).
+                     "energy_removed_by_component": dis_result["chosen"].get("energy_removed_by_component"),
+                     "energy_removed_by_component_measured_on":
+                         dis_result["chosen"].get("energy_removed_by_component_measured_on"),
+                     "stage_order_named_by": order}
+        if earlier:
+            stages = list(earlier) + [dis_stage]
+        else:
+            stages = [{"role": "refusal", "rows": [0, int(result.get("rank") or row)], "stats": edit_stats,
+                       "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
+                       "alpha_in": result.get("alpha_in"),
+                       "stage_order_named_by": f"the first stage, on {named_before} (issue #152, review round 1)"},
+                      dis_stage]
+        edit_stats = {"norm_mode": args.norm_mode,
+                      "post_norm_correction": bool(dis_stats.get("post_norm_correction")),
+                      "stages": stages,
+                      "stage_order_named_by": order}
+        result = dis_result  # the last stage's KL and refusal, read against the original base
+        # The top-level energy numbers come from the stage that ran last, so a run that put the disclaimer row on top
+        # names them as the disclaimer stage's (issue #152, review round 1).
+        energy_stage = "disclaimer stage"
 
     # The router intervention is read apart from the projection. The edit path writes no row on the module the name puts on
     # the router side, so an intervention that ran is named as the intervention it is, and a run that named nothing is named as no

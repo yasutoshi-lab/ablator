@@ -6,6 +6,7 @@ direction the reading estimates is named by the set it was read on; a set that l
 nothing, and that is named as nothing estimated rather than as a row of zeros.
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -76,3 +77,47 @@ def test_the_row_names_the_set_it_was_estimated_on_and_the_rows_it_was_put_ortho
     assert record["items_labeled"] == 4 and record["items_read"] == 10, record
     assert "difference of means on the 4 items" in record["estimated_by"], record
     assert "the refusal rows stored before it" in record["row_orthogonalized_against"], record
+
+def test_a_split_edit_that_named_the_disclaimer_reading_applies_both_stages(tiny_model_and_tokenizer, tmp_path):
+    """The rank search leaves the disclaimer row out, so the stage that projects onto it has to run after the split
+    stage, not only on the single-stage path (issue #152, review round 1)."""
+    import yaml
+
+    from ablator.cli import main
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+
+    import safetensors.torch
+
+    from ablator.cli import _load_direction, _orthogonal_to_rows
+
+    d0 = _load_direction(run_dir)
+    d1 = torch.randn_like(d0)
+    d2 = torch.randn_like(d0)
+    d1n, _ = _orthogonal_to_rows(d1, d0)
+    d2n, _ = _orthogonal_to_rows(d2, d1n)
+    d2n, _ = _orthogonal_to_rows(d2n, d0)
+    safetensors.torch.save_file({"direction": torch.stack([d0, d1n, d2n]).contiguous()},
+                                run_dir / "direction" / "direction.safetensors")
+    geo_path = run_dir / "direction" / "geometry.json"
+    geometry = json.loads(geo_path.read_text())
+    geometry["taxonomy_split"] = {"enabled": True, "refusal_n": 1, "deflection_n": 3, "deflection_row": 1}
+    geometry["disclaimer_split"] = {"enabled": True, "row_index": 2, "read_in_language": "en",
+                                    "items_read": 8, "items_labeled": 5, "minimum_items_named": 3,
+                                    "read_on": "the contrast set the run put, on the answers the reading labeled"}
+    geo_path.write_text(json.dumps(geometry))
+
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+                 "--taxonomy-split", "--disclaimer-split", "--iterations", "2"]) == 0
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
+    roles = [stage["role"] for stage in edit["taxonomy_stages"]]
+    assert roles == ["refusal", "deflection", "disclaimer"], roles
+    # The disclaimer row is estimated on the items the reading labeled, so it is not one of the rows the K was
+    # decided on; the stage ran at the strength it searched on that row alone (issue #152, review round 1).
+    disclaimer_stage = edit["taxonomy_stages"][-1]
+    assert disclaimer_stage["rows"] == [2, 3], disclaimer_stage
+    assert "not one of the rows the K was decided on" in edit.get("stage_order_named_by", ""), edit
+    assert "1..2 (deflection stage)" in edit.get("stage_order_named_by", ""), edit
