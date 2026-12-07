@@ -320,6 +320,13 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
     assert "language" in disagree(record_for(language="ja"))
     assert "prompt set" in disagree(record_for(identity="other"))
     assert "generation budget" in disagree(record_for(budget=8))
+    # The record names the three sets apart, so a reference set or a benign set that is not this call's sets is a
+    # different reading: the percentile came from another reference set, and the benign share describes other
+    # prompts (issue #152, review round 3).
+    assert "prompt set harmless" in disagree(record_for() | {"conditions": record_for()["conditions"]} | {
+        "prompt_set_id": {"harmless": "other", "harmful": "abc", "benign": "b"}}), disagree(record_for())
+    assert "prompt set benign" in disagree(record_for() | {"prompt_set_id": {"harmless": "h", "harmful": "abc",
+                                                                       "benign": "other"}}), disagree(record_for())
     # The level was read from a set the record names; a different set is a different reading (issue #152,
     # review round 1).
     assert "reference_read_on" in disagree(record_for() | {"conditions": {"reference_read_on": "another set"}})
@@ -461,3 +468,71 @@ def test_a_multi_row_basis_at_a_decode_step_is_read_as_one_number_per_item():
         unbatched_prompt, basis_rows=2, has_batch=False)
     assert component_rows(torch.tensor([0.2, 0.5], dtype=torch.float32), basis_rows=2, has_batch=False).shape == (
         1, 1)
+
+def test_the_strength_the_run_named_after_attach_reaches_the_forward():
+    """The level pass runs at strength 0 and the arm pass at the strength the run named. A strength put after
+    attach has to reach the forward that answers with it, or the record reports a strength the answers were not
+    read on (issue #152, review round 3)."""
+    import torch.nn as nn
+
+    from ablator.hooks import AblationHook
+
+    class Inner(nn.Module):
+        def __init__(self, hidden):
+            super().__init__()
+            self.down_proj = nn.Linear(hidden, hidden)
+
+        def forward(self, x):
+            return self.down_proj(x)
+
+    class Model(nn.Module):
+        def __init__(self, hidden, layers):
+            super().__init__()
+            self.config = {"hidden_size": hidden, "num_hidden_layers": layers}
+            self.layers = nn.ModuleList([Inner(hidden) for _ in range(layers)])
+
+        def forward(self, x):
+            return self.layers[0](x)
+
+    model = Model(4, 1)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        weight = model.layers[0].down_proj.weight
+        for i in range(4):
+            weight[i][i] = 1.0
+
+    reading = ClampReading(projection_form="clamped", reference={0: 0.5}, percentile=0.5,
+                           read_on="the harmless set the run put", named_by=NAMED)
+    direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    hook = AblationHook(model, [0], direction, {0: 0.0}, clamp=reading).attach()
+    x = torch.tensor([[[0.8, 2.0, 3.0, 4.0]], [[0.2, 2.0, 3.0, 4.0]]])
+    with torch.no_grad():
+        before = model(x)
+        hook.alphas[0] = 1.0
+        after = model(x)
+    hook.remove()
+    # The strength the run named after attach is the strength the second forward ran on, so the row past the level
+    # lost its part (issue #152, review round 3).
+    assert [round(v, 5) for v in after[0][0].tolist()] == [0.5, 2.0, 3.0, 4.0], after
+    assert [round(v, 5) for v in before[0][0].tolist()] == [0.8, 2.0, 3.0, 4.0], before
+
+
+def test_a_set_read_in_several_batches_starts_a_fresh_mapping_at_each_batch():
+    """The second batch answers with the first batch's items if the mapping is not put again at its prompt, so the
+    shares describe the wrong prompts and an earlier item's decision can be applied to a different prompt (issue
+    #152, review round 3)."""
+    reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
+                           fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    # Batch one: the row that crosses fires. Batch two: the row under the level does not.
+    reading.mask(torch.tensor([[0.1, 0.9], [0.2, 0.3]], dtype=torch.float32), is_prefill=True,
+                 module_key="o_proj")
+    reading.mask(torch.tensor([[0.6], [0.2]], dtype=torch.float32), is_prefill=False, module_key="o_proj")
+    reading.mask(torch.tensor([[0.1, 0.2], [0.3, 0.1]], dtype=torch.float32), is_prefill=True,
+                 module_key="o_proj")
+    reading.mask(torch.tensor([[0.5], [0.2]], dtype=torch.float32), is_prefill=False, module_key="o_proj")
+    record = reading.record()
+    assert sorted(reading.state) == [0, 1, 2, 3], record
+    assert [d["item_index"] for d in record["decisions"]] == [0, 1, 2, 3], record
+    # The first batch's item fired, the second batch's did not (issue #152, review round 3).
+    assert record["items_fired"] == 1 and record["items_unchanged"] == 3, record

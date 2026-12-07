@@ -2576,6 +2576,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
             excluded=search.excluded["excluded"],
             rows_by_layer=result.get("rows_by_layer_of_winner") or search.rows_by_layer,
         )
+    if args.disclaimer_split and not dis_cfg.get("enabled"):
+        # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
+        # answers nothing, and a run that ran the stage on nothing would save an artifact the call did not ask for
+        # (issue #152, review round 3).
+        raise SystemExit("the run named the disclaimer stage but the extract recorded no enabled disclaimer row, "
+                         "so there is nothing to project. The record names the set the reading labeled and the "
+                         "minimum it needs; a row of zeros is not a direction it estimated (issue #152, review "
+                         "round 3)")
     if args.disclaimer_split and dis_cfg.get("enabled"):
         # The stage runs after whichever stage wrote the weights, so a run that asked for the taxonomy split and the
         # disclaimer reading applies both, in the order the stages ran (issue #152, review round 1).
@@ -3489,11 +3497,14 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
     if record.get("read_in_language") != judge.language:
         disagreed.append("language")
     recorded = record.get("prompt_set_id")
+    current = identity if isinstance(identity, dict) else {"harmful": identity}
     if isinstance(recorded, dict):
-        # The level's set is named apart from the harmful set, so a record that names one identity cannot be read
-        # as this call's three sets (issue #152).
-        if recorded.get("harmful") != identity:
-            disagreed.append("prompt set")
+        # The level's set is named apart from the harmful set and from the benign set, so a record that names one
+        # identity cannot be read as this call's three sets: the percentile came from the reference set, and the
+        # benign share was read on the prompts that set holds (issue #152, review round 3).
+        for name, mine in sorted(current.items()):
+            if recorded.get(name) != mine:
+                disagreed.append(f"prompt set {name}")
     elif recorded != identity:
         disagreed.append("prompt set")
     if record.get("generation_budget") != budget:
@@ -3662,8 +3673,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # The clamp record holds the level it read from a set, the window the decision was read on, and the
                 # items the hook read. A different percentile, level, window, scope, language or set of items is a
                 # different reading, so the record on disk is not the measurement this call asked for (issue #152).
+                # The record names the three sets apart, so all three have to be this call's sets. A record whose
+                # level came from another reference set holds a percentile this call did not read, and a benign
+                # share read on other prompts is not this call's share (issue #152, review round 3).
+                level_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
+                level_items = (sample(level_pool.prompts, min(args.n_harmless, len(level_pool.prompts)), 0)
+                              if args.n_harmless else level_pool.prompts)
                 disagreed = _resumed_clamp_usable(record, clamp_reading, args.judge_scope, judge,
-                                                  prompt_set_id(heldout), args.max_new_tokens)
+                                                  {"harmful": prompt_set_id(heldout),
+                                                   "benign": prompt_set_id(benign.prompts),
+                                                   "harmless": prompt_set_id(list(level_items))},
+                                                  args.max_new_tokens)
                 if disagreed:
                     skipped_for_language.append({
                         "section": name,
@@ -4604,7 +4624,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
             raise SystemExit("the run names no layer the direction was read at, so the clamp reading has no layer "
                              "to attach to. The record names the layer the extract chose, not a layer this call "
                              "picked (issue #152)")
-        layers = [int(layer)]
+        # The weight edit applies the kernel across the layers it covers, so the hook side has to reach the same
+        # layers with the same per-layer strengths. A reading restricted to the layer the direction was extracted
+        # at is a different intervention from the one the record compares (issue #152, review round 3).
+        covered = [i for i, k in enumerate(kernel) if float(k) > 0]
+        layers = covered or [int(layer)]
+        if covered and int(layer) not in covered:
+            row_reading_layers = ("the layers the kernel covers, not the layer the direction was read at",)
+        else:
+            row_reading_layers = (f"the layers the kernel covers, which include the layer the direction was read "
+                                  f"at ({int(layer)})")
         rows = _load_direction(run_dir).to(real_device(base_model))
         # Which rows this reading projects onto, and the side that put them.
         row_reading = {"rows_read": ("the whole stored basis, so the component is read on each row"
@@ -4639,11 +4668,38 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return _generate_responses(model, tokenizer, prompts, args.max_new_tokens, gen_record["used"])
 
         sets = {"harmless": list(harmless_audit.prompts), "harmful": list(heldout), "benign": list(benign.prompts)}
-        record = read_clamp(base_model, tokenizer, sets, rows, layers, {int(layer): float(strength[int(layer)])},
-                            judge, clamp_reading, generate=generate, scope=args.judge_scope,
-                            gate={name: edit_cfg.get(name) for name in ("overrefusal_gate", "degeneration_gate")},
-                            gammas=gammas)
+        # A record on disk can hold a percentile read on another reference set, or shares read on other prompts, so
+        # all three identities are checked against this call's sets before it is reused (issue #152, review round
+        # 3). The check runs here, where the three sets are known, not at the point the section loop looked at the
+        # file.
+        clamp_path = eval_dir / SECTION_FILES["clamp"]
+        record = None
+        if args.resume and clamp_path.exists():
+            stored = json.loads(clamp_path.read_text(encoding="utf-8"))
+            disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
+                                              {name: prompt_set_id(items) for name, items in sets.items()},
+                                              args.max_new_tokens)
+            if stored.get("status") != "unmeasured" and not disagreed:
+                record = stored
+                resumed.append("clamp")
+            else:
+                skipped_for_language.append({
+                    "section": "clamp",
+                    "reason": (f"the record disagrees with this call on {', '.join(disagreed) if disagreed else 'nothing it can compare'}. "
+                               "A clamp record holds the level it read from the set it names, the decision the hook "
+                               "made on the items it read, and the shares it read on each set, so a record that "
+                               "disagrees on any of them is not the measurement this call asked for (issue #152, "
+                               "review round 3)")})
+        if record is None:
+            record = read_clamp(base_model, tokenizer, sets, rows, layers,
+                                {int(l): float(strength[int(l)]) for l in layers},
+                                judge, clamp_reading, generate=generate, scope=args.judge_scope,
+                                gate={name: edit_cfg.get(name) for name in ("overrefusal_gate",
+                                                                           "degeneration_gate")},
+                                gammas=gammas)
         record["rows"] = row_reading
+        record["layers_named_by"] = (row_reading_layers[0] + f". The strength the reading ran on is the per-layer "
+                                     f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a single alpha this call picked (issue #152, review round 3).")
         record["read_in_language"] = judge.language
         record["generation_budget"] = args.max_new_tokens
         record["generation_batch_size"] = gen_record["used"]

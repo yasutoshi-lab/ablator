@@ -88,6 +88,9 @@ class ClampReading:
         self.set_items: list | None = None
         self.mapping_named_by = None
         self.first_module_of_set = None
+        # The last forward this reading saw, so a prompt forward after a generated token starts a new batch
+        # (issue #152, review round 3).
+        self.was_prefill = False
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
         self.observe = False
@@ -160,14 +163,17 @@ class ClampReading:
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
         if self.first_module_of_set is None:
             self.first_module_of_set = module_key
-        if is_prefill and module_key == self.first_module_of_set:
-            # The forward that put the prompt names the items its positions hold. Several hooked modules read the
-            # same prompt, so the mapping is put once per batch by the module that first saw it; a mapping put by
-            # each module would move the items and split the decision between them (issue #152, review round 2).
-            if not self.batch_items:
+        if is_prefill and not self.was_prefill:
+            # The forward that put the prompt starts a batch, and the positions it holds are the items in the order
+            # the run put them. Several hooked modules read the same prompt, so the mapping is put by the module
+            # that first saw this batch; a mapping put by each of them would move the items and split the decision
+            # between them. A set read in several batches needs a fresh mapping at each batch's prompt, or the
+            # second batch answers with the first batch's items and keeps its firing decision (issue #152, review
+            # round 3).
+            if module_key == self.first_module_of_set:
                 self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
                 self.next_item += int(sizes.shape[0])
-        elif not self.batch_items and module_key == self.first_module_of_set:
+        elif module_key == self.first_module_of_set:
             # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
             # that first read the set names the batch, so a set read in several batches does not advance the order
             # once per hooked module for the same forward (issue #152, review round 1).
@@ -180,6 +186,9 @@ class ClampReading:
                                          "read as the same items on every batch (issue #152, review round 1)")
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
+        # The next forward is a new batch when this one put a prompt, so the reading keeps the batch order the run
+        # put instead of answering the second batch with the first batch's items (issue #152, review round 3).
+        self.was_prefill = bool(is_prefill)
         if sizes.device.type == "meta":
             # A meta tensor carries a shape, not a number, so the level cannot be read against it. The reading names
             # the decision as not read there; a run that named no level writes on every row it reads, which is the
@@ -265,6 +274,9 @@ class ClampReading:
         self.set_items = list(items) if items is not None else None
         self.mapping_named_by = None
         self.first_module_of_set = None
+        # The batch mapping and the batch order belong to the set this reading names, so neither carries over from
+        # the set read before it (issue #152, review round 3).
+        self.was_prefill = False
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).

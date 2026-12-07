@@ -238,7 +238,6 @@ class AblationHook:
         read the input side at a different strength cannot be read as the same intervention as the output side at
         the strength it named.
         """
-        alpha = self.input_alphas.get(layer, self.alphas.get(layer, 0.0))
         device = real_device(self.model)
         d = self.direction
         if self.normalize:
@@ -246,6 +245,10 @@ class AblationHook:
         r = d.to(device, torch.float32)
 
         def pre_hook(_module, inputs):
+            # The strength is read at the point the forward runs, not captured at attach: the level pass runs at
+            # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
+            # forward that answers with it (issue #152, review round 3).
+            alpha = self.input_alphas.get(layer, self.alphas.get(layer, 0.0))
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
             # The arithmetic runs in the precision the projection uses and the result is put back into the input's
@@ -284,7 +287,9 @@ class AblationHook:
         return pre_hook
 
     def _make_hook(self, layer: int, gamma: torch.Tensor | None, module_name: str = ""):
-        alpha = self.alphas[layer]
+        # The strength is read at the point the forward runs, not captured at attach: the level pass runs at
+        # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
+        # forward that answers with it (issue #152, review round 3).
         device = real_device(self.model)
         d = self.direction
         if self.normalize:
@@ -304,6 +309,7 @@ class AblationHook:
             into the output. The record names which of the two the run read, so a hook is not read as a weight
             edit it did not run.
             """
+            alpha = self.alphas[layer]
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
             if r_local.dim() == 1:
@@ -313,6 +319,7 @@ class AblationHook:
             return (projected, *inputs[1:])
 
         def hook(_module, _inputs, output):
+            alpha = self.alphas[layer]
             # A sharded model puts different layers on different cards, so the vector has to be read on the
             # device the hooked output comes back on, not on the first parameter's device (issue #66).
             first = output[0] if isinstance(output, tuple) else output

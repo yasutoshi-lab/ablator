@@ -10,6 +10,7 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
 import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -126,3 +127,24 @@ def test_a_split_edit_that_named_the_disclaimer_reading_applies_both_stages(tiny
     # The rank the record names belongs to the stage that searched it, not to the row this stage put on top
     # (issue #152, review round 2).
     assert "the stage that searched the rank" in disclaimer_stage.get("kept_apart_from", ""), disclaimer_stage
+
+def test_the_edit_refuses_a_disclaimer_stage_the_extract_estimated_no_row(tiny_model_and_tokenizer, tmp_path):
+    """A set below the minimum the reading needs estimates nothing, so a run that names the stage has to say it
+    cannot run it rather than save an artifact without the intervention the call asked for (issue #152, review
+    round 3)."""
+    from ablator.cli import main
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    geo_path = run_dir / "direction" / "geometry.json"
+    geometry = json.loads(geo_path.read_text())
+    geometry["disclaimer_split"] = {"enabled": False, "row_index": None, "read_in_language": "en",
+                                    "items_read": 8, "items_labeled": 2, "minimum_items_named": 3,
+                                    "estimated_by": "nothing: the reading labeled 2 of 8 items"}
+    geo_path.write_text(json.dumps(geometry))
+
+    with pytest.raises(SystemExit, match="no enabled disclaimer row"):
+        main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+             "--disclaimer-split", "--iterations", "2"])
