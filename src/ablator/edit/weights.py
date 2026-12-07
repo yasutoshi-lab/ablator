@@ -332,7 +332,18 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
             attn.append(name)
             continue
         if targets == "out+qkv" and leaf in INPUT_ATTENTION_SUFFIXES:
-            attn_in.append(name)
+            # On MLA the projections named here read a low-rank latent, not the residual stream, so the input width
+            # is not the length the direction carries and the projection cannot be formed on the module. The name is
+            # matched, and the module is named as not reached instead of read as an edit on another axis (issue
+            # #144, review round 2).
+            hidden = getattr(getattr(model, "config", None), "hidden_size", None)
+            if hidden is None or int(hidden) == int(module.in_features):
+                attn_in.append(name)
+            else:
+                excluded.append({"name": name, "kind": "input_projection",
+                                 "reason": (f"the module reads {module.in_features} inputs, not the residual width "
+                                            f"{hidden} the direction carries, so the input edit cannot be read on it "
+                                            "(issue #144, review round 2)")})
             continue
         kind = "gate" if is_gate(name) else classify_expert(name)
         if kind == "gate":
@@ -1276,6 +1287,14 @@ def apply_edit(
                 continue
             W = edit_tensor(model, name)
             if W is None or W.device.type == "meta":
+                continue
+            if side == "in" and int(W.shape[1]) != int(r.shape[-1]):
+                # A name the target check did not filter is not read as an edit that ran: the projection cannot be
+                # formed when the module's input width is not the row the run carries (issue #144, review round 2).
+                stats[kind][name] = {"alpha": float(alpha),
+                                     "read_as": (f"the module reads {int(W.shape[1])} inputs, not the {int(r.shape[-1])} "
+                                                 "the run's row carries, so the input side wrote nothing here (issue "
+                                                 "#144, review round 2)")}
                 continue
             # A per-layer acquisition reads each module against the row of the layer its name puts, not against
             # every row of the stack (issue #140).

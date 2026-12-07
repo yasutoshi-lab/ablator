@@ -49,8 +49,12 @@ PRECISION = {"bfloat16": 1e-2, "float32": 1e-6, "float16": 1e-3}
 
 
 def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
-             norm_mode: str) -> dict[str, Any]:
+             norm_mode: str, side: str = "out") -> dict[str, Any]:
     """The pair for one tensor, and whether it represents the edit the merged path writes (issue #149).
+
+    The side names which axis the projection acts on, so a pair for an input-side edit is not read as the
+    output-side pair the same row would write: `W (I - alpha r rᵀ)` puts the row on the axis the module reads, and
+    the gain that belongs to the output side is not applied here (issue #144, review round 2).
 
     A segment is the set of unit rows one pass applies and the strength that pass runs at. The rows are read in
     the order the run ran them, because a staged run applies its second set of rows to the weight the first pass
@@ -102,13 +106,25 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
                   else W_base.to(compute))
         projected = read_on.clone()
         for row in rows:
+            if side == "in":
+                # `delta = -alpha outer(W r, r)`: the row sits on the axis the module reads, and the projected
+                # vector is the weight's own product with it (issue #144, review round 2).
+                a_rows.append(row)
+                b_cols.append(-alpha * (read_on @ row))
+                projected = projected - alpha * torch.outer(read_on @ row, row)
+                continue
             a_rows.append(row @ read_on)
             b_cols.append(-alpha * row)
             projected = projected - alpha * torch.outer(row, row @ read_on)
         if gamma_cast is not None:
             # Handed back in the weight's dtype, as the merged path writes each pass (PR #304 review round 1).
             projected = (projected / safe_gain(gamma_cast).unsqueeze(-1)).to(W.dtype)
-        if norm_mode == "full":
+        if norm_mode == "full" and side == "in":
+            # The merged path writes no rescale on the input side, so the pair cannot hold one either: a pair that
+            # rescaled the output columns would hold a different tensor than the edit the record describes (issue
+            # #144, review round 2).
+            pass
+        elif norm_mode == "full":
             # The norms are reduced in float32, as the merged path does: a float16 row can round a small norm to
             # zero or overflow a large one, and the next pass would then build its pair on a weight the run did
             # not write (issue #97, PR #165 review round 2).
@@ -177,8 +193,11 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     """
     gammas = resolve_gammas(model, modules)
     pairs = {}
-    for kind in ("attn", "mlp"):
-        for name in modules[kind]:
+    # The input side reaches the projections that read the residual; the pair holds that projection as the
+    # merged path writes it, so a run that named `out+qkv` is not exported as an output-only model (issue #144,
+    # review round 2).
+    for kind, side in (("attn", "out"), ("mlp", "out"), ("input", "in")):
+        for name in modules.get(kind) or []:
             # The pair is read from the weight, not written into it, so the read does not keep a disk-offloaded
             # weight in RAM (PR #315 review round 2).
             W = edit_tensor(model, name, hold=False)
@@ -186,7 +205,9 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
                 continue
             layer = layer_index(name)
             segs = [{"label": seg.get("label"), "rows": seg["rows"],
-                     "alpha": float(seg["alpha_attn"] if kind == "attn" else seg["alpha_mlp"]) * float(kernel[layer])}
+                     "alpha": ((float(seg.get("alpha_in") or 0.0) if side == "in"
+                                else float(seg["alpha_attn"] if kind == "attn" else seg["alpha_mlp"]))
+                               * float(kernel[layer]))}
                     for seg in segments]
             if all(s["alpha"] == 0.0 for s in segs):
                 # A module every pass ran at zero was not edited, so it has no pair to write. A module that some
@@ -196,7 +217,7 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
             for seg in segs:
                 # A side whose post-norm correction cannot be exact is not written as a pair (issue #380).
                 refuse_not_exact(gammas, kind, layer, seg["alpha"])
-            pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode)
+            pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side)
     return pairs
 
 

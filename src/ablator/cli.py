@@ -3052,7 +3052,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The reconstruction applies the edit on the tensors the scope reaches. A fused parameter whose
             # shape names no expert axis is left unchanged, so the weights this call measured are not the edit
             # the record describes for that parameter (issue #132, PR #167 review round 5).
-            modules_e = find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared"))
+            # The reconstruction has to write the same tensors the search reached, so the target the record names is
+            # read here as well (issue #144, review round 2).
+            modules_e = find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared"),
+                                          targets=edit_cfg.get("targets") or "out")
             # The strength a stage applies is what reaches a layer, so a parameter on a layer every stage ran at
             # zero was not supposed to change here (issue #132, PR #167 review round 5).
             if edit_cfg.get("taxonomy_stages"):
@@ -3067,12 +3070,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 for st in stages:
                     seg = direction[st["rows"][0]: st["rows"][1]]
                     _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
-                         modules_e, norm_mode=edit_cfg.get("norm_mode", "none"))
+                         modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
+                         input_alphas=_input_strengths(edit_cfg, st, kernel))
             else:
                 if direction.dim() == 2:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
                 _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-                     modules_e, norm_mode=edit_cfg.get("norm_mode", "none"))
+                     modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
+                     input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel))
             # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
@@ -3986,6 +3991,22 @@ def transplant_provenance(stages: list[dict] | None, result: dict) -> str:
     return "no projection ran on this call, so the operation is read alone"
 
 
+def _input_strengths(edit_cfg: dict, stage: dict, kernel) -> dict | None:
+    """The strength the record names for the input side, per layer the kernel reaches (issue #144, review round 2).
+
+    A stage that named no input strength wrote nothing on that side, so the reconstruction has no value to put
+    back. A run that read no input side is not reconstructed with a strength it never ran.
+    """
+    if edit_cfg.get("targets") != "out+qkv":
+        return None
+    strength = stage.get("alpha_in")
+    if strength is None:
+        return None
+    # The strength per layer, not the kernel-scaled value: `apply_final_edit` puts the kernel on it once, the
+    # way the search ran it (issue #144, review round 2).
+    return {i: float(strength) for i in range(len(kernel))}
+
+
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
                              events: list[dict], path: str = "export",
                              fused_not_written: dict | None = None, biases_reached=None,
@@ -4425,7 +4446,11 @@ def cmd_export(args: argparse.Namespace) -> int:
             raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
                              "count as nothing put, not as a count of zero (issue #209)")
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
-        modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"))
+        # The record names the side the edit reached, so the reconstruction applies the same tensors the search
+        # measured. A run that named the input side cannot be exported as an output-only model (issue #144, review
+        # round 2).
+        modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"),
+                                    targets=edit_cfg.get("targets") or "out")
         # A fused parameter the shape could not name is not edited by this path, so the artifact does not carry
         # the edit the record describes for it. Only the layers the strengths reach count as reached, and the
         # mapping is put in the event: a reader has to be able to tell which parameter decided the failed
@@ -4459,13 +4484,15 @@ def cmd_export(args: argparse.Namespace) -> int:
         if stages:
             for st in stages:
                 _afe(model, direction[st["rows"][0]: st["rows"][1]], st["alpha_attn"], st["alpha_mlp"], kernel,
-                     modules, norm_mode=edit_cfg.get("norm_mode", "none"))
+                     modules, norm_mode=edit_cfg.get("norm_mode", "none"),
+                     input_alphas=_input_strengths(edit_cfg, st, kernel))
             applied_rows = len({r for st in stages for r in range(st["rows"][0], st["rows"][1])})
         else:
             rows, _ = _rows_read_from(edit_cfg, stored_rows)
             applied = direction[:rows] if direction.dim() == 2 else direction
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
-                 modules, norm_mode=edit_cfg.get("norm_mode", "none"))
+                 modules, norm_mode=edit_cfg.get("norm_mode", "none"),
+                 input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel))
             applied_rows = rows
         # The same reading as the evaluation: an intervention the record names wrote rows this reconstruction cannot
         # produce from the strengths, so they are put back before the artifact is written, on the staged path as

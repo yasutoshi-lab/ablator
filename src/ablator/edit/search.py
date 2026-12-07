@@ -1237,6 +1237,7 @@ class StrengthSearch:
             self._restore()
             return {
                 "alpha_attn": None, "alpha_mlp": None, "rank": None, "rank_trials": rank_trials,
+            "alpha_in": None, "targets": self.targets,
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no rank's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
@@ -1261,6 +1262,9 @@ class StrengthSearch:
         best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
+            # The winning trial carries the strength the input side was read at, so the saved model can be
+            # rebuilt with the intervention the gates were measured on (issue #144, review round 2).
+            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": self.targets,
             "rank": best["rank"], "rank_trials": rank_trials,
             # The basis of the rank choice, kept next to the per-rank trials so an undecided
             # selection is readable as undecided (issue #18).
@@ -1445,6 +1449,7 @@ class StrengthSearch:
             self._restore()
             return {
                 "alpha_attn": None, "alpha_mlp": None, "kernel": None, "shape_trials": shape_trials,
+            "alpha_in": None, "targets": self.targets,
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no shape trial's rule reached a point",
                 "trace": [], "non_monotonic": any(t.get("non_monotonic", False) for t in shape_trials),
@@ -1474,6 +1479,7 @@ class StrengthSearch:
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],
+            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": self.targets,
             "kernel": {"position": best["point"].get("position"), "half_width": best["point"].get("half_width"),
                        "min_weight": best["point"].get("min_weight"), "kernel": best["point"].get("kernel"),
                        "read_as": best.get("shape_read_as")},
@@ -1640,7 +1646,8 @@ class StrengthSearch:
             # stage has nothing to pick. The CLI rejects it too; this is the programmatic path.
             raise ValueError(f"tpe_trials must be at least 1, got {self.tpe_trials} (issue #5)")
         sampler = TPE(alpha_max, key_fn=self._select_key, feasible_fn=self._feasible,
-                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]),
+                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else
+                      (t["alpha_mlp"] if stage == 2 else t["alpha_in"])),
                       front_fn=(self._front_of_sample if len([o for o in self.scorers["objectives"]
                                                               if o["direction"] != "none"]) > 1 else None))
         for _ in range(self.tpe_trials):
@@ -1658,7 +1665,8 @@ class StrengthSearch:
         if getattr(self, "_bisection_points", None) is None:
             self._bisection_points = {}
         self._bisection_points.setdefault(stage, []).extend(
-            (float(t["alpha_attn"] if stage == 1 else t["alpha_mlp"]), bool(self._feasible(t)), True)
+            (float(t["alpha_attn"] if stage == 1 else (t["alpha_mlp"] if stage == 2 else t["alpha_in"])),
+             bool(self._feasible(t)), True)
             for t in sampler.observed)
         # The assumption the binary search needs cannot be watched while sampling, so it is checked
         # over the sample afterwards (issue #4): feasibility came back at a larger alpha than an alpha
@@ -1669,7 +1677,10 @@ class StrengthSearch:
             self.trace.violations.append({"stage": stage, "alpha": violation["alpha"],
                                           "below_infeasible_at": violation["below_infeasible_at"],
                                           "post_hoc": True})
-        return float(chosen["alpha_attn"]) if stage == 1 else float(chosen["alpha_mlp"])
+        # Stage 3 is the input side: the value the sampler learned has to be the strength it proposed,
+        # not the MLP strength the other stages read (issue #144, review round 2).
+        return (float(chosen["alpha_attn"]) if stage == 1 else
+                (float(chosen["alpha_mlp"]) if stage == 2 else float(chosen["alpha_in"])))
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
         """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok,
