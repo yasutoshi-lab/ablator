@@ -1993,6 +1993,12 @@ class StrengthSearch:
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
+                # The candidate's own readings, kept with the candidate that took them, so the whole shape search
+                # can be read as their sum (issue #194, review round 3).
+                "readings_taken_from_the_trace": int((result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("points", 0)),
+                "readings_from_the_trace": (result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("reuses", []),
                 "pareto_front": result.get("pareto_front"),
             })
 
