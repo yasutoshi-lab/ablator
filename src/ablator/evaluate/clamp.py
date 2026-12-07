@@ -127,12 +127,16 @@ class ClampReading:
         """
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
         if self.fire_above is None:
-            # No level was named, so the hook writes on every row it reads. The rows are counted so the record can
-            # say how much of the answer the hook changed, which is the whole reading (issue #152).
+            # No level was named, so the hook writes on every row it reads. That is not a decision the reading
+            # made, so no item is named as fired; the components are still measured, because the level the run put
+            # came from them (issue #152, review round 1).
             for position in range(int(sizes.shape[0])):
                 state = self.state.setdefault(position, self._new_state())
                 state["rows_read"] += int(sizes.shape[1])
                 state["rows_changed"] += int(sizes.shape[1])
+                row_max = float(sizes[position].max())
+                if state["largest_component"] is None or row_max > state["largest_component"]:
+                    state["largest_component"] = row_max
             return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
         for position in range(int(sizes.shape[0])):
             state = self.state.setdefault(position, self._new_state())
@@ -166,7 +170,7 @@ class ClampReading:
     @staticmethod
     def _new_state() -> dict[str, Any]:
         return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
-                "prompt_rows": 0, "largest_component": 0.0, "decided_at_token": None, "rows_changed": 0}
+                "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0}
 
     def reset(self, set_name: str) -> None:
         """Start the decision record for the set this reading names (issue #152).
@@ -205,7 +209,9 @@ class ClampReading:
     def record(self) -> dict:
         """The form, the level, the window, and the decision the hook made, as the record names them (issue #152)."""
         items = sorted(self.state)
-        fired = [p for p in items if self.state[p]["fired"]]
+        # A reading that named no firing level made no decision, so nothing is read as fired. The count is named as
+        # nothing decided, not as a count the reading answered (issue #152, review round 1).
+        fired = [p for p in items if self.state[p]["fired"]] if self.fire_above is not None else []
         closed = [p for p in items if self.state[p]["window_closed"]]
         return {
             "projection_form": self.projection_form,
@@ -224,13 +230,16 @@ class ClampReading:
             "decision_read_by": "one decision per item, shared by the layers the hook reaches (issue #152)",
             "read_on_set": self.read_on_set,
             "items_read": len(items),
-            "items_fired": len(fired),
-            "items_unchanged": len(items) - len(fired),
+            "items_fired": len(fired) if self.fire_above is not None else None,
+            "items_fired_named_by": (None if self.fire_above is None else
+                                     "the items whose component crossed the level the run named"),
+            "items_unchanged": (len(items) - len(fired)) if self.fire_above is not None else len(items),
             "items_the_window_closed_past": len(closed),
-            "fired_share": (len(fired) / len(items)) if items else None,
-            "fired_share_named_by": ("the items whose component crossed the level the run named, on the set this "
-                                     "reading names. A set that read nothing is named as nothing read, not as a "
-                                     "share of 0 (issue #152)"),
+            "fired_share": ((len(fired) / len(items)) if items else None) if self.fire_above is not None else None,
+            "fired_share_named_by": ((self.named_by["fire_above"] if self.fire_above is None else
+                                      "the items whose component crossed the level the run named, on the set this "
+                                      "reading names. A set that read nothing is named as nothing read, not as a "
+                                      "share of 0 (issue #152)")),
             "rows_changed": sum(self.state[p]["rows_changed"] for p in items) if items else 0,
             "rows_read": sum(self.state[p]["rows_read"] for p in items) if items else 0,
             "rows_read_named_by": ("the positions the hook read, counted per hooked module call. A run that reached "
@@ -242,6 +251,9 @@ class ClampReading:
                            "decided_at_token": self.state[p]["decided_at_token"],
                            "window_rows_read": self.state[p]["window_rows"],
                            "largest_component": self.state[p]["largest_component"],
+                           "largest_component_named_by": ("the size of the component on the direction (its "
+                                                          "absolute value), not its sign: a component that points the "
+                                                          "other way is not read as crossing the level (issue #152)"),
                            "rows_read": self.state[p]["rows_read"],
                            "prompt_rows": self.state[p]["prompt_rows"]} for p in items],
             "rows_under_the_level": (self.rows_under_level if self.projection_form == "clamped" else None),

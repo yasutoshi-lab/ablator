@@ -59,7 +59,7 @@ def test_a_clamp_with_no_level_is_refused_at_the_point_it_would_apply():
     start; it refuses at the point the clamp would apply the level (issue #152, review round 1)."""
     reading = ClampReading(projection_form="clamped")
     reading.measuring = True
-    assert reading.take(1, torch.tensor([[0.1]])).tolist() == [[0.1]], reading
+    assert [round(v, 7) for v in reading.take(1, torch.tensor([[0.1]])).tolist()[0]] == [0.1], reading
     reading.measuring = False
     try:
         reading.take(1, torch.tensor([[0.1]]))
@@ -88,6 +88,7 @@ def test_the_firing_decision_is_read_on_the_window_and_kept_per_set():
     assert fired_rows == [(True, False), (True, False), (True, False), (True, False)], fired_rows
     record = reading.record()
     assert record["items_read"] == 2 and record["items_fired"] == 1, record
+    assert record["decisions"][1]["largest_component"] == 0.3, record
     assert record["items_the_window_closed_past"] == 1, record
     assert record["fired_share"] == 0.5, record
     assert record["decisions"][0]["fired"] and record["decisions"][0]["decided_at_token"] == 1, record
@@ -326,7 +327,11 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
     assert [round(v, 5) for v in out[1][0].tolist()] == [0.2, 2.0, 3.0, 4.0], out
     record = clamp.record()
     assert record["rows_under_the_level"] == 1, record
-    assert record["rows_changed"] == 2, record  # no firing level named, so every row read was written on
+    # No firing level named, so every row the hook read was written on, and nothing is read as a decision.
+    assert record["rows_changed"] == 2, record
+    assert record["items_fired"] is None and record["fired_share"] is None, record
+    assert "nothing put a firing level" in record["fired_share_named_by"], record
+    assert record["decisions"][0]["largest_component"] == approx(0.8), record
     assert "nothing put a firing level" in record["fire_above_named_by"], record
     assert "the part past a level" in record["equivalence_breaks_at"], record
     assert record["weights_written"] is False, record
@@ -343,6 +348,7 @@ def test_the_forward_writes_nothing_on_a_row_under_the_level():
     assert [round(v, 5) for v in out[1][0].tolist()] == [0.2, 2.0, 3.0, 4.0], out
     record = firing.record()
     assert record["items_fired"] == 1 and record["items_unchanged"] == 1, record
+    assert record["fired_share"] == 0.5, record
     assert record["rows_changed"] == 1 and record["rows_read"] == 2, record
     assert record["projection_form"] == "full", record
     assert "nothing put a firing level" not in record["fire_above_named_by"], record
