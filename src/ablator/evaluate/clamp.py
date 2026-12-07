@@ -254,20 +254,13 @@ class ClampReading:
             state = self.state.setdefault(item, self._new_state())
             if state["first_module"] is None:
                 state["first_module"] = module_key
-            if module_key != state["first_module"]:
-                # A module that is not the one the reading named for this item applies the decision that module
-                # made; it cannot make the decision itself, or the intervention would begin partway through the
-                # token at whichever module ran later, and the record would mark the item as fired at a point the
-                # other modules passed unchanged (issue #152, review round 7).
-                state["rows_read"] += int(sizes.shape[1])
-                if state["decided"] and state["fired"]:
-                    for token in range(int(sizes.shape[1])):
-                        changed[position, token] = True
-                        state["rows_changed"] += 1
-                continue
-            # The window is advanced by the module that first read the item; the other modules read the same token,
-            # so they decide on the state the first one left (issue #152, review round 1).
-            counts_window = True
+            # The decision can be made by any hooked module whose component crosses, because the crossing is a fact
+            # about the component the intervention reads, not about the module that happened to run first (issue
+            # #152, review round 9). The window is still advanced once per generated token, by the module that
+            # first read the item, so a run that reached three modules does not close the window after a third of
+            # the tokens it names (issue #152, review round 1). A module that ran before the crossing passed that
+            # token unchanged, so the record names which module made the decision.
+            counts_window = module_key == state["first_module"]
             for token in range(int(sizes.shape[1])):
                 size = float(sizes[position, token])
                 state["rows_read"] += 1
@@ -292,6 +285,7 @@ class ClampReading:
                     state["decided"] = True
                     state["fired"] = True
                     state["decided_at_token"] = state["window_rows"]
+                    state["decided_by"] = module_key
                     changed[position, token] = True
                     state["rows_changed"] += 1
         return changed
@@ -302,7 +296,7 @@ class ClampReading:
         # same token is one decision, not two (issue #152, review round 1).
         return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
                 "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0,
-                "first_module": None}
+                "first_module": None, "decided_by": None}
 
     def reset(self, set_name: str, items: list | None = None) -> None:
         """Start the decision record for the set this reading names (issue #152).
@@ -427,6 +421,15 @@ class ClampReading:
             "item_mapping_named_by": (self.mapping_named_by if self.mapping_named_by is not None else
                                       "the prompt put the reading read, which named the items each batch holds"),
             "decisions": [{"item_index": p, "read_by_module": self.state[p]["first_module"],
+                           "decided_by": self.state[p]["decided_by"],
+                           "passed_before_the_decision": ("the modules that ran before the crossing passed this "
+                                                          "token unchanged, so the intervention begins at the module "
+                                                          "that decided (issue #152, review round 9)"
+                                                          if self.state[p]["decided_by"] not in (None,
+                                                                                              self.state[p]["first_module"])
+                                                          else "the decision was made at the module that first read "
+                                                               "the item, so no module passed the token before it "
+                                                               "(issue #152, review round 9)"),
                            "fired": (self.state[p]["fired"] if self.fire_above is not None else None),
                            "window_closed": self.state[p]["window_closed"],
                            "decided_at_token": self.state[p]["decided_at_token"],

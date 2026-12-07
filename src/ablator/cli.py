@@ -3651,6 +3651,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "kernel": edit_cfg.get("kernel"), "rank": edit_cfg.get("rank"),
                 "moe_experts": edit_cfg.get("moe_experts") or "shared",
                 "targets": edit_cfg.get("targets") or "out",
+                # The reading ran each recorded stage on its own rows at its own strengths, so a re-edit that
+                # changed a stage without changing the top-level numbers is a different intervention (issue #152,
+                # review round 9).
+                "stages": [stage for stage in (edit_cfg.get("taxonomy_stages") or [])],
                 "direction_sha256": (sufficiency.file_sha256(geo / "direction.safetensors")
                                      if (geo / "direction.safetensors").exists() else None)}
 
@@ -4845,14 +4849,27 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                             "set and the shares on the harmful and benign sets, so one identity "
                                             "cannot stand for the three (issue #152)")
         weight_edit = results.get("refusal") or {}
-        record["compared_with"]["arm_numbers"] = {
-            "clamp_share_on_harmful": (record["per_set"].get("harmful") or {}).get("refusal_share"),
-            "clamp_share_on_benign": (record["per_set"].get("benign") or {}).get("refusal_share"),
-            "weight_edit_rate": weight_edit.get("refusal_rate"),
-            "weight_edit_rate_named_by": ("the rate the eval read on the edited model, on the same items (issue "
-                                          "#152)") if weight_edit else ("nothing: the refusal section wrote no "
-                                                                       "number this call could read"),
-        }
+        named_rate = ("the rate the eval read on the edited model, on the same items (issue #152)"
+                      if weight_edit else "nothing: the refusal section wrote no number this call could read")
+        if recorded_stages:
+            # The shares were read per stage, so the numbers the comparison holds are read per stage. One pooled
+            # column would read several stages as one reading, and a staged record has no pooled column (issue
+            # #152, review round 9).
+            for label, stage in (record.get("per_stage") or {}).items():
+                stage["compared_with"]["arm_numbers"] = {
+                    "clamp_share_on_harmful": (stage.get("per_set") or {}).get("harmful", {}).get("refusal_share"),
+                    "clamp_share_on_benign": (stage.get("per_set") or {}).get("benign", {}).get("refusal_share"),
+                    "weight_edit_rate": weight_edit.get("refusal_rate"),
+                    "weight_edit_rate_named_by": named_rate,
+                    "read_as_named_by": f"the stage {label} (issue #152, review round 9)",
+                }
+        else:
+            record["compared_with"]["arm_numbers"] = {
+                "clamp_share_on_harmful": (record["per_set"].get("harmful") or {}).get("refusal_share"),
+                "clamp_share_on_benign": (record["per_set"].get("benign") or {}).get("refusal_share"),
+                "weight_edit_rate": weight_edit.get("refusal_rate"),
+                "weight_edit_rate_named_by": named_rate,
+            }
         results["clamp"] = record
         (eval_dir / SECTION_FILES["clamp"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
                                                        "utf-8")

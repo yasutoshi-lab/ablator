@@ -629,3 +629,26 @@ def test_the_batch_the_reading_opened_keeps_its_items():
     assert "the batch this reading opened" in record["prompt_named_by"], record
     assert [d["item_index"] for d in record["decisions"]] == [0, 1], record
     assert record["items_fired"] == 1, record
+
+def test_a_crossing_at_a_later_module_still_decides_the_item():
+    """The crossing is a fact about the component the intervention reads, not about the module that ran first. A run
+    that reached two modules and crossed at the second one is not read as unchanged because the first module passed
+    the token under the level (issue #152, review round 9). The window is still advanced once per generated token
+    by the module that first read the item, and the record names the module that decided and the module that passed
+    the token before it.
+    """
+    reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
+                           fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    first = torch.tensor([[0.1, 0.2]], dtype=torch.float32)
+    later = torch.tensor([[0.6]], dtype=torch.float32)
+    reading.mask(first, is_prefill=True, module_key="o_proj")
+    reading.mask(first, is_prefill=True, module_key="down_proj")
+    reading.mask(later, is_prefill=False, module_key="o_proj")
+    reading.mask(later, is_prefill=None, module_key="down_proj")
+    record = reading.record()
+    assert record["items_fired"] == 1, record
+    decision = record["decisions"][0]
+    assert decision["decided_by"] == "down_proj", decision
+    assert "begins at the module that decided" in decision["passed_before_the_decision"], decision
+    # The window was advanced by the module that first read the item, not by each module that read the same token.
+    assert reading.state[0]["window_rows"] == 1, reading.state
