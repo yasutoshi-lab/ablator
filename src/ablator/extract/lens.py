@@ -285,10 +285,28 @@ def top_tokens(scores: torch.Tensor, vocab: dict[int, str], k: int = TOP_K) -> l
 
     The rank is the position in the order this reading produced. The record keeps the token id beside the token,
     so an added token is named as the entry the tokenizer carries and not as a position in a sorted list.
+
+    The top entries are taken with `torch.topk` instead of ordering the whole vocabulary in Python (issue #195). The
+    order the record puts is the order a stable sort gives, so entries that carry the same value are ordered by
+    their id: `topk` names no order among equal values, and a boundary value can have more entries than the top-k
+    slots, so the entries that sit at the boundary are taken by id instead of by which one the selection happened
+    to return.
     """
-    order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    n = len(scores)
+    slots = min(k, n)
+    if slots == 0:
+        return []
+    picked = torch.topk(scores, slots)
+    # The value the last slot carries, read on the whole vocabulary at once: comparing one row element at a time
+    # would synchronize the device for every entry, which is the cost this reading is meant to remove (issue #195,
+    # issue #118).
+    boundary = float(picked.values[-1])
+    above = [int(i) for i in picked.indices[picked.values > boundary].tolist()]
+    tied = [int(i) for i in (scores == boundary).nonzero().flatten().tolist()]
+    order = sorted(above + sorted(tied)[:slots - len(above)],
+                   key=lambda i: (-float(scores[i]), i))
     return [{"token": vocab.get(i, f"id_{i}"), "id": i, "score": round(float(scores[i]), 6),
-             "rank": position + 1} for position, i in enumerate(order[:k])]
+             "rank": position + 1} for position, i in enumerate(order)]
 
 
 def same_line(a: torch.Tensor, b: torch.Tensor, eps: float = DISTINGUISH_EPS) -> bool:

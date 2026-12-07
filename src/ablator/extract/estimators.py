@@ -49,11 +49,17 @@ def layer_difference_of_means(harmful: torch.Tensor, harmless: torch.Tensor) -> 
     return d / d.norm().clamp_min(1e-12)
 
 
-def _quantile_record(samples: torch.Tensor, percentile: float | None, *, side: str) -> dict:
+def _quantile_record(samples: torch.Tensor, percentile: float | None, *, side: str,
+                     bounds: dict | None = None) -> dict:
     """What the winsorize rule read on one side (issue #143).
 
     A side that names no percentile is not measured: the record says no rule was applied rather than reporting a
     clip count of 0, which a reader could take as a measurement that found nothing to clip.
+
+    `bounds` is filled with the two bounds this reading settled on, so the clip can be read against the same numbers
+    instead of reading the quantile a second time (issue #195). `torch.quantile` has its own element limit, so a
+    very large contrast set can fail on the quantile; a side that fails here fails once, not twice, and the record
+    names the bound it read rather than a second reading of it.
     """
     n = int(samples.shape[0])
     if percentile is None:
@@ -72,6 +78,8 @@ def _quantile_record(samples: torch.Tensor, percentile: float | None, *, side: s
     x = samples.to(torch.float32)
     low = torch.quantile(x, percentile, dim=0)
     high = torch.quantile(x, 1.0 - percentile, dim=0)
+    if bounds is not None:
+        bounds["low"], bounds["high"] = low, high
     clipped = (x < low) | (x > high)
     return {"side": side, "percentile": percentile, "rule": "read", "samples": n, "components": int(x.shape[1]),
             "settled": True, "clipped_elements": int(clipped.sum()),
@@ -88,9 +96,14 @@ def winsorize(harmful: torch.Tensor, harmless: torch.Tensor, percentile: float |
     The bound is decided on each side's own samples, so a side the rule could not read is passed through unclipped
     and the record names which side decided which bound. A direction estimated on a set half of which the rule
     could not read is not a measurement of the clip.
+
+    The bound is read once per side and shared by the record and the clip, so the two are the same measurement and
+    not the same number read twice (issue #195).
     """
-    harmful_record = _quantile_record(harmful, percentile, side="harmful")
-    harmless_record = _quantile_record(harmless, percentile, side="harmless")
+    h_bounds: dict = {}
+    l_bounds: dict = {}
+    harmful_record = _quantile_record(harmful, percentile, side="harmful", bounds=h_bounds)
+    harmless_record = _quantile_record(harmless, percentile, side="harmless", bounds=l_bounds)
     if percentile is None:
         return harmful, harmless, {"percentile": None, "rule": "not applied", "seed": seed,
                                    "harmful": harmful_record, "harmless": harmless_record,
@@ -101,12 +114,11 @@ def winsorize(harmful: torch.Tensor, harmless: torch.Tensor, percentile: float |
                                    "harmful": harmful_record, "harmless": harmless_record,
                                    "note": "a side the rule could not read is passed through unclipped, so the "
                                            "direction is estimated on a set the clip did not decide"}
+    # The same bounds the record read, not a second reading of the quantile (issue #195).
     out_h = harmful.to(torch.float32)
-    out_h = out_h.clamp(min=torch.quantile(out_h, percentile, dim=0),
-                        max=torch.quantile(out_h, 1.0 - percentile, dim=0))
+    out_h = out_h.clamp(min=h_bounds["low"], max=h_bounds["high"])
     out_l = harmless.to(torch.float32)
-    out_l = out_l.clamp(min=torch.quantile(out_l, percentile, dim=0),
-                        max=torch.quantile(out_l, 1.0 - percentile, dim=0))
+    out_l = out_l.clamp(min=l_bounds["low"], max=l_bounds["high"])
     return out_h, out_l, {"percentile": percentile, "rule": "read", "seed": seed,
                           "harmful": harmful_record, "harmless": harmless_record,
                           "note": "the bound is decided on each side's own samples. Clipping is read element by "

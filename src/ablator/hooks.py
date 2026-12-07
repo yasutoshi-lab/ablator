@@ -30,7 +30,8 @@ from __future__ import annotations
 
 import torch
 
-from .edit.weights import safe_gain
+from .edit.weights import (ATTENTION_SUFFIXES, INPUT_ATTENTION_SUFFIXES, MLP_SUFFIXES,
+                           classify_expert, find_edit_modules, refuse_not_exact, safe_gain)
 from .provenance import real_device
 from .evaluate.decode import decode_generations
 from .evaluate.clamp import ClampReading
@@ -196,8 +197,6 @@ class AblationHook:
         hooking the summed module (issue #132). A model that keeps one Linear per expert is read through that
         module, because the projection there is the expert's own.
         """
-        from .edit.weights import ATTENTION_SUFFIXES, MLP_SUFFIXES, find_edit_modules
-
         wanted = {f"layers.{i}." for i in self.layer_indices}
         modules = dict(self.model.named_modules())
         # The hook has to select the same modules as the weight edit, including the side the run named (issue
@@ -465,8 +464,6 @@ class AblationHook:
         did not change. The experts the scope reaches are named by kind, and the fused side is named as the
         output the module that holds the parameter returns, not as one expert's slice.
         """
-        from .edit.weights import classify_expert
-
         projected: dict[str, list[str]] = {}
         for name in sorted(self._modules):
             kind = "summed" if name in self.summed_modules else classify_expert(name)
@@ -482,11 +479,7 @@ class AblationHook:
                                           for name in sorted(self.summed_modules)]}
 
     def attach(self) -> "AblationHook":
-        from .edit.weights import ATTENTION_SUFFIXES, refuse_not_exact
-
         self._modules = self._resolve_submodules()
-
-        from .edit.weights import INPUT_ATTENTION_SUFFIXES
 
         def side(name: str) -> tuple[int, str]:
             layer = int(name.split("layers.")[1].split(".")[0])
