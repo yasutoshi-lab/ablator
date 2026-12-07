@@ -218,7 +218,9 @@ def test_the_input_side_energy_is_read_on_the_axis_the_edit_took(tiny_model_and_
     model.eval()
     name = "model.layers.0.self_attn.q_proj"
     q = model.get_submodule(name)
-    W = q.weight.detach().to(torch.float32)
+    # `apply_edit` writes the weight in place, so the base has to be read as a copy, not as the storage the edit
+    # mutates: a formula read on the edited weight would measure the projection that already happened.
+    W = q.weight.detach().to(torch.float32).clone()
     r = torch.zeros(int(q.in_features), dtype=torch.float32)
     r[0] = 1.0
     modules = find_edit_modules(model, "shared", targets="out+qkv")
