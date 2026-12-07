@@ -104,6 +104,27 @@ def test_the_firing_decision_is_read_on_the_window_and_kept_per_set():
     assert "cannot read it as the weight edit's number" in record["equivalence_breaks_at"], record
 
 
+def test_the_rows_under_the_level_are_counted_for_the_set_the_reading_names():
+    """A count kept over the whole run would put one set's rows under the level on another set's record (issue
+    #152, review round 1)."""
+    reading = ClampReading(projection_form="clamped", reference={1: 0.5}, percentile=0.5,
+                           read_on="the harmless set the run put", named_by=NAMED)
+    sizes = torch.tensor([[0.2, 0.8]])
+    reading.take(1, sizes)
+    assert reading.rows_under_level == 1, reading.rows_under_level
+    reading.reset("harmful")
+    assert reading.rows_under_level == 0, reading.rows_under_level
+    reading.take(1, torch.tensor([[0.6]]))
+    assert reading.record()["read_on_set"] == "harmful", reading.record()
+    assert reading.rows_under_level == 0, reading.rows_under_level
+    # No level named, so the reading made no decision: the item is named as no decision, not as an item that did
+    # not fire.
+    plain = ClampReading()
+    plain.mask(torch.tensor([[0.9]]), is_prefill=False)
+    assert plain.record()["decisions"][0]["fired"] is None, plain.record()
+    assert plain.record()["decisions"][0]["largest_component"] == approx(0.9), plain.record()
+
+
 def test_the_level_is_the_percentile_of_the_components_the_set_put():
     """A set that read nothing answers no level, and that is named as nothing read rather than as a level of 0
     (issue #152)."""

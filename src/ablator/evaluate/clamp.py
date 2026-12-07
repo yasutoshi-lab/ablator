@@ -179,6 +179,9 @@ class ClampReading:
         fired is kept per set and not pooled.
         """
         self.state = {}
+        # The rows under the level are counted for the set this reading names, not over the whole run: the level
+        # was read on one set and the shares are kept per set (issue #152, review round 1).
+        self.rows_under_level = 0
         self.read_on_set = set_name
 
     def observe_components(self, layer: int, sizes: torch.Tensor) -> None:
