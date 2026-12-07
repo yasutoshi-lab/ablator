@@ -980,12 +980,14 @@ def test_a_reading_at_the_explore_budget_is_not_a_point_the_study_could_have_cho
     manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
                               search_trace=[dict(good, trial_id=0, alpha_attn=0.3, alpha_mlp=0.0, refusal_rate=0.0),
                                             dict(good, trial_id=1, alpha_attn=0.6, alpha_mlp=0.0, refusal_rate=0.02),
-                                            dict(good, trial_id=3, alpha_attn=0.7, alpha_mlp=0.0, refusal_rate=0.03)],
+                                            dict(good, trial_id=3, alpha_attn=0.7, alpha_mlp=0.0, refusal_rate=0.03),
+                                            dict(good, trial_id=4, alpha_attn=0.6, alpha_mlp=0.0, refusal_rate=0.05)],
                               rescored=[dict(good, trial_id=1, alpha_attn=0.6, alpha_mlp=0.0,
                                              trial={"trial_id": 4})])
     # Trial 0 ran at the explore budget and was not put on the second reading, so the study never ranked it as a
     # point it could have chosen. The full-budget readings are the seeds.
-    # The study ranked only its full-budget readings, so the seed is the reading at the second budget alone.
+    # The study ranked only its full-budget readings: trial 0 ran at the explore budget and was not put on the
+    # second reading, trial 3 the same, and trial 1's short reading was replaced by trial 4.
     assert [str(t["trial_id"]) for t in seed_trials_from_study(study)] == ["4"], seed_trials_from_study(study)
 
     # A study that read at one budget has no second reading, so its trials are all points it could have chosen.
@@ -1037,7 +1039,9 @@ def test_the_anchor_scores_the_word_as_the_model_generates_it():
         def encode(self, text, add_special_tokens=False):
             if text == "prompt ":
                 return [0]
-            return [7, 9]
+            if text == "prompt Sorry":
+                return [7, 9]
+            return [9]
 
     ids3, how3 = answer_first_token_ids(Shifting(), "prompt ", "Sorry")
     assert ids3 == [9] and "did not stay the same" in how3
