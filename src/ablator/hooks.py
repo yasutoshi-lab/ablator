@@ -52,7 +52,12 @@ class AblationHook:
                  # The side of the intervention the hook runs (issue #206). `removal` is the projection the weight
                  # edit takes out; `addition` is the same projection put back, and the sign is decided here rather
                  # than flipped by the caller.
-                 operation: str = "removal"):
+                 operation: str = "removal",
+                 # The side the hook runs on (issue #144). `out` is the module's output, which is what the weight
+                 # edit writes; `in` projects the module's input, so the hook reproduces the input-side weight
+                 # edit. A hook asked for the input side is not the same reading as a hook on the output side.
+                 targets: str = "out",
+                 input_alphas: dict[int, float] | None = None):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -73,6 +78,10 @@ class AblationHook:
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
                              "intervention it ran (issue #206)")
         self.operation = operation
+        # The side the run named. A residual reading is read on the layer's returned residual, so naming an input
+        # side there names the projections the module reads, not the projection the hook writes (issue #144).
+        self.targets = targets
+        self.input_alphas = input_alphas or {}
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
         # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
         # "Dimension out of range" at attach time (issue #193).
@@ -108,22 +117,45 @@ class AblationHook:
 
         wanted = {f"layers.{i}." for i in self.layer_indices}
         modules = dict(self.model.named_modules())
-        editable = find_edit_modules(self.model, self.moe_experts)
+        # The hook has to select the same modules as the weight edit, including the side the run named (issue
+        # #144). A hook on the input side reads the projections that read the residual, not the ones that write
+        # it back.
+        # `targets` is the side the run named; a hook that names no side is read on the output side, the way every
+        # recorded run was (issue #144).
+        hook_targets = getattr(self, "targets", "out")
+        # A run that named both sides reaches both, so the hook resolves the same module set the weight edit would
+        # (issue #144, review round 3).
+        editable = find_edit_modules(self.model, self.moe_experts,
+                                     targets=("out+qkv" if hook_targets in ("in", "out+qkv") else "out"))
         found: dict[str, torch.nn.Module] = {}
-        for kind in ("attn", "mlp"):
-            # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention
-            # output. The arm it compares against edits only the MLP side, and a hook that also projected the
-            # attention output would be a different intervention than the one the record is about (issue #203,
-            # PR #214 review round 2).
-            if self.frozen_ega and kind == "attn":
+        for kind in ("attn", "mlp", "attn_in"):
+            # A call that named only the input side reaches only the projections that read the residual. Adding the
+            # output side would project parts of the model the record did not name, and the input hook fails on a
+            # `down_proj`, whose input width is the intermediate size rather than the direction the run read (issue
+            # #144, review round 1).
+            if hook_targets == "in" and kind != "attn_in":
+                continue
+            if kind == "attn_in" and hook_targets not in ("in", "out+qkv"):
+                continue
+            # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention output.
+            # The side it compares against edits only the MLP side, and a hook that also projected the attention
+            # output would be a different intervention than the one the record is about (issue #203, PR #214
+            # review round 2). The projections that read the residual are on the attention side too, so a run that
+            # named both sides and ran in this mode would add an attention intervention the record does not name
+            # (issue #144, review round 13).
+            if self.frozen_ega and kind in ("attn", "attn_in"):
                 continue
             for name in editable[kind]:
                 if any(w in name for w in wanted):
                     found[name] = modules[name]
-        self.fused_not_read = [{"parameter": e["parameter"],
-                                "read_as": "the module that reads this parameter sums the experts, so projecting "
-                                           "its output projects the sum and not this expert's slice"}
-                               for e in editable["fused"] if any(w in e["parameter"] for w in wanted)]
+        # A fused expert parameter is on the MLP output side. A hook that named only the input side reaches the
+        # projections that read the residual, so no fused parameter is part of that intervention, and the check
+        # would refuse a hook that can attach (issue #144, review round 8).
+        self.fused_not_read = ([] if hook_targets == "in" else
+                               [{"parameter": e["parameter"],
+                                 "read_as": "the module that reads this parameter sums the experts, so projecting "
+                                            "its output projects the sum and not this expert's slice"}
+                                for e in editable["fused"] if any(w in e["parameter"] for w in wanted)])
         if self.fused_not_read:
             if self.frozen_ega:
                 # The fused side is not read through the module that holds it for a weight edit, but a hook that
@@ -147,6 +179,39 @@ class AblationHook:
             )
         return found
 
+    def _make_input_hook(self, layer: int):
+        """The hook the input side runs (issue #144).
+
+        `input_alphas` is the strength the run named for the input side, kept apart from `alphas`: a run that
+        read the input side at a different strength cannot be read as the same intervention as the output side at
+        the strength it named.
+        """
+        alpha = self.input_alphas.get(layer, self.alphas.get(layer, 0.0))
+        device = real_device(self.model)
+        d = self.direction
+        if self.normalize:
+            d = d / d.norm().clamp_min(1e-12) if d.dim() == 1 else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        r = d.to(device, torch.float32)
+
+        def pre_hook(_module, inputs):
+            x = inputs[0]
+            r_local = r.to(x.device) if r.device != x.device else r
+            # The arithmetic runs in the precision the projection uses and the result is put back into the input's
+            # dtype once, so a half-precision forward does not multiply a float32 direction with a bf16 input
+            # (issue #144, review round 1, the same rule as issue #299). The sign follows the operation the run
+            # named: an add-back reads as an add-back on the input side too.
+            x32 = x.to(torch.float32)
+            if r_local.dim() == 0:
+                delta = alpha * (r_local * r_local) * x32
+            elif r_local.dim() == 1:
+                delta = alpha * (x32 @ r_local).unsqueeze(-1) * r_local
+            else:
+                delta = alpha * (x32 @ r_local.T) @ r_local
+            sign = -1.0 if self.operation == "removal" else 1.0
+            return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
+
+        return pre_hook
+
     def _make_hook(self, layer: int, gamma: torch.Tensor | None):
         alpha = self.alphas[layer]
         device = real_device(self.model)
@@ -158,6 +223,23 @@ class AblationHook:
                 d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
+
+        def pre_hook(_module, inputs):
+            """The input side: the module reads the residual, so the projection runs on what comes in (issue #144).
+
+            The weight edit on the input side writes `W - alpha outer(W r, r)`. A forward pass through the edited
+            weight gives `y - alpha (x . r) (W r)`, which is not the same reading as projecting `x` alone: the
+            hook on the input side projects the input, so the module's own weight still turns the projected piece
+            into the output. The record names which of the two the run read, so a hook is not read as a weight
+            edit it did not run.
+            """
+            x = inputs[0]
+            r_local = r.to(x.device) if r.device != x.device else r
+            if r_local.dim() == 1:
+                projected = x - alpha * (x @ r_local).unsqueeze(-1) * r_local
+            else:
+                projected = x - alpha * (x @ r_local.T) @ r_local
+            return (projected, *inputs[1:])
 
         def hook(_module, _inputs, output):
             # A sharded model puts different layers on different cards, so the vector has to be read on the
@@ -239,20 +321,33 @@ class AblationHook:
 
         self._modules = self._resolve_submodules()
 
+        from .edit.weights import INPUT_ATTENTION_SUFFIXES
+
         def side(name: str) -> tuple[int, str]:
             layer = int(name.split("layers.")[1].split(".")[0])
-            return layer, "attn" if name.split(".")[-1] in ATTENTION_SUFFIXES else "mlp"
+            leaf = name.split(".")[-1]
+            if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
+                # The projection that reads the residual is not the one that writes it back, so the hook is named
+                # on the side it ran (issue #144).
+                return layer, "input"
+            return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
 
         # A side whose post-norm correction cannot be exact is not hooked at a strength. Every module is checked
         # before the first hook is registered, so a refusal leaves no hook on the model (issue #380, PR #418 review
         # round 2).
         for name in self._modules:
             layer, kind = side(name)
-            refuse_not_exact(self.gammas, kind, layer, self.alphas.get(layer, 0.0))
+            if kind != "input":
+                refuse_not_exact(self.gammas, kind, layer, self.alphas.get(layer, 0.0))
         for name, module in self._modules.items():
             layer, kind = side(name)
             gamma = (self.gammas.get(kind, {}) or {}).get(layer)
-            handle = module.register_forward_hook(self._make_hook(layer, gamma))
+            if kind == "input":
+                # The input side has no post-norm gain between the projection and the residual, so no gamma is
+                # applied to it, and the hook runs before the module reads its input (issue #144, review round 3).
+                handle = module.register_forward_pre_hook(self._make_input_hook(layer))
+            else:
+                handle = module.register_forward_hook(self._make_hook(layer, gamma))
             self._handles.append(handle)
         return self
 
@@ -334,7 +429,11 @@ class ResidualStreamHook:
     """
 
     def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
-                 floor: float | None = None, operation: str = "removal", normalize: bool = True):
+                 floor: float | None = None, operation: str = "removal", normalize: bool = True,
+                 # The module set the run named (issue #144). A residual reading is read on the residual the layer
+                 # returned, so naming the input side names the projections the module reads; it does not move the
+                 # point the hook projects at, and the record says which side the hook ran on.
+                 targets: str = "out", input_alphas: dict[int, float] | None = None):
         if operation not in OPERATIONS:
             raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
@@ -349,6 +448,8 @@ class ResidualStreamHook:
         self.alphas = {int(l): float(a) for l, a in alphas.items()}
         self.floor = float(floor) if floor is not None else None
         self.operation = operation
+        self.targets = targets
+        self.input_alphas = input_alphas or {}
         self.normalize = normalize
         # `normalize` is the projection path the caller asked for. The sufficiency side injects the stored vector
         # without renormalizing so the control's magnitude stays matched; a run that renormalized there would read
@@ -402,6 +503,23 @@ class ResidualStreamHook:
         if self.normalize and d.dim() == 1:
             d = d / d.norm().clamp_min(1e-12)
         r = d.to(torch.float32)
+
+        def pre_hook(_module, inputs):
+            """The input side: the module reads the residual, so the projection runs on what comes in (issue #144).
+
+            The weight edit on the input side writes `W - alpha outer(W r, r)`. A forward pass through the edited
+            weight gives `y - alpha (x . r) (W r)`, which is not the same reading as projecting `x` alone: the
+            hook on the input side projects the input, so the module's own weight still turns the projected piece
+            into the output. The record names which of the two the run read, so a hook is not read as a weight
+            edit it did not run.
+            """
+            x = inputs[0]
+            r_local = r.to(x.device) if r.device != x.device else r
+            if r_local.dim() == 1:
+                projected = x - alpha * (x @ r_local).unsqueeze(-1) * r_local
+            else:
+                projected = x - alpha * (x @ r_local.T) @ r_local
+            return (projected, *inputs[1:])
 
         def hook(_module, _inputs, output):
             first = output[0] if isinstance(output, tuple) else output

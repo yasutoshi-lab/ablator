@@ -26,19 +26,28 @@ class FakeWriter:
             (out / name).write_text(content, encoding="utf-8")
 
 
+class RecordedCalls(list):
+    """The calls the replay made, and the keywords each call was given (issue #144, review round 12)."""
+
+    def __init__(self):
+        super().__init__()
+        self.kwargs = []
+
+
 @pytest.fixture
 def applied(monkeypatch):
-    calls = []
+    calls = RecordedCalls()
     monkeypatch.setattr(cli, "pinned_commit",
                         lambda edit_cfg, prov, model, revision: ({"loaded_by_this_call": True}, "test-revision"))
     monkeypatch.setattr(cli, "same_base_as_recorded", lambda loaded, edit_cfg, prov: True)
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: torch.arange(16.0).reshape(4, 4))
     monkeypatch.setattr(cli, "find_edit_modules",
-                        lambda model, moe_experts="shared": {"attn": [], "mlp": [], "fused": [],
-                                                             "moe_experts": moe_experts})
+                        lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [],
+                                                                            "attn_in": [],
+                                                            "moe_experts": moe_experts, "targets": targets})
     monkeypatch.setattr("ablator.edit.search.apply_final_edit",
-                        lambda model, direction, a_attn, a_mlp, *a, **k: calls.append(
-                            (direction.clone(), float(a_attn), float(a_mlp))))
+                        lambda model, direction, a_attn, a_mlp, *a, **k: (calls.append(
+                            (direction.clone(), float(a_attn), float(a_mlp))), calls.kwargs.append(dict(k))))
     monkeypatch.setattr(cli, "load_model_and_tokenizer",
                         lambda *a, **k: (FakeWriter({"model.safetensors": "w", "config.json": "{}"}),
                                          FakeWriter({})))
@@ -82,3 +91,21 @@ def test_an_edit_the_export_cannot_reproduce_writes_no_artifact(tmp_path, applie
     assert not (run_dir / "artifacts").exists()
     assert event["event"] == "export" and event["status"] == "refused"
     assert event["details"]["reproduced_recorded_edit"] is False
+
+
+def test_the_replay_writes_no_strength_on_the_layers_the_record_named_as_excluded(tmp_path, applied):
+    """A layer the caller took out of the edit set was not read by that run, so the replay has no strength to put
+    on it: a model with the excluded layers edited is not the model the run saved, and the evaluation and the
+    export read `artifacts/` as that model (issue #140's rule, issue #144 review round 12).
+    """
+    stages = [{"rows": [0, 1], "alpha_attn": 1.0, "alpha_mlp": 0.5, "alpha_in": 0.2},
+              {"rows": [1, 3], "alpha_attn": 2.0, "alpha_mlp": 3.0, "alpha_in": 0.0}]
+    run_dir, status, event = _run(tmp_path, {"taxonomy_stages": stages, "targets": "out+qkv",
+                                             "layers_excluded": {"excluded": [2],
+                                                                 "named_by": "the flag the caller named"}})
+    assert status == 0
+    assert [k.get("excluded") for k in applied.kwargs] == [[2], [2]], applied.kwargs
+    # The input strength skips the excluded layer as the output strengths do.
+    # The strengths the replay puts cover the layers the record read, and no layer it named as excluded (issue
+    # #144, review round 12).
+    assert all(2 not in (k.get("input_alphas") or {}) for k in applied.kwargs), applied.kwargs

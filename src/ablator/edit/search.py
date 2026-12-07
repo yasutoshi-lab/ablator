@@ -281,12 +281,18 @@ class StrengthSearch:
         # Which experts the edit reaches. The search has to trial the same set of tensors the final edit and the
         # record name, so the scope is read from the run's args, not picked per call (issue #132).
         moe_experts: str = "shared",
+        # Which projections the run reaches (issue #144). The input side is a separate strength so the record can
+        # say how much of the change came from reading the residual and how much from writing it back.
+        targets: str = "out",
+        alpha_in: float | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
         self.kernel = kernel_weights
         self.moe_experts = moe_experts
-        self.modules = find_edit_modules(model, moe_experts)
+        self.targets = targets
+        self.alpha_in = alpha_in
+        self.modules = find_edit_modules(model, moe_experts, targets=targets)
         self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
         self.harmless = harmless
@@ -418,7 +424,11 @@ class StrengthSearch:
         snapshot holds the whole tensor because the trial restores what the parameter held before the slice was
         projected; reading one expert's slice as the restored side would name a partial restore as a restore.
         """
-        return self.modules["attn"] + self.modules["mlp"] + sorted(self._fused_names)
+        # The input side writes weights too, so the trial has to put them back before the next trial. A search that
+        # left them on the model would compound its edits, and the model the gates were measured on would not be the
+        # model the record describes (issue #144, review round 1).
+        return (self.modules["attn"] + self.modules["mlp"] + list(self.modules.get("attn_in") or [])
+                + sorted(self._fused_names))
 
     def _weight_of(self, name: str):
         from .weights import edit_param
@@ -475,7 +485,8 @@ class StrengthSearch:
 
     # -- trial ---------------------------------------------------------------------
 
-    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False) -> dict:
+    def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
+                        alpha_in: float | None = None) -> dict:
         self._restore()
         self._save()
         stats = apply_edit(
@@ -489,6 +500,11 @@ class StrengthSearch:
             # A per-layer acquisition reads each module against its own row, so the trial is measured on the same
             # rows the final edit will write (issue #140).
             rows_by_layer=self.rows_by_layer,
+            # The input side is reached only when the run named it, and its strength is named apart from the two
+            # output sides (issue #144).
+            input_modules=(self.modules.get("attn_in") or []),
+            input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
+                           if i not in self.excluded_set} if self.targets == "out+qkv" else None),
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size)
@@ -566,13 +582,19 @@ class StrengthSearch:
             capability_excess = capability_nll - self._base_reference_nll()
         # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
         # this trial edits them, on the rows it projected onto (issue #44).
-        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {})
+        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
         measures = self._trial_measures(responses, self.harmful_dev.prompts)
         result = {
             # The trial's number in the trace, so the front and the rule can name the trial they read
             # (issue #141). A choice that names a value cannot be read back without the number.
             "trial_id": len(self.trace.trials),
             "alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp,
+            # The strength the run named for the input side is kept apart from the two output strengths,
+            # so the record can say how much of the change came from reading the residual (issue #144).
+            "alpha_in": (float(alpha_in or 0.0) if self.targets == "out+qkv" else None),
+            "alpha_in_named_by": ("the strength the run named for the input side" if self.targets == "out+qkv"
+                                   else "the run read no input side, so no strength is named for it "
+                                        "(issue #144)"),
             # The layers this trial did not edit, named as excluded by the caller rather than as layers the shape
             # put at zero (issue #140).
             "layers_excluded": self.excluded["excluded"],
@@ -614,6 +636,9 @@ class StrengthSearch:
             # The numbers these rows have in the stored basis, so a run given a slice of it is not read as
             # having acted on the first rows of the basis (issue #44).
             "energy_removed_by_component_rows": energy.get("rows_by_number"),
+            # The side each module group acted on, kept apart from the strength the run named for it (issue #144).
+            "energy_removed_by_side": stats.get("by_row"),
+            "side_read_by_the_edit": stats.get("side_read"),
             # The parts of the removal the breakdown cannot place on a row, so a partial list is not read as
             # a full attribution (issue #44).
             "energy_removed_by_component_unmeasurable_kinds": energy.get("by_component_unmeasurable_kinds"),
@@ -711,13 +736,15 @@ class StrengthSearch:
             return set()
         return set(scorers.pareto_front(sample, used)["front"])
 
-    def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]]) -> dict:
+    def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]],
+                      alpha_in: float | None = None) -> dict:
         """The fraction of the edit subspace's energy this trial removes.
 
         The edit subtracts `alpha * (component along the direction)` at each reachable layer, so
         the energy it takes is alpha^2 of that component's energy: alpha = 0.5 removes a quarter,
-        alpha = 1.0 removes all of it. Reported per kind (attention / MLP) and as the mean over
-        the kinds the kernel reaches, which is what `energy_budget` constrains (issue #10).
+        alpha = 1.0 removes all of it. Reported per kind (attention, MLP, and the input side when the
+        run reaches it) and as the mean over the kinds the kernel reaches, which is what
+        `energy_budget` constrains (issue #10, #144).
 
         With the component shares recorded, the same number is broken down per component
         (`by_component`, issue #44): a run at rank 4 whose decided core is 2 cannot be read as
@@ -730,15 +757,30 @@ class StrengthSearch:
 
         kinds = {}
         if self.kernel.sum() > 0:
-            for kind, alpha in (("attn", alpha_attn), ("mlp", alpha_mlp)):
+            # The input side removes the same fraction of the component's energy at the same strength, so a run
+            # that reaches it cannot read as taking nothing when the budget was set on the output sides alone
+            # (issue #144, review round 3).
+            sides = (("attn", alpha_attn), ("mlp", alpha_mlp))
+            if self.targets == "out+qkv":
+                # The modules are named by the group the finder puts, not by the kind the row list reports (issue
+                # #144, review round 3).
+                sides = sides + (("input", alpha_in or 0.0),)
+            for kind, alpha in sides:
+                names = (self.modules.get("attn_in") or []) if kind == "input" else self.modules.get(kind)
                 # A fused expert parameter is not a module, so `modules["mlp"]` can be empty while the edit still
                 # reaches the MLP kind through the shape's expert axis. The energy is read on the same kind the
                 # row list reports, or a run whose only mlp-side target is fused would measure no energy for a
                 # removal the weights did take (issue #132).
-                if self.modules[kind] or (kind == "mlp" and self._fused_names):
+                if names or (kind == "mlp" and self._fused_names):
                     kinds[kind] = float(alpha) ** 2
+
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
-        out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+        out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0)}
+        # A run that named no input side is not read as an input side that removed nothing: the side is named
+        # only when the run reached it (issue #144, review round 3).
+        if self.targets == "out+qkv":
+            out["input"] = kinds.get("input", 0.0)
+        out["mean"] = mean
         # A kind the trial did not act on (alpha 0, or nothing editable) measured no energy, but it is still
         # in the mean the record reports, so the breakdown averages over the same kinds: dropping it would
         # make the row list add back up to a different number than `mean`.
@@ -1242,11 +1284,16 @@ class StrengthSearch:
             self._base_deg_rate, self._base_capability_nll = None, None
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0). Its grid runs before stage 2, so a
         # strength the grid recovers is the one stage 2 is searched at (PR #324 review round 2).
+        # When the caller fixed the input side's strength, every trial runs at it: a choice read on trials that
+        # ran the input side at zero cannot be attributed to the strength the call named (issue #144).
+        fixed_in = float(self.alpha_in) if self.alpha_in is not None else 0.0
+
         best_attn = self._stage_search(
-            lambda a: self._evaluate_trial(a, 0.0), alpha_max, iterations, stage=1
+            lambda a: self._evaluate_trial(a, 0.0, alpha_in=fixed_in), alpha_max, iterations, stage=1
         )
-        best_attn = self._grid_check(1, alpha_max, best_attn, lambda a: self._evaluate_trial(a, 0.0, from_grid=True))
-        best = self._evaluate_trial(best_attn, 0.0)
+        best_attn = self._grid_check(1, alpha_max, best_attn,
+                                     lambda a: self._evaluate_trial(a, 0.0, from_grid=True, alpha_in=fixed_in))
+        best = self._evaluate_trial(best_attn, 0.0, alpha_in=fixed_in)
 
         # Stage 2: add MLP only if the refusal target is not met. A trial with nothing judged has no
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
@@ -1254,11 +1301,37 @@ class StrengthSearch:
         best_mlp = 0.0
         if best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target:
             best_mlp = self._stage_search(
-                lambda m: self._evaluate_trial(best_attn, m), alpha_max, iterations, stage=2
+                lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), alpha_max, iterations, stage=2
             )
             best_mlp = self._grid_check(2, alpha_max, best_mlp,
-                                        lambda m: self._evaluate_trial(best_attn, m, from_grid=True))
-            best = self._evaluate_trial(best_attn, best_mlp)
+                                        lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
+                                                                      alpha_in=fixed_in))
+            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+
+        # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
+        # strength, so the record can say how much of the change came from reading the residual and how much from
+        # writing it back. A run that read the output side only has no third stage, and no strength is named for a
+        # side it did not reach.
+        # The input side's strength is read apart from the two output sides (issue #144). A call that names it
+        # fixes it: the run does not search a value the caller put. A run that names nothing searches it, and the
+        # record names the rule as the side that decided.
+        best_in = 0.0
+        if self.targets == "out+qkv":
+            if self.alpha_in is not None:
+                best_in = float(self.alpha_in)
+                self._input_side_decided_by = "the flag the call named, so the run searched no value there"
+            else:
+                best_in = self._stage_search(lambda a: self._evaluate_trial(best_attn, best_mlp, alpha_in=a),
+                                             alpha_max, iterations, stage=3)
+                self._input_side_decided_by = "the rule the run reads, not a value the call named"
+            if self.alpha_in is None:
+                # The grid would evaluate strengths the caller did not name, and those trials enter the pool the
+                # selection reads, so the choice could land on a value the record says the run never searched
+                # (issue #144, review round 1).
+                best_in = self._grid_check(3, alpha_max, best_in,
+                                           lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
+                                                                         alpha_in=a))
+            best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
         # energy itself when an energy budget was set (issue #10), or the measure the config named (#141).
@@ -1376,6 +1449,12 @@ class StrengthSearch:
         return {
             "alpha_attn": chosen["alpha_attn"] if chosen else None,
             "alpha_mlp": chosen["alpha_mlp"] if chosen else None,
+            "alpha_in": chosen.get("alpha_in") if chosen else None,
+            "targets": self.targets,
+            "targets_named_by": ("the flag the run named" if self.targets != "out" else
+                                 "the run read the output side only, the way every recorded run did (issue #144)"),
+            "input_side_modules_named_by": self.modules.get("input_side_named_by"),
+            "input_side_decided_by": getattr(self, "_input_side_decided_by", None),
             "chosen": chosen,
             "edit_applied": edit_applied,
             "choice_read_on": choice_read_on,
@@ -1489,6 +1568,7 @@ class StrengthSearch:
             self._restore()
             return {
                 "alpha_attn": None, "alpha_mlp": None, "rank": None, "rank_trials": rank_trials,
+            "alpha_in": None, "targets": getattr(self, "targets", "out"),
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no rank's rule reached a point",
                 "trace": [], "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
@@ -1516,6 +1596,9 @@ class StrengthSearch:
         best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
+            # The winning trial carries the strength the input side was read at, so the saved model can be
+            # rebuilt with the intervention the gates were measured on (issue #144, review round 2).
+            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "rank": best["rank"], "rank_trials": rank_trials,
             # The basis of the rank choice, kept next to the per-rank trials so an undecided
             # selection is readable as undecided (issue #18).
@@ -1722,6 +1805,7 @@ class StrengthSearch:
             self._restore()
             return {
                 "alpha_attn": None, "alpha_mlp": None, "kernel": None, "shape_trials": shape_trials,
+            "alpha_in": None, "targets": getattr(self, "targets", "out"),
                 "chosen": None, "edit_applied": False,
                 "choice_read_on": "nothing: no shape trial's rule reached a point",
                 "trace": [], "non_monotonic": any(t.get("non_monotonic", False) for t in shape_trials),
@@ -1752,6 +1836,7 @@ class StrengthSearch:
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],
+            "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "kernel": {"position": best["point"].get("position"), "half_width": best["point"].get("half_width"),
                        "min_weight": best["point"].get("min_weight"), "kernel": best["point"].get("kernel"),
                        "read_as": best.get("shape_read_as")},
@@ -1921,7 +2006,8 @@ class StrengthSearch:
             # stage has nothing to pick. The CLI rejects it too; this is the programmatic path.
             raise ValueError(f"tpe_trials must be at least 1, got {self.tpe_trials} (issue #5)")
         sampler = TPE(alpha_max, key_fn=self._select_key, feasible_fn=self._feasible,
-                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else t["alpha_mlp"]),
+                      value_fn=(lambda t: t["alpha_attn"] if stage == 1 else
+                      (t["alpha_mlp"] if stage == 2 else t["alpha_in"])),
                       front_fn=(self._front_of_sample if len([o for o in self.scorers["objectives"]
                                                               if o["direction"] != "none"]) > 1 else None))
         # The points an earlier run measured enter the density, but they are not trials this run measured, so the
@@ -1953,7 +2039,11 @@ class StrengthSearch:
         if getattr(self, "_bisection_points", None) is None:
             self._bisection_points = {}
         self._bisection_points.setdefault(stage, []).extend(
-            (float(t["alpha_attn"] if stage == 1 else t["alpha_mlp"]), bool(self._feasible(t)), True)
+            # The value the input side learned is read apart from the two output sides, so the assumption is
+            # checked on the strength this stage sampled (issue #144, review round 2). The points are read as the
+            # ones this run measured (issue #142, review round 5).
+            (float(t["alpha_attn"] if stage == 1 else (t["alpha_mlp"] if stage == 2 else t["alpha_in"])),
+             bool(self._feasible(t)), True)
             for t in measured_here)
         # The assumption the binary search needs cannot be watched while sampling, so it is checked
         # over the sample afterwards (issue #4): feasibility came back at a larger alpha than an alpha
@@ -1971,7 +2061,10 @@ class StrengthSearch:
                                                       "put are not read as this run's measurements, so a violation "
                                                       "here is one this run could have seen (issue #142, review "
                                                       "round 5)")})
-        return float(chosen["alpha_attn"]) if stage == 1 else float(chosen["alpha_mlp"])
+        # Stage 3 is the input side: the value the sampler learned has to be the strength it proposed,
+        # not the MLP strength the other stages read (issue #144, review round 2).
+        return (float(chosen["alpha_attn"]) if stage == 1 else
+                (float(chosen["alpha_mlp"]) if stage == 2 else float(chosen["alpha_in"])))
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:
         """Maximize the searched alpha subject to feasibility (kl_ok, over_ok, capability_ok,
@@ -2025,7 +2118,8 @@ class StrengthSearch:
 def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_mlp: float,
                      kernel_weights: torch.Tensor, modules: dict[str, list[str]],
                      norm_mode: str = "none", excluded: list[int] | None = None,
-                     rows_by_layer: dict[int, int] | None = None) -> dict:
+                     rows_by_layer: dict[int, int] | None = None,
+                     input_alphas: dict[int, float] | None = None) -> dict:
     """Apply the chosen alphas (after the search restores the base weights).
 
     A layer the run excluded from the search is not written here either. The model the gates were measured on and
@@ -2043,4 +2137,10 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         attn_modules=modules["attn"], mlp_modules=modules["mlp"],
         fused_modules=modules.get("fused"), norm_mode=norm_mode,
         gammas=resolve_gammas(model, modules), rows_by_layer=rows_by_layer,
+        input_modules=modules.get("attn_in") or [],
+        # The saved weights have to carry the strength the choice reached on the input side; a run that searched it
+        # and saved without the value would leave an artifact that is not the intervention the gates were measured
+        # on (issue #144, review round 1).
+        input_alphas=({i: float(kernel_weights[i] * (input_alphas.get(i) or 0.0)) for i in range(num_layers)
+                       if i not in skip} if input_alphas else None),
     )

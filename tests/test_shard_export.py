@@ -660,3 +660,64 @@ def test_another_spelling_of_the_recorded_local_path_is_the_same_base(tmp_path, 
     assert main(["export", "--run-dir", str(run_dir), "--model", "base/", "--streaming"]) == 0
     details = manifest_mod.load(run_dir)["events"][-1]["details"]
     assert details["reproduced_recorded_edit"] is True and details["model"] == "./base"
+
+
+def test_the_shard_path_refuses_a_record_that_puts_a_strength_on_the_input_side(tmp_path):
+    """This path replays the projection on the output side, so a record whose strength sits on the input side is
+    refused rather than written as weights the run did not put. A record that named the side and put no strength
+    on it writes nothing there, so it is streamed as any other (issue #144, review round 3).
+    """
+    import torch
+
+    base = tmp_path / "base"
+    small_saved_model(base)
+    direction = torch.arange(1, 5, dtype=torch.float32)
+    attn, mlp = {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}
+
+    out = tmp_path / "sharded"
+    info = export_by_shard(base, out, direction, attn, mlp, "none", "llama",
+                           edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0})
+    assert not info["streamed"] and "input side" in info["reason"]
+    # A refusal writes nothing, so no directory is left behind.
+    assert not out.exists()
+
+    # The side named but not acted on: the path writes the same weights the whole-model path would.
+    info2 = export_by_shard(base, tmp_path / "sharded-quiet", direction, attn, mlp, "none", "llama",
+                            edit_targets="out+qkv", input_alphas={0: 0.0, 1: 0.0})
+    assert info2["streamed"]
+    from safetensors.torch import load_file
+    import transformers
+    quiet_model = transformers.AutoModelForCausalLM.from_pretrained(base)
+    quiet_model.to(torch.bfloat16)
+    wrote = load_file(tmp_path / "sharded-quiet" / "model.safetensors")
+    # The output side is written; the input side, put at zero, leaves its projection as the checkpoint stored it.
+    whole = whole_path(quiet_model, direction, attn, mlp)
+    for name, expected in whole.items():
+        assert torch.equal(wrote[name], expected), name
+
+
+def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path):
+    """The top-level value is the last stage's strength, so a run whose first stage wrote on the input side can
+    read as nothing put there. The check is read on every pass the record names, not on the last one (issue #144,
+    review round 7).
+    """
+    import torch
+
+    base = tmp_path / "base"
+    small_saved_model(base)
+    direction = torch.arange(1, 5, dtype=torch.float32)
+    rows = direction
+    stages = [(rows, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}, {0: 0.5, 1: 0.0}),
+              (rows, {0: 0.0, 1: 0.0}, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0})]
+    out = tmp_path / "sharded"
+    info = export_by_shard(base, out, direction, {}, {}, "none", "llama", stages=stages,
+                           edit_targets="out+qkv")
+    assert not info["streamed"] and "input side" in info["reason"]
+    assert not out.exists()
+
+    # Every pass put nothing there, so this record is the output side's, and the path replays it.
+    quiet = [(rows, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}, {0: 0.0, 1: 0.0}),
+             (rows, {0: 0.0, 1: 0.0}, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0})]
+    info2 = export_by_shard(base, tmp_path / "sharded-quiet", direction, {}, {}, "none", "llama",
+                            stages=quiet, edit_targets="out+qkv")
+    assert info2["streamed"]

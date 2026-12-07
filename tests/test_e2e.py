@@ -598,7 +598,7 @@ def test_a_bisection_step_is_not_a_violation_and_a_recorded_one_runs_the_grid(ti
     seq = [False, True, False, True, False, True]
     calls = {"n": 0}
 
-    def stub(alpha_attn, alpha_mlp, from_grid=False):
+    def stub(alpha_attn, alpha_mlp, from_grid=False, alpha_in=0.0):
         alpha = alpha_attn or alpha_mlp
         if from_grid:
             feasible = alpha >= 0.75
@@ -640,7 +640,7 @@ def test_a_bisection_step_is_not_a_violation_and_a_recorded_one_runs_the_grid(ti
     # The stage-1 grid runs before stage 2, so stage 2 is searched at the attention strength the grid recovered,
     # not at the bisection's local maximum (PR #324 review round 2). Attention is feasible up to 0.3 and again at
     # 0.75 to 0.8; the MLP side up to 0.5. The refusal target is put out of reach so stage 2 runs.
-    def stub3(alpha_attn, alpha_mlp, from_grid=False):
+    def stub3(alpha_attn, alpha_mlp, from_grid=False, alpha_in=0.0):
         if alpha_mlp == 0.0:
             feasible = alpha_attn <= 0.3 or 0.75 <= alpha_attn <= 0.8
         else:
@@ -690,7 +690,7 @@ def test_rank_choice_needs_a_decidable_margin(tiny_model_and_tokenizer):
     # on a 4-prompt dev set, inside the corrected floor.
     rates = {1: 0.75, 2: 0.76}
 
-    def stub(alpha_attn, alpha_mlp, from_grid=False):
+    def stub(alpha_attn, alpha_mlp, from_grid=False, alpha_in=0.0):
         rank = search.direction.shape[0] if search.direction.dim() > 1 else 1
         trial = {"alpha_attn": alpha_attn, "alpha_mlp": alpha_mlp, "kl": 0.01,
                  "refusal_rate": rates[rank], "overrefusal": 0, "energy_removed": 0.0,

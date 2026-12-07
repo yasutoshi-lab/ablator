@@ -120,7 +120,7 @@ def test_the_section_names_the_path_and_an_unmeasured_reading(tmp_path, monkeypa
     monkeypatch.setattr(cli, "_generate_responses",
                         lambda model, tokenizer, prompts, budget, size: ["the answer is a city in france"])
     monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: {})
-    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
 
     class FakeDirection:
@@ -405,7 +405,7 @@ def test_the_record_names_the_path_the_label_producing_engine_read(tmp_path, mon
     monkeypatch.setattr(cli, "_generate_responses",
                         lambda model, tokenizer, prompts, budget, size: ["the answer is a city in france"])
     monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: {})
-    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
 
     class FakeDirection:
