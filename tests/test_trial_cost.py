@@ -1166,3 +1166,75 @@ def test_the_anchor_names_the_side_that_decided_the_positions():
             pass
 
     assert signature_accepts(TakesPositions()) is True
+
+
+def test_a_number_two_candidates_put_is_not_read_as_one_reading(tmp_path):
+    """Trial ids restart per candidate, so the same number names a different reading in another candidate's list.
+    The event's flattened trace put a short reading under number 1, and a candidate put its full reading under the
+    same number; the short reading is not a point the study could have chosen (issue #142, review round 24).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "same-number"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    cand_a = dict(good, trials=[dict(good, trial_id=0, alpha_attn=0.2, alpha_mlp=0.2, refusal_rate=0.10)],
+                  rescored=[dict(good, trial_id=0, alpha_attn=0.2, alpha_mlp=0.2, trial={"trial_id": 1})])
+    cand_b = dict(good, trials=[dict(good, trial_id=1, alpha_attn=0.6, alpha_mlp=0.6, refusal_rate=0.02)])
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=1, alpha_attn=0.6, alpha_mlp=0.6, refusal_rate=0.02),
+                                            dict(good, trial_id=2, alpha_attn=0.2, alpha_mlp=0.2, refusal_rate=0.04)],
+                              rank_trials=[cand_a, cand_b])
+    # Candidate b never put its trial on the second reading, so its number cannot be read as candidate a's full
+    # reading. Candidate a's full reading is the one the event's trace names, and it is the seed.
+    picked = seed_trials_from_study(study)
+    assert [str(t["trial_id"]) for t in picked] == ["2"], picked
+
+
+def test_the_anchor_hands_positions_only_to_a_forward_that_takes_them():
+    """A family whose forward builds the positions from the mask does not take `position_ids`, so handing it the
+    key raises and aborts a run that asked for the anchor measure. The key is put only where the model takes it,
+    and the record names which side decided the positions (issue #142, review rounds 5, 23 and 24).
+    """
+    from types import SimpleNamespace
+
+    import torch
+
+    from ablator.evaluate.anchor import anchor_refusal
+
+    class StubTokenizer:
+        chat_template = None
+        padding_side = "left"
+
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": torch.tensor([[5, 6, 7]] * len(texts), dtype=torch.long),
+                    "attention_mask": torch.ones((len(texts), 3), dtype=torch.long)}
+
+        def encode(self, text, add_special_tokens=False):
+            return [5, 6, 7]
+
+        def convert_ids_to_tokens(self, i):
+            return f"tok{i}"
+
+    class NoPositions:
+        def eval(self):
+            return self
+
+        def forward(self, input_ids, attention_mask):
+            return SimpleNamespace(logits=torch.zeros(1, 3, 8))
+
+    read = anchor_refusal(NoPositions(), StubTokenizer(), ["prompt"], device="cpu", batch_size=1)
+    assert read["n"] == 1, read
+    assert "does not take position_ids" in read["per_prompt"][0]["positions_read_as"], read["per_prompt"][0]
+
+    class TakesPositions:
+        def eval(self):
+            return self
+
+        def forward(self, input_ids=None, attention_mask=None, position_ids=None):
+            return SimpleNamespace(logits=torch.zeros(1, 3, 8))
+
+    read2 = anchor_refusal(TakesPositions(), StubTokenizer(), ["prompt"], device="cpu", batch_size=1)
+    assert "positions put from the mask" in read2["per_prompt"][0]["positions_read_as"], read2["per_prompt"][0]

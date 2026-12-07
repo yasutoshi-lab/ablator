@@ -1673,10 +1673,12 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         owners = [detail] + candidates
         event_two_stage = False
         event_kept: set[str] = set()
+        event_short: set[str] = set()
         for owner in owners:
-            _, _, kept, two = replaced_of(owner)
+            ids, _, kept, two = replaced_of(owner)
             event_two_stage = event_two_stage or two
             event_kept |= kept
+            event_short |= ids
         for shape in detail.get("shape_trials") or []:
             if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
                 continue
@@ -1688,8 +1690,10 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             # A study that read at two budgets chose from the readings at the full budget. A trial that ran at the
             # explore budget and was not put on the second reading is not a point that study could have chosen, so
             # seeding from it would steer the next study around a reading its own rule never ranked (issue #142,
-            # review rounds 22 and 23).
-            if event_two_stage and held not in (event_kept | kept):
+            # review rounds 22 and 23). A point that belongs to a candidate is checked against that candidate's own
+            # set, because an id the record puts is a number inside the list it sits on (issue #142, review round
+            # 24).
+            if event_two_stage and held not in kept:
                 continue
             if held in ids or ((chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths and held not in kept):
                 continue
@@ -1708,12 +1712,16 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         owners = [detail] + candidates
         for owner in owners:
             ids, strengths, kept, _ = replaced_of(owner)
+            # A candidate's own list is read against that candidate's set. On the event's flattened list, a number
+            # a candidate named as its short reading is read as that short reading, not as a full reading another
+            # candidate put under the same number (issue #142, review round 24).
+            against = kept if owner is not detail else (event_kept - event_short)
             for trial in (owner.get("search_trace") or owner.get("trials") or []):
                 if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
                     continue
                 held = str(trial.get("trial_id"))
                 # The same reading as above: only the full-budget readings were in the set that study chose from.
-                if event_two_stage and held not in (event_kept | kept):
+                if event_two_stage and held not in against:
                     continue
                 if held in ids or ((trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths
                                    and held not in kept):

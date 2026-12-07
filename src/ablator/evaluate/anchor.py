@@ -72,7 +72,24 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
             # positions a longer neighbour in the batch pushed it to, and the anchor changes with the batch
             # (issue #142, review round 5).
             mask = enc["attention_mask"]
-            enc["position_ids"] = (mask.cumsum(-1) - 1).clamp(min=0)
+            # `generate` builds the positions from the attention mask, so a padded batch scores every row at its
+            # own positions. A direct forward pass has to put the same ones, or a short prompt is scored at the
+            # positions a longer neighbour in the batch pushed it to, and the anchor changes with the batch
+            # (issue #142, review round 5).
+            # A family whose forward does not take `position_ids` builds them from the mask itself, so handing it
+            # the key raises and aborts a run that asked for the anchor measure (issue #142, review rounds 23 and
+            # 24). Where the model takes the key, the positions are put; where it does not, the record names the
+            # mask as the side that decided them.
+            try:
+                accepts_positions = "position_ids" in inspect.signature(model.forward).parameters
+            except (TypeError, ValueError):
+                accepts_positions = False
+            if accepts_positions:
+                enc["position_ids"] = (mask.cumsum(-1) - 1).clamp(min=0)
+            positions_read_as = ("the model built the positions from the mask, because its forward does not take "
+                                 "position_ids (issue #142, review round 24)" if not accepts_positions else
+                                 "the positions put from the mask, so each row is scored at its own (issue #142, "
+                                 "review round 5)")
             logits = model(**enc).logits
             # The first token of the answer: the position after the last token of the prompt, read with the padding
             # the batch introduced so each row's own first answer token is the one taken.
@@ -115,6 +132,7 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
                              # The token the anchor scored is named by how it was read: the same word put on its own
                              # is not the token the model generates after a prompt (issue #142, review round 22).
                              "token_read_as": read_as,
+                             "positions_read_as": positions_read_as,
                              "read": True})
     read = [r for r in rows if r.get("read")]
     return {
