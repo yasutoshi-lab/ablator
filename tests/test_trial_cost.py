@@ -933,8 +933,8 @@ def test_each_event_seeds_on_the_rule_that_event_recorded(tmp_path):
     picked = seed_trials_from_study(study)
     # The first event's own rule puts trial 1 first; the second event's rule puts its higher removal first, and the
     # two events are not put into one ordering.
-    assert [str(t["trial_id"]) for t in picked] == ["1", "0", "1", "0"], picked
-    assert len(picked) == 4
-    # The limit is read on the points each event put, so an event whose own rule put its better point second
-    # cannot be pushed out by the other event's ordering.
+    # The limit is read on the points in the space, so the third slot goes to the second event's own best point,
+    # and the ordering that decides it is the second event's rule, not the first event's.
+    assert [str(t["trial_id"]) for t in picked] == ["1", "0", "1"], picked
+    assert len(picked) == 3
     assert picked[1]["read_from"] == "the strength trials that study put"
