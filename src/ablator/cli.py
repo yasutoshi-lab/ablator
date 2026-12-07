@@ -1733,6 +1733,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
     # The points an earlier run measured, put on the sampler before this run draws (issue #142).
     seeded: list[dict] = []
+    # The binary search has no sample to put density on, so points from an earlier study cannot enter it. A run
+    # that named them would report points it never used (issue #142, review round 3).
+    if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
+        print(f"REFUSED: --seed-from-study names points for the sampler, but this run reads the "
+              f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample. Run with "
+              "--search-sampler tpe, or without --seed-from-study (issue #142)", file=sys.stderr)
+        return 2
     if args.seed_from_study:
         source = Path(args.seed_from_study)
         events = manifest_mod.load(source).get("events") or []
@@ -2359,7 +2366,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The cost rules the call named, and the trials it skipped or re-read (issue #142).
         "prune_kl_factor_named_by": ("the multiple the call named" if args.prune_kl_factor is not None
                                      else "the call named no multiple, so no trial was pruned"),
-        "rescored": result.get("rescored"),
+        # The rescore reading is carried by the search that ran the trials. A rank or shape search calls the trial
+        # search inside each candidate, so the block has to come from the reading the choice was made on, not from
+        # the outer call alone (issue #142, review round 3).
+        # The rescore reading is carried by the search that ran the trials. A rank or shape search calls the trial
+        # search inside each candidate, so the block has to name the candidate each reading came from: a flat block
+        # over the outer call cannot say which candidate's trials were read at which budget (issue #142, review
+        # round 3).
+        "rescored": result.get("rescored") or [t.get("rescored") for t in
+                                                (result.get("shape_trials") or result.get("rank_trials") or [])
+                                                if t.get("rescored")],
+        "rescored_read_on": ("the trials the run measured at the full budget, named per candidate when the search "
+                             "ran a rank or shape search over candidates (issue #142, review round 3)"),
         "seeded_from": result.get("seeded_from"),
         "anchor_measure_named_by": ("the flag the call named" if args.anchor_measure else
                                     "the run did not read the anchor"),

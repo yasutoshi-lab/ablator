@@ -1144,6 +1144,11 @@ class StrengthSearch:
             feasible_before_rescore = [t for t in self.trace.trials if self._feasible(t)]
             top = sorted(feasible_before_rescore or self.trace.trials, key=self._select_key)[: self.rescore_top_k]
             self.max_new_tokens = self._full_budget
+            # The capability and degeneration references were cached on the readings the short budget produced.
+            # Switching the budget has to invalidate them, or a full-budget trial is judged against a short
+            # continuation and the gate decision is read on a set it did not generate (issue #142, review round 3).
+            self._capability_refs, self._capability_scores = None, None
+            self._base_deg_rate = None
             rescored = []
             for trial in top:
                 again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"])
@@ -1174,9 +1179,15 @@ class StrengthSearch:
                                        if t["trial_id"] not in ids | new_ids),
             }
 
-        chosen, choice_read_on, edit_applied, choice = scorers.choose(choice_over,
-                                                                      self.selection_rule, self._feasible)
-        feasible = [t for t in self.trace.trials if self._feasible(t)]
+        # A trial whose generation was skipped has no refusal reading, so it cannot stand in the fallback either:
+        # choosing it would apply an edit the run never judged on the measure the gate reads (issue #142, review
+        # round 3).
+        selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
+        chosen, choice_read_on, edit_applied, choice = scorers.choose(selectable, self.selection_rule, self._feasible)
+        # The feasibility the record reports is read on the same pool the choice was made on. A trial that passed
+        # the benign gate at the short budget and failed it at the full one is not a pass on this run's choice
+        # (issue #142, review round 3).
+        feasible = [t for t in selectable if self._feasible(t)]
 
         self._restore()  # caller applies the final edit explicitly
         return {
@@ -1201,6 +1212,9 @@ class StrengthSearch:
             # search reached" when the sampler was TPE.
             "search_sampler": self.search_sampler,
             "rescored": rescored_block,
+            "pruned_not_selectable": sorted(t["trial_id"] for t in choice_over if t.get("pruned_from_generation")),
+            "pool_read_for_the_choice": ("the trials the run could have chosen: the full-budget readings, without "
+                                          "the trials whose generation was skipped (issue #142, review round 3)"),
             "seeded_from": ({"points": [dict(t) for t in self.seed_from], "n": len(self.seed_from),
                              "named_by": ("the points an earlier run measured. This run put density on them but "
                                           "did not measure them, so a choice made here is not a choice these points "
@@ -1258,6 +1272,9 @@ class StrengthSearch:
             rank_trials.append({
                 "rank": rank, "alpha_attn": result["alpha_attn"],
                 "alpha_mlp": result["alpha_mlp"], "chosen": chosen,
+                # The trials this rank candidate measured at the full budget, kept with the candidate that read
+                # them (issue #142, review round 3).
+                "rescored": result.get("rescored"),
                 "non_monotonic": result["non_monotonic"],
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
@@ -1476,6 +1493,9 @@ class StrengthSearch:
                 "monotonicity_checked": result.get("monotonicity_checked", False),
                 "monotonicity_by_stage": result.get("monotonicity_by_stage", {}),
                 "search_sampler": result.get("search_sampler", self.search_sampler),
+                # The trials this shape candidate measured at the full budget, kept with the candidate that
+                # measured them (issue #142, review round 3).
+                "rescored": result.get("rescored"),
                 "good_part_read_on": result.get("good_part_read_on") or good_part,
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
