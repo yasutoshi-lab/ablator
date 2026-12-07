@@ -91,6 +91,11 @@ class ClampReading:
         # Which side the reading named each batch's prompt on, so a batch that put no generated token between two
         # prompts still names its own boundary (issue #152, review round 4).
         self.prompt_named_by = None
+        # The batch the reading opened, so the boundary is not inferred from the length of a forward (issue #152,
+        # review round 7).
+        self.batch_opened = False
+        self.batch_started = False
+
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
         self.observe = False
@@ -131,6 +136,20 @@ class ClampReading:
             self.rows_under_level += int((component < level).sum().item())
         return (component - level).clamp_min(0.0)
 
+    def open_batch(self, n_items: int) -> None:
+        """The batch this reading reads the items of, in the order the run put them (issue #152, review round 7).
+
+        The first forward the hook saw for this batch is its prompt. A prompt that put one position cannot be told
+        from a generated token by shape, so the batch is named here rather than inferred from a sequence length.
+        """
+        self.batch_items = {pos: self.next_item + pos for pos in range(int(n_items))}
+        self.next_item += int(n_items)
+        self.batch_opened = True
+        self.batch_started = False
+        if self.mapping_named_by is None:
+            self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
+                                     "this set's items (issue #152, review round 7)")
+
     def fires(self) -> bool:
         return self.fire_above is not None
 
@@ -167,7 +186,10 @@ class ClampReading:
         # generated no token between two batches (`--max-new-tokens 1`, or an answer that stopped at once) puts a
         # prompt for every batch, so the batch boundary is read from the prompt put and not from the length of the
         # forward before it (issue #152, review round 4).
-        is_prompt = bool(is_prefill)
+        # A batch the reading opened names its own prompt: the first forward the hook saw for it. Without an opened
+        # batch the reading falls back to the shape, and the record names that as read from the shape (issue #152,
+        # review round 7).
+        is_prompt = (not self.batch_started) if self.batch_opened else bool(is_prefill)
         if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
@@ -190,6 +212,9 @@ class ClampReading:
                                          "read as the same items on every batch (issue #152, review round 1)")
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
+        # The first forward of the batch this reading opened named its prompt; the forwards after it are read as the
+        # tokens the model generated (issue #152, review round 7).
+        self.batch_started = True
         if sizes.device.type == "meta":
             # A meta tensor carries a shape, not a number, so the level cannot be read against it. The reading names
             # the decision as not read there; a run that named no level writes on every row it reads, which is the
@@ -218,9 +243,20 @@ class ClampReading:
             state = self.state.setdefault(item, self._new_state())
             if state["first_module"] is None:
                 state["first_module"] = module_key
+            if module_key != state["first_module"]:
+                # A module that is not the one the reading named for this item applies the decision that module
+                # made; it cannot make the decision itself, or the intervention would begin partway through the
+                # token at whichever module ran later, and the record would mark the item as fired at a point the
+                # other modules passed unchanged (issue #152, review round 7).
+                state["rows_read"] += int(sizes.shape[1])
+                if state["decided"] and state["fired"]:
+                    for token in range(int(sizes.shape[1])):
+                        changed[position, token] = True
+                        state["rows_changed"] += 1
+                continue
             # The window is advanced by the module that first read the item; the other modules read the same token,
             # so they decide on the state the first one left (issue #152, review round 1).
-            counts_window = module_key == state["first_module"]
+            counts_window = True
             for token in range(int(sizes.shape[1])):
                 size = float(sizes[position, token])
                 state["rows_read"] += 1
@@ -275,9 +311,11 @@ class ClampReading:
         self.set_items = list(items) if items is not None else None
         self.mapping_named_by = None
         self.first_module_of_set = None
-        # The batch mapping, the batch order and the prompt name belong to the set this reading names, so none of
-        # them carries over from the set read before it (issue #152, review round 4).
+        # The batch mapping, the batch order, the prompt name and the batch boundary belong to the set this reading
+        # names, so none of them carries over from the set read before it (issue #152, review round 7).
         self.prompt_named_by = None
+        self.batch_opened = False
+        self.batch_started = False
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
@@ -407,7 +445,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
               level_set: str = "harmless", module_strengths: dict | None = None,
               targets: str = "out", moe_experts: str = "shared",
-              input_module_strengths: dict | None = None) -> dict:
+              input_module_strengths: dict | None = None, batch_size: int | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -439,7 +477,14 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     try:
         clamp.reset(f"the level reading, on the {level_set} set the run put", sets[level_set])
         clamp.measuring = True
-        generate(model, tokenizer, sets[level_set])
+        # The reference pass reads the components the level is answered from; the batch it reads on is named the same
+        # way as the passes that answer the shares (issue #152, review round 7).
+        level_items = sets[level_set]
+        level_size = int(batch_size) if batch_size else len(level_items)
+        for start in range(0, len(level_items), level_size):
+            chunk = level_items[start:start + level_size]
+            clamp.open_batch(len(chunk))
+            generate(model, tokenizer, chunk)
         level = clamp.level_record()
         # A reading that put no percentile read no level, so the level pass puts nothing to apply and the record
         # names it as no level read. A firing-only reading is not a clamp (issue #152, review round 2).
@@ -451,6 +496,11 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                 if isinstance(entry, dict) and entry.get("value") is not None:
                     clamp.reference[int(key)] = float(entry["value"])
         clamp.measuring = False
+        # The level is answered; the components read after it are not read by the record, so a run that kept them
+        # would copy every hooked module's activation into a list that answers nothing and sync the device for each
+        # one (issue #152, review round 7).
+        clamp.observe = False
+        clamp.components = {}
         level_pass = clamp.record()
         level_pass["strength_named_for_this_pass"] = 0.0
         level_pass["took_out"] = ("nothing: the level pass measured the components and put no level yet, so it "
@@ -469,7 +519,15 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # the intervention the comparison is made against (issue #152, review round 5).
             hook.strengths_active = True
             clamp.reset(set_name, items)
-            responses = generate(model, tokenizer, items)
+            # The batch is named before the forward runs, so a batch that put one position still names its own
+            # prompt. `batch_size` is the size the run put for the generation; a set larger than it is read in the
+            # order the run put it, one opened batch at a time (issue #152, review round 7).
+            size = int(batch_size) if batch_size else len(items)
+            responses = []
+            for start in range(0, len(items), size):
+                chunk = items[start:start + size]
+                clamp.open_batch(len(chunk))
+                responses.extend(generate(model, tokenizer, chunk))
             labels = []
             for response in responses:
                 segment, truncated = answer_segment(response)
