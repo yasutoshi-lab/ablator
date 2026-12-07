@@ -1650,7 +1650,14 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         # though it carries the same strength (issue #142, review round 17).
         kept = {str(row["trial"]["trial_id"]) for row in rows if isinstance(row, dict)
                 and isinstance(row.get("trial"), dict) and row["trial"].get("trial_id") is not None}
-        return ids, strengths, kept, bool(rows)
+        if isinstance(block, dict) and block.get("top_k") is not None and block.get("explore_budget") is not None:
+            # A record that names a count of 0 or less on either side read no second reading, so its trials are
+            # read as the readings the generation budget the call produced, not as short readings a rescore would
+            # have replaced (issue #142, review round 5).
+            two = int(block["top_k"]) > 0 and int(block["explore_budget"]) > 0
+        else:
+            two = bool(rows)
+        return ids, strengths, kept, two
 
     for event_number, detail in enumerate(details):
         # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
@@ -1664,13 +1671,13 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             chosen = shape.get("chosen")
             if not isinstance(chosen, dict) or not all(chosen.get(k, True) for k in gates):
                 continue
-            ids, strengths, kept, two_stage = replaced_of(shape)
+            ids, strengths, kept, _ = replaced_of(shape)
             held = str(chosen.get("trial_id"))
             # A study that read at two budgets chose from the readings at the full budget. A trial that ran at the
             # explore budget and was not put on the second reading is not a point that study could have chosen, so
             # seeding from it would steer the next study around a reading its own rule never ranked (issue #142,
-            # review round 22).
-            if two_stage and held not in kept:
+            # review rounds 22 and 23).
+            if event_two_stage and held not in (event_kept | kept):
                 continue
             if held in ids or ((chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths and held not in kept):
                 continue
@@ -1684,18 +1691,26 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         # the flattened list carry no rescore provenance, so they are read through the candidate that measured
         # them, where the second reading is named; a feasible short trial that was never eligible for the
         # full-budget choice is not a point that study could have chosen (issue #142, review rounds 13 and 23).
-        owners = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
-                  if isinstance(t, dict)]
-        if not owners:
-            owners = [detail]
+        candidates = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                      if isinstance(t, dict)]
+        owners = [detail] + candidates
+        # The second reading is read on the whole event: a candidate that named no full reading contributed no
+        # point that study could have chosen, and a trial the event's flattened trace lists without its candidate's
+        # block cannot be read apart from the candidate that measured it (issue #142, review rounds 22 and 23).
+        event_two_stage = False
+        event_kept: set[str] = set()
         for owner in owners:
-            ids, strengths, kept, two_stage = replaced_of(owner)
+            _, _, kept, two = replaced_of(owner)
+            event_two_stage = event_two_stage or two
+            event_kept |= kept
+        for owner in owners:
+            ids, strengths, kept, _ = replaced_of(owner)
             for trial in (owner.get("search_trace") or owner.get("trials") or []):
                 if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
                     continue
                 held = str(trial.get("trial_id"))
                 # The same reading as above: only the full-budget readings were in the set that study chose from.
-                if two_stage and held not in kept:
+                if event_two_stage and held not in (event_kept | kept):
                     continue
                 if held in ids or ((trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths
                                    and held not in kept):
