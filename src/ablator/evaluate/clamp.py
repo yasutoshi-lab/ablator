@@ -129,6 +129,15 @@ class ClampReading:
         decision is not made on the text the call put.
         """
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
+        if sizes.device.type == "meta":
+            # A meta tensor carries a shape, not a number, so the level cannot be read against it. The reading names
+            # the decision as not read there; a run that named no level writes on every row it reads, which is the
+            # shape the projection takes (issue #152, review round 1).
+            self.not_read.append({"read_as": ("the component the hook read is on the meta device, which answers no "
+                                              "number, so the level cannot be read against it. The decision is named "
+                                              "as not read, not as a crossing the reading answered (issue #152, "
+                                              "review round 1)")})
+            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.fire_above is None else changed
         if self.fire_above is None:
             # No level was named, so the hook writes on every row it reads. That is not a decision the reading
             # made, so no item is named as fired; the components are still measured, because the level the run put
