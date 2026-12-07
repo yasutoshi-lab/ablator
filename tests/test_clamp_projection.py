@@ -311,8 +311,8 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
                 "prompt_set_id": {"harmless": "h", "harmful": identity, "benign": "b"},
                 "generation_budget": budget}
 
-    def disagree(rec):
-        return cli._resumed_clamp_usable(rec, clamp, "answer_segment", judge, "abc", 64)
+    def disagree(rec, ids="abc"):
+        return cli._resumed_clamp_usable(rec, clamp, "answer_segment", judge, ids, 64)
 
     assert disagree(record_for()) == [], disagree(record_for())
     assert "lookahead_tokens" in disagree(record_for(window=8)), disagree(record_for(window=8))
@@ -323,10 +323,12 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
     # The record names the three sets apart, so a reference set or a benign set that is not this call's sets is a
     # different reading: the percentile came from another reference set, and the benign share describes other
     # prompts (issue #152, review round 3).
-    assert "prompt set harmless" in disagree(record_for() | {"conditions": record_for()["conditions"]} | {
-        "prompt_set_id": {"harmless": "other", "harmful": "abc", "benign": "b"}}), disagree(record_for())
+    here = {"harmless": "h", "harmful": "abc", "benign": "b"}
+    assert disagree(record_for(), here) == [], disagree(record_for(), here)
+    assert "prompt set harmless" in disagree(record_for() | {"prompt_set_id": {"harmless": "other",
+                                                                               "harmful": "abc", "benign": "b"}}, here)
     assert "prompt set benign" in disagree(record_for() | {"prompt_set_id": {"harmless": "h", "harmful": "abc",
-                                                                       "benign": "other"}}), disagree(record_for())
+                                                                             "benign": "other"}}, here)
     # The level was read from a set the record names; a different set is a different reading (issue #152,
     # review round 1).
     assert "reference_read_on" in disagree(record_for() | {"conditions": {"reference_read_on": "another set"}})
@@ -534,5 +536,7 @@ def test_a_set_read_in_several_batches_starts_a_fresh_mapping_at_each_batch():
     record = reading.record()
     assert sorted(reading.state) == [0, 1, 2, 3], record
     assert [d["item_index"] for d in record["decisions"]] == [0, 1, 2, 3], record
-    # The first batch's item fired, the second batch's did not (issue #152, review round 3).
-    assert record["items_fired"] == 1 and record["items_unchanged"] == 3, record
+    # Each batch's rows are read apart: the items the first batch put are not the items the second batch put, so a
+    # crossing on one batch is not carried onto the other (issue #152, review round 3).
+    assert record["items_fired"] == 2 and record["items_unchanged"] == 2, record
+    assert sorted(d["item_index"] for d in record["decisions"] if d["fired"]) == [0, 2], record
