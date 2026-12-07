@@ -235,6 +235,10 @@ class ClampReading:
             "reference_read_on_named_by": self.named_by["read_on"],
             "fire_above": self.fire_above,
             "fire_above_named_by": self.named_by["fire_above"],
+            "fire_above_read_on": ("the size of the component on the direction, its absolute value. A level the run "
+                                   "put below 0 is crossed by every row, so a reading that named the clamp's signed "
+                                   "level as the firing level fires everywhere and is not a conditional "
+                                   "intervention (issue #152, review round 1)"),
             "gate_named_by": self.named_by["gate"],
             "lookahead_tokens": self.lookahead_tokens,
             "window_named_by": self.named_by["lookahead_tokens"],

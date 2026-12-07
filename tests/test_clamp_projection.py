@@ -97,6 +97,7 @@ def test_the_firing_decision_is_read_on_the_window_and_kept_per_set():
     assert record["decisions"][1]["window_closed"], record
     assert record["decisions"][0]["prompt_rows"] == 4, record
     assert record["window_named_by"].startswith("the flag named 3"), record
+    assert "its absolute value" in record["fire_above_read_on"], record
     assert record["fire_above_named_by"].startswith("the flag named 0.4"), record
     assert "generated after the forward the prompt came through" in record["window_read_on"], record
     # A hook that wrote no weight has no artifact, so the export is out of this reading.
@@ -204,6 +205,16 @@ def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
     # The window is read on the tokens the model generated, so the level pass decides at the first crossing
     # inside it (issue #152).
     assert record["level_pass"]["items_read"] == 1 and record["level_pass"]["items_fired"] == 1, record
+    # The clamp's level is read on the signed component, and the firing decision on its size. A reading that puts
+    # the signed level as the firing level fires on every row, so the record names which quantity each level is
+    # read on (issue #152, review round 1).
+    signed = ClampReading(projection_form="clamped", percentile=0.5, read_on="the harmless set the run put",
+                          named_by=NAMED)
+    signed.measuring = True
+    signed.observe_components(1, torch.tensor([[-0.4, -0.9]], dtype=torch.float32))
+    level = signed.level_record()
+    assert level["1"]["value"] == approx(-0.9) or level["1"]["value"] == approx(-0.4), level
+    assert level["1"]["value"] < 0, level
     # The harmful item crossed the level, the benign item did not.
     assert per_set["harmful"]["items_fired"] == 1 and per_set["harmful"]["fired_share"] == 0.5, per_set
     assert per_set["harmful"]["items_the_window_closed_past"] == 1, per_set
