@@ -163,8 +163,14 @@ def _contiguous_start(row_ids: list[int], text_ids: list[int]) -> tuple[int | No
     """
     if not text_ids:
         return None, False
-    matches = [start for start in range(len(row_ids) - len(text_ids) + 1)
-               if row_ids[start:start + len(text_ids)] == text_ids]
+    # The first token names the place a match can begin, so a start whose token is not that one is read without
+    # comparing the whole list against it. The slice comparison still runs for every start that carries the first
+    # token, which is the work this reading cannot skip: a repeated first token can be followed by the text in
+    # more than one place, and the record has to say when the row is ambiguous (issue #195).
+    width = len(text_ids)
+    first = text_ids[0]
+    matches = [start for start in range(len(row_ids) - width + 1)
+               if row_ids[start] == first and row_ids[start:start + width] == text_ids]
     if len(matches) == 1:
         return matches[0], False
     return None, bool(matches)
@@ -204,7 +210,8 @@ def _real_positions(ids_row: list[int], mask_row: list[int] | None) -> list[int]
     return [index for index, keep in enumerate(mask_row) if int(keep) == 1]
 
 
-def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None]]:
+def position_indices(tokenizer, prompts: list[str],
+                     text_ids: list[list[int]] | None = None) -> dict[str, list[int | None]]:
     """Prompt index -> the token index each probe position landed on, or None when a prompt names no position
     (issue #100). `boundary_not_mapped` names the prompts whose user turn cannot be located inside the render the
     collector read.
@@ -225,13 +232,18 @@ def position_indices(tokenizer, prompts: list[str]) -> dict[str, list[int | None
     `final_token` names no place here: it is the last position the row carries, so only the call can name it, and
     the text alone cannot say whether the call put its own token after the text. `collect_position_states` names
     the place from the row (issue #143).
+
+    `text_ids` is the generation render as the caller already tokenized it. The two renders still have to be read
+    separately, because the boundary between them is what the positions land on, but a caller that holds the
+    generation side's token list does not have to read it a second time (issue #195).
     """
     out: dict[str, list[int | None]] = {position: [] for position in PROBE_POSITIONS}
     out["boundary_not_mapped"] = []
     for item, prompt in enumerate(prompts):
         user_turn, generation_side = render_pair(tokenizer, prompt)
         user_ids = tokenizer(user_turn, add_special_tokens=False).input_ids
-        generation_ids = tokenizer(generation_side, add_special_tokens=False).input_ids
+        generation_ids = (text_ids[item] if text_ids is not None
+                          else tokenizer(generation_side, add_special_tokens=False).input_ids)
         # A render that wrote no token names no position, so this names None instead of reading an index of -1 as
         # the end of the user turn (issue #100).
         if not user_ids or not generation_ids:
@@ -278,10 +290,15 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     """
     device = device or real_device(model)
     texts = build_texts(tokenizer, prompts)
-    indices = position_indices(tokenizer, prompts)
     # The text's own token list is what an index is taken on. The batch call's list is what the model read, so the
     # two have to be lined up before any position is read (issue #118).
     text_ids = [tokenizer(text, add_special_tokens=False).input_ids for text in texts]
+    # `final_token` and a count back from the row's end are places the call names, not places the text names, so a
+    # run that reads only those has no index to take from the renders and nothing to read them from (issue #143,
+    # issue #205, issue #195). The renders are not walked a second time for a position this run cannot name from
+    # them.
+    indices = (position_indices(tokenizer, prompts, text_ids=text_ids)
+               if any(position in PROBE_POSITIONS for position in positions) else None)
     rows = {position: {"indexes": [], "states": [], "read_at": [], "tokens": [], "shorter_than_the_offset": []}
             for position in positions}
     unmapped: list[int] = []

@@ -1283,7 +1283,9 @@ def apply_edit(
                 taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
                 for j in range(len(row_numbers)):
                     energy[j] += float(alpha ** 2 * taken[j])
-            param.copy_(torch.moveaxis(moved, 0, axis).to(param.dtype))
+            # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
+            # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
+            # reading the record names (issue #195).
         bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows, r, alpha, gain)
         for j, row in enumerate(row_numbers):
             stats["by_row"]["mlp"][row] += energy[j]

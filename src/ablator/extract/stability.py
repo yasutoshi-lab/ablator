@@ -52,8 +52,14 @@ def subspace_similarity(a: torch.Tensor, b: torch.Tensor) -> dict:
 
 
 def split_indices(n: int, seed: int) -> tuple[list[int], list[int]]:
+    """The two halves one seed gives, in the order the draw put them (issue #31, issue #195).
+
+    The set the first half is read against is put once, not rebuilt for every item: a set made inside the
+    comprehension is a new set per item, so the exclusion costs a pass over the half for each of the n items.
+    """
     half = random.Random(seed).sample(range(n), n // 2)
-    other = [i for i in range(n) if i not in set(half)]
+    blocked = set(half)
+    other = [i for i in range(n) if i not in blocked]
     return half, other
 
 
