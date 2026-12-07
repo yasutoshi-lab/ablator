@@ -169,6 +169,9 @@ def test_the_shape_sampler_names_which_side_put_each_value():
     seeded = {"position": 0.4, "half_width": 0.3, "min_weight": 0.0, "kernel": "cosine",
               "feasible": True, "score": 5.0, "point_id": "s"}
     seeded_sampler.observe(seeded)
+    # The search marks the points it took from another study; the sampler cannot know which points it did not
+    # measure on its own (issue #142, review round 4).
+    seeded_sampler.seeded_ids.add(id(seeded))
     for i in range(4):
         seeded_sampler.observe({"position": 0.5 + i * 0.05, "half_width": 0.3, "min_weight": 0.0,
                                 "kernel": "trapezoid", "feasible": True, "score": 1.0, "point_id": 30 + i})
