@@ -611,3 +611,21 @@ def test_a_reused_clamp_record_has_to_agree_with_the_intervention_it_was_made_un
     assert record["side_named_by"] == "the side the edit record put (out)", record
     assert not hasattr(cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", "r"]), "moe_experts")
     assert not hasattr(cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", "r"]), "targets")
+
+def test_the_batch_the_reading_opened_keeps_its_items():
+    """The reading opened the batch and named its items, so the prompt forward does not assign a second range. The
+    decisions name the items the run put, not a range that starts after them (issue #152, review round 8)."""
+    reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
+                           fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    reading.reset("harmful", ["x1", "x2"])
+    reading.open_batch(2)
+    reading.mask(torch.tensor([[0.1, 0.2], [0.3, 0.1]], dtype=torch.float32), is_prefill=True,
+                 module_key="o_proj")
+    reading.mask(torch.tensor([[0.6], [0.2]], dtype=torch.float32), is_prefill=None, module_key="o_proj")
+    record = reading.record()
+    assert sorted(reading.state) == [0, 1], reading.state
+    # The first forward of the opened batch named its prompt, so the window starts on the token after it.
+    assert "the batch the reading opened" in record["item_mapping_named_by"], record
+    assert record["prompt_named_by"].startswith("the batch the reading opened"), record
+    assert [d["item_index"] for d in record["decisions"]] == [0, 1], record
+    assert record["items_fired"] == 1, record
