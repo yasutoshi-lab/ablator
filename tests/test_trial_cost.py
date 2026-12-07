@@ -381,7 +381,8 @@ def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_mo
     # The pruned readings survive: which trials were skipped, and by how much the KL was past the multiple.
     trace = details["search_trace"]
     assert trace and all(t.get("pruned_from_generation") for t in trace)
-    assert all(t["pruned_from_generation"]["kl_over_budget"] == 50.0 for t in trace)
+    # The KL the run read, as the multiple of the budget it was past: 0.05 on a budget of 0.01.
+    assert all(t["pruned_from_generation"]["kl_over_budget"] == 5.0 for t in trace)
 
 
 def test_the_anchor_agreement_uses_the_token_id_not_its_spelling():
