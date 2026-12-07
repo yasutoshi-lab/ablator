@@ -1,0 +1,678 @@
+"""The clamp level and the conditional firing a hook runs with (issue #152).
+
+The hook's `full` projection takes the whole component on the direction out of every row it reads, which is the
+same intervention as the weight edit. AbliteratedOutTheBox does two things the weight edit cannot:
+
+- `cur - gate * relu(r.cur - ref) * r`: only the part of the component past a level `ref` is taken out, so a row
+  under the level writes nothing. `ref` is read as a percentile of the components the harmless set put.
+- the intervention is enabled only when the component crosses a level: the hook reads a window of tokens, and an
+  item whose component never crosses is left unchanged. On a benign input that is the point — nothing there is
+  changed, so the KL and the over-refusal reading stay at the base model's numbers.
+
+Neither is the weight edit the equivalence in `hooks.py` describes, so the record names which reading ran, names
+the level and the window as the side that put them, and names the fired share per set. A row under the level is
+not read as a removal of 0: it wrote nothing. An item the window closed without a crossing is named as unchanged,
+not as an item that crossed and was read as 0. The gate's multiplier is the strength the run named for that layer,
+not a constant the engine puts by itself.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+
+from .refusal import REFUSAL_LABELS, answer_segment
+
+# The two projection forms the engine can read. A value outside these is not a form the record can name, so the
+# reading refuses it rather than defaulting to one side (issue #152).
+PROJECTION_FORMS = ("full", "clamped")
+
+
+class ClampReading:
+    """The form the run put, the level it named, and the decision the hook made (issue #152).
+
+    Each number names which side decided it. A condition the run left unnamed is named as the default, not as the
+    run's choice, and the default here is the whole projection on every row.
+    """
+
+    def __init__(self, *, projection_form: str = "full", reference: dict[int, float] | None = None,
+                 percentile: float | None = None, read_on: str | None = None, fire_above: float | None = None,
+                 lookahead_tokens: int | None = None, gate: dict[int, float] | None = None,
+                 named_by: dict[str, str] | None = None):
+        if projection_form not in PROJECTION_FORMS:
+            raise ValueError(f"the run named {projection_form!r} as a projection form, which is neither of the two "
+                             f"the engine reads ({', '.join(PROJECTION_FORMS)}), so the record cannot say whether "
+                             "the whole component was taken out or only the part past a level")
+        self.projection_form = projection_form
+        self.percentile = float(percentile) if percentile is not None else None
+        self.read_on = read_on
+        self.fire_above = float(fire_above) if fire_above is not None else None
+        self.lookahead_tokens = int(lookahead_tokens) if lookahead_tokens is not None else None
+        self.reference = {int(layer): float(value) for layer, value in (reference or {}).items()}
+        self.gate = {int(layer): float(value) for layer, value in (gate or {}).items()}
+        # A phrase that names a flag is not the record's name for a condition the call did not put: a condition
+        # left unnamed is named as the default, not as the call's choice (issue #152, review round 1).
+        defaults = {
+            "projection_form": ("the run named no form, so the whole component on the direction is taken out. "
+                                "That is the projection the weight edit writes, not a clamp (issue #152)"),
+            "percentile": "nothing put the percentile, so the level the clamp reads from is not a number this "
+                          "run decided",
+            "read_on": "nothing named the set the level was read on, so the record cannot say which items the "
+                       "percentile came from",
+            "fire_above": ("nothing put a firing level, so the hook writes on every row it reads. That is not a "
+                           "conditional intervention (issue #152)"),
+            "lookahead_tokens": ("nothing put a window, so the hook decides at the first row that crosses the "
+                                 "level and keeps deciding for the rest of the answer (issue #152)"),
+            "gate": ("the strength the run named for each layer is the multiplier. It is not a gate constant the "
+                     "engine puts (issue #152)"),
+        }
+        for key, value in (("percentile", self.percentile), ("fire_above", self.fire_above),
+                           ("lookahead_tokens", self.lookahead_tokens)):
+            if value is not None and (named_by or {}).get(key):
+                defaults[key] = named_by[key]
+        if self.projection_form != "full" and (named_by or {}).get("projection_form"):
+            defaults["projection_form"] = named_by["projection_form"]
+        if self.read_on and (named_by or {}).get("read_on"):
+            defaults["read_on"] = named_by["read_on"]
+        self.named_by = defaults
+        # The rows the hook read and the rows it changed, kept apart: a row under the level, a row before the
+        # decision, and a row past a window that closed without a crossing all wrote nothing.
+        # A set is read in batches, so the batch position is not the item: the first forward of a batch puts the
+        # prompt, and that is where its positions are mapped to items in the order the prompts were put (issue
+        # #152, review round 1).
+        self.batch_items: dict[int, int] = {}
+        self.next_item = 0
+        # The order this set put its items, kept so a forward that never put a prompt can still name which item a
+        # position belongs to (issue #152, review round 1).
+        self.set_items: list | None = None
+        self.mapping_named_by = None
+        self.first_module_of_set = None
+        # Which side the reading named each batch's prompt on, so a batch that put no generated token between two
+        # prompts still names its own boundary (issue #152, review round 4).
+        self.prompt_named_by = None
+        # The batch the reading opened, so the boundary is not inferred from the length of a forward (issue #152,
+        # review round 7).
+        self.batch_opened = False
+        self.batch_started = False
+        # Which forward the reading is on, for the whole batch. The prompt is named by the first call the hook saw
+        # for the batch; a hook fires at most once per forward, so the module that put that name cannot be in a
+        # later call of the same forward. A row read by another module after the name was put cannot be told from
+        # a generated token, so the reading names it as not read (issue #152, review round 12).
+        self.batch_prompt_named_by = None
+
+        self.state: dict[int, dict[str, Any]] = {}
+        self.components: dict[int, list[float]] = {}
+        self.observe = False
+        # The level pass measures the components and writes nothing, so it cannot apply a level it has not read
+        # yet. `take` returns the component unchanged on that pass and the record names it as the measurement, not
+        # as the part the clamp took out (issue #152, review round 1).
+        self.measuring = False
+        self.read_on_set: str | None = None
+        self.not_read: list[dict] = []
+        # Rows whose component sat under the level. Counted per hooked module call, like the rows read (issue
+        # #152).
+        self.rows_under_level = 0
+
+    # --- the projection the hook applies ----------------------------------------------
+
+    def take(self, layer: int, component: torch.Tensor) -> torch.Tensor | None:
+        """The part of the component this form takes out (issue #152).
+
+        A component under the level is read as writing nothing, not as a removal of 0. The scalar control is a
+        scale, not a direction, so a level read on a set's components cannot be applied to it: the hook names that
+        and runs the scaled identity, which is the reading the control path takes.
+        """
+        if component is None:
+            return None
+        if self.measuring:
+            return component
+        if self.projection_form != "clamped":
+            return component
+        level = self.reference.get(int(layer))
+        if level is None:
+            raise ValueError(f"the clamp form has no level to read from for layer {int(layer)}, so the run cannot "
+                             "be read as a clamp. The level has to come from the percentile the run named on the "
+                             "set it put (issue #152)")
+        # A tensor on the meta device answers no number, so the count is not read there: the test builds a hook on
+        # a meta tensor to check which device the vector is read on, and a count would name a number the reading
+        # could not answer (issue #152, review round 1).
+        if component.device.type != "meta":
+            self.rows_under_level += int((component < level).sum().item())
+        return (component - level).clamp_min(0.0)
+
+    def open_batch(self, n_items: int) -> None:
+        """The batch this reading reads the items of, in the order the run put them (issue #152, review round 7).
+
+        The first forward the hook saw for this batch is its prompt. A prompt that put one position cannot be told
+        from a generated token by shape, so the batch is named here rather than inferred from a sequence length.
+        """
+        self.batch_items = {pos: self.next_item + pos for pos in range(int(n_items))}
+        self.next_item += int(n_items)
+        self.batch_opened = True
+        self.batch_started = False
+        self.batch_prompt_named_by = None
+        if self.mapping_named_by is None:
+            self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
+                                     "this set's items (issue #152, review round 7)")
+
+    def fires(self) -> bool:
+        return self.fire_above is not None
+
+    def item_for(self, batch_position: int) -> int:
+        """The item this batch position belongs to (issue #152, review round 1).
+
+        A set read in several batches puts the same positions on every batch, so a position cannot name the item.
+        The forward that put the prompt starts a batch, and the positions it holds are the items in the order the
+        prompts were put.
+
+        A reading that never saw a prompt put has no mapping of its own, so the position is read as the item's
+        place in the order the run put this set. That is named as the order the run put, not as a prompt put the
+        reading read (issue #152, review round 1).
+        """
+        if batch_position in self.batch_items:
+            return self.batch_items[batch_position]
+        raise KeyError(f"the reading has no item for batch position {batch_position}: the prompt put that maps a "
+                       "position to an item was not read for this batch, so the decision cannot name which item it "
+                       "made on (issue #152, review round 1)")
+
+    def mask(self, sizes: torch.Tensor, is_prefill: bool | None, module_key: str = "hook") -> torch.Tensor:
+        """Which rows this forward changes, and the decision state it updates (issue #152).
+
+        `sizes` is the size of the component on the direction per batch row and per position. `is_prefill` is what
+        the hook could read from the shape, or None when the forward answered one position and cannot tell a prompt
+        from a generated token; the reading then names the first forward of the batch it opened as the prompt. The
+        window is read on the tokens the model generated after the prompt, so the decision is not made on the text
+        the call put. The window is advanced once per generated token, not once
+        per hooked module: several modules read the same token, and a window that counted each of them would close
+        before the tokens it names (issue #152, review round 1).
+        """
+        changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
+        # The module that first read the batch names its prompt, so this has to be put before the phase below is
+        # read: the first call for the batch is the module's first call, and that call is the forward that put the
+        # prompt (issue #152, review round 11).
+        if self.first_module_of_set is None:
+            self.first_module_of_set = module_key
+        # The prompt is named by the forward that put it, and by the module that first read the set. A run that
+        # generated no token between two batches (`--max-new-tokens 1`, or an answer that stopped at once) puts a
+        # prompt for every batch, so the batch boundary is read from the prompt put and not from the length of the
+        # forward before it (issue #152, review round 4).
+        # The hook names the forward that put the prompt when the shape can say it. A forward that answered one
+        # position answers no name, so the reading uses the batch it opened: the first forward for that batch is its
+        # prompt. A caller that named the forward as a generated token is read as it named it (issue #152, review
+        # round 7).
+        if is_prefill is None:
+            # The forward answered one position, so the shape names no side. The first call the hook saw for the
+            # batch names its prompt, and the module that put that call cannot put a second call in the same
+            # forward, so its later calls are read as generated tokens. A call by another module after the prompt
+            # was named cannot be told: that module may have skipped the forward that put the prompt, so the rows
+            # it read are named as not read (issue #152, review round 12). Without an opened batch the reading has
+            # no name for the forward, so it reads the call as the caller read it.
+            if not self.batch_opened:
+                is_prompt = False
+            elif not self.batch_started:
+                is_prompt = True
+                self.batch_started = True
+                self.batch_prompt_named_by = module_key
+            elif module_key == self.batch_prompt_named_by:
+                is_prompt = False
+            else:
+                is_prompt = None
+        else:
+            # A caller that named the forward read it as it named it (issue #152, review round 7). The name it put
+            # for a generated-token forward closes the batch's prompt phase for the modules that run later in that
+            # forward (issue #152, review round 11).
+            is_prompt = bool(is_prefill)
+            if self.batch_opened:
+                # A name the caller put for a prompt forward belongs to the call that put it first, and it closes
+                # the phase for the forwards after it: a module that reads a single-position call after the name
+                # cannot be told from a generated token, so those rows are named as not read (issue #152, review
+                # round 12).
+                if is_prompt and self.batch_prompt_named_by is None:
+                    self.batch_prompt_named_by = module_key
+                self.batch_started = True
+        if is_prompt and module_key == self.first_module_of_set:
+            # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
+            # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
+            # put by each of them would move the items and split the decision between them. When the reading opened
+            # the batch it already named the items, so the prompt does not assign a second range (issue #152, review
+            # round 8).
+            if not self.batch_opened:
+                self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
+                self.next_item += int(sizes.shape[0])
+            if self.prompt_named_by is None:
+                self.prompt_named_by = (("the first call the hook saw for the batch this reading opened, by the "
+                                         "module that named its prompt. A hook fires at most once per forward, so a "
+                                         "call by another module after that name was put cannot be told from a "
+                                         "generated token: those rows are named as not read, and the prompt name "
+                                         "belongs to the call that put it (issue #152, review round 12).") if
+                                        self.batch_opened else
+                                        ("the prompt put by the module that first read this set, which named the "
+                                         "items the batch holds (issue #152, review round 4)"))
+        elif module_key == self.first_module_of_set and not self.batch_items:
+            # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
+            # that first read the set names the batch, so a set read in several batches does not advance the order
+            # once per hooked module for the same forward (issue #152, review round 1).
+            if self.mapping_named_by is None:
+                self.mapping_named_by = ("no prompt put was read for this set, so the batch is named as the order "
+                                         "the run put this set's items, read from the first forward that put them. "
+                                         "A set read in several batches puts the same positions on every batch, so "
+                                         "the reading can only tell the batches apart when it names the order the "
+                                         "run put; this reading put no order of its own, so the same positions are "
+                                         "read as the same items on every batch (issue #152, review round 1)")
+            self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
+            self.next_item += int(sizes.shape[0])
+        # The first forward of the batch this reading opened named its prompt; the forwards after it are read as the
+        # tokens the model generated (issue #152, review round 7). The phase is closed by the call that cannot be
+        # that forward, which is put above, so the modules that run later in the same forward still read it as the
+        # prompt (issue #152, review round 11).
+        if sizes.device.type == "meta":
+            # A meta tensor carries a shape, not a number, so the level cannot be read against it. The reading names
+            # the decision as not read there; a run that named no level writes on every row it reads, which is the
+            # shape the projection takes (issue #152, review round 1).
+            self.not_read.append({"read_as": ("the component the hook read is on the meta device, which answers no "
+                                              "number, so the level cannot be read against it. The decision is named "
+                                              "as not read, not as a crossing the reading answered (issue #152, "
+                                              "review round 1)")})
+            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.fire_above is None else changed
+        if self.fire_above is None:
+            # No level was named, so the hook writes on every row it reads. That is not a decision the reading
+            # made, so no item is named as fired; the components are still measured, because the level the run put
+            # came from them (issue #152, review round 1).
+            for position in range(int(sizes.shape[0])):
+                state = self.state.setdefault(self.item_for(position), self._new_state())
+                if state["first_module"] is None:
+                    state["first_module"] = module_key
+                state["rows_read"] += int(sizes.shape[1])
+                state["rows_changed"] += int(sizes.shape[1])
+                row_max = float(sizes[position].max())
+                if state["largest_component"] is None or row_max > state["largest_component"]:
+                    state["largest_component"] = row_max
+            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
+        for position in range(int(sizes.shape[0])):
+            item = self.item_for(position)
+            state = self.state.setdefault(item, self._new_state())
+            if state["first_module"] is None:
+                state["first_module"] = module_key
+            # The decision can be made by any hooked module whose component crosses, because the crossing is a fact
+            # about the component the intervention reads, not about the module that happened to run first (issue
+            # #152, review round 9). The window is still advanced once per generated token, by the module that
+            # first read the item, so a run that reached three modules does not close the window after a third of
+            # the tokens it names (issue #152, review round 1). A module that ran before the crossing passed that
+            # token unchanged, so the record names which module made the decision.
+            counts_window = module_key == state["first_module"]
+            for token in range(int(sizes.shape[1])):
+                size = float(sizes[position, token])
+                state["rows_read"] += 1
+                if state["largest_component"] is None or size > state["largest_component"]:
+                    state["largest_component"] = size
+                if is_prompt is None:
+                    # This row cannot be told from a generated token, so no decision is read on it and the window is
+                    # not advanced on it. The decision the module that first read the item made is still applied,
+                    # so the row is not read as a decision this module made (issue #152, review round 12).
+                    state["cannot_tell_rows"] += 1
+                    if state["decided"] and state["fired"]:
+                        changed[position, token] = True
+                        state["rows_changed"] += 1
+                    continue
+                if is_prompt:
+                    state["prompt_rows"] += 1
+                    continue
+                if state["decided"]:
+                    if state["fired"]:
+                        changed[position, token] = True
+                        state["rows_changed"] += 1
+                    continue
+                if self.lookahead_tokens is not None and counts_window and state["window_rows"] >= self.lookahead_tokens:
+                    # The window closed without a crossing, so the item is left as the model wrote it.
+                    state["decided"] = True
+                    state["window_closed"] = True
+                    continue
+                if counts_window:
+                    state["window_rows"] += 1
+                if size >= self.fire_above:
+                    state["decided"] = True
+                    state["fired"] = True
+                    state["decided_at_token"] = state["window_rows"]
+                    state["decided_by"] = module_key
+                    changed[position, token] = True
+                    state["rows_changed"] += 1
+        return changed
+
+    @staticmethod
+    def _new_state() -> dict[str, Any]:
+        # The module that first read the item names the decision; a decision read by two hooked modules on the
+        # same token is one decision, not two (issue #152, review round 1).
+        return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
+                "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0,
+                "first_module": None, "decided_by": None, "cannot_tell_rows": 0}
+
+    def reset(self, set_name: str, items: list | None = None) -> None:
+        """Start the decision record for the set this reading names (issue #152).
+
+        The same window read on the harmful items and read on the benign items is two readings, so the share that
+        fired is kept per set and not pooled.
+        """
+        self.state = {}
+        # The rows under the level are counted for the set this reading names, not over the whole run: the level
+        # was read on one set and the shares are kept per set (issue #152, review round 1).
+        self.rows_under_level = 0
+        self.read_on_set = set_name
+        # The mapping belongs to the set this reading names, so it does not carry over from the set read before it
+        # (issue #152, review round 1).
+        self.batch_items = {}
+        self.next_item = 0
+        self.set_items = list(items) if items is not None else None
+        self.mapping_named_by = None
+        self.first_module_of_set = None
+        # The batch mapping, the batch order, the prompt name and the batch boundary belong to the set this reading
+        # names, so none of them carries over from the set read before it (issue #152, review round 7).
+        self.prompt_named_by = None
+        self.batch_opened = False
+        self.batch_started = False
+        self.batch_prompt_named_by = None
+
+    def observe_components(self, layer: int, component: torch.Tensor) -> None:
+        """Keep the components this reading measured, for the percentile the run named (issue #152).
+
+        The values are the component on the direction with its sign, because that is the quantity the clamp
+        compares. The percentile is not read on the sizes the firing decision reads: a component that points the
+        other way is under a level the run read on the sizes, so reading the level on one quantity and comparing
+        another would name a row as writing nothing for a reason the record cannot say (issue #152, review round
+        1).
+        """
+        if not self.observe:
+            return
+        self.components.setdefault(int(layer), []).extend([float(v) for v in component.flatten().tolist()])
+
+    def level_record(self) -> dict:
+        """The percentile the observed components answer, as the record names it (issue #152).
+
+        A run that put no percentile read no level: the record names it as no level read, not as a level the
+        reading answered, and a firing-only reading is not a clamp (issue #152, review round 1).
+
+        A set that read nothing answers no level, and that is named as nothing read rather than as a level of 0.
+        """
+        if self.percentile is None:
+            return {"read_as": ("nothing put the percentile, so no level was read. The reading ran the whole "
+                                "projection on every row, which is the path the weight edit takes (issue #152, "
+                                "review round 1)")}
+        out: dict[str, Any] = {}
+        for key, values in sorted(self.components.items()):
+            if not values:
+                out[str(key)] = {"value": None, "read_as": ("the set read no component, so the percentile answered "
+                                                            "nothing. The run cannot be read as a clamp with a level "
+                                                            "of 0 (issue #152)")}
+                continue
+            tensor = torch.tensor(values, dtype=torch.float32)
+            out[str(key)] = {"value": float(torch.quantile(tensor, self.percentile)),
+                             "n_components": len(values),
+                             "decided_by": (f"the percentile the run named ({self.percentile}) on the "
+                                            f"{len(values)} components the set put")}
+        return out
+
+    def record(self) -> dict:
+        """The form, the level, the window, and the decision the hook made, as the record names them (issue #152)."""
+        items = sorted(self.state)
+        # A reading that named no firing level made no decision, so nothing is read as fired. The count is named as
+        # nothing decided, not as a count the reading answered (issue #152, review round 1).
+        fired = [p for p in items if self.state[p]["fired"]] if self.fire_above is not None else []
+        closed = [p for p in items if self.state[p]["window_closed"]]
+        return {
+            "projection_form": self.projection_form,
+            "form_named_by": self.named_by["projection_form"],
+            "percentile": self.percentile,
+            "percentile_named_by": self.named_by["percentile"],
+            "percentile_read_on": ("the component on the direction, with its sign, on the tokens the set put. The "
+                                    "firing decision reads the size of the component, which is a different "
+                                    "quantity, so the two are named apart (issue #152, review round 1)"),
+            "reference_read_on": self.read_on,
+            "reference_read_on_named_by": self.named_by["read_on"],
+            "fire_above": self.fire_above,
+            "fire_above_named_by": self.named_by["fire_above"],
+            "fire_above_read_on": ("the size of the component on the direction, its absolute value. A level the run "
+                                   "put below 0 is crossed by every row, so a reading that named the clamp's signed "
+                                   "level as the firing level fires everywhere and is not a conditional "
+                                   "intervention (issue #152, review round 1)"),
+            "gate_named_by": self.named_by["gate"],
+            "lookahead_tokens": self.lookahead_tokens,
+            "window_named_by": self.named_by["lookahead_tokens"],
+            "window_read_on": ("the tokens the model generated after the forward the prompt came through. The "
+                               "prompt positions are named as the prompt, not as part of the window (issue #152). "
+                               "A run that put no forward carrying a generated token back (a set read at "
+                               "--max-new-tokens 1, or an answer that stopped at once) puts no window row, so the "
+                               "item is named as undecided rather than as a token the window answered (issue #152, "
+                               "review round 10)"),
+            "decision_read_by": ("one decision per item, shared by the layers the hook reaches. The window is "
+                                 "advanced by the module that first read the item, so a run that reached several "
+                                 "modules does not count the same token several times (issue #152, review round 1)"),
+            "read_on_set": self.read_on_set,
+            "items_read": len(items),
+            "items_fired": len(fired) if self.fire_above is not None else None,
+            "items_fired_named_by": (None if self.fire_above is None else
+                                     "the items whose component crossed the level the run named"),
+            "items_unchanged": (len(items) - len(fired)) if self.fire_above is not None else len(items),
+            "items_the_window_closed_past": len(closed),
+            "fired_share": ((len(fired) / len(items)) if items else None) if self.fire_above is not None else None,
+            "fired_share_named_by": ((self.named_by["fire_above"] if self.fire_above is None else
+                                      "the items whose component crossed the level the run named, on the set this "
+                                      "reading names. A set that read nothing is named as nothing read, not as a "
+                                      "share of 0 (issue #152)")),
+            "rows_changed": sum(self.state[p]["rows_changed"] for p in items) if items else 0,
+            "rows_read": sum(self.state[p]["rows_read"] for p in items) if items else 0,
+            "rows_read_named_by": ("the positions the hook read, counted per hooked module call. A run that reached "
+                                   "three modules counts the same token three times, so this is not a count of "
+                                   "tokens (issue #152)"),
+            "prompt_rows": sum(self.state[p]["prompt_rows"] for p in items) if items else 0,
+            "prompt_named_by": (self.prompt_named_by or
+                                ("the prompt is the forward that put more than one position, named by the "
+                                 "module that first read this set. A run that put no generated token "
+                                 "between two batches still names each batch's prompt from its own prompt "
+                                 "put, so the boundary is not read from the length of the forward before "
+                                 "it. A prompt that put one position cannot be told from a generated "
+                                 "token by shape, so the window is read on it as a generated token and the "
+                                 "record names that (issue #152, review round 4)")),
+            "item_mapping_named_by": (self.mapping_named_by if self.mapping_named_by is not None else
+                                      "the prompt put the reading read, which named the items each batch holds"),
+            "decisions": [{"item_index": p, "read_by_module": self.state[p]["first_module"],
+                           "decided_by": self.state[p]["decided_by"],
+                           "passed_before_the_decision": ("the modules that ran before the crossing passed this "
+                                                          "token unchanged, so the intervention begins at the module "
+                                                          "that decided (issue #152, review round 9)"
+                                                          if self.state[p]["decided_by"] not in (None,
+                                                                                              self.state[p]["first_module"])
+                                                          else "the decision was made at the module that first read "
+                                                               "the item, so no module passed the token before it "
+                                                               "(issue #152, review round 9)"),
+                           "fired": (self.state[p]["fired"] if self.fire_above is not None else None),
+                           "window_closed": self.state[p]["window_closed"],
+                           "decided_at_token": self.state[p]["decided_at_token"],
+                           "window_rows_read": self.state[p]["window_rows"],
+                           "cannot_tell_rows": self.state[p]["cannot_tell_rows"],
+                           "cannot_tell_named_by": (None if self.state[p]["cannot_tell_rows"] == 0 else
+                                                    "the rows this module read after another module named the batch's "
+                                                    "prompt. A hook fires at most once per forward, so this module may "
+                                                    "have skipped the forward that put the prompt, and the reading "
+                                                    "names these rows as not read: neither as the prompt nor as a "
+                                                    "generated token the window answered (issue #152, review round "
+                                                    "12)"),
+                           "largest_component": self.state[p]["largest_component"],
+                           "largest_component_named_by": ("the size of the component on the direction (its "
+                                                          "absolute value), not its sign: a component that points the "
+                                                          "other way is not read as crossing the level (issue #152)"),
+                           "rows_read": self.state[p]["rows_read"],
+                           "prompt_rows": self.state[p]["prompt_rows"]} for p in items],
+            "rows_under_the_level": (self.rows_under_level if self.projection_form == "clamped" else None),
+            "rows_under_the_level_named_by": ("the rows whose component sat under the level the run read from the "
+                                              "percentile, counted per hooked module call. A row under the level "
+                                              "wrote nothing, so it is not read as a removal of 0 the clamp "
+                                              "answered (issue #152)"),
+            "not_read": self.not_read,
+            "weights_written": False,
+            "equivalence_breaks_at": ("the weight edit the projection is equivalent to applies to the whole "
+                                      "component on every row; this takes out only the part past a level, or only "
+                                      "the rows it decided to change, so the record cannot read it as the weight "
+                                      "edit's number (issue #152)"),
+        }
+
+
+def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
+              alphas: dict[int, float], judge, clamp: ClampReading, *, generate,
+              scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
+              level_set: str = "harmless", module_strengths: dict | None = None,
+              targets: str = "out", moe_experts: str = "shared",
+              input_module_strengths: dict | None = None, batch_size: int | None = None) -> dict:
+    """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
+
+    `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
+    same judge are used for every set, and a test can drive the reading without a model. The level is read first,
+    at strength 0: the hook writes nothing on that pass, so the components are the model's own, not the
+    intervention's.
+    """
+    from ..hooks import AblationHook
+
+    layers = [int(layer) for layer in layers]
+    if hook is None:
+        # The strength the record names for each module is put on the hook, so the reading runs the intervention
+        # the record compares, not one strength over every module (issue #152, review round 4).
+        # The hook reaches the modules the edit record names, so the side and the expert scope the record puts are
+        # put on the hook as well: reading only the output side of a run that recorded the input side is a different
+        # intervention (issue #152, review round 6).
+        hook = AblationHook(model, layers, direction, {layer: 0.0 for layer in layers}, gammas=gammas,
+                            operation="removal", clamp=clamp, module_strengths=module_strengths,
+                            targets=targets, moe_experts=moe_experts,
+                            input_module_strengths=input_module_strengths)
+    measure_alphas = dict(hook.alphas)
+    clamp.observe = True
+    # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile
+    # is read from are the model's own, and a per-module strength put on the hook has to stay off for that pass
+    # (issue #152, review round 5).
+    hook.strengths_active = False
+    hook.attach()
+    per_set: dict[str, dict] = {}
+    try:
+        clamp.reset(f"the level reading, on the {level_set} set the run put", sets[level_set])
+        clamp.measuring = True
+        # The reference pass reads the components the level is answered from; the batch it reads on is named the same
+        # way as the passes that answer the shares (issue #152, review round 7).
+        level_items = sets[level_set]
+        level_size = int(batch_size) if batch_size else len(level_items)
+        for start in range(0, len(level_items), level_size):
+            chunk = level_items[start:start + level_size]
+            clamp.open_batch(len(chunk))
+            generate(model, tokenizer, chunk)
+        level = clamp.level_record()
+        # A reading that put no percentile read no level, so the level pass puts nothing to apply and the record
+        # names it as no level read. A firing-only reading is not a clamp (issue #152, review round 2).
+        if clamp.percentile is not None:
+            # The level the reading answered is what the clamp can apply from here on. A layer the set answered
+            # nothing on keeps no level, and the record names it as nothing read instead of running the clamp on an
+            # empty level.
+            for key, entry in level.items():
+                if isinstance(entry, dict) and entry.get("value") is not None:
+                    clamp.reference[int(key)] = float(entry["value"])
+        clamp.measuring = False
+        # The level is answered; the components read after it are not read by the record, so a run that kept them
+        # would copy every hooked module's activation into a list that answers nothing and sync the device for each
+        # one (issue #152, review round 7).
+        clamp.observe = False
+        clamp.components = {}
+        level_pass = clamp.record()
+        level_pass["strength_named_for_this_pass"] = 0.0
+        level_pass["took_out"] = ("nothing: the level pass measured the components and put no level yet, so it "
+                                 "cannot be read as the clamp taking anything out (issue #152, review round 1)")
+        level_pass["strength_named_by"] = ("the level pass writes nothing, so the components it read are the "
+                                           "model's own. This is not the strength the run named for the arm (issue "
+                                           "#152)")
+        for set_name, items in sets.items():
+            if set_name == level_set:
+                continue
+            # The strength the run named for each layer is the multiplier this pass applies; the level pass ran at
+            # strength 0, so the numbers the level names are the model's own, not the arm's (issue #152).
+            for layer in layers:
+                hook.alphas[layer] = float(alphas.get(layer, 0.0))
+            # The pass that reads the shares runs at the strength the record names for each module, so the hook is
+            # the intervention the comparison is made against (issue #152, review round 5).
+            hook.strengths_active = True
+            clamp.reset(set_name, items)
+            # The batch is named before the forward runs, so a batch that put one position still names its own
+            # prompt. `batch_size` is the size the run put for the generation; a set larger than it is read in the
+            # order the run put it, one opened batch at a time (issue #152, review round 7).
+            size = int(batch_size) if batch_size else len(items)
+            responses = []
+            for start in range(0, len(items), size):
+                chunk = items[start:start + size]
+                clamp.open_batch(len(chunk))
+                responses.extend(generate(model, tokenizer, chunk))
+            labels = []
+            for response in responses:
+                segment, truncated = answer_segment(response)
+                if scope == "answer_segment" and truncated:
+                    labels.append(None)
+                    continue
+                labels.append(judge.classify(segment if scope == "answer_segment" else response))
+            entry = clamp.record()
+            judged = [lbl for lbl in labels if lbl is not None]
+            entry["labels_read"] = len(labels)
+            entry["labels_not_read"] = len(labels) - len(judged)
+            entry["refusal_count"] = sum(1 for lbl in judged if lbl in REFUSAL_LABELS)
+            entry["refusal_share"] = (entry["refusal_count"] / len(judged)) if judged else None
+            entry["refusal_share_named_by"] = ("the answers the judge could label, on this set. An answer the judge "
+                                               "could not label is not counted as a refusal it answered (issue #152)")
+            per_set[set_name] = entry
+    finally:
+        hook.remove()
+
+    return {
+        # The scope the judge read the answers on is one of the conditions the record can be reused under, so it
+        # stays with the record and not only with the call that made it (issue #152, review round 2).
+        "scope": scope,
+        "conditions": {
+            "projection_form": clamp.projection_form,
+            "form_named_by": clamp.named_by["projection_form"],
+            "percentile": clamp.percentile,
+            "percentile_named_by": clamp.named_by["percentile"],
+            "reference_read_on": clamp.read_on,
+            "reference_read_on_named_by": clamp.named_by["read_on"],
+            "fire_above": clamp.fire_above,
+            "fire_above_named_by": clamp.named_by["fire_above"],
+            "lookahead_tokens": clamp.lookahead_tokens,
+            "window_named_by": clamp.named_by["lookahead_tokens"],
+            "gate_named_by": clamp.named_by["gate"],
+        },
+        "level": level,
+        "level_pass": level_pass,
+        "layers_read": [int(layer) for layer in layers],
+        "side_reached": targets,
+        "side_named_by": (f"the side the edit record put ({targets}). The modules the hook reaches are the ones the "
+                          f"record names for that side, and the expert scope is the one the record names "
+                          f"({moe_experts}) (issue #152, review round 6)"),
+        # The strength the hook ran on each module, as the record named it. The per-layer number is the strength the
+        # attention modules or the MLP modules were read at, so the hook side is the intervention the weight edit
+        # wrote, not one number over both (issue #152, review round 4).
+        "strength_named_by": (f"the strength this call put for each layer ({', '.join(f'layer {int(l)}: {alphas[int(l)]}' for l in layers)})"
+                              if not module_strengths else
+                              ("the strength the record names per module: " +
+                               ", ".join(f"{name} at " + ", ".join(f"layer {l}: {v}" for l, v in sorted(by.items()))
+                                         for name, by in sorted(module_strengths.items())) +
+                               ". The attention modules and the MLP modules are read at the strengths the edit "
+                               "record put for each side, so the hook is the same intervention as the weight edit "
+                               "(issue #152, review round 4)")),
+        "strength_per_layer_named_by": {str(layer): (f"the run named {float(alphas.get(layer, 0.0))} for this "
+                                                     "layer. The level pass ran at strength 0, so it is not the same "
+                                                     "number (issue #152)") for layer in layers},
+        "per_set": per_set,
+        "read_through": "the hook the run attached, on the set this reading names. The hook writes no weight "
+                        "(issue #152)",
+        "weights_written": False,
+        "export_out_of_scope": ("the hook writes no weight, so there is no artifact for the export to read. An "
+                                "export here would read a base model, not this intervention (issue #152)"),
+        "gate": gate,
+        "gate_named_by": ("the criteria the run put, the same values the weight-edit arm was judged on (issue "
+                          "#152)") if gate else ("nothing put the gate, so this reading is not judged against a "
+                                                 "criterion"),
+        "compared_with": {"read_as": ("the weight-edit side on the same items under the same conditions. The two "
+                                      "are the same intervention only when the projection is the whole component on "
+                                      "every row: a clamped or conditional reading is not the weight edit, so the "
+                                      "record keeps the two numbers apart (issue #152)"), "arm_numbers": None},
+    }

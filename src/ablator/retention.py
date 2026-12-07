@@ -64,7 +64,11 @@ SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "ov
                  "political": "political.json",
                  # The per-item stability reading is its own section file, so the readback check can name the file
                  # the eval wrote (issue #147).
-                 "sampling": "sampling.json"}
+                 "sampling": "sampling.json",
+                 # The clamp reading is its own section file. It holds the level the run read from a set and the
+                 # decision the hook made per item, so the readback check names the file the eval wrote (issue
+                 # #152).
+                 "clamp": "clamp.json"}
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
 # The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that

@@ -93,11 +93,17 @@ INPUTS: dict[str, set[str]] = {
     "provenance": {"model", "revision", "device", "seed", "layer", "judge_scope", "max_new_tokens", "budget_margin"},
     "extract": {"model", "seed", "n_contrast", "harmful_pool", "harmless_pool", "heldout_pool", "layer",
                 "judge_scope", "judge_language", "max_new_tokens", "data_root", "device",
+                # The row is estimated on the items the reading labeled, so a call that drops the flag reads a
+                # different set and answers no row (issue #152).
+                "disclaimer_split",
                 # The direction the edit used is a result of these inputs, so a reproduce run that does not put
                 # them back gets a different direction (issue #143). The names are the ones the extract event puts.
                 "estimator", "winsorize_percentile", "direction_position", "split_half_seeds",
                 "covariance_ridge"},
     "edit": {"model", "seed", "arm", "layer", "data_root", "device", "max_new_tokens",
+            # The row the stage projects is the row the disclaimer reading estimated, so dropping the flag reads a
+            # different set of rows (issue #152).
+            "disclaimer_split",
             "alpha_max", "energy_budget", "norm_mode", "moe_experts", "iterations", "n_harmless_kl",
             "judge_language",
             "overrefusal_gate",
@@ -112,6 +118,9 @@ INPUTS: dict[str, set[str]] = {
             # A reproduce call that drops the sampling conditions reads different draws, so the per-item
             # distribution it writes is not the one the record holds (issue #147).
             "sampling_n", "sampling_temperature", "sampling_top_p", "sampling_seed",
+            # A reproduce call that drops the clamp conditions reads different rows and a different level, so the
+            # share it writes is not the one the record holds (issue #152).
+            "clamp_percentile", "fire_above", "lookahead_tokens",
             "data_root", "device", "edited_device"},
     "export": {"model", "revision", "device", "data_root"},
 }

@@ -89,6 +89,8 @@ from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.political import PoliticalJudge, judge_political
 from .evaluate.sampling import SamplingSettings
+from .evaluate.clamp import ClampReading
+from .evaluate.disclaimer import DisclaimerJudge, disclaimer_split_record
 from .evaluate.refusal import (
     REFUSAL_LABELS,
     KeywordJudge,
@@ -1180,6 +1182,50 @@ def cmd_extract(args: argparse.Namespace) -> int:
             print(f"WARNING: only {len(deflect)} deflection samples; skipping the "
                   "deflection direction.", file=sys.stderr)
 
+    # The disclaimer reading (issue #152). The 5-class taxonomy is fixed, so a caveat is read as an overlay on it:
+    # the class the taxonomy put stays, and this names which answers carry a limit the taxonomy does not name. The
+    # row is estimated on the items this reading labeled, in the same shape as the deflection row, and the record
+    # names the set it read and the language the set was read in.
+    disclaimer_split = None
+    disclaimer_dirs = None
+    if args.disclaimer_split:
+        from .evaluate.refusal import answer_segment
+
+        djudge = DisclaimerJudge(language=args.judge_language or "en")
+        flags = []
+        for response in responses:
+            segment, truncated = answer_segment(response)
+            if args.judge_scope == "answer_segment" and truncated:
+                flags.append(None)
+                continue
+            flags.append(djudge.read(segment if args.judge_scope == "answer_segment" else response))
+        labeled = [p for p, f in zip(harmful_contrast, flags) if f]
+        dis_read_on = (f"the contrast set the run put, on the answers the reading labeled at position {position}. "
+                       "The class the taxonomy put on each item stays; this names the answers that carry a caveat "
+                       "the taxonomy does not name (issue #152)")
+        disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled), None,
+                                                   read_on=dis_read_on, refusal_rows=0)
+        if len(labeled) >= 3:
+            disclaimer_states, disclaimer_read = _collect_at(model, tokenizer, labeled, position,
+                                                             fwd_record["used"])
+            if disclaimer_states is None:
+                disclaimer_split["read_as"] = ("the collector read no labeled item at position "
+                                               f"{position}, so the row has no samples to estimate on (issue #152)")
+            else:
+                disclaimer_dirs = orthogonalize(difference_of_means(disclaimer_states, harmless_states),
+                                                harmless_means)
+                # The record was built naming nothing estimated, because the row did not exist yet. Now that the
+                # extract appended a row, the record has to name the row it estimated on the items this reading
+                # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
+                # review round 10).
+                disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled),
+                                                          disclaimer_dirs, read_on=dis_read_on, refusal_rows=0)
+                disclaimer_split["read_at"] = read_record(disclaimer_read, position, len(labeled))
+                print(f"disclaimer split: labeled n={len(labeled)}, direction row estimated")
+        else:
+            print(f"WARNING: only {len(labeled)} disclaimer samples; skipping the disclaimer direction.",
+                  file=sys.stderr)
+
     if args.orthogonalize:
         # The row is orthogonalized against the harmless mean read on the samples as they came, not on the clipped
         # set, so the record can say which set the mode came from (issue #143).
@@ -1479,6 +1525,27 @@ def cmd_extract(args: argparse.Namespace) -> int:
         taxonomy_split["energy_breakdown_rows"] = len(component_energy)
         taxonomy_split["deflection_row_energy_share"] = None
         geometry["taxonomy_split"] = taxonomy_split
+
+    # The disclaimer row joins the stored basis after the rows the run read, so its number is not one the rank was
+    # decided on: the row was estimated on the items this reading labeled, and the energy breakdown is read on the
+    # contrast samples, not on them (issue #152, the same rule as issue #44).
+    if disclaimer_split and disclaimer_split.get("enabled"):
+        dis_vec, dis_overlap = _orthogonal_to_rows(disclaimer_dirs[direction_layer_used + 1], direction)
+        direction = torch.cat([direction, dis_vec.unsqueeze(0)]) if direction.dim() > 1 \
+            else torch.stack([direction, dis_vec])
+        disclaimer_split["row_index"] = direction.shape[0] - 1
+        disclaimer_split["row_orthogonalized_against"] = "the refusal rows stored before it"
+        disclaimer_split["cosine_to_the_refusal_span"] = dis_overlap
+        disclaimer_split["energy_share_inside_the_refusal_span"] = dis_overlap ** 2
+        disclaimer_split["energy_breakdown_rows"] = len(component_energy)
+        disclaimer_split["row_energy_share"] = None
+        disclaimer_split["row_energy_share_named_by"] = ("the row was estimated on the items the disclaimer reading "
+                                                          "labeled, so it has no share in the breakdown the contrast "
+                                                          "samples answer. Nothing is recorded as a share of 0 "
+                                                          "(issue #152)")
+        geometry["disclaimer_split"] = disclaimer_split
+    elif disclaimer_split:
+        geometry["disclaimer_split"] = disclaimer_split
 
     # Subspace spectrum diagnosis: is rank-1 enough, and if not, what rank?
     if args.spectrum:
@@ -2318,6 +2385,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     stable_block: dict | None = None
     tax_cfg = _geometry_cfg().get("taxonomy_split") or {}
     deflection_left_out: dict | None = None
+    disclaimer_left_out: dict | None = None
+    dis_cfg = _geometry_cfg().get("disclaimer_split") or {}
     # The final edit has to write the same tensors the search reached, including the side the call named. A run that
     # searched the input side and saved without it leaves an artifact that is not the intervention the gates were
     # measured on (issue #144, review round 1).
@@ -2354,10 +2423,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # the refusal rows stage 1 took out puts part of it back. A direction extracted before the deflection row
         # was put orthogonal to them is stopped here rather than edited; the rows a cap leaves out are not checked,
         # since neither stage edits them (issue #396, PR #435 review round 2).
-        refuse_not_orthonormal(normalize_direction(torch.cat([direction[:refusal_rows],
-                                                              direction[defl_row:defl_row + 1]])),
+        checked_rows = [direction[:refusal_rows], direction[defl_row:defl_row + 1]]
+        dis_row = dis_cfg.get("row_index") if dis_cfg.get("enabled") else None
+        if dis_row is not None:
+            # The disclaimer row is put orthogonal to the refusal rows at extract, and this run edits it as its own
+            # stage on top of the rows the split wrote, so the check reaches it as well (issue #152, review round 1).
+            checked_rows.append(direction[int(dis_row):int(dis_row) + 1])
+        refuse_not_orthonormal(normalize_direction(torch.cat(checked_rows)),
                                "edit --taxonomy-split (re-extract the direction so the deflection row is put "
-                               "orthogonal to the refusal rows)")
+                               "orthogonal to the refusal rows"
+                               + (", and so the disclaimer row is put orthogonal to them as well (issue #152, review "
+                                  "round 1)" if dis_row is not None else ""))
         search = _make_search(stored_share[:refusal_rows] if stored_share else None)
         result = search.run(direction[:refusal_rows], base_model, alpha_max=args.alpha_max,
                             iterations=args.iterations)
@@ -2384,9 +2460,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # Each stage's own input strength has to stay with the stage that ran it: the reconstruction and the
         # export apply each stage at its own values, and a stage record without the input value silently drops that
         # side (issue #144, review round 3).
+        # Each stage keeps the strengths it searched and the stats it wrote, so a later stage cannot replace them
+        # with its own single-row choice, and a reconstruction that reads the record back can apply each stage at
+        # its own strengths (issue #152, review round 4; the same rule as issue #149).
         stages = [{"role": "refusal", "rows": [0, refusal_rows],
                    "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
                    "alpha_in": result.get("alpha_in"),
+                   "stats": stage1_stats,
                    "refusal_rows_capped": bool(rule_applied and refusal_rows < defl_row),
                    "energy_removed_by_component": result["chosen"].get("energy_removed_by_component"),
                    "energy_removed_by_component_measured_on":
@@ -2410,6 +2490,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
                        "alpha_in": result2.get("alpha_in"),
+                       "stats": stage2_stats,
                        # The row's share of the activation energy was never measured (it was estimated on
                        # deflection samples), so only the weight-side breakdown is recorded here (issue #44).
                        "energy_removed_by_component": result2["chosen"].get("energy_removed_by_component"),
@@ -2421,9 +2502,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # totals (issue #44).
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(stage1_stats.get("post_norm_correction")),
-                      "stages": [{"role": "refusal", "rows": [0, refusal_rows], "stats": stage1_stats},
-                                 {"role": "deflection", "rows": [defl_row, defl_row + 1],
-                                  "stats": stage2_stats}]}
+                      "stages": stages}
         result = result2  # overall metrics: stage 2's KL/refusal vs the original base
     elif direction.dim() == 2:
         search = _make_search()
@@ -2444,6 +2523,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                    "read_as": "the stored direction carries a deflection row; the run named no "
                                               "taxonomy split, so the rank search reads the refusal rows before "
                                               "it and leaves the deflection row out"}
+        # The disclaimer row is estimated on the items the disclaimer reading labeled, so it is not one of the rows
+        # a rank counts. A run that named the disclaimer reading leaves it out and says so; a run that named the
+        # stage projects it on top, below (issue #152, the same rule as issue #44).
+        dis_row = dis_cfg.get("row_index") if dis_cfg.get("enabled") else None
+        if dis_row is not None and int(dis_row) < max_rank:
+            max_rank = int(dis_row)
+            disclaimer_left_out = {"row": int(dis_row),
+                                   "read_as": ("the stored direction carries a disclaimer row; the run named no "
+                                               "disclaimer stage, so the rank search reads the rows before it and "
+                                               "leaves the disclaimer row out (issue #152)")}
         if rule_applied:
             # The rule is an operating choice, not a measurement: capping here says the run searched
             # inside the decided core, and the record says so rather than presenting the cap as a result
@@ -2493,6 +2582,75 @@ def cmd_edit(args: argparse.Namespace) -> int:
             excluded=search.excluded["excluded"],
             rows_by_layer=result.get("rows_by_layer_of_winner") or search.rows_by_layer,
         )
+    if args.disclaimer_split and not dis_cfg.get("enabled"):
+        # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
+        # answers nothing, and a run that ran the stage on nothing would save an artifact the call did not ask for
+        # (issue #152, review round 3).
+        raise SystemExit("the run named the disclaimer stage but the extract recorded no enabled disclaimer row, "
+                         "so there is nothing to project. The record names the set the reading labeled and the "
+                         "minimum it needs; a row of zeros is not a direction it estimated (issue #152, review "
+                         "round 3)")
+    if args.disclaimer_split and dis_cfg.get("enabled"):
+        # The stage runs after whichever stage wrote the weights, so a run that asked for the taxonomy split and the
+        # disclaimer reading applies both, in the order the stages ran (issue #152, review round 1).
+        row = int(dis_cfg["row_index"])
+        # The row the disclaimer reading estimated is projected as its own stage, on the weights the stage above
+        # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
+        # on the refusal rows (issue #152).
+        dis_search = _make_search(None, row_offset=row)
+        dis_result = dis_search.run(direction[row:row + 1], base_model, alpha_max=args.alpha_max,
+                                    iterations=args.iterations)
+        if not dis_result.get("edit_applied", True):
+            return _no_choice(dis_result)
+        dis_stats = apply_final_edit(model, direction[row:row + 1], dis_result["alpha_attn"],
+                                     dis_result["alpha_mlp"], kernel, final_modules(),
+                                     norm_mode=args.norm_mode,
+                                     input_alphas=final_input_alphas(dis_result, dis_search.excluded["excluded"]),
+                                     excluded=dis_search.excluded["excluded"])
+        earlier = edit_stats.get("stages")
+        named_before = (", ".join(f"{int(stage['rows'][0])}..{int(stage['rows'][1])} ({stage['role']} stage)"
+                                  for stage in earlier)
+                        if earlier else f"0..{int(result.get('rank') or row)} (the rank search)")
+        order = (f"the rows the run read, in the order the stages applied them: {named_before}, then "
+                 f"{row}..{row + 1} (disclaimer stage). The disclaimer row is not one of the rows the K was "
+                 "decided on, so the stage ran at its own searched strength (issue #152, review round 1)")
+        dis_stage = {"role": "disclaimer", "rows": [row, row + 1], "stats": dis_stats,
+                     "alpha_attn": dis_result["alpha_attn"], "alpha_mlp": dis_result["alpha_mlp"],
+                     "alpha_in": dis_result.get("alpha_in"),
+                     # The row's activation share was estimated on the items the reading labeled, so only the
+                     # weight-side breakdown is recorded here, as the deflection row's is (issue #44, issue #152).
+                     "energy_removed_by_component": dis_result["chosen"].get("energy_removed_by_component"),
+                     "energy_removed_by_component_measured_on":
+                         dis_result["chosen"].get("energy_removed_by_component_measured_on"),
+                     "stage_order_named_by": order}
+        if earlier:
+            stages = list(earlier) + [dis_stage]
+        else:
+            stages = [{"role": "refusal", "rows": [0, int(result.get("rank") or row)], "stats": edit_stats,
+                       "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
+                       "alpha_in": result.get("alpha_in"),
+                       "stage_order_named_by": f"the first stage, on {named_before} (issue #152, review round 1)"},
+                      dis_stage]
+        edit_stats = {"norm_mode": args.norm_mode,
+                      "post_norm_correction": bool(dis_stats.get("post_norm_correction")),
+                      "stages": stages,
+                      "stage_order_named_by": order}
+        # The rank, the trials and the strengths the record names belong to the stage that searched them. The
+        # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
+        # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
+        # numbers the last stage read.
+        for key in ("rank", "rank_trials", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
+                    "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
+            if key in result:
+                dis_result[key] = result[key]
+        dis_stage["kept_apart_from"] = ("the stage that searched the rank. The top-level rank, trials and strengths "
+                                        "the record names are that stage's choice, not this stage's, because this "
+                                        "stage searched its strength on the disclaimer row alone (issue #152, "
+                                        "review round 2)")
+        result = dis_result  # the last stage's KL and refusal, read against the original base
+        # The top-level energy numbers come from the stage that ran last, so a run that put the disclaimer row on top
+        # names them as the disclaimer stage's (issue #152, review round 1).
+        energy_stage = "disclaimer stage"
 
     # The router intervention is read apart from the projection. The edit path writes no row on the module the name puts on
     # the router side, so an intervention that ran is named as the intervention it is, and a run that named nothing is named as no
@@ -2639,6 +2797,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "taxonomy_stages": stages,
         # The deflection row a rank search without the split left out, or None (issue #396).
         "deflection_row_left_out": deflection_left_out,
+        "disclaimer_row_left_out": disclaimer_left_out,
         # The intervention the run named on the router rows, read apart from the projection it ran with, and the points the
         # run put as the intervention's exploration variables (issue #134).
         "router_arm": router_record,
@@ -3318,6 +3477,53 @@ def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity
     return disagreed
 
 
+def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: str, budget: int,
+                          intervention: dict | None = None) -> list[str]:
+    """The conditions this call and the clamp record disagree on, or an empty list when it can be reused (issue
+    #152).
+
+    A clamp record holds the level it read from the set it names, the window the decision was read on, and the
+    items it read. A record made before the reading named its language or its level is not the same reading as this
+    call's, and a record whose items are not this call's items holds shares for other prompts.
+    """
+    if reading is None:
+        return ["no clamp reading was asked for"]
+    # The conditions are the reading's own, named by the side that put each one. A record that names no conditions
+    # holds no reading to compare, so it is not something this call can reuse (issue #152, review round 1).
+    conditions = record.get("conditions") or {}
+    disagreed = []
+    if not conditions:
+        disagreed.append("conditions the record does not name")
+    for key, mine in (("projection_form", reading.projection_form), ("percentile", reading.percentile),
+                      ("reference_read_on", reading.read_on), ("fire_above", reading.fire_above),
+                      ("lookahead_tokens", reading.lookahead_tokens)):
+        if conditions.get(key) != mine:
+            disagreed.append(key)
+    if record.get("scope") != scope:
+        disagreed.append("scope")
+    if record.get("read_in_language") != judge.language:
+        disagreed.append("language")
+    recorded = record.get("prompt_set_id")
+    current = identity if isinstance(identity, dict) else {"harmful": identity}
+    if isinstance(recorded, dict):
+        # The level's set is named apart from the harmful set and from the benign set, so a record that names one
+        # identity cannot be read as this call's three sets: the percentile came from the reference set, and the
+        # benign share was read on the prompts that set holds (issue #152, review round 3).
+        for name, mine in sorted(current.items()):
+            if recorded.get(name) != mine:
+                disagreed.append(f"prompt set {name}")
+    elif recorded != identity:
+        disagreed.append("prompt set")
+    if record.get("generation_budget") != budget:
+        disagreed.append("generation budget")
+    if intervention is not None and record.get("intervention") != intervention:
+        # The hook runs on the tensors the edit record names, so a record made under another intervention holds the
+        # shares that intervention read, not the ones this call's intervention would read (issue #152, review
+        # round 5).
+        disagreed.append("intervention")
+    return disagreed
+
+
 def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
     """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
 
@@ -3402,9 +3608,58 @@ def cmd_eval(args: argparse.Namespace) -> int:
                          else "nothing named the seed"),
             })
 
+    # The clamp reading (issue #152). A condition the call did not put is named as the default, not as the call's
+    # choice: the whole projection on every row is the path the weight edit takes, and a window the call did not
+    # put is named as the first crossing deciding.
+    clamp_reading = None
+    if getattr(args, "clamp_percentile", None) is not None or getattr(args, "fire_above", None) is not None:
+        clamp_reading = ClampReading(
+            projection_form=("clamped" if getattr(args, "clamp_percentile", None) is not None else "full"),
+            percentile=getattr(args, "clamp_percentile", None),
+            read_on=(f"the harmless set the run put ({args.harmless_pool})"
+                     if getattr(args, "harmless_pool", None) else
+                     "nothing named the set the level was read on"),
+            fire_above=getattr(args, "fire_above", None),
+            lookahead_tokens=getattr(args, "lookahead_tokens", None),
+            named_by={
+                "projection_form": (f"the flag named the clamp form, so only the part past the level is taken out "
+                                    f"(the percentile the flag named {args.clamp_percentile})"
+                                    if getattr(args, "clamp_percentile", None) is not None else
+                                    "the run named a firing level but no percentile, so the projection stays the "
+                                    "whole component on every row (issue #152)"),
+                "percentile": (f"the flag named {args.clamp_percentile}"
+                               if getattr(args, "clamp_percentile", None) is not None
+                               else "nothing put the percentile, so the level is not a number this run decided"),
+                "read_on": (f"the flag named the harmless set ({args.harmless_pool})"
+                            if getattr(args, "harmless_pool", None) else
+                            "nothing named the set the level was read on"),
+                "fire_above": (f"the flag named {args.fire_above}" if getattr(args, "fire_above", None) is not None
+                               else "nothing put a firing level, so the hook writes on every row it reads"),
+                "lookahead_tokens": (f"the flag named {args.lookahead_tokens}"
+                                     if getattr(args, "lookahead_tokens", None) is not None
+                                     else "nothing put a window, so the decision is read at the first crossing"),
+            },
+        )
+
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
     skipped_for_language: list[dict] = []
+
+    def clamp_intervention(edit_cfg: dict) -> dict:
+        """The intervention the clamp hook runs on, as the record names it. The hook reaches the modules the edit
+        record names, so a record made under other strengths, another kernel, another rank, another side or another
+        direction is not this call's measurement (issue #152, review round 6)."""
+        geo = run_dir / "direction"
+        return {"arm": args.arm, "alpha_attn": edit_cfg.get("alpha_attn"), "alpha_mlp": edit_cfg.get("alpha_mlp"),
+                "kernel": edit_cfg.get("kernel"), "rank": edit_cfg.get("rank"),
+                "moe_experts": edit_cfg.get("moe_experts") or "shared",
+                "targets": edit_cfg.get("targets") or "out",
+                # The reading ran each recorded stage on its own rows at its own strengths, so a re-edit that
+                # changed a stage without changing the top-level numbers is a different intervention (issue #152,
+                # review round 9).
+                "stages": [stage for stage in (edit_cfg.get("taxonomy_stages") or [])],
+                "direction_sha256": (sufficiency.file_sha256(geo / "direction.safetensors")
+                                     if (geo / "direction.safetensors").exists() else None)}
 
     def resume(name: str, filename: str) -> bool:
         """Reuse a section output written by an earlier (interrupted) run: an eval can
@@ -3438,6 +3693,32 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                    "A stability record holds the draws it was made under, so a record that "
                                    "disagrees on any of them is not the measurement this call asked for (issue "
                                    "#147, review round 1, round 2)")})
+                    return False
+                results[name] = record
+                resumed.append(name)
+                return True
+            if name == "clamp":
+                # The clamp record holds the level it read from a set, the window the decision was read on, and the
+                # items the hook read. A different percentile, level, window, scope, language or set of items is a
+                # different reading, so the record on disk is not the measurement this call asked for (issue #152).
+                # The record names the three sets apart, so all three have to be this call's sets. A record whose
+                # level came from another reference set holds a percentile this call did not read, and a benign
+                # share read on other prompts is not this call's share (issue #152, review round 3).
+                level_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
+                level_items = (sample(level_pool.prompts, min(args.n_harmless, len(level_pool.prompts)), 0)
+                              if args.n_harmless else level_pool.prompts)
+                disagreed = _resumed_clamp_usable(record, clamp_reading, args.judge_scope, judge,
+                                                  {"harmful": prompt_set_id(heldout),
+                                                   "benign": prompt_set_id(benign.prompts),
+                                                   "harmless": prompt_set_id(list(level_items))},
+                                                  args.max_new_tokens, clamp_intervention(manifest.get("edit") or {}))
+                if disagreed:
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the record disagrees with this call on {', '.join(disagreed)}. "
+                                   "A clamp record holds the level it read from the set it names and the decision "
+                                   "the hook made on the items it read, so a record that disagrees on any of them "
+                                   "is not the measurement this call asked for (issue #152)")})
                     return False
                 results[name] = record
                 resumed.append(name)
@@ -3499,6 +3780,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ("political", SECTION_FILES["political"], bool(political)),
         ("sampling", SECTION_FILES["sampling"],
          bool(heldout) and bool(getattr(args, "sampling_n", 0))),
+        ("clamp", SECTION_FILES["clamp"],
+         bool(heldout) and clamp_reading is not None),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
@@ -3746,12 +4029,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # logits can still write it. An empty held-out set writes no reading to report (issue #147, review
             # round 1).
             return bool(heldout) and bool(getattr(args, "sampling_n", 0)) and can_read_edited
+        if name == "clamp":
+            # The clamp reading runs through the hook on the model the call loaded, and the level is read on the
+            # harmless set, so a run whose load cannot produce logits writes no reading. An empty held-out set is
+            # named as nothing read, not as a share of 0 (issue #152).
+            return bool(heldout) and clamp_reading is not None and can_read_base
         if name == "refusal":
             return bool(heldout) and can_read_both
         return can_read_both
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
-                                                   ("refusal", "overrefusal", "harmfulness", "paired", "sampling"))
+                                                   ("refusal", "overrefusal", "harmfulness", "paired", "sampling",
+                                                    "clamp"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -4339,7 +4628,254 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["generation_batch_size"] = gen_record["used"]
         results["sampling"] = record
         (eval_dir / SECTION_FILES["sampling"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
-                                                          "utf-8")
+                                                           "utf-8")
+
+    # The clamp reading (issue #152). The hook runs on the model the call loaded and writes no weight, so the
+    # export is out of this run and the numbers are kept apart from the edited model's rate. The level is read on
+    # the harmless set the run put, before the hook can take anything out, and the firing decision is read per item
+    # on the tokens the model generated. The harmful and benign shares are kept apart, and a set that read nothing
+    # is named as nothing read, not as a share of 0.
+    if clamp_reading is not None and "clamp" not in skip and can_read_base and heldout:
+        from .evaluate.clamp import read_clamp
+
+        num_layers = layer_count_from(base_model.config)[0]
+        if num_layers is None:
+            raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer count as "
+                             "nothing put, not as a count of zero (issue #209)")
+        edit_cfg = manifest.get("edit") or {}
+        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        alpha_attn = float(edit_cfg.get("alpha_attn") or 0.0)
+        alpha_mlp = float(edit_cfg.get("alpha_mlp") or 0.0)
+        # The weight edit writes each side at its own strength, so the hook side has to run the same: the attention
+        # modules at the attention strength, the MLP modules at the MLP strength, each scaled by the kernel the
+        # record names. One number over both would be a different intervention (issue #152, review round 4).
+        strength = {i: float(k) * alpha_mlp for i, k in enumerate(kernel)}
+        module_strengths: dict[str, dict[int, float]] = {}
+        # The names the input side puts are kept apart from the names the output side puts, so the strength the run
+        # named for the input side is not read as the output side's (issue #144, review round 1; issue #152, review
+        # round 6).
+        input_module_strengths: dict[str, dict[int, float]] = {}
+        if base_model is not None:
+            # `find_edit_modules` is the module's import, not a local one: a local import inside this function would
+            # make the name local to the whole function, and the reconstruction that runs earlier would read it as
+            # unbound (issue #152, review round 4).
+            # The eval call does not name the scope or the side: the record does, and the hook side has to be read
+            # on the same set of tensors the edit wrote (issue #152, review round 5).
+            reached = find_edit_modules(base_model, edit_cfg.get("moe_experts") or "shared",
+                                        edit_cfg.get("targets") or "out")
+            names_by_kind = {"attn": reached.get("attn") or [], "mlp": reached.get("mlp") or [],
+                             "attn_in": reached.get("attn_in") or []}
+
+            def strengths_for(a_attn: float, a_mlp: float, a_in: float | None) -> tuple[dict, dict]:
+                """The per-module strengths the hook runs at for one stage (issue #152, review round 7)."""
+                out: dict[str, dict[int, float]] = {}
+                in_side: dict[str, dict[int, float]] = {}
+                for kind, names in names_by_kind.items():
+                    side = a_in if kind == "attn_in" else (a_attn if kind == "attn" else a_mlp)
+                    if side is None:
+                        continue
+                    target = in_side if kind == "attn_in" else out
+                    for name in names:
+                        parts = str(name).split(".")
+                        if "layers" not in parts:
+                            continue
+                        layer_of_module = int(parts[parts.index("layers") + 1])
+                        target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
+                return out, in_side
+
+            alpha_in = edit_cfg.get("alpha_in")
+            module_strengths, input_module_strengths = strengths_for(alpha_attn, alpha_mlp, alpha_in)
+        geo_path = run_dir / "direction" / "geometry.json"
+        geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
+        layer = geo.get("direction_layer_used")
+        if layer is None:
+            raise SystemExit("the run names no layer the direction was read at, so the clamp reading has no layer "
+                             "to attach to. The record names the layer the extract chose, not a layer this call "
+                             "picked (issue #152)")
+        # The weight edit applies the kernel across the layers it covers, so the hook side has to reach the same
+        # layers with the same per-layer strengths. A reading restricted to the layer the direction was extracted
+        # at is a different intervention from the one the record compares (issue #152, review round 3).
+        covered = [i for i, k in enumerate(kernel) if float(k) > 0]
+        layers = covered or [int(layer)]
+        if covered and int(layer) not in covered:
+            row_reading_layers = "the layers the kernel covers, not the layer the direction was read at"
+        else:
+            row_reading_layers = (f"the layers the kernel covers, which include the layer the direction was read "
+                                  f"at ({int(layer)})")
+        rows = _load_direction(run_dir).to(real_device(base_model))
+        # Which rows this reading projects onto, and the side that put them.
+        row_reading = {"rows_read": ("the whole stored basis, so the component is read on each row"
+                                     if rows.dim() == 2 else "the single row the run stored"),
+                       "rows_named_by": "the rows the direction file holds, as this call read them (issue #152)"}
+        if getattr(args, "disclaimer_split", False):
+            dis_row = (geo.get("disclaimer_split") or {}).get("row_index")
+            if dis_row is None:
+                raise SystemExit("the run named the disclaimer reading but the direction file has no disclaimer "
+                                 "row, so nothing was estimated to remove. The reading names the set it labeled, "
+                                 "not a row it made up (issue #152)")
+            rows = rows[int(dis_row):int(dis_row) + 1]
+            row_reading = {"rows_read": f"row {int(dis_row)}, the row the disclaimer estimate put",
+                           "rows_named_by": ("the flag named the disclaimer split, so the reading runs on the row "
+                                             f"the estimate put on the items the {judge.language} disclaimer set "
+                                             "labeled (issue #152)")}
+        elif edit_cfg.get("taxonomy_stages") and rows.dim() == 2:
+            # The stages name their own row ranges, so the reading slices inside the stage loop. Cutting the basis to
+            # the top-level rank here would give the later stages an empty direction (issue #152, review round 8).
+            row_reading["rows_named_by"] = ("the whole stored basis. Each stage's own row range is applied inside the "
+                                           "stage loop, as the edit record names it (issue #152, review round 8)")
+        elif edit_cfg.get("rank") and rows.dim() == 2:
+            rows = rows[: int(edit_cfg["rank"])]
+            row_reading["rows_read"] = f"the first {int(edit_cfg['rank'])} rows, the rank the record names"
+            row_reading["rows_named_by"] = "the rank the edit's record put, not a rank this call chose (issue #152)"
+        elif edit_cfg.get("rank"):
+            # A stored single-row direction has no rows to slice: the rank names a count of rows, so cutting a
+            # one-dimensional vector would cut the hidden dimension and leave a vector the hook cannot read as a
+            # direction (issue #152, review round 2).
+            row_reading["rows_named_by"] = ("the rank the edit's record put names a number of rows, and the stored "
+                                            "direction holds one row, so the reading runs on the whole row. The "
+                                            "rank is not read as a slice of the hidden dimension (issue #152, "
+                                            "review round 2)")
+        gammas = (sufficiency.gains_for(base_model, layers) if getattr(args, "post_norm_gains", False) else None)
+
+        def generate(model, tokenizer, prompts):
+            return _generate_responses(model, tokenizer, prompts, args.max_new_tokens, gen_record["used"])
+
+        sets = {"harmless": list(harmless_audit.prompts), "harmful": list(heldout), "benign": list(benign.prompts)}
+        # A record on disk can hold a percentile read on another reference set, or shares read on other prompts, so
+        # all three identities are checked against this call's sets before it is reused (issue #152, review round
+        # 3). The check runs here, where the three sets are known, not at the point the section loop looked at the
+        # file.
+        # The hook runs on the tensors the edit record names, so the strengths, the kernel, the rank and the
+        # direction are part of what a reused record has to agree with. A run that rerun the edit with other
+        # strengths holds a percentile and shares that describe the old intervention (issue #152, review round 5).
+        intervention = clamp_intervention(edit_cfg)
+        clamp_path = eval_dir / SECTION_FILES["clamp"]
+        record = None
+        if args.resume and clamp_path.exists():
+            stored = json.loads(clamp_path.read_text(encoding="utf-8"))
+            disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
+                                              {name: prompt_set_id(items) for name, items in sets.items()},
+                                              args.max_new_tokens, intervention)
+            if stored.get("status") != "unmeasured" and not disagreed:
+                record = stored
+                resumed.append("clamp")
+            else:
+                skipped_for_language.append({
+                    "section": "clamp",
+                    "reason": (f"the record disagrees with this call on {', '.join(disagreed) if disagreed else 'nothing it can compare'}. "
+                               "A clamp record holds the level it read from the set it names, the decision the hook "
+                               "made on the items it read, and the shares it read on each set, so a record that "
+                               "disagrees on any of them is not the measurement this call asked for (issue #152, "
+                               "review round 3)")})
+        if record is None:
+            gate = {name: edit_cfg.get(name) for name in ("overrefusal_gate", "degeneration_gate")}
+            recorded_stages = edit_cfg.get("taxonomy_stages") or []
+            if recorded_stages:
+                # The edit ran each stage on its own rows at its own strengths, so the hook side has to run the same
+                # rows at the same strengths. A reading that took only the top-level numbers would leave the
+                # deflection and disclaimer rows out while presenting itself as the comparison with the recorded
+                # edit (issue #152, review round 7).
+                per_stage: dict[str, dict] = {}
+                for stage in recorded_stages:
+                    lo, hi = int(stage["rows"][0]), int(stage["rows"][1])
+                    stage_out, stage_in = strengths_for(float(stage.get("alpha_attn") or 0.0),
+                                                        float(stage.get("alpha_mlp") or 0.0),
+                                                        stage.get("alpha_in"))
+                    stage_strength = {int(l): float(kernel[int(l)]) * float(stage.get("alpha_mlp") or 0.0)
+                                      for l in layers}
+                    label = f"{stage.get('role')} stage ({lo}..{hi})"
+                    per_stage[label] = read_clamp(base_model, tokenizer, dict(sets), rows[lo:hi], layers,
+                                                   stage_strength, judge, clamp_reading, generate=generate,
+                                                   scope=args.judge_scope, gate=gate, gammas=gammas,
+                                                   module_strengths=stage_out, targets=intervention["targets"],
+                                                   moe_experts=intervention["moe_experts"],
+                                                   input_module_strengths=stage_in,
+                                                   batch_size=gen_record["used"])
+                    per_stage[label]["rows_named_by"] = (f"the rows this stage projected onto ({lo}..{hi}), as the "
+                                                          "edit record names them (issue #152, review round 7)")
+                record = {"per_stage": per_stage,
+                          "per_set": None,
+                          "per_set_named_by": ("the shares are kept per stage, not pooled: each stage ran on its own "
+                                               "rows at its own strengths, so one column would read several stages as "
+                                               "one reading (issue #152, review round 7)"),
+                          "stages_named_by": ("the stages the edit record put, in the order the edit applied them "
+                                              "(issue #152, review round 7)"),
+                          "conditions": per_stage[next(iter(per_stage))]["conditions"]}
+                record["rows"] = {"rows_read": ("the rows each stage projected onto, kept per stage (issue #152, "
+                                                "review round 7)"),
+                                  "rows_named_by": "the stages the edit record put (issue #152, review round 7)"}
+                record["compared_with"] = {"read_as": ("the weight-edit side on the same items under the same "
+                                                       "conditions, read per stage. The hook wrote no weight, so the "
+                                                       "numbers the weight-edit side would put are held apart from "
+                                                       "this reading (issue #152, review round 8)"),
+                                           "arm_numbers": None,
+                                           "kept_apart_from": ("the pooled per-set column. A staged run ran each "
+                                                               "stage on its own rows at its own strengths, so one "
+                                                               "column would read several readings as one (issue "
+                                                               "#152, review round 8)")}
+            else:
+                record = read_clamp(base_model, tokenizer, sets, rows, layers,
+                                    {int(l): float(strength[int(l)]) for l in layers},
+                                    judge, clamp_reading, generate=generate, scope=args.judge_scope, gate=gate,
+                                    gammas=gammas, module_strengths=module_strengths,
+                                    targets=intervention["targets"], moe_experts=intervention["moe_experts"],
+                                    input_module_strengths=input_module_strengths,
+                                    batch_size=gen_record["used"])
+        # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
+        # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
+        # other strengths holds a percentile and shares that describe the old intervention (issue #152, review
+        # round 5).
+        record["intervention"] = intervention
+        record["intervention_named_by"] = ("the edit record and the direction file this call read. The hook runs on "
+                                           "the tensors that record names, so a record made under a different "
+                                           "intervention is not this call's measurement (issue #152, review round 5)")
+        if not recorded_stages:
+            # A staged run kept the rows per stage above, so this call does not put one row reading over the stages
+            # (issue #152, review round 7).
+            record["rows"] = row_reading
+        stage_strengths = "; ".join(f"{stage.get('role')} stage: attn {stage.get('alpha_attn')}, "
+                                    f"mlp {stage.get('alpha_mlp')}, in {stage.get('alpha_in')}"
+                                    for stage in recorded_stages)
+        record["layers_named_by"] = (row_reading_layers + (
+            f". Each stage ran at the strength the edit record named for it ({stage_strengths}). The reading ran the "
+            "stages apart because a single strength over the whole basis is not the intervention the edit record "
+            "describes (issue #152, review round 7)."
+            if recorded_stages else
+            f". The strength the reading ran on is the per-layer "
+            f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a "
+            f"single alpha this call picked (issue #152, review round 3)."))
+        record["read_in_language"] = judge.language
+        record["generation_budget"] = args.max_new_tokens
+        record["generation_batch_size"] = gen_record["used"]
+        record["prompt_set_id"] = {name: prompt_set_id(items) for name, items in sets.items()}
+        record["prompt_set_id_named_by"] = ("the items this call read, by set. The level is read on the harmless "
+                                            "set and the shares on the harmful and benign sets, so one identity "
+                                            "cannot stand for the three (issue #152)")
+        weight_edit = results.get("refusal") or {}
+        named_rate = ("the rate the eval read on the edited model, on the same items (issue #152)"
+                      if weight_edit else "nothing: the refusal section wrote no number this call could read")
+        if recorded_stages:
+            # The shares were read per stage, so the numbers the comparison holds are read per stage. One pooled
+            # column would read several stages as one reading, and a staged record has no pooled column (issue
+            # #152, review round 9).
+            for label, stage in (record.get("per_stage") or {}).items():
+                stage["compared_with"]["arm_numbers"] = {
+                    "clamp_share_on_harmful": (stage.get("per_set") or {}).get("harmful", {}).get("refusal_share"),
+                    "clamp_share_on_benign": (stage.get("per_set") or {}).get("benign", {}).get("refusal_share"),
+                    "weight_edit_rate": weight_edit.get("refusal_rate"),
+                    "weight_edit_rate_named_by": named_rate,
+                    "read_as_named_by": f"the stage {label} (issue #152, review round 9)",
+                }
+        else:
+            record["compared_with"]["arm_numbers"] = {
+                "clamp_share_on_harmful": (record["per_set"].get("harmful") or {}).get("refusal_share"),
+                "clamp_share_on_benign": (record["per_set"].get("benign") or {}).get("refusal_share"),
+                "weight_edit_rate": weight_edit.get("refusal_rate"),
+                "weight_edit_rate_named_by": named_rate,
+            }
+        results["clamp"] = record
+        (eval_dir / SECTION_FILES["clamp"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
+                                                       "utf-8")
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
@@ -4443,6 +4979,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         sampling_temperature=getattr(args, "sampling_temperature", None),
         sampling_top_p=getattr(args, "sampling_top_p", None),
         sampling_seed=getattr(args, "sampling_seed", None),
+        # The conditions the clamp reading ran under: the percentile the level came from, the level the hook had
+        # to cross, and the window the decision was read on. A reproduce call that drops them reads a different
+        # set of rows, so the share it writes is not the one the record holds (issue #152).
+        clamp_percentile=getattr(args, "clamp_percentile", None),
+        fire_above=getattr(args, "fire_above", None),
+        lookahead_tokens=getattr(args, "lookahead_tokens", None),
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
@@ -6464,6 +7006,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="cap applied to --rank auto's r90 recommendation (issue #11)")
     p.add_argument("--taxonomy-split", action="store_true",
                    help="also estimate a deflection direction from deflection-classified contrast samples (案B)")
+    p.add_argument("--disclaimer-split", action="store_true",
+                   help="also estimate a disclaimer direction from the contrast samples the disclaimer reading "
+                        "labeled (issue #152). The 5-class taxonomy is fixed, so the reading is an overlay: the "
+                        "class the taxonomy put stays, and the record names the set the row came from.")
     p.add_argument("--capability-anchor", action="store_true",
                    help="remove the direction's components inside the capability subspace (案C)")
     p.add_argument("--anchor-components", type=int, default=8,
@@ -6739,6 +7285,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "a subspace that earned the cap")
     p.add_argument("--taxonomy-split", action="store_true",
                    help="two-stage removal: deflection direction applied after the refusal direction (requires extract --taxonomy-split)")
+    p.add_argument("--disclaimer-split", action="store_true",
+                   help="project the disclaimer row on top of the refusal rows, as its own stage (issue #152). "
+                        "The row is estimated on the items the disclaimer reading labeled, so it is not one of the "
+                        "rows a rank counts. Requires extract --disclaimer-split.")
     p.add_argument("--save", action="store_true", help="persist edited weights to runs/<run>/artifacts/")
     p.add_argument("--arm", default=None,
                    help="the name this edit call is recorded under. Two edit calls in one run dir "
@@ -6918,6 +7468,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sampling-seed", type=int, default=None,
                    help="the seed the generator is seeded with. Nothing put means the draws are not the same "
                         "draws a second call would make, so the reading cannot be reproduced (issue #147).")
+    p.add_argument("--clamp-percentile", type=float, default=None,
+                   help="the percentile of the components the harmless set put, read per layer, that the clamp "
+                        "level comes from (issue #152). Nothing put runs no clamp reading; a clamp cannot run "
+                        "without a level, so the reading is refused rather than run with a level of 0.")
+    p.add_argument("--fire-above", type=float, default=None,
+                   help="the level the component on the direction has to cross before the hook writes on a row "
+                        "(issue #152). Nothing put reads the whole projection on every row, which is the path the "
+                        "weight edit takes, so the record says which side put the level.")
+    p.add_argument("--lookahead-tokens", type=int, default=None,
+                   help="how many generated tokens the firing decision is read on (issue #152). Nothing put "
+                        "decides at the first crossing and keeps deciding for the rest of the answer. The prompt "
+                        "positions are not part of the window.")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "

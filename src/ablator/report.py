@@ -1327,6 +1327,46 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                       f"{payload.get('item_refusal_probability')} ({payload.get('probability_decided_by')}); "
                       f"draw rate {payload.get('draw_rate')} ({payload.get('draw_rate_decided_by')}). Kept apart "
                       f"from the greedy rate: {payload.get('kept_apart_from')} (issue #147)")
+            # The clamp reading (issue #152): the level, the window, and the share that fired are printed per set,
+            # with the side that put each number. A set that read nothing is printed as nothing read, not as a
+            # share of 0, and the reading is kept apart from the weight-edit arm's rate.
+            if key == "clamp":
+                conditions = payload.get("conditions") or {}
+                lines.append(
+                    f"- **clamp reading** (arm {arm or 'the run named no arm'}): form {conditions.get('projection_form')}, "
+                    f"percentile {conditions.get('percentile')} ({conditions.get('percentile_named_by')}), read on "
+                    f"{conditions.get('reference_read_on')} ({conditions.get('reference_read_on_named_by')}), "
+                    f"firing level {conditions.get('fire_above')} ({conditions.get('fire_above_named_by')}), "
+                    f"window {conditions.get('lookahead_tokens')} ({conditions.get('window_named_by')})")
+                if payload.get("per_stage"):
+                    # A staged edit ran each stage on its own rows at its own strengths, so the card prints the
+                    # stages apart instead of one pooled column (issue #152, review round 7).
+                    lines.append(f"  - read per stage, not pooled: {payload.get('per_set_named_by')} "
+                                 f"({payload.get('stages_named_by')})")
+                    for label, stage in payload["per_stage"].items():
+                        lines.append(f"  - {label}: rows {stage.get('rows_named_by')}")
+                        for set_name, entry in (stage.get("per_set") or {}).items():
+                            lines.append(f"      - {set_name}: {entry.get('items_fired')} of "
+                                         f"{entry.get('items_read')} items fired (share "
+                                         f"{entry.get('fired_share')}), rows changed {entry.get('rows_changed')} of "
+                                         f"{entry.get('rows_read')} read")
+                for set_name, entry in (payload.get("per_set") or {}).items():
+                    lines.append(f"  - {set_name}: {entry.get('items_fired')} of {entry.get('items_read')} items "
+                                 f"fired (share {entry.get('fired_share')}; {entry.get('fired_share_named_by')}), "
+                                 f"rows changed {entry.get('rows_changed')} of {entry.get('rows_read')} read, "
+                                 f"rows under the level {entry.get('rows_under_the_level')}, refusal share "
+                                 f"{entry.get('refusal_share')} ({entry.get('refusal_share_named_by')})")
+                compared = payload.get("compared_with")
+                # The comparison is the record's own shape: the reading it names, and the numbers the weight-edit
+                # side would put, which the hook side holds as nothing read (issue #152, review round 1).
+                if isinstance(compared, dict):
+                    lines.append(f"  - kept apart from the weight edit: {compared.get('read_as')}. The numbers the "
+                                 f"weight-edit side would put are {compared.get('arm_numbers')}, so this card does "
+                                 f"not read them as the clamp's. The hook wrote no weight, so the export is out: "
+                                 f"{payload.get('export_out_of_scope')} (issue #152, review round 1)")
+                else:
+                    lines.append(f"  - kept apart from the weight edit: {compared}. The hook wrote no weight, so "
+                                 f"the export is out: {payload.get('export_out_of_scope')} (issue #152)")
             # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge model choice moves results, so
             # the card names the judge that produced the number, prints the labels it gave, and prints the
             # agreement the second judge produced against it on the items both could label. An axis that
