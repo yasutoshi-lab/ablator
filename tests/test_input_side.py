@@ -527,7 +527,7 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path):
     r[0] = 1.0
     save_file({"direction": r}, run_dir / "direction" / "direction.safetensors")
 
-    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--adapter"]) == 0
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--format", "adapter"]) == 0
     wrote = load_file(run_dir / "adapter" / "adapter_model.safetensors")
     keys = sorted(wrote)
     # The projection that reads the residual is in the write: on the output side alone it would not be.
