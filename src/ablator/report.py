@@ -29,7 +29,8 @@ SEED_MARK = "-seed"
 # The held-out set is taken from the harmful pool the run extracted from, so two runs that read the default
 # seed-split set from different source pools are different populations, not the same measurement read at
 # another seed (issue #73, PR #103 review round 14).
-POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "harmful_pool",
+POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "judge_language",
+              "harmful_pool",
               "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "selection_rule",
               "kl_budget", "refusal_target", "energy_budget",
               # The expert scope decides which tensors the arm acted on, so a run that reached only the shared
@@ -127,10 +128,17 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
     # names nothing (issue #73, PR #103 review round 13).
     named = {name: (side.get(name) if side.get(name) is not None else data.get(name))
              for name in ("generation_budget", "generation_batch_size", "scope", "judged_n", "heldout_n", "n",
-                          "prompt_set_id")}
+                          "prompt_set_id", "read_in_language")}
     return {
         "model": manifest.get("model"), "config": manifest.get("config"), "seed": manifest.get("seed"),
         "generation_budget": named.get("generation_budget"), "judge_scope": named.get("scope"),
+        # The pattern set the rate was read on is part of the conditions the pool compares: two runs that share
+        # everything else but judged the same answer in another language are not one measurement (issue #145,
+        # review round 10). A record that names no language was judged by the keyword rule on the English set, the
+        # way every recorded run did, so it is not read as a record that named nothing and cannot be pooled with a
+        # run that read another set.
+        "judge_language": (named.get("read_in_language")
+                           or ("en" if data.get("judge") in (None, "keyword") else None)),
         # The batch the read was produced on moves the number, so it is a condition the pool compares (issue #124).
         "generation_batch_size": named.get("generation_batch_size"),
         "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),

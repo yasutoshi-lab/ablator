@@ -33,7 +33,7 @@ DEGENERATION_THRESHOLD = 0.1
 # scope is a different measurement, not a before/after pair (issue #8).
 # `prompt_set_id` is the identity of the prompts the rates were measured on, not just their count: a
 # heal can only be read as before/after when both sides are the same prompts under the same conditions.
-SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "max_new_tokens", "suite")
+SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "judge_language", "max_new_tokens", "suite")
 
 
 def prompt_set_id(prompts: list[str]) -> str:
