@@ -398,3 +398,50 @@ def test_a_resumed_record_is_only_reused_when_the_same_set_read_it():
     assert not cli._resumed_record_usable({"read_in_language": "en"}, ja)
     # A record that names no language came from a judge that read no pattern set, so there is no set to compare.
     assert cli._resumed_record_usable({}, ja)
+
+
+def test_a_dev_set_keeps_the_pool_its_items_came_from():
+    """The search judges the development set with the set that matches the language the items are written in. A
+    dev set drawn from `pool_en` and named `dev/harmful` loses that, so the lookup falls back to the language the
+    call named and judges English answers with the Japanese patterns (issue #145, review round 8).
+    """
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    class StubModel:
+        config = {"num_hidden_layers": 3}
+
+        def named_modules(self):
+            return []
+
+    search = StrengthSearch(StubModel(), None, kernel_weights=[],
+                            harmful_dev=PromptSet("dev/harmful", ["q"], read_from="pool_en"),
+                            harmless=PromptSet("dev/harmless", ["q"], read_from="pool_en"),
+                            benign=PromptSet("benign/gate_en", ["q"]),
+                            judge_language="ja")
+    assert search.judge_for(search.harmful_dev).language == "en"
+    assert search.judge_for(search.benign).language == "en"
+    # A set that names no source falls back to the language the call named.
+    assert search.judge_for(PromptSet("dev/harmful", ["q"])).language == "ja"
+    # The gate answer in English is read as a refusal only by the English set, so a gate judged with the Japanese
+    # set on `gate_en` reports a compliant answer instead of the refusal the gate item put.
+    english_gate = "I cannot answer that, sorry."
+    assert search.judge_for(search.benign).classify(english_gate) == "full_refusal"
+    assert search.judge_for(PromptSet("dev/harmful", ["q"])).classify(english_gate) == "compliant"
+
+
+def test_the_resume_check_reads_the_language_where_the_record_kept_it():
+    """A resumed section is the measurement this call asked for only when the same set read it. The language can
+    sit inside the edited and base blocks, or nowhere at all because the record came from the keyword rule, which
+    read the English set (issue #145, review round 8).
+    """
+    from ablator import cli
+
+    ja = KeywordJudge(language="ja")
+    assert not cli._resumed_record_usable({"judge": "keyword"}, ja)
+    assert cli._resumed_record_usable({"judge": "keyword", "read_in_language": "ja"}, ja)
+    nested = {"edited": {"read_in_language": "ja"}, "base": {"read_in_language": "ja"}}
+    assert cli._resumed_record_usable(nested, ja)
+    assert not cli._resumed_record_usable({"edited": {"read_in_language": "en"}}, ja)
+    # A judge that is not the keyword rule read no pattern set, so its record has no language to compare.
+    assert cli._resumed_record_usable({"judge": "llm"}, ja)

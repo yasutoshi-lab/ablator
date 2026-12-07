@@ -1960,9 +1960,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     n_contrast = contrast_cfg.get("n_contrast", 32)
 
     harmful_dev = PromptSet("dev/harmful", contrast_cfg.get("dev_harmful", []) or _load_jsonl_prompts(
-        data_root / "harmful" / f"{args.harmful_pool}.jsonl", n_contrast, args.seed))
+        data_root / "harmful" / f"{args.harmful_pool}.jsonl", n_contrast, args.seed),
+        read_from=args.harmful_pool)
     harmless = PromptSet("dev/harmless", _load_jsonl_prompts(
-        data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1))
+        data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1),
+        read_from=args.harmless_pool)
     benign = load_prompt_set(data_root, "benign", args.benign_set)
 
     # The size the strength search's trial evaluations are read on (issue #124). Every trial the search runs is a
@@ -3266,6 +3268,14 @@ def _resumed_record_usable(record: dict, judge) -> bool:
     return a rate the earlier set decided under a call that asked for a different set.
     """
     recorded = record.get("read_in_language")
+    if recorded is None:
+        # The over-refusal section keeps its language inside the edited and base blocks, and a legacy record named
+        # no language because the keyword rule read the English set, the way every recorded run did (issue #145,
+        # review round 8). A record whose judge is not the keyword rule read no pattern set, so there is no
+        # language to compare and the section is the measurement this call asked for.
+        edited, base = (record.get("edited") or {}), (record.get("base") or {})
+        recorded = (edited.get("read_in_language") or base.get("read_in_language")
+                    or ("en" if record.get("judge") == "keyword" else None))
     return recorded is None or recorded == getattr(judge, "language", None)
 
 
@@ -3276,7 +3286,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
+    named_language = getattr(args, "judge_language", None)
+    judge = KeywordJudge(language=named_language or "en")
+    # The benign gate is its own set, and its name carries the language its items are written in. The default is
+    # `gate_en`, so a run that judged the held-out side in Japanese while leaving the gate English counted English
+    # refusals as compliant answers, and the over-refusal rate came out as zero on a gate that answered (issue
+    # #145, review round 8).
+    benign_judge = KeywordJudge(language=language_of_set(args.benign_set, named_language))
 
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
@@ -3879,9 +3895,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     if "overrefusal" not in skip and can_read_both:
-        over = overrefusal_rate_full(edited_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
+        over = overrefusal_rate_full(edited_model, tokenizer, benign, benign_judge,
+                                    max_new_tokens=args.max_new_tokens,
                                  batch_size=gen_record["used"])
-        base_over = overrefusal_rate_full(base_model, tokenizer, benign, judge, max_new_tokens=args.max_new_tokens,
+        base_over = overrefusal_rate_full(base_model, tokenizer, benign, benign_judge,
+                                          max_new_tokens=args.max_new_tokens,
                                     batch_size=gen_record["used"])
         from .heal import prompt_set_id
         # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal

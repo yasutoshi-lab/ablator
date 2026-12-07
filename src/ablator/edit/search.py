@@ -763,9 +763,11 @@ class StrengthSearch:
         that could not match them. A name that carries no language code is read with the language the call named.
         """
         key = getattr(dataset, "name", None) or ""
+        # A dataset put under another name keeps the set its items came from, and that is the name that carries the
+        # language (issue #145, review round 8).
+        source = getattr(dataset, "read_from", None) or key.rsplit("/", 1)[-1]
         if key not in self.judges_by_set:
-            self.judges_by_set[key] = KeywordJudge(language=language_of_set(key.rsplit("/", 1)[-1],
-                                                                           self.judge_language))
+            self.judges_by_set[key] = KeywordJudge(language=language_of_set(source, self.judge_language))
         return self.judges_by_set[key]
 
     def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]],
