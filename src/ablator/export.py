@@ -214,8 +214,10 @@ def reference_conditions(reference: dict, level: dict, path_change: bool = False
     # The set the rates were read on is part of the reading: the same answer judged under another language's
     # pattern set is a different measurement, so a level cannot be decided against a reference read on another
     # set (issue #145, review round 3).
-    ref_lang, lvl_lang = reference.get("read_in_language"), level.get("read_in_language")
-    if ref_lang and lvl_lang and ref_lang != lvl_lang:
+    # A record that names no language read the English set, the way every recorded run did, so a legacy reference
+    # compared against a level judged in another language is still two readings (issue #145, review round 4).
+    ref_lang, lvl_lang = reference.get("read_in_language") or "en", level.get("read_in_language") or "en"
+    if ref_lang != lvl_lang:
         parts.append(f"the pattern set ({ref_lang} against {lvl_lang})")
     ref_n, lvl_n = reference.get("prompt_n"), level.get("n")
     if ref_n and lvl_n and ref_n != lvl_n:

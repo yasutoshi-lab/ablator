@@ -89,6 +89,7 @@ from .evaluate.refusal import (
     KeywordJudge,
     budget_shortfall,
     judge_batch,
+    language_of_set,
     nonrefusal_nondegenerate_rate,
     probe_budget,
     rate_of,
@@ -916,7 +917,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
-    judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
+    named_language = getattr(args, "judge_language", None)
+    # The B-1 filter reads the contrast pool, and the pool's name carries the language its items are written in. A
+    # run that named Japanese while leaving `pool_en` as the contrast set filtered English answers with the
+    # Japanese set, so the direction was estimated on a set the rule could not read: the filter dropped prompts
+    # the base refused in English, and the record named a set that never read them (issue #145, review round 4).
+    # The held-out side reads the language its own set carries, and the record keeps the two apart.
+    filter_judge = KeywordJudge(language=language_of_set(args.harmful_pool, named_language))
+    judge = KeywordJudge(language=language_of_set(args.heldout_pool or args.harmful_pool, named_language))
 
     # The direction files are the record an eval reads to rebuild an edit when the artifact is gone, so a
     # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
@@ -986,10 +994,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # B-1 validity filter: keep only prompts the base model actually refuses, judged on the answer
     # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/proposal.md A-6).
     responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens, gen_record["used"])
-    judged = judge_batch(judge, responses, harmful_contrast, scope=args.judge_scope)
+    judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
-    kept, filter_stats = filter_refused(harmful_contrast, judge=judge, judged=judged)
+    kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
     filter_stats["generation_budget"] = args.max_new_tokens
+    filter_stats["filter_read_in_language"] = getattr(filter_judge, "language", None)
+    filter_stats["filter_patterns_read_from"] = getattr(filter_judge, "patterns_named_by", None)
+    filter_stats["filter_language_named_by"] = (
+        f"the language the set name carried ({args.harmful_pool}), not the language the call named "
+        f"({named_language or 'nothing'}), so the filter and the held-out rate are two readings (issue #145, "
+        "review round 4)" if filter_judge.language != judge.language else
+        "the same language on both sides: the set name and the call agree")
 
     # The budget the refusal rate needs (issue #8): measured on the same held-out prompts the
     # eval section measures the rate on, so the number is about the run being reported. A rate
