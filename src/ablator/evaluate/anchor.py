@@ -40,15 +40,22 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
             # model input (issue #142, review round 3).
             texts = render_prompts(tokenizer, batch)
 
-            enc = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True)
             # The same tokenization the generation path uses, so the special tokens the model reads are the ones
-            # the anchor is scored on (issue #142, review round 4).
-            enc = {k: v.to(device) for k, v in tokenize_rendered(tokenizer, texts, return_tensors="pt",
-                                                       padding=True).items()}
+            # the anchor is scored on, and the same padding side, so the anchor and the judged answer are read on
+            # the same model input (issue #142, review rounds 3 and 4).
+            kwargs = {"return_tensors": "pt", "padding": True}
+            if getattr(tokenizer, "padding_side", None) is not None:
+                kwargs["padding_side"] = "left"
+            enc = {k: v.to(device) for k, v in tokenize_rendered(tokenizer, texts, **kwargs).items()}
+            # `generate` builds the positions from the attention mask, so a padded batch scores every row at its
+            # own positions. A direct forward pass has to put the same ones, or a short prompt is scored at the
+            # positions a longer neighbour in the batch pushed it to, and the anchor changes with the batch
+            # (issue #142, review round 5).
+            mask = enc["attention_mask"]
+            enc["position_ids"] = (mask.cumsum(-1) - 1).clamp(min=0)
             logits = model(**enc).logits
             # The first token of the answer: the position after the last token of the prompt, read with the padding
             # the batch introduced so each row's own first answer token is the one taken.
-            mask = enc["attention_mask"]
             for i, prompt in enumerate(batch):
                 # The last token the model actually read, on either padding side: a left-padded row puts the pad
                 # before the prompt, so the row length is not the prompt's last position (issue #142, review

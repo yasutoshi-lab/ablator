@@ -1628,12 +1628,35 @@ def cmd_edit(args: argparse.Namespace) -> int:
               "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
         return 2
 
-    # The binary search has no sample to put density on, so points from an earlier study cannot enter it. A run
-    # that named them would report points it never used (issue #142, review round 3).
+    # The two-stage reading is one reading with two sides, so naming only one leaves the run with no short reading
+    # or no second reading, and the record would say nothing about what it read. A count of 0 or less puts no
+    # trial on the second reading, and a short budget equal to the full one is not a second reading at all
+    # (issue #142, review round 5). Read before the model is loaded.
+    top_k, short_budget = getattr(args, "rescore_top_k", None), getattr(args, "explore_budget", None)
+    if top_k is not None or short_budget is not None:
+        if top_k is None or short_budget is None:
+            print("REFUSED: --rescore-top-k and --explore-budget are the two sides of one reading, so naming only "
+                  "one of them leaves the run nothing to read at the short budget or nothing to read again "
+                  "(issue #142)", file=sys.stderr)
+            return 2
+        if top_k < 1 or short_budget < 1:
+            print(f"REFUSED: --rescore-top-k {top_k} and --explore-budget {short_budget} have to be at least 1. "
+                  "A count of 0 or less puts no trial in front of the choice (issue #142)", file=sys.stderr)
+            return 2
+        if short_budget >= args.max_new_tokens:
+            print(f"REFUSED: --explore-budget {short_budget} is not shorter than the generation budget "
+                  f"--max-new-tokens {args.max_new_tokens}, so the run read one budget twice and not two. The "
+                  "record keeps the two readings apart only when they are two readings (issue #142)",
+                  file=sys.stderr)
+            return 2
+
+    # The binary search has no sample, so it has no place to draw a point from an earlier study around. A run that
+    # named such points would report points it never used (issue #142, review rounds 3 and 5).
     if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
-        print(f"REFUSED: --seed-from-study names points for the sampler, but this run reads the "
-              f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample. Run with "
-              "--search-sampler tpe, or without --seed-from-study (issue #142)", file=sys.stderr)
+        print(f"REFUSED: --seed-from-study names initial points for the sampler, but this run reads the "
+              f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample and draws "
+              "around nothing. Run with --search-sampler tpe, or without --seed-from-study (issue #142)",
+              file=sys.stderr)
         return 2
 
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
@@ -1913,6 +1936,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
+                                  # The trials the run read are carried into the event. A run that pruned every
+                                  # trial before its refusal was read has no choice, but the readings that made it
+                                  # choose nothing — the KL past the multiple, and which trials were skipped — have
+                                  # to survive in the record, or the run cannot show why it applied nothing
+                                  # (issue #142, review round 5). The rank search keeps its trials per rank, so
+                                  # both shapes of the trace are carried.
+                                  search_trace=(result.get("trace")
+                                                or [t for rank in (result.get("rank_trials") or [])
+                                                   for t in rank.get("trials") or []]
+                                                or [result.get("chosen", {})]),
                                   # The space the run searched and the trials that read no direction are kept, so a
                                   # run that searched and chose nothing is not read as a run that measured zero on
                                   # every point (issue #140).

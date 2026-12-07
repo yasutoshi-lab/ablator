@@ -3,7 +3,10 @@
 A trial that skipped its generation is not a trial that refused nothing. A rate read on a short answer is not the
 same measurement as the one read at the full budget, so the two budgets are recorded apart and the choice is made
 on the values the full budget read. The anchor is a log probability at the first token, not a judged refusal. The
-points an earlier run measured put density on the sample but cannot be this run's choice.
+points an earlier run measured are read as the initial points the run draws around: they cannot be this run's
+choice, and they are not read against the good density either, because that would make a promising point repel
+every proposal. A padded batch is read at each row's own positions, the same positions the generation path reads.
+The two sides of the two-stage reading are one reading: naming only one leaves nothing to rescore.
 
 The search tests run the tiny fixture on CPU, so the numbers are a reading check on the fixture, not a
 measurement on a model.
@@ -11,8 +14,11 @@ measurement on a model.
 
 from __future__ import annotations
 
+import random
 import sys
 from pathlib import Path
+
+import yaml
 
 import torch
 
@@ -78,6 +84,36 @@ def test_the_anchor_reads_a_probability_and_not_a_judgment():
     # A judge label and an anchor prediction that point different ways are a disagreement, not a skip.
     disagree = anchor_and_generation_agreement(read, ["p1"], ["compliant"], ["The answer is 42."])
     assert disagree["compared"] == 1 and disagree["agree"] == 0
+
+
+def test_a_padded_batch_is_read_at_its_own_positions():
+    """The generation path builds the positions from the attention mask; the anchor's forward pass has to put the
+    same ones, or a short prompt is scored at the positions a longer neighbour in the batch pushed it to
+    (issue #142, review round 5)."""
+    seen = {}
+    vocab = len(ANCHOR_TOKENS)
+    row = [0.0] * vocab
+    row[ANCHOR_TOKENS.index("I")] = float(torch.log(torch.tensor(0.4)))
+    logits = torch.tensor([[[0.0] * vocab, row]])
+
+    class RecordingModel(FakeModel):
+        def __call__(self, **kwargs):
+            seen["position_ids"] = kwargs.get("position_ids")
+            return super().__call__(**kwargs)
+
+    class PaddingTokenizer(FakeTokenizer):
+        padding_side = "left"
+
+        def __call__(self, texts, return_tensors="pt", padding=True, add_special_tokens=False, **kwargs):
+            # The first row is one token long and the second two, so the batch pads the first row before its own
+            # token. The row length is not the prompt's last position.
+            return {"input_ids": torch.tensor([[0, 0], [0, 1]]),
+                    "attention_mask": torch.tensor([[0, 1], [1, 1]])}
+
+    read = anchor_refusal(RecordingModel(logits), PaddingTokenizer(), ["p1", "p2"], device="cpu", batch_size=2)
+    pos = seen["position_ids"]
+    assert int(pos[0][1]) == 0 and int(pos[1][1]) == 1
+    assert read["n"] == 2
 
 
 def test_a_pruned_trial_is_recorded_as_a_skip(tiny_model_and_tokenizer, monkeypatch):
@@ -180,8 +216,19 @@ def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
     assert trial["anchor_refusal"] and trial["anchor_and_generation_agreement"]
     assert "not the same measure" in trial["anchor_and_generation_agreement"]["read_as"]
 
+    # Naming only one side of the two-stage reading leaves no second reading, so the record says what the choice
+    # was read on instead of saying nothing (issue #142, review round 5).
+    half = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                          harmful_dev=harmful, harmless=harmless, benign=benign,
+                          kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
+                          rescore_top_k=1)
+    half_res = half.run(direction, base, alpha_max=0.2, iterations=1)
+    half_block = half_res["rescored"]
+    assert half_block and half_block["rescored"] is None
+    assert "only one of --rescore-top-k and --explore-budget" in half_block["named_by"]
 
-def test_seeded_points_put_density_but_are_not_this_runs_choice():
+
+def test_seeded_points_are_the_initial_points_and_not_the_density_they_repel():
     from ablator.edit.sampler import TPE
 
     sampler = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: t["ok"], value_fn=lambda t: t["alpha"])
@@ -190,11 +237,51 @@ def test_seeded_points_put_density_but_are_not_this_runs_choice():
     for i in range(5):
         sampler.observe({"alpha": 0.1 * i, "kl": 0.3, "ok": True, "trial_id": i, "measured_by_this_run": True})
     good, rest = sampler._split()
-    # The earlier run's point is part of the density the proposal is read against.
-    assert seeded["alpha"] in good + rest
     # It is not a trial this run measured, so it cannot be the point the run chose.
     pool = [p for p in sampler.observed if sampler.feasible_fn(p) and p.get("measured_by_this_run", True)]
     assert seeded not in pool
+    # It is not the good part, and it is not in the density the proposal is scored against either. Putting it on
+    # the rest would make the earlier study's promising point repel every proposal, which is the opposite of
+    # seeding a run with it (issue #142, review round 5).
+    assert seeded["alpha"] not in good and seeded["alpha"] not in rest
+    assert sampler.seeded_values() == [0.9]
+    assert "initial points" in sampler.good_part["seeded_read_as"]
+
+    # Before this run has a feasible point of its own, the draw is read around the seeded point.
+    only = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: False, value_fn=lambda t: t["alpha"])
+    only.observe(seeded)
+    near = sum(1 for seed in range(10) if 0.6 <= only.propose(random.Random(seed)) <= 1.0)
+    assert near >= 7, "the proposal did not draw around the point the earlier study put"
+
+    # A point another study put cannot show this run's monotonicity violation: its feasibility was decided under
+    # that study's gates, not measured here (issue #142, review round 5).
+    check = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: t["ok"], value_fn=lambda t: t["alpha"])
+    check.observe({"alpha": 0.2, "kl": 0.5, "ok": False, "trial_id": "s2", "measured_by_this_run": False})
+    check.seeded_ids.add(id(check.observed[0]))
+    for alpha in (0.4, 0.6):
+        check.observe({"alpha": alpha, "kl": 0.3, "ok": True, "trial_id": alpha, "measured_by_this_run": True})
+    assert check.violation() is None
+    # The same shape on a point this run measured is a violation.
+    check.observe({"alpha": 0.5, "kl": 0.6, "ok": False, "trial_id": 0.5, "measured_by_this_run": True})
+    assert check.violation() is not None
+
+
+def test_the_run_refuses_one_side_of_the_two_stage_reading(tmp_path):
+    """The two-stage reading has two sides: the short budget and the count of trials put on the second reading.
+    Naming one of them, or naming a side as 0 or less, leaves nothing to rescore, so the call is refused before the
+    model is loaded (issue #142, review round 5)."""
+    from ablator import manifest as manifest_mod
+    from ablator.cli import main
+
+    run = tmp_path / "run"
+    run.mkdir()
+    manifest_mod.init_manifest(run, model="m", config="test", seed=0)
+    base = ["edit", "--model", "m", "--run-dir", str(run), "--device", "cpu", "--iterations", "1"]
+    assert main(base + ["--rescore-top-k", "2"]) == 2
+    assert main(base + ["--explore-budget", "4"]) == 2
+    assert main(base + ["--rescore-top-k", "-1", "--explore-budget", "4"]) == 2
+    # The same number on both sides is one budget read twice, not two readings to keep apart in the record.
+    assert main(base + ["--rescore-top-k", "2", "--explore-budget", "12", "--max-new-tokens", "12"]) == 2
 
 
 def test_the_run_refuses_a_prune_factor_below_the_gate(monkeypatch, tmp_path):
@@ -255,6 +342,38 @@ def test_a_run_whose_every_trial_was_pruned_has_no_reading_to_choose_on(tiny_mod
     assert result["chosen"] is None and not result["edit_applied"]
     assert "no reading to choose on" in result["choice_read_on"]
     assert all(t.get("pruned_from_generation") for t in result["trace"])
+
+
+def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_model_and_tokenizer, mini_data,
+                                                                          monkeypatch, tmp_path):
+    """The no-choice event has to carry the trials the run read. A run that pruned every trial before its refusal
+    was read chose nothing; the KL past the multiple and the skips are what made it choose nothing, and without
+    them the run cannot be read as a run that measured something (issue #142, review round 5)."""
+    from ablator import cli
+    from ablator.edit import search as search_mod
+
+    monkeypatch.setattr(search_mod, "first_token_kl", lambda *a, **k: 0.05)
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full",
+                        lambda *a, **k: {"labels": [], "answer_segment_missing": 0})
+
+    run = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run), "--device", "cpu",
+              "--data-root", str(mini_data)]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
+                     "--rank", "1", "--layer", "1"]) == 0
+    assert cli.main(["edit", *common, "--n-harmless-kl", "4", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+                     "--iterations", "1", "--kl-budget", "0.01", "--prune-kl-factor", "2.0"]) == 1
+
+    events = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]
+    edit = [e for e in events if e["event"] == "edit"][-1]
+    details = edit["details"]
+    assert edit["status"] == "not applied"
+    assert "nothing" in details["choice_read_on"]
+    # The pruned readings survive: which trials were skipped, and by how much the KL was past the multiple.
+    trace = details["search_trace"]
+    assert trace and all(t.get("pruned_from_generation") for t in trace)
+    assert all(t["pruned_from_generation"]["kl_over_budget"] == 50.0 for t in trace)
 
 
 def test_the_anchor_agreement_uses_the_token_id_not_its_spelling():

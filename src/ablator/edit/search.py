@@ -1108,7 +1108,12 @@ class StrengthSearch:
         self._monotonicity_by_stage: dict[int, str] = {}
         # The two-stage reading (issue #142): the search runs on the short budget, and the top trials are read
         # again at the budget the record names as the full one.
-        if self.rescore_top_k and self.explore_budget:
+        # Both sides have to be named for there to be a short reading and a second reading, and both have to be a
+        # count: a run that named only one side read nothing at the short budget, and a top k of 0 or less leaves
+        # no trial in front of the choice (issue #142, review round 5).
+        two_stage = bool(self.rescore_top_k and self.explore_budget
+                         and self.rescore_top_k > 0 and self.explore_budget > 0)
+        if two_stage:
             self.max_new_tokens = self.explore_budget
             # Each candidate starts its own exploration, so the references the previous candidate's full-budget
             # readings cached cannot carry into it (issue #142, review round 4).
@@ -1186,6 +1191,23 @@ class StrengthSearch:
                 "not_rescored": sorted(t["trial_id"] for t in self.trace.trials
                                        if t["trial_id"] not in ids | new_ids),
             }
+        elif self.rescore_top_k is not None or self.explore_budget is not None:
+            # The command accepted one side of the two-stage reading, so the record has to say that the second
+            # reading never ran: the choice here is read on the values the generation budget the call named, not
+            # on a rescore (issue #142, review round 5).
+            rescored_block = {
+                "top_k": self.rescore_top_k,
+                "explore_budget": self.explore_budget,
+                "rescored": None,
+                "named_by": ("the two-stage reading ran on neither side: "
+                             + ("only one of --rescore-top-k and --explore-budget was named, so nothing was read "
+                                "at the short budget and there was no second reading"
+                                if (self.rescore_top_k is None) != (self.explore_budget is None)
+                                else "a side was named as 0 or less, so no trial could be put on the second "
+                                     "reading"),
+                             ". The choice is read on the values the generation budget the call produced "
+                             "(issue #142, review round 5)"),
+            }
 
         # A trial whose generation was skipped has no refusal reading, so it cannot stand in the fallback either:
         # choosing it would apply an edit the run never judged on the measure the gate reads (issue #142, review
@@ -1233,9 +1255,11 @@ class StrengthSearch:
             "pool_read_for_the_choice": ("the trials the run could have chosen: the full-budget readings, without "
                                           "the trials whose generation was skipped (issue #142, review round 3)"),
             "seeded_from": ({"points": [dict(t) for t in self.seed_from], "n": len(self.seed_from),
-                             "named_by": ("the points an earlier run measured. This run put density on them but "
-                                          "did not measure them, so a choice made here is not a choice these points "
-                                          "earned (issue #142)")} if self.seed_from else None),
+                             "named_by": ("the points an earlier run measured. This run reads them as the initial "
+                                          "points it drew around, not as measurements it made, so a choice made here "
+                                          "is not a choice these points earned, and they are not read against the "
+                                          "good density either (issue #142, review rounds 4 and 5)")}
+                            if self.seed_from else None),
             "tpe_trials": self.tpe_trials,
             "trial_id": chosen.get("trial_id") if chosen else None,
             **self._scorer_record(self.trace.trials, choice),
@@ -1741,8 +1765,9 @@ class StrengthSearch:
         used = [o for o in self.scorers["objectives"] if o["direction"] != "none"]
         self.trace.good_part["read_on"] = [o["name"] for o in used]
 
-        # The points an earlier run measured put density on the sample, but they are not readings this run made,
-        # so the stage cannot pick its winner from them (issue #142, review round 2).
+        # The points an earlier run measured are read as the initial points the run drew around. They are not
+        # readings this run made, so the stage cannot pick its winner from them, and they enter neither side of
+        # the density the proposal is scored against (issue #142, review rounds 2 and 5).
         measured_here = [t for t in sampler.observed if t.get("measured_by_this_run", True)]
         pool = [t for t in measured_here if self._feasible(t)] or measured_here or list(sampler.observed)
         chosen = min(pool, key=self._select_key)
@@ -1751,16 +1776,23 @@ class StrengthSearch:
             self._bisection_points = {}
         self._bisection_points.setdefault(stage, []).extend(
             (float(t["alpha_attn"] if stage == 1 else t["alpha_mlp"]), bool(self._feasible(t)), True)
-            for t in sampler.observed)
+            for t in measured_here)
         # The assumption the binary search needs cannot be watched while sampling, so it is checked
         # over the sample afterwards (issue #4): feasibility came back at a larger alpha than an alpha
         # that failed. A TPE run that shows this is a run where the assumption did not hold either.
+        # The check is read on the points this run measured. A point an earlier study put carries that study's
+        # gate flags, so it could put a violation here on a point this run never measured (issue #142, review
+        # round 5).
         violation = sampler.violation()
         if violation:
             self.trace.non_monotonic = True
             self.trace.violations.append({"stage": stage, "alpha": violation["alpha"],
                                           "below_infeasible_at": violation["below_infeasible_at"],
-                                          "post_hoc": True})
+                                          "post_hoc": True,
+                                          "read_on": ("the points this run measured. The points an earlier study "
+                                                      "put are not read as this run's measurements, so a violation "
+                                                      "here is one this run could have seen (issue #142, review "
+                                                      "round 5)")})
         return float(chosen["alpha_attn"]) if stage == 1 else float(chosen["alpha_mlp"])
 
     def _binary_search_max(self, eval_fn, alpha_max: float, iterations: int, stage: int = 1) -> float:

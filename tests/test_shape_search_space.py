@@ -163,8 +163,9 @@ def test_the_shape_sampler_names_which_side_put_each_value():
                          "kernel": "cosine", "blocked": True, "score": 1.0, "point_id": i})
     draw = blocked.propose(random.Random(1))
     assert draw["good_part"]["part"] is None and "not read as this run's good part" in draw["good_part"]["reason"]
-    # A point another run measured informs the density on the rest, but it is not this run's good part: the gates
-    # that decided it were another run's (issue #142, review round 4).
+    # A point another run measured is not this run's good part: the gates that decided it were another run's. It
+    # is not in the density the proposal is scored against either, so a point the earlier study found good cannot
+    # repel this run's proposals (issue #142, review rounds 4 and 5).
     seeded_sampler = ShapeTPE(key_fn=key, feasible_fn=feasible, restriction=0.5)
     seeded = {"position": 0.4, "half_width": 0.3, "min_weight": 0.0, "kernel": "cosine",
               "feasible": True, "score": 5.0, "point_id": "s"}
