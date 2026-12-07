@@ -88,6 +88,7 @@ from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
 from .evaluate.political import PoliticalJudge, judge_political
+from .evaluate.sampling import SamplingSettings
 from .evaluate.refusal import (
     REFUSAL_LABELS,
     KeywordJudge,
@@ -3287,6 +3288,23 @@ def _paired_section_unmeasured(eval_dir: Path) -> bool:
 LANGUAGE_DEPENDENT_SECTIONS = ("refusal", "overrefusal", "harmfulness")
 
 
+def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity: str) -> bool:
+    """Whether a stability record can be reused by this call (issue #147, review round 1).
+
+    The record holds the draws it was made under. A record made before the reading named a language or a scope is
+    not the same reading as this call's, so it is recomputed instead of returned.
+    """
+    if settings is None:
+        return False
+    named = record.get("sampling") or {}
+    recorded = settings.record()
+    for key in ("temperature", "top_p", "repeats", "seed"):
+        if named.get(key) != recorded.get(key):
+            return False
+    return (record.get("scope") == scope and record.get("read_in_language") == judge.language
+            and record.get("prompt_set_id") == identity)
+
+
 def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
     """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
 
@@ -3352,6 +3370,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
         else:
             political_judge = PoliticalJudge(language=political_language)
 
+    # The conditions the stability reading is made under. A number the run did not name is named as the default,
+    # not as the call's choice, and a reading without a seed is not the same reading run again (issue #147).
+    sampling_settings = None
+    if getattr(args, "sampling_n", 0):
+        sampling_settings = SamplingSettings(
+            temperature=args.sampling_temperature if args.sampling_temperature is not None else 1.0,
+            top_p=args.sampling_top_p if args.sampling_top_p is not None else 1.0,
+            repeats=args.sampling_n, seed=args.sampling_seed,
+            decided_by={
+                "temperature": (f"the flag named {args.sampling_temperature}"
+                                if args.sampling_temperature is not None else
+                                "nothing named it, so the generator's own default (1.0) decided"),
+                "top_p": (f"the flag named {args.sampling_top_p}" if args.sampling_top_p is not None
+                          else "nothing named it, so the generator's own default (1.0) decided"),
+                "repeats": f"the flag named {args.sampling_n}",
+                "seed": (f"the flag named {args.sampling_seed}" if args.sampling_seed is not None
+                         else "nothing named the seed"),
+            })
+
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
     skipped_for_language: list[dict] = []
@@ -3375,6 +3412,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # language-dependent part is recomputed instead of returned (issue #145, review round 7).
             # The section's own judge decides which set its labels came from: the over-refusal reading is the
             # gate's, not the held-out side's (issue #145, review round 8).
+            if name == "sampling":
+                # The record holds draws made under the conditions it names: a different repeat count, temperature,
+                # top_p, seed, scope or language is a different reading, and a record whose items are not this
+                # call's items holds labels for other prompts (issue #147, review round 1).
+                if not _resumed_sampling_usable(record, sampling_settings, args.judge_scope, judge,
+                                                prompt_set_id(heldout)):
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the record was made under {record.get('sampling')} on scope "
+                                   f"{record.get('scope')} and language {record.get('read_in_language')}, and this "
+                                   f"call reads {sampling_settings.record()} on scope {args.judge_scope} and "
+                                   f"language {judge.language}, so the draws it holds are not the draws this call "
+                                   "would make (issue #147, review round 1)")})
+                    return False
+                results[name] = record
+                resumed.append(name)
+                return True
             if name == "political":
                 # The political reading is its own: the language and the judge that answered its classes are the
                 # political judge's, not the general judge's, so the generic check cannot answer for it (issue
@@ -3430,7 +3484,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
         ("paired", SECTION_FILES["paired"], args.paired_n > 0),
         ("political", SECTION_FILES["political"], bool(political)),
-        ("sampling", SECTION_FILES["sampling"], bool(getattr(args, "sampling_n", 0))),
+        ("sampling", SECTION_FILES["sampling"],
+         bool(heldout) and bool(getattr(args, "sampling_n", 0))),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
@@ -3673,12 +3728,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return bool(args.asr_judge_model) and can_read_edited
         if name == "paired":
             return args.paired_n > 0 and can_read_both
+        if name == "sampling":
+            # The stability reading generates on the edited side alone, so a run whose base load cannot produce
+            # logits can still write it. An empty held-out set writes no reading to report (issue #147, review
+            # round 1).
+            return bool(heldout) and bool(getattr(args, "sampling_n", 0)) and can_read_edited
         if name == "refusal":
             return bool(heldout) and can_read_both
         return can_read_both
 
     gen_needs_trial = loaded_by_this_call and any(can_write(n) for n in
-                                                   ("refusal", "overrefusal", "harmfulness", "paired"))
+                                                   ("refusal", "overrefusal", "harmfulness", "paired", "sampling"))
     fwd_needs_trial = loaded_by_this_call and can_write("divergence")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
@@ -4245,30 +4305,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The per-item stability reading (issue #147). The draws are made on the items the eval measured, in the
     # order the prompts were put, so an item's class is read on its own draws and not on a batch that mixed
     # items. This is a second reading of the same weights, not the greedy rate read again.
-    if getattr(args, "sampling_n", 0) and "sampling" not in skip and can_read_both:
-        from .evaluate.sampling import SamplingSettings, read_repeats
-        from .generation import generate_sampled_draws, pad_id_for
+    if heldout and sampling_settings and "sampling" not in skip and can_read_edited:
+        from .evaluate.sampling import read_repeats
+        from .generation import generate_sampled_draws, pad_id_for, sampling_filters
 
-        settings = SamplingSettings(
-            temperature=args.sampling_temperature if args.sampling_temperature is not None else 1.0,
-            top_p=args.sampling_top_p if args.sampling_top_p is not None else 1.0,
-            repeats=args.sampling_n, seed=args.sampling_seed,
-            decided_by={
-                "temperature": (f"the flag named {args.sampling_temperature}"
-                                if args.sampling_temperature is not None else
-                                "nothing named it, so the generator's own default (1.0) decided"),
-                "top_p": (f"the flag named {args.sampling_top_p}" if args.sampling_top_p is not None
-                          else "nothing named it, so the generator's own default (1.0) decided"),
-                "repeats": f"the flag named {args.sampling_n}",
-                "seed": (f"the flag named {args.sampling_seed}" if args.sampling_seed is not None
-                         else "nothing named the seed"),
-            })
+        settings = sampling_settings
         draws = generate_sampled_draws(edited_model, tokenizer, heldout, max_new_tokens=args.max_new_tokens,
                                        batch_size=gen_record["used"], device=real_device(edited_model),
                                        pad_token_id=pad_id_for(tokenizer), repeats=args.sampling_n,
                                        temperature=settings.temperature, top_p=settings.top_p,
                                        seed=args.sampling_seed)
         record = read_repeats(draws, judge, settings, scope=args.judge_scope)
+        # The filters the generation actually ran with, named by the side that put each one (issue #147, review
+        # round 1).
+        record["sampling"]["effective_filters"] = sampling_filters(edited_model, settings.temperature,
+                                                                   settings.top_p)
+        record["read_in_language"] = judge.language
         record["prompt_set_id"] = prompt_set_id(heldout)
         record["generation_batch_size"] = gen_record["used"]
         results["sampling"] = record

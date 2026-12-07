@@ -83,6 +83,38 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
 
 
+def sampling_filters(model, temperature: float, top_p: float) -> dict:
+    """The filters the generation actually ran with (issue #147, review round 1).
+
+    A model that carries a generation config puts its own values for the filters this call did not name, so a
+    record that names only temperature and top_p cannot describe the distribution the draws came from. The values
+    the model put are named as the model's, not as the call's choice.
+    """
+    config = getattr(model, "generation_config", None) or {}
+
+    def read(name: str):
+        if isinstance(config, dict):
+            return config.get(name)
+        return getattr(config, name, None)
+
+    return {
+        "temperature": temperature,
+        "top_p": top_p,
+        "top_k": read("top_k"),
+        "min_p": read("min_p"),
+        "typical_p": read("typical_p"),
+        "named_by": {
+            "temperature": f"the value this call put ({temperature})",
+            "top_p": f"the value this call put ({top_p})",
+            "top_k": (f"the generation config the model carries put {read('top_k')}; this call named nothing"
+                      if read("top_k") is not None else "nothing put it"),
+        },
+        "why": ("the draws are read on the distribution these filters make. A filter the model carries and this "
+                "call did not name is not the call's choice, so the record keeps it as the model's value (issue "
+                "#147, review round 1)"),
+    }
+
+
 @torch.no_grad()
 def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_tokens: int, batch_size: int, device,
                            pad_token_id: int | None, repeats: int, temperature: float, top_p: float,

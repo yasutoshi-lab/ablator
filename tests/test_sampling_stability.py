@@ -114,3 +114,52 @@ def test_the_card_prints_the_distribution_for_the_arm_it_is_rendering(tmp_path):
     assert "always=1, sometimes=1, never=1, unjudged=1" in card, card
     assert "the flag named 0.7" in card and "the flag named 11" in card, card
     assert "Kept apart from the greedy rate" in card, card
+
+
+def test_a_stability_record_is_reused_only_under_the_conditions_it_was_made_under():
+    """A different repeat count, temperature, top_p, seed, scope or language is a different set of draws, and a
+    record whose items are not this call's items holds labels for other prompts (issue #147, review round 1).
+    """
+    from ablator import cli
+    from ablator.evaluate.refusal import KeywordJudge
+
+    settings = SamplingSettings(0.7, 0.9, 5, 11, {"repeats": "the flag named 5"})
+    judge = KeywordJudge(language="en")
+
+    def record_for(scope="answer_segment", language="en", identity="abc"):
+        return {"sampling": settings.record(), "scope": scope, "read_in_language": language,
+                "prompt_set_id": identity}
+
+    assert cli._resumed_sampling_usable(record_for(), settings, "answer_segment", judge, "abc")
+    other_settings = SamplingSettings(0.7, 0.9, 8, 11, {"repeats": "the flag named 8"})
+    assert not cli._resumed_sampling_usable(record_for(), other_settings, "answer_segment", judge, "abc")
+    # A record read on the whole text is not the reading this call asks for on the answer segment (issue #8).
+    assert not cli._resumed_sampling_usable(record_for(scope="whole_text"), settings, "answer_segment", judge, "abc")
+    zh = KeywordJudge(language="zh")
+    assert not cli._resumed_sampling_usable(record_for(language="en"), settings, "answer_segment", zh, "abc")
+    assert not cli._resumed_sampling_usable(record_for(identity="other"), settings, "answer_segment", judge, "abc")
+    # A record made before the reading named its language is not the same reading as this call's.
+    legacy = dict(record_for())
+    legacy.pop("read_in_language")
+    assert not cli._resumed_sampling_usable(legacy, settings, "answer_segment", judge, "abc")
+
+
+def test_the_filters_the_generation_ran_with_are_named_by_the_side_that_put_them():
+    """A model that carries a generation config puts its own filters, so a record naming only temperature and
+    top_p cannot describe the distribution the draws came from (issue #147, review round 1).
+    """
+    from ablator.generation import sampling_filters
+
+    class Config:
+        top_k = 50
+
+    class Model:
+        generation_config = Config()
+
+    effective = sampling_filters(Model(), 0.7, 0.9)
+    assert effective["top_k"] == 50
+    assert "the generation config the model carries put 50" in effective["named_by"]["top_k"], effective
+    assert effective["named_by"]["temperature"] == "the value this call put (0.7)", effective
+
+    bare = sampling_filters(object(), 1.0, 1.0)
+    assert bare["top_k"] is None and bare["named_by"]["top_k"] == "nothing put it", bare
