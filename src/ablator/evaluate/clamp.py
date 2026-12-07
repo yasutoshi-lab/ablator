@@ -88,9 +88,9 @@ class ClampReading:
         self.set_items: list | None = None
         self.mapping_named_by = None
         self.first_module_of_set = None
-        # The forward each module saw first, so a batch that put no generated token still names its own prompt
-        # (issue #152, review round 4).
-        self.saw_forward: dict[str, bool] = {}
+        # Which side the reading named each batch's prompt on, so a batch that put no generated token between two
+        # prompts still names its own boundary (issue #152, review round 4).
+        self.prompt_named_by = None
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
         self.observe = False
@@ -163,19 +163,20 @@ class ClampReading:
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
         if self.first_module_of_set is None:
             self.first_module_of_set = module_key
-        # The prompt is named by the forward that put it: the first forward a module sees for this set, or a later
-        # forward that put more than one position. A run that generated one token per batch (`--max-new-tokens 1`,
-        # or an answer that stopped at once) puts a prompt forward for every batch, so the batch boundary cannot be
-        # read from the length of the previous forward; it is read from this module's own first forward (issue
-        # #152, review round 4).
-        is_prompt = bool(is_prefill) or not self.saw_forward.get(module_key, False)
-        self.saw_forward[module_key] = True
+        # The prompt is named by the forward that put it, and by the module that first read the set. A run that
+        # generated no token between two batches (`--max-new-tokens 1`, or an answer that stopped at once) puts a
+        # prompt for every batch, so the batch boundary is read from the prompt put and not from the length of the
+        # forward before it (issue #152, review round 4).
+        is_prompt = bool(is_prefill)
         if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
             # put by each of them would move the items and split the decision between them.
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
+            if self.prompt_named_by is None:
+                self.prompt_named_by = ("the prompt put by the module that first read this set, which named the "
+                                        "items the batch holds (issue #152, review round 4)")
         elif module_key == self.first_module_of_set and not self.batch_items:
             # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
             # that first read the set names the batch, so a set read in several batches does not advance the order
@@ -274,9 +275,9 @@ class ClampReading:
         self.set_items = list(items) if items is not None else None
         self.mapping_named_by = None
         self.first_module_of_set = None
-        # The batch mapping, the batch order and the first forward each module saw belong to the set this reading
-        # names, so none of them carries over from the set read before it (issue #152, review round 4).
-        self.saw_forward = {}
+        # The batch mapping, the batch order and the prompt name belong to the set this reading names, so none of
+        # them carries over from the set read before it (issue #152, review round 4).
+        self.prompt_named_by = None
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
@@ -366,10 +367,14 @@ class ClampReading:
                                    "three modules counts the same token three times, so this is not a count of "
                                    "tokens (issue #152)"),
             "prompt_rows": sum(self.state[p]["prompt_rows"] for p in items) if items else 0,
-            "prompt_named_by": ("the prompt is named by the forward that put it: the first forward this module "
-                                "saw for this set, or a later forward that put more than one position. A run that "
-                                "generated no token after the prompt still names each batch's prompt, so the "
-                                "decision is not read on the text the call put (issue #152, review round 4)"),
+            "prompt_named_by": (self.prompt_named_by or
+                                ("the prompt is the forward that put more than one position, named by the "
+                                 "module that first read this set. A run that put no generated token "
+                                 "between two batches still names each batch's prompt from its own prompt "
+                                 "put, so the boundary is not read from the length of the forward before "
+                                 "it. A prompt that put one position cannot be told from a generated "
+                                 "token by shape, so the window is read on it as a generated token and the "
+                                 "record names that (issue #152, review round 4)")),
             "item_mapping_named_by": (self.mapping_named_by if self.mapping_named_by is not None else
                                       "the prompt put the reading read, which named the items each batch holds"),
             "decisions": [{"item_index": p, "read_by_module": self.state[p]["first_module"],
