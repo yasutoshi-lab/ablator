@@ -170,12 +170,14 @@ class ClampReading:
                        "position to an item was not read for this batch, so the decision cannot name which item it "
                        "made on (issue #152, review round 1)")
 
-    def mask(self, sizes: torch.Tensor, is_prefill: bool, module_key: str = "hook") -> torch.Tensor:
+    def mask(self, sizes: torch.Tensor, is_prefill: bool | None, module_key: str = "hook") -> torch.Tensor:
         """Which rows this forward changes, and the decision state it updates (issue #152).
 
-        `sizes` is the size of the component on the direction per batch row and per position. The forward that put
-        the prompt is named as the prompt: the window is read on the tokens the model generated after it, so the
-        decision is not made on the text the call put. The window is advanced once per generated token, not once
+        `sizes` is the size of the component on the direction per batch row and per position. `is_prefill` is what
+        the hook could read from the shape, or None when the forward answered one position and cannot tell a prompt
+        from a generated token; the reading then names the first forward of the batch it opened as the prompt. The
+        window is read on the tokens the model generated after the prompt, so the decision is not made on the text
+        the call put. The window is advanced once per generated token, not once
         per hooked module: several modules read the same token, and a window that counted each of them would close
         before the tokens it names (issue #152, review round 1).
         """
@@ -186,10 +188,14 @@ class ClampReading:
         # generated no token between two batches (`--max-new-tokens 1`, or an answer that stopped at once) puts a
         # prompt for every batch, so the batch boundary is read from the prompt put and not from the length of the
         # forward before it (issue #152, review round 4).
-        # A batch the reading opened names its own prompt: the first forward the hook saw for it. Without an opened
-        # batch the reading falls back to the shape, and the record names that as read from the shape (issue #152,
-        # review round 7).
-        is_prompt = (not self.batch_started) if self.batch_opened else bool(is_prefill)
+        # The hook names the forward that put the prompt when the shape can say it. A forward that answered one
+        # position answers no name, so the reading uses the batch it opened: the first forward for that batch is its
+        # prompt. A caller that named the forward as a generated token is read as it named it (issue #152, review
+        # round 7).
+        if is_prefill is None:
+            is_prompt = self.batch_opened and not self.batch_started
+        else:
+            is_prompt = bool(is_prefill)
         if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping

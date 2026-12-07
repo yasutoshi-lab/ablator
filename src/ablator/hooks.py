@@ -308,7 +308,8 @@ class AblationHook:
                     # read on the tokens the model generated after it. A forward that answered one position per
                     # item is read as a generated token, not as a prompt of one token (issue #152, review round 2).
                     taken = apply_change(self.clamp.take(int(layer), component),
-                                         self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                                         self.clamp.mask(sizes,
+                                                         is_prefill=(int(sizes.shape[1]) > 1) or None,
                                                          module_key=self._module_key(module_name, layer)))
                     delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
                              else alpha * taken @ r_local)
@@ -389,7 +390,7 @@ class AblationHook:
                     # positions. A forward that put more than one position is the one that put the prompt; a
                     # forward that answered one position is read as a generated token, not as a prompt of one token
                     # (issue #152, review round 2).
-                    changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                    changed = self.clamp.mask(sizes, is_prefill=(int(sizes.shape[1]) > 1) or None,
                                               module_key=self._module_key(module_name, layer))
                     taken = apply_change(taken, changed)
                 if r_local.dim() == 1:
@@ -745,7 +746,8 @@ class ResidualStreamHook:
                 if self.clamp.fires():
                     # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a
                     # removal of 0 the reading answered (issue #152).
-                    taken = apply_change(taken, self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                    taken = apply_change(taken, self.clamp.mask(sizes,
+                                                                is_prefill=(int(sizes.shape[1]) > 1) or None,
                                                                 module_key=f"residual layer {int(layer)}"))
             else:
                 taken = component
