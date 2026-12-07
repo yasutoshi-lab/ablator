@@ -148,3 +148,36 @@ def test_the_edit_refuses_a_disclaimer_stage_the_extract_estimated_no_row(tiny_m
     with pytest.raises(SystemExit, match="no enabled disclaimer row"):
         main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
              "--disclaimer-split", "--iterations", "2"])
+
+def test_a_staged_clamp_record_prints_the_stages_apart(tmp_path):
+    """The edit ran each stage on its own rows at its own strengths, so the card keeps the stages apart instead of
+    one pooled column (issue #152, review round 7)."""
+    import json
+
+    from ablator import manifest as manifest_mod
+    from ablator import report
+
+    run = tmp_path / "run"
+    run.mkdir()
+    manifest = manifest_mod.init_manifest(run, model="fixture", config="c", seed=1)
+    manifest_mod.write(run, manifest)
+    conditions = {"projection_form": "clamped", "percentile": 0.9, "reference_read_on": "the harmless set",
+                  "fire_above": 0.4, "lookahead_tokens": 24}
+    stage = {"conditions": conditions, "per_set": {"harmful": {"items_read": 2, "items_fired": 1,
+                                                               "fired_share": 0.5,
+                                                               "fired_share_named_by": "the items that crossed",
+                                                               "rows_changed": 1, "rows_read": 2,
+                                                               "rows_under_the_level": None,
+                                                               "refusal_share": None,
+                                                               "refusal_share_named_by": "the answers the judge could label"}}}
+    record = {"conditions": conditions, "per_set": None,
+              "per_set_named_by": "the shares are kept per stage, not pooled",
+              "stages_named_by": "the stages the edit record put",
+              "per_stage": {"refusal stage (0..3)": stage, "disclaimer stage (3..4)": stage},
+              "rows_named_by": "the stages the edit record put", "export_out_of_scope": "no artifact",
+              "compared_with": {"read_as": "the weight-edit side", "arm_numbers": None}}
+    (run / "eval").mkdir()
+    (run / "eval" / "clamp.json").write_text(json.dumps(record), encoding="utf-8")
+    card = report.render_model_card(run, arm="projected")
+    assert "read per stage, not pooled" in card, card
+    assert "refusal stage (0..3)" in card and "disclaimer stage (3..4)" in card, card

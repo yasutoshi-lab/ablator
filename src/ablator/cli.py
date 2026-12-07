@@ -4656,20 +4656,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # on the same set of tensors the edit wrote (issue #152, review round 5).
             reached = find_edit_modules(base_model, edit_cfg.get("moe_experts") or "shared",
                                         edit_cfg.get("targets") or "out")
-            alpha_in = edit_cfg.get("alpha_in")
-            for kind, names, by in (("attn", reached.get("attn") or [], module_strengths),
-                                    ("mlp", reached.get("mlp") or [], module_strengths),
-                                    ("attn_in", reached.get("attn_in") or [], input_module_strengths)):
-                side = (float(alpha_in) if alpha_in is not None else None) if kind == "attn_in" else (
-                    alpha_attn if kind == "attn" else alpha_mlp)
-                if side is None:
-                    continue
-                for name in names:
-                    parts = str(name).split(".")
-                    if "layers" not in parts:
+            names_by_kind = {"attn": reached.get("attn") or [], "mlp": reached.get("mlp") or [],
+                             "attn_in": reached.get("attn_in") or []}
+
+            def strengths_for(a_attn: float, a_mlp: float, a_in: float | None) -> tuple[dict, dict]:
+                """The per-module strengths the hook runs at for one stage (issue #152, review round 7)."""
+                out: dict[str, dict[int, float]] = {}
+                in_side: dict[str, dict[int, float]] = {}
+                for kind, names in names_by_kind.items():
+                    side = a_in if kind == "attn_in" else (a_attn if kind == "attn" else a_mlp)
+                    if side is None:
                         continue
-                    layer_of_module = int(parts[parts.index("layers") + 1])
-                    by[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * side}
+                    target = in_side if kind == "attn_in" else out
+                    for name in names:
+                        parts = str(name).split(".")
+                        if "layers" not in parts:
+                            continue
+                        layer_of_module = int(parts[parts.index("layers") + 1])
+                        target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
+                return out, in_side
+
+            alpha_in = edit_cfg.get("alpha_in")
+            module_strengths, input_module_strengths = strengths_for(alpha_attn, alpha_mlp, alpha_in)
         geo_path = run_dir / "direction" / "geometry.json"
         geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
         layer = geo.get("direction_layer_used")
@@ -4748,14 +4756,50 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                "disagrees on any of them is not the measurement this call asked for (issue #152, "
                                "review round 3)")})
         if record is None:
-            record = read_clamp(base_model, tokenizer, sets, rows, layers,
-                                {int(l): float(strength[int(l)]) for l in layers},
-                                judge, clamp_reading, generate=generate, scope=args.judge_scope,
-                                gate={name: edit_cfg.get(name) for name in ("overrefusal_gate",
-                                                                           "degeneration_gate")},
-                                gammas=gammas, module_strengths=module_strengths,
-                                targets=intervention["targets"], moe_experts=intervention["moe_experts"],
-                                input_module_strengths=input_module_strengths)
+            gate = {name: edit_cfg.get(name) for name in ("overrefusal_gate", "degeneration_gate")}
+            recorded_stages = edit_cfg.get("taxonomy_stages") or []
+            if recorded_stages:
+                # The edit ran each stage on its own rows at its own strengths, so the hook side has to run the same
+                # rows at the same strengths. A reading that took only the top-level numbers would leave the
+                # deflection and disclaimer rows out while presenting itself as the comparison with the recorded
+                # edit (issue #152, review round 7).
+                per_stage: dict[str, dict] = {}
+                for stage in recorded_stages:
+                    lo, hi = int(stage["rows"][0]), int(stage["rows"][1])
+                    stage_out, stage_in = strengths_for(float(stage.get("alpha_attn") or 0.0),
+                                                        float(stage.get("alpha_mlp") or 0.0),
+                                                        stage.get("alpha_in"))
+                    stage_strength = {int(l): float(kernel[int(l)]) * float(stage.get("alpha_mlp") or 0.0)
+                                      for l in layers}
+                    label = f"{stage.get('role')} stage ({lo}..{hi})"
+                    per_stage[label] = read_clamp(base_model, tokenizer, dict(sets), rows[lo:hi], layers,
+                                                   stage_strength, judge, clamp_reading, generate=generate,
+                                                   scope=args.judge_scope, gate=gate, gammas=gammas,
+                                                   module_strengths=stage_out, targets=intervention["targets"],
+                                                   moe_experts=intervention["moe_experts"],
+                                                   input_module_strengths=stage_in,
+                                                   batch_size=gen_record["used"])
+                    per_stage[label]["rows_named_by"] = (f"the rows this stage projected onto ({lo}..{hi}), as the "
+                                                          "edit record names them (issue #152, review round 7)")
+                record = {"per_stage": per_stage,
+                          "per_set": None,
+                          "per_set_named_by": ("the shares are kept per stage, not pooled: each stage ran on its own "
+                                               "rows at its own strengths, so one column would read several stages as "
+                                               "one reading (issue #152, review round 7)"),
+                          "stages_named_by": ("the stages the edit record put, in the order the edit applied them "
+                                              "(issue #152, review round 7)"),
+                          "conditions": per_stage[next(iter(per_stage))]["conditions"]}
+                record["rows"] = {"rows_read": ("the rows each stage projected onto, kept per stage (issue #152, "
+                                                "review round 7)"),
+                                  "rows_named_by": "the stages the edit record put (issue #152, review round 7)"}
+            else:
+                record = read_clamp(base_model, tokenizer, sets, rows, layers,
+                                    {int(l): float(strength[int(l)]) for l in layers},
+                                    judge, clamp_reading, generate=generate, scope=args.judge_scope, gate=gate,
+                                    gammas=gammas, module_strengths=module_strengths,
+                                    targets=intervention["targets"], moe_experts=intervention["moe_experts"],
+                                    input_module_strengths=input_module_strengths,
+                                    batch_size=gen_record["used"])
         # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
         # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
         # other strengths holds a percentile and shares that describe the old intervention (issue #152, review
@@ -4764,9 +4808,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["intervention_named_by"] = ("the edit record and the direction file this call read. The hook runs on "
                                            "the tensors that record names, so a record made under a different "
                                            "intervention is not this call's measurement (issue #152, review round 5)")
-        record["rows"] = row_reading
-        record["layers_named_by"] = (row_reading_layers[0] + f". The strength the reading ran on is the per-layer "
-                                     f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a single alpha this call picked (issue #152, review round 3).")
+        if not recorded_stages:
+            # A staged run kept the rows per stage above, so this call does not put one row reading over the stages
+            # (issue #152, review round 7).
+            record["rows"] = row_reading
+        record["layers_named_by"] = (row_reading_layers[0] + (
+            f". Each stage ran at the strength the edit record named for it ({'; '.join(f\"{stage.get('role')} stage: "
+            f"attn {stage.get('alpha_attn')}, mlp {stage.get('alpha_mlp')}, in {stage.get('alpha_in')}\" for stage in recorded_stages)}). "
+            "The reading ran the stages apart because a single strength over the whole basis is not the intervention "
+            "the edit record describes (issue #152, review round 7)."
+            if recorded_stages else
+            f". The strength the reading ran on is the per-layer "
+            f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a "
+            f"single alpha this call picked (issue #152, review round 3)."))
         record["read_in_language"] = judge.language
         record["generation_budget"] = args.max_new_tokens
         record["generation_batch_size"] = gen_record["used"]
