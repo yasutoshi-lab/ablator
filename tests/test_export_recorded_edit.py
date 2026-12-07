@@ -106,4 +106,4 @@ def test_the_replay_writes_no_strength_on_the_layers_the_record_named_as_exclude
     assert status == 0
     assert [k.get("excluded") for k in applied.kwargs] == [[2], [2]], applied.kwargs
     # The input strength skips the excluded layer as the output strengths do.
-    assert [sorted(k.get("input_alphas") or {}) for k in applied.kwargs] == [[0, 1, 3], [0, 1, 3]], applied.kwargs
+    assert [sorted(k.get("input_alphas") or {}) for k in applied.kwargs] == [[0, 1], [0, 1]], applied.kwargs

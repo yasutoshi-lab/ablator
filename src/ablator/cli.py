@@ -4536,7 +4536,11 @@ def cmd_export(args: argparse.Namespace) -> int:
             for st in stages:
                 _afe(model, direction[st["rows"][0]: st["rows"][1]], st["alpha_attn"], st["alpha_mlp"], kernel,
                      modules, norm_mode=edit_cfg.get("norm_mode", "none"),
-                     input_alphas=_input_strengths(edit_cfg, st, kernel))
+                     input_alphas=_input_strengths(edit_cfg, st, kernel),
+                     # A layer the record names as excluded was not read by the run, so this replay writes no
+                     # strength on it either: the artifact has to be the model the run saved (issue #140's rule,
+                     # issue #144 review round 12).
+                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
             applied_rows = len({r for st in stages for r in range(st["rows"][0], st["rows"][1])})
         else:
             rows, _ = _rows_read_from(edit_cfg, stored_rows)
