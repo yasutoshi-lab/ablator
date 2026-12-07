@@ -249,7 +249,8 @@ class ClampReading:
                                    "three modules counts the same token three times, so this is not a count of "
                                    "tokens (issue #152)"),
             "prompt_rows": sum(self.state[p]["prompt_rows"] for p in items) if items else 0,
-            "decisions": [{"item_index": p, "fired": self.state[p]["fired"],
+            "decisions": [{"item_index": p,
+                           "fired": (self.state[p]["fired"] if self.fire_above is not None else None),
                            "window_closed": self.state[p]["window_closed"],
                            "decided_at_token": self.state[p]["decided_at_token"],
                            "window_rows_read": self.state[p]["window_rows"],
