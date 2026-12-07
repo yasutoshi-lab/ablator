@@ -1725,9 +1725,13 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             # so the copy is not read as its own owner (issue #142, review round 24).
             if owner is detail and event_two_stage and candidate_rescored:
                 continue
+            # A candidate's own list and the reading its own block names are the trials it measured; the event's
+            # block names readings by number only, so its list is read as the trials, not with the block's entries
+            # added again (issue #142, review rounds 2 and 24).
             for trial in ((owner.get("search_trace") or owner.get("trials") or [])
-                          + [row["trial"] for row in (owner.get("rescored") or [])
-                             if isinstance(row, dict) and isinstance(row.get("trial"), dict)]):
+                          + ([row["trial"] for row in (owner.get("rescored") or [])
+                              if isinstance(row, dict) and isinstance(row.get("trial"), dict)]
+                             if owner is not detail else [])):
                 if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
                     continue
                 held = str(trial.get("trial_id"))

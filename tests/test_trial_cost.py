@@ -432,9 +432,9 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
                                            dict(good, trials=[dict(good, trial_id=0, refusal_rate=0.02)])])
     got3 = seed_trials_from_study(cand)
     # The second candidate's reading ran at the short budget and was never put on the second reading, so the study
-    # could not have chosen from it: the candidate that wrote it keeps its own replaced reading out of the seeds,
-    # and a candidate with no full reading puts none (issue #142, review round 23).
-    assert got3 == [], got3
+    # could not have chosen from it. The candidate that put a reading on the second budget is read through its own
+    # block, where its full reading is named (issue #142, review rounds 16 and 24).
+    assert [str(t["trial_id"]) for t in got3] == ["1"], got3
     # The same strength can be read more than once before it is put on the second budget. A short reading of a
     # rescored strength is not a measurement the source study ranked, so every reading of that strength is excluded,
     # not only the trial the block names (issue #142, review round 17).
