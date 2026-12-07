@@ -537,10 +537,18 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path, tiny_model
     assert layers >= 1
     row = [k for k in q_keys if "lora_A" in k][0]
     col = [k for k in q_keys if "lora_B" in k][0]
-    # The pair on the input side is the column projection this run took, not the row one.
-    W = model.get_submodule("model.layers.0.self_attn.q_proj").weight.to(torch.float32)
-    assert torch.allclose(wrote[col][0].to(torch.float32), -0.5 * (W @ r), atol=1e-5), wrote[col][0]
-    assert torch.allclose(wrote[row][0].to(torch.float32), r, atol=1e-6)
+    # The pair on the input side is the column projection this run took, not the row one, and the strength it
+    # holds is the record's times the weight the shape put on the layer the key names (issue #140's rule that the
+    # pair is read on the same shape the run ran).
+    from ablator.edit.kernel import kernel_weights
+
+    kernel = kernel_weights(layers, {})
+    number = int(col.split(".layers.")[1].split(".")[0])
+    W = model.get_submodule(f"model.layers.{number}.self_attn.q_proj").weight.to(torch.float32)
+    expected = -0.5 * float(kernel[number]) * (W @ r)
+    assert float(kernel[number]) > 0.0, "the pair was written on a layer the shape put no weight on"
+    assert torch.allclose(wrote[col].to(torch.float32).reshape(-1), expected.reshape(-1), atol=1e-5), wrote[col]
+    assert torch.allclose(wrote[row].to(torch.float32).reshape(-1), r.reshape(-1), atol=1e-6)
 
 
 def test_the_reconstruction_skips_the_input_layers_the_record_named_as_excluded():
