@@ -331,6 +331,9 @@ class StrengthSearch:
         self._alpha_reuses: list[dict] = []
         self._base_logits_cache: dict[tuple, torch.Tensor] = {}
         self._base_cache_reads: dict[str, int] = {"batches_forwarded": 0, "batches_read_from_cache": 0}
+        # The reuses are counted per search and kept across the shape trials, because the record that reads them
+        # describes the whole shape search (issue #194, review round 1).
+        self._reuses_across_trials = 0
         # The paths that leave work out can be read against the paths that do not: the trace and the choice have to
         # match either way, so the suite can turn the skips off and compare them (issue #194).
         self.skip_duplicate_work = True
@@ -543,6 +546,7 @@ class StrengthSearch:
                                        "read_from_trial": earlier["trial_id"],
                                        "read_as": "the reading was taken from the trace, not made again "
                                                   "(issue #194)"})
+            self._reuses_across_trials += 1
             return reused
         if self._snapshot is None:
             # The copy is taken once for the run, on the weights the model held before its first trial wrote an
@@ -576,8 +580,13 @@ class StrengthSearch:
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size,
+                            # The base side can only be cached when it is a model this run's trials do not edit.
+                            # When the caller handed the same model for both sides, the rows the cache holds are the
+                            # rows an earlier trial's edit left, so a later trial would be measured against a
+                            # reading it did not make (issue #194, review round 1).
                             base_cache=(getattr(self, "_base_logits_cache", None)
-                                        if getattr(self, "skip_duplicate_work", True) else None),
+                                        if getattr(self, "skip_duplicate_work", True)
+                                        and self.base_model is not self.model else None),
                             cache_reads=getattr(self, "_base_cache_reads",
                                                 {"batches_forwarded": 0, "batches_read_from_cache": 0}))
         # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
@@ -1361,9 +1370,14 @@ class StrengthSearch:
         # the other two belong to a subspace it never touched.
         self._rank_in_use = self.direction.shape[0] if self.direction.dim() == 2 else 1
         # The base rows the run reads belong to this run's model and its prompt set, so they are not carried into
-        # another run (issue #194).
+        # another run. The points the run measured belong to the direction this run read: the same strengths on
+        # another direction put other rows, so a later run cannot answer a point from an earlier direction's
+        # measurement (issue #194, review round 1).
         self._base_logits_cache = {}
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
+        self._measured_by_point = {}
+        self._alpha_reuses = []
+        self._reuses_across_trials = 0
 
         # The alphas each stage read, with their feasibility, so the grid can be read against them after the fact,
         # and what each stage's points could say about the monotonicity (issue #257).
@@ -1571,9 +1585,14 @@ class StrengthSearch:
                     "batches_forwarded": getattr(self, "_base_cache_reads", {}).get("batches_forwarded", 0),
                     "batches_read_from_cache": getattr(self, "_base_cache_reads", {}).get(
                         "batches_read_from_cache", 0),
-                    "read_as": ("the base side is read once per batch the run put, not once per trial: the base "
-                                "model is not edited by a trial, and the prompt set the KL is read on does not "
-                                "change between trials. The cache is keyed on the batch the run put, not on one "
+                    "cached_for_the_run": self.base_model is not self.model,
+                    "read_as": ("the base side is read once per batch the run put, not once per trial, when the "
+                                "run has a base model its own trials do not edit and the prompt set the KL is read "
+                                "on does not change between trials. When the caller handed the same model for both "
+                                "sides, a trial's edit lands on the base side too, so the rows a cache would hold "
+                                "are the rows an earlier trial left, not the model the record describes: that side "
+                                "is read on a forward per trial and the run names the cache as not used (issue "
+                                "#194, review round 1). The cache is keyed on the batch the run put, not on one "
                                 "prompt, because the rows a padded batch answers are the batch's rows: a prompt "
                                 "forwarded alone carries the position numbers of its own batch, which is a "
                                 "different reading (issue #194). A run that read no batch is not read as a run "
@@ -1689,6 +1708,9 @@ class StrengthSearch:
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
+                # The candidate's own readings, kept with the candidate that took them (issue #194, review round 1).
+                "readings_taken_from_the_trace": (result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("points", 0),
                 # The front of this rank's own trace (issue #141). A choice made over ranks cannot be read as a
                 # choice made over one pooled front: each rank measured a different subspace, so a trial that is
                 # on rank 3's front is not on rank 2's.
@@ -2055,11 +2077,13 @@ class StrengthSearch:
             "trials_measured": sum(1 for t in shape_trials if t.get("trials")),
             # The count above is the measurements the run made. A point it read from the trace is not a second
             # comparison, so it is named apart here instead of being counted as one it made (issue #194).
-            "readings_taken_from_the_trace": len(getattr(self, "_alpha_reuses", [])),
-            "readings_named_by": ("the points the run measured once and read again from the trace. The generation "
-                                  "is greedy, so a second reading of one point answers the same numbers and the "
-                                  "corrected floor cannot be read as corrected for a comparison the run did not "
-                                  "make (issue #194)"),
+            "readings_taken_from_the_trace": getattr(self, "_reuses_across_trials", 0),
+            "readings_named_by": ("the points the run measured once and read again from the trace, counted over "
+                                  "the whole shape search: each candidate's own count is put on its entry, and the "
+                                  "floor this record describes is read on the measurements the run made across all "
+                                  "of them. The generation is greedy, so a second reading of one point answers the "
+                                  "same numbers and the corrected floor cannot be read as corrected for a "
+                                  "comparison the run did not make (issue #194, review round 1)"),
         }
 
     def _grid_check(self, stage: int, alpha_max: float, best: float, grid_fn) -> float:

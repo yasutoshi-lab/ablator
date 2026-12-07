@@ -211,3 +211,51 @@ def test_a_run_that_left_nothing_out_names_no_reuse(tiny_model_and_tokenizer):
     assert work["base_logits"]["batches_read_from_cache"] == 0, work
     assert work["base_logits"]["batches_forwarded"] == len(record["trace"]), work
     assert "not read as a run that measured nothing" in work["base_logits"]["read_as"], work
+def test_a_second_run_on_another_direction_does_not_answer_from_the_first_run(tiny_model_and_tokenizer):
+    """The same strengths on another direction are another measurement: the rows a trial projects onto belong to the
+    direction the run read, so a second run on the same searcher cannot answer a point from the first run's trial
+    (issue #194, review round 1)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    states_h = collect_hidden_states(model, tokenizer, sets[0], batch_size=4)
+    states_g = collect_hidden_states(model, tokenizer, sets[1], batch_size=4)
+    first_direction = difference_of_means(states_h, states_g)[-1]
+    # Another row of the same width, so the strengths are the same numbers read on other rows.
+    other_direction = difference_of_means(states_h, states_g)[-2]
+
+    search = _search(model, tokenizer, sets, first_direction, base)
+    calls: list[int] = []
+    real_generate = search._generate
+    search._generate = lambda prompts: (calls.append(len(prompts)), real_generate(prompts))[1]
+
+    first = search.run(first_direction, base, alpha_max=1.0, iterations=1)
+    measured = len(calls)
+    second = search.run(other_direction, base, alpha_max=1.0, iterations=1)
+    # The second run read a direction the first run never measured, so it could not answer from the first run's
+    # cache: the cache holds only the points this run measured, one entry per measurement.
+    assert len(calls) > measured, (calls, measured)
+    assert len(search._measured_by_point) == len(search.trace.trials), (search._measured_by_point, search.trace.trials)
+    assert all(t.get("measured_again") is None for t in search.trace.trials), search.trace.trials
+
+
+def test_the_base_side_is_not_cached_when_one_model_is_read_on_both_sides(tiny_model_and_tokenizer):
+    """A trial edits the model it measures, so when the caller handed the same model for the base side and the
+    edited side, the rows a cache would hold are the rows an earlier trial left. The run reads that side on a
+    forward per trial and names the cache as not used (issue #194, review round 1)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction, model)
+    record = search.run(direction, model, alpha_max=1.0, iterations=1)
+    work = record["duplicate_work"]
+    assert work["base_logits"]["cached_for_the_run"] is False, work
+    assert work["base_logits"]["batches_read_from_cache"] == 0, work
+    assert work["base_logits"]["batches_forwarded"] == len(record["trace"]), work
+    assert "names the cache as not used" in work["base_logits"]["read_as"], work
