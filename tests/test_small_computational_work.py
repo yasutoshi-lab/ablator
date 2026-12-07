@@ -141,6 +141,7 @@ def test_the_fused_row_write_lands_on_the_parameter_itself():
     """The second copy wrote the same elements into the same storage: the row side is the parameter seen from the
     other axis, so the write that measured the energy had already put the value on the parameter (issue #195)."""
     param = torch.arange(24, dtype=torch.float64).reshape(2, 3, 4)
+    original = param.clone()
     axis = 2
     moved = torch.moveaxis(param, axis, 0)
     assert moved.data_ptr() == param.data_ptr(), (moved.data_ptr(), param.data_ptr())
@@ -154,7 +155,9 @@ def test_the_fused_row_write_lands_on_the_parameter_itself():
     # What the copy would have written is what the storage already holds.
     assert torch.equal(param, torch.moveaxis(moved, 0, axis).to(param.dtype))
     assert torch.equal(param[:, :, 0], value)
-    assert torch.equal(param[:, :, 1], torch.arange(12, 18, dtype=torch.float64).reshape(2, 3))
+    # The entries the row write did not touch are the entries the parameter held before it, so the second copy
+    # could not have changed them either.
+    assert torch.equal(param[:, :, 1], original[:, :, 1])
 
 
 def test_the_winsorize_bound_is_read_once_and_shared_with_the_clip():
