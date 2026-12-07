@@ -4397,7 +4397,12 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     # (issue #144, review round 7).
     modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"),
                                 targets=edit_cfg.get("targets") or "out")
-    pairs = pairs_for_model(model, segments, modules, edit_cfg.get("norm_mode", "none"), kernel)
+    # The pair writes only the layers the run read. A layer the record names as excluded is not a layer the
+    # recorded edit touched, so loading the adapter would change a weight the run did not write (issue #144,
+    # review round 9).
+    excluded_layers = (edit_cfg.get("layers_excluded") or {}).get("excluded") or []
+    pairs = pairs_for_model(model, segments, modules, edit_cfg.get("norm_mode", "none"), kernel,
+                            excluded=excluded_layers)
     # A pair holds one tensor per target, so a fused parameter the scope reached has no pair. The record names
     # those parameters apart from the pairs it wrote, and the write is not read as reproducing an edit that
     # acted on them (issue #132, PR #167 review round 1).
@@ -4405,7 +4410,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
     record["fused_not_written"] = omitted
     # A pair is a delta on the weight, so the biases the edit projected are not in the write either (issue #262).
-    biases = bias_omitted(model, segments, modules, kernel)
+    biases = bias_omitted(model, segments, modules, kernel, excluded=excluded_layers)
     record["bias_not_written"] = biases
     # A record made under the bias rule projected these biases, so a pair that leaves them is not that edit. A record
     # made before it left them as stored, which is what a pair leaves too, so they are not an omission there

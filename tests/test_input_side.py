@@ -552,6 +552,23 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path, tiny_model
     assert torch.allclose(wrote[col].to(torch.float32).reshape(-1), expected.reshape(-1), atol=1e-4), wrote[col]
     assert torch.allclose(wrote[row].to(torch.float32).reshape(-1), r.reshape(-1), atol=1e-6)
 
+    # A layer the record names as excluded was not read by the run, so no pair is written there: loading the
+    # adapter would change a weight the recorded edit did not touch (issue #140's rule, issue #144 review round 9).
+    from ablator.edit.kernel import kernel_weights as shape_kernel
+
+    skip_record = dict(edit, layers_excluded={"excluded": [1], "named_by": "the flag the caller named"})
+    manifest_mod.update(manifest, edit=skip_record)
+    manifest_mod.write(run_dir, manifest)
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--format", "adapter"]) == 0
+    skipped = load_file(run_dir / "adapter" / "adapter_model.safetensors")
+    got = sorted(k for k in skipped if "q_proj" in k)
+    layers = sorted({int(k.split(".layers.")[1].split(".")[0]) for k in got})
+    kernel = shape_kernel(int(model.config.num_hidden_layers), {})
+    # The default shape puts nothing on layer 0, so the layers the pair can write are the ones the shape reached
+    # and the record did not name as excluded.
+    expected = [i for i in range(int(model.config.num_hidden_layers)) if float(kernel[i]) > 0.0 and i != 1]
+    assert layers == expected, (layers, expected)
+
 
 def test_the_reconstruction_skips_the_input_layers_the_record_named_as_excluded():
     """A layer the caller took out of the edit set was not read by that run, so the reconstruction puts no

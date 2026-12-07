@@ -180,18 +180,21 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     return out
 
 
-def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], norm_mode: str,
-                    kernel) -> dict[str, dict[str, Any]]:
+def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], norm_mode: str, kernel,
+                    excluded: list[int] | None = None) -> dict[str, dict[str, Any]]:
     """The pair for each module the edit reaches, on the rows and strengths this run chose (issue #149).
 
     A module the edit does not reach is not written. Routed experts stay out, as the shard path leaves them
-    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. A fused
+    (issue #151): a pair for a module the run did not edit would be read as an edit on that module. A layer the
+    record names as excluded was not read by the run, so a pair written there would change a weight the recorded
+    edit did not touch (issue #140's rule, issue #144 review round 9). A fused
     expert parameter is not a module, and a LoRA pair is one tensor per target, so the adapter path cannot write
     one pair per expert for it; the record names those parameters as not exported (issue #132). The rows are
     the ones the record names — the rank the search chose, or the rows each stage ran on — not the whole stored
     basis, so an adapter for a capped run is not read as an edit that used the rows past the cap.
     """
     gammas = resolve_gammas(model, modules)
+    skip = set(excluded or [])
     pairs = {}
     # The input side reaches the projections that read the residual; the pair holds that projection as the
     # merged path writes it, so a run that named `out+qkv` is not exported as an output-only model (issue #144,
@@ -204,6 +207,8 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
             if W is None:
                 continue
             layer = layer_index(name)
+            if layer in skip:
+                continue
             segs = [{"label": seg.get("label"), "rows": seg["rows"],
                      "alpha": ((float(seg.get("alpha_in") or 0.0) if side == "in"
                                 else float(seg["alpha_attn"] if kind == "attn" else seg["alpha_mlp"]))
@@ -221,7 +226,8 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     return pairs
 
 
-def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[str, str]:
+def fused_omitted(model, segments: list[dict], modules: dict, kernel,
+                  excluded: list[int] | None = None) -> dict[str, str]:
     """The fused parameters the scope reached but the pair form cannot hold (issue #132, PR #167 review round 1).
 
     A pair is one tensor per target, so a parameter that holds several experts' projections has no pair to write.
@@ -232,8 +238,13 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
     adapter that writes nothing there reproduces what the run did (issue #132, PR #167 review round 2).
     """
     omitted = {}
+    skip = set(excluded or [])
     for entry in (modules.get("fused") or []):
         name = entry["parameter"]
+        # A layer the record names as excluded was not read by the run, so nothing was edited there and the
+        # adapter that writes nothing there reproduces it (issue #140's rule, issue #144 review round 9).
+        if layer_index(name) in skip:
+            continue
         # A parameter the edit leaves as stored (no expert axis, or a slice whose output side is not the hidden
         # size) is not an omission: the adapter that writes nothing there reproduces it (issue #263).
         hidden = int(segments[0]["rows"].shape[-1]) if segments else None
@@ -248,21 +259,26 @@ def fused_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[st
     return omitted
 
 
-def bias_omitted(model, segments: list[dict], modules: dict, kernel) -> dict[str, str]:
+def bias_omitted(model, segments: list[dict], modules: dict, kernel,
+                 excluded: list[int] | None = None) -> dict[str, str]:
     """The biases the edit projects that a LoRA pair cannot carry (issue #262).
 
     The edit projects a module's bias with its weight, and a pair is a delta on the weight alone, so a bias the
     strengths reach is named as not carried by the write. A fused parameter's per-expert bias is named with it,
-    when the edit reaches that parameter.
+    when the edit reaches that parameter. A layer the record names as excluded was not read by the run, so no bias
+    there was projected and nothing is named as missing (issue #140's rule, issue #144 review round 9).
     """
+    skip = set(excluded or [])
     omitted = {}
-    for name in fused_omitted(model, segments, modules, kernel):
+    for name in fused_omitted(model, segments, modules, kernel, excluded=excluded):
         if fused_bias(model, name, hold=False) is not None:
             omitted[fused_bias_name(name)] = ("a LoRA pair changes no bias, so the projection this run applied to "
                                               "the experts' bias is not in the write (issue #262)")
     for kind in ("attn", "mlp"):
         for name in modules.get(kind) or []:
             layer = layer_index(name)
+            if layer in skip:
+                continue
             strengths = [float(seg["alpha_attn" if kind == "attn" else "alpha_mlp"]) * float(kernel[layer])
                          for seg in segments]
             if all(s == 0.0 for s in strengths) or edit_bias(model, name, hold=False) is None:
