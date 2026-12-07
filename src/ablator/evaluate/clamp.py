@@ -143,7 +143,7 @@ class ClampReading:
             for token in range(int(sizes.shape[1])):
                 size = float(sizes[position, token])
                 state["rows_read"] += 1
-                if size > state["largest_component"]:
+                if state["largest_component"] is None or size > state["largest_component"]:
                     state["largest_component"] = size
                 if is_prefill:
                     state["prompt_rows"] += 1
