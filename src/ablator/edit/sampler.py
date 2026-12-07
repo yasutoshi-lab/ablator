@@ -227,9 +227,12 @@ class ShapeTPE:
 
     def _split(self) -> tuple[list[dict], list[dict]]:
         """The points the run could have chosen and the rest, on the same rule as the alpha sampler."""
-        feasible = [p for p in self.observed if self.feasible_fn(p)]
+        feasible = [p for p in self.observed if self.feasible_fn(p) and id(p) not in self.seeded_ids]
         if not feasible:
-            self.good_part = {"part": None, "reason": "no feasible point in the sample yet"}
+            self.good_part = {"part": None,
+                              "reason": ("no point this run measured is feasible yet. The points an earlier study "
+                                         "put are not read as this run's good part, because the gates that decided "
+                                         "them were another run's (issue #142, review round 4)")}
             return [], list(self.observed)
         good_ids = set()
         part = f"the best {self.restriction} fraction of the feasible sample"

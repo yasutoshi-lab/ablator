@@ -43,7 +43,8 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
             enc = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True)
             # The same tokenization the generation path uses, so the special tokens the model reads are the ones
             # the anchor is scored on (issue #142, review round 4).
-            enc = {k: v.to(device) for k, v in tokenize_rendered(tokenizer, texts).items()}
+            enc = {k: v.to(device) for k, v in tokenize_rendered(tokenizer, texts, return_tensors="pt",
+                                                       padding=True).items()}
             logits = model(**enc).logits
             # The first token of the answer: the position after the last token of the prompt, read with the padding
             # the batch introduced so each row's own first answer token is the one taken.
