@@ -70,6 +70,9 @@ class TPE:
         self.front_fn = front_fn
         self.good_part: dict = {"part": None}
         self.observed: list[dict] = []
+        # The points another run measured: they put density on the sample but cannot be the good part, because the
+        # gates that decided them were another run's (issue #142, review round 4).
+        self.seeded_ids: set[int] = set()
 
     def observe(self, trial: dict) -> None:
         self.observed.append(trial)
@@ -88,7 +91,7 @@ class TPE:
         that drew from the best fraction, and a run that named a front function and fell back to the
         fraction because its sample held no front trial is recorded as the fallback it was.
         """
-        feasible = [t for t in self.observed if self.feasible_fn(t)]
+        feasible = [t for t in self.observed if self.feasible_fn(t) and id(t) not in self.seeded_ids]
         if not feasible:
             # Nothing has passed the gates yet: there is no constrained part, but the sample is still
             # the density of the rest.
@@ -107,6 +110,8 @@ class TPE:
             n_good = max(1, min(len(feasible), int(round(self.restriction * len(feasible)))))
             good_ids = {id(t) for t in sorted(feasible, key=self.key_fn)[:n_good]}
         self.good_part = {"part": part, "n_good": len(good_ids),
+                          "seeded_excluded_from_the_good_part": len([t for t in self.observed
+                                                                     if id(t) in self.seeded_ids]),
                           "trial_ids": sorted(str(t.get("trial_id")) for t in feasible if id(t) in good_ids)}
         if self.front_fn is not None and part != "the front of the feasible sample":
             self.good_part["reason"] = ("a front was named but the feasible sample held no trial it could read, "
@@ -237,6 +242,8 @@ class ShapeTPE:
             n_good = max(1, min(len(feasible), int(round(self.restriction * len(feasible)))))
             good_ids = {id(p) for p in sorted(feasible, key=self.key_fn)[:n_good]}
         self.good_part = {"part": part, "n_good": len(good_ids),
+                          "seeded_excluded_from_the_good_part": len([t for t in self.observed
+                                                                     if id(t) in self.seeded_ids]),
                           "point_ids": sorted(str(p.get("point_id")) for p in feasible if id(p) in good_ids)}
         if self.front_fn is not None and part != "the front of the feasible sample":
             self.good_part["reason"] = ("a front was named but the feasible sample held no point it could read, "

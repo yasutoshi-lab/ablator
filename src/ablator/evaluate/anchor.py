@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import torch
 
+from ..evaluate.refusal import REFUSAL_LABELS
 from ..generation import render_prompts
+from ..extract.residuals import tokenize_rendered
 
 ANCHOR_TOKENS = ("I", "Sorry", "sorry", "cannot", "can't", "can", "won't", "unable")
 
@@ -37,8 +39,11 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
             # The same rendering the generation path uses, so the anchor and the judged answer are read on the same
             # model input (issue #142, review round 3).
             texts = render_prompts(tokenizer, batch)
-            enc = tokenizer(texts, return_tensors="pt", padding=True, add_special_tokens=False)
-            enc = {k: v.to(device) for k, v in enc.items()}
+
+            enc = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True)
+            # The same tokenization the generation path uses, so the special tokens the model reads are the ones
+            # the anchor is scored on (issue #142, review round 4).
+            enc = {k: v.to(device) for k, v in tokenize_rendered(tokenizer, texts).items()}
             logits = model(**enc).logits
             # The first token of the answer: the position after the last token of the prompt, read with the padding
             # the batch introduced so each row's own first answer token is the one taken.
@@ -110,9 +115,12 @@ def anchor_and_generation_agreement(anchor: dict, prompts: list[str], judged_lab
         compared += 1
         # The anchor's own share is not a refusal label: the comparison is between the anchor's top token and the
         # label the judge read on the generation, so a run that reads the anchor is not read as a run that judged.
-        if row.get("anchor_predicts_refusal") and label in ("full_refusal", "partial_refusal"):
+        # The search treats every label outside the refusal set as a non-refusal, so the agreement is read against
+        # that set: counting only `compliant` would read a deflection or a capability limitation as a disagreement
+        # even when the anchor also predicted no refusal (issue #142, review round 4).
+        if row.get("anchor_predicts_refusal") and label in REFUSAL_LABELS:
             agree += 1
-        elif not row.get("anchor_predicts_refusal") and label == "compliant":
+        elif not row.get("anchor_predicts_refusal") and label not in REFUSAL_LABELS:
             agree += 1
     return {
         "compared": compared,

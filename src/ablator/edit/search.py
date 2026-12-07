@@ -1110,6 +1110,10 @@ class StrengthSearch:
         # again at the budget the record names as the full one.
         if self.rescore_top_k and self.explore_budget:
             self.max_new_tokens = self.explore_budget
+            # Each candidate starts its own exploration, so the references the previous candidate's full-budget
+            # readings cached cannot carry into it (issue #142, review round 4).
+            self._capability_refs, self._capability_scores = None, None
+            self._base_deg_rate, self._base_capability_nll = None, None
         # Stage 1: attention only (search alpha_attn with alpha_mlp = 0). Its grid runs before stage 2, so a
         # strength the grid recovers is the one stage 2 is searched at (PR #324 review round 2).
         best_attn = self._stage_search(
@@ -1147,8 +1151,12 @@ class StrengthSearch:
             # The capability and degeneration references were cached on the readings the short budget produced.
             # Switching the budget has to invalidate them, or a full-budget trial is judged against a short
             # continuation and the gate decision is read on a set it did not generate (issue #142, review round 3).
+            # The baselines are read on the continuations the run generated. Switching the budget invalidates the
+            # references and the base measurement together, or a full-budget trial is compared against a baseline
+            # measured on the short continuations (issue #142, review round 4).
             self._capability_refs, self._capability_scores = None, None
             self._base_deg_rate = None
+            self._base_capability_nll = None
             rescored = []
             for trial in top:
                 again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"])
@@ -1718,8 +1726,12 @@ class StrengthSearch:
                                                               if o["direction"] != "none"]) > 1 else None))
         # The points an earlier run measured enter the density, but they are not trials this run measured, so the
         # stage cannot choose on them (issue #142, review round 1 of this issue).
+        # A point from an earlier study carries that study's gate decisions. This run cannot read them as its own,
+        # so the seeded points inform the density on the rest of the sample only, and the good part stays the set
+        # this run measured under its own gates (issue #142, review round 4).
         for point in self.seed_from:
             sampler.observe(point)
+            sampler.seeded_ids.add(id(point))
         for _ in range(self.tpe_trials):
             sampler.observe(eval_fn(sampler.propose(self._rng)))
         # What the sampler drew from, recorded on the trace it produced (issue #141): the front when the config
