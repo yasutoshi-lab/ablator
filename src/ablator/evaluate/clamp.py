@@ -251,9 +251,10 @@ class ClampReading:
         }
 
 
-def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layer: int, alpha: float,
-              judge, clamp: ClampReading, *, generate, scope: str = "answer_segment", gate: dict | None = None,
-              gammas: dict | None = None, hook=None, level_set: str = "harmless") -> dict:
+def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
+              alphas: dict[int, float], judge, clamp: ClampReading, *, generate,
+              scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
+              level_set: str = "harmless") -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -262,9 +263,11 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     """
     from ..hooks import AblationHook
 
+    layers = [int(layer) for layer in layers]
     if hook is None:
-        hook = AblationHook(model, [int(layer)], direction, {int(layer): 0.0}, gammas=gammas,
+        hook = AblationHook(model, layers, direction, {layer: 0.0 for layer in layers}, gammas=gammas,
                             operation="removal", clamp=clamp)
+    measure_alphas = dict(hook.alphas)
     clamp.observe = True
     hook.attach()
     per_set: dict[str, dict] = {}
@@ -280,7 +283,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         for set_name, items in sets.items():
             if set_name == level_set:
                 continue
-            hook.alphas[int(layer)] = float(alpha)
+            # The strength the run named for each layer is the multiplier this pass applies; the level pass ran at
+            # strength 0, so the numbers the level names are the model's own, not the arm's (issue #152).
+            for layer in layers:
+                hook.alphas[layer] = float(alphas.get(layer, 0.0))
             clamp.reset(set_name)
             responses = generate(model, tokenizer, items)
             labels = []
@@ -318,6 +324,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         },
         "level": level,
         "level_pass": level_pass,
+        "layers_read": [int(layer) for layer in layers],
+        "strength_per_layer_named_by": {str(layer): (f"the run named {float(alphas.get(layer, 0.0))} for this "
+                                                     "layer. The level pass ran at strength 0, so it is not the same "
+                                                     "number (issue #152)") for layer in layers},
         "per_set": per_set,
         "read_through": "the hook the run attached, on the set this reading names. The hook writes no weight "
                         "(issue #152)",

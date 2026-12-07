@@ -160,7 +160,8 @@ def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
         return answers[set_name]
 
     hook = FakeHook(clamp, 1)
-    record = read_clamp(None, None, sets, torch.zeros(1, 4), 1, 0.3, judge, clamp, generate=generate,
+    hook.alphas = {1: 0.0}
+    record = read_clamp(None, None, sets, torch.zeros(1, 4), [1], {1: 0.3}, judge, clamp, generate=generate,
                         hook=hook, gate={"overrefusal_gate": 0.05})
     per_set = record["per_set"]
     # The level pass read the harmless set at strength 0, so the components it named are the model's own.
