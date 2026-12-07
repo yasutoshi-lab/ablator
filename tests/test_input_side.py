@@ -497,7 +497,7 @@ def test_the_input_side_is_listed_in_the_row_breakdown_only_when_the_run_has_one
     assert "input" not in out_only._trial_energy(0.0, 0.0, stats_out["by_row"])
 
 
-def test_the_adapter_write_covers_the_side_the_record_named(tmp_path):
+def test_the_adapter_write_covers_the_side_the_record_named(tmp_path, tiny_model_and_tokenizer):
     """A pair is the recorded edit in another form, so a run that put a strength on the input side has rows of the
     adapter on those projections. An adapter read on the output side alone writes no pair for them, which is not
     the recorded edit (issue #144, review round 7).
