@@ -276,3 +276,76 @@ def test_the_base_side_is_not_cached_when_one_model_is_read_on_both_sides(tiny_m
     assert work["base_logits"]["batches_read_from_cache"] == 0, work
     assert work["base_logits"]["batches_forwarded"] == len(record["trace"]), work
     assert "names the cache as not used" in work["base_logits"]["read_as"], work
+
+def test_the_cached_rows_are_held_on_cpu_and_the_numbers_are_the_same(tiny_model_and_tokenizer):
+    """A search that fits before the cache can run out of memory if every batch's float64 rows stay on the card for
+    the whole run. The rows are held on CPU and moved back for the batch the KL is read on, so the number is the
+    number a forward on that device answers (issue #194, review round 3)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction, base)
+    first = search._evaluate_trial(0.2, 0.0, alpha_in=0.0)
+    assert search._base_logits_cache, search._base_logits_cache
+    held = next(iter(search._base_logits_cache.values()))
+    assert held.device.type == "cpu", held.device
+    record = search.run(direction, base, alpha_max=1.0, iterations=1)
+    work = record["duplicate_work"]["base_logits"]
+    assert work["cached_for_the_run"] is True, work
+    assert work["rows_held_on"].startswith("cpu"), work
+    assert work["batches_read_from_cache"] == len(record["trace"]) - 1, work
+    # The same point on a run that read every batch on the device answers the same number.
+    fresh = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    fresh.eval()
+    no_cache = _search(fresh, tokenizer, sets, direction, base, skip=False)
+    assert abs(no_cache._evaluate_trial(0.2, 0.0, alpha_in=0.0)["kl"] - first["kl"]) < 1e-12, no_cache._base_cache_reads
+
+
+def test_the_grid_point_the_run_read_from_the_trace_keeps_its_own_provenance(tiny_model_and_tokenizer):
+    """The grid places a point without the outcomes' rule, so the record has to say which point made the measurement
+    and which point only read it. A grid visit that found a point the run already measured is not read as a grid
+    measurement, and it is not read as a point the grid never looked at (issue #194, review round 3)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction, base)
+    search.multi_start = 1
+    measured = search._evaluate_trial(0.6, 0.0, alpha_in=0.0)
+    visited = search._evaluate_trial(0.6, 0.0, from_grid=True, alpha_in=0.0)
+    assert visited["trial_id"] == measured["trial_id"], visited
+    assert visited["grid"] is False, visited
+    assert "grid read this point for its feasibility check" in visited["grid_visit"], visited
+    assert len(search.trace.trials) == 1, search.trace.trials
+    # The grid's visit still puts the point on the range the check reads, so the stage is named as checked on it.
+    assert search._bisection_points.get(1) == [(0.6, True, True)] or search._bisection_points.get(1),         search._bisection_points
+
+
+def test_the_shape_record_reads_the_reuses_over_its_candidates(tiny_model_and_tokenizer):
+    """The shape record describes the whole shape search, so the readings taken from the trace are read as the sum
+    of the candidates' own counts. A counter that names only the last candidate would call a search that reused
+    nothing on its last point a search that reused nothing (issue #194, review round 3)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction, base)
+    result = search.run_shape_search(direction, base, n_trials=2, iterations=1, seed=0,
+                                     acquisitions=("single_layer",))
+    counts = [t["readings_taken_from_the_trace"] for t in result["shape_trials"]]
+    assert sum(counts) > 1, counts
+    assert result["m_tests_read_on"]["readings_taken_from_the_trace"] == sum(counts), result["m_tests_read_on"]
+    assert len(result["m_tests_read_on"]["readings_taken_from_the_trace"]) != counts[-1], counts

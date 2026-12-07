@@ -96,13 +96,18 @@ def first_token_kl(
         if base_cache is not None:
             cached = base_cache.get(tuple(batch))
             if cached is not None:
-                base_logits = cached
+                # The rows are held on CPU, not on the reference device, so the run's memory does not grow with the
+                # whole prompt set on an accelerator: a search that fits before the cache can run out of memory if
+                # every batch's float64 rows stay on the card for the whole run. They are moved back for the
+                # computation, so the number the KL answers is the number a forward on that device answers (issue
+                # #194, review round 3).
+                base_logits = cached if cached.device.type == device.type else cached.to(device)
                 if cache_reads is not None:
                     cache_reads["batches_read_from_cache"] = cache_reads.get("batches_read_from_cache", 0) + 1
         if base_logits is None:
             base_logits = _last_position_logits(model_base, inputs, device)
             if base_cache is not None:
-                base_cache[tuple(batch)] = base_logits
+                base_cache[tuple(batch)] = base_logits.cpu()
             if cache_reads is not None:
                 cache_reads["batches_forwarded"] = cache_reads.get("batches_forwarded", 0) + 1
         edited_logits = _last_position_logits(model_edited, inputs, device)

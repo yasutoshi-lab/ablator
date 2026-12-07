@@ -542,6 +542,13 @@ class StrengthSearch:
             # #194). What the run left out is named here, not read as a measurement it made.
             reused = dict(earlier)
             reused["measured_again"] = False
+            if from_grid:
+                # The grid placed this point without the outcomes' rule, so the run has to say which point the
+                # measurement came from and which point read it: the entry keeps the origin the measurement was
+                # made at, and the grid's visit is named apart (issue #194, review round 3).
+                reused["grid_visit"] = ("the multi-start grid read this point for its feasibility check, but the "
+                                        "measurement was made at the point the run put earlier, so the entry is not "
+                                        "read as a grid measurement (issue #194, review round 3)")
             source = earlier.get("put_by_run_named_by")
             reused["read_from_run"] = earlier.get("put_by_run")
             reused["read_as"] = (f"the point trial {earlier['trial_id']} already measured, at the same strengths, "
@@ -1613,6 +1620,12 @@ class StrengthSearch:
                     "batches_read_from_cache": getattr(self, "_base_cache_reads", {}).get(
                         "batches_read_from_cache", 0),
                     "cached_for_the_run": self.base_model is not self.model,
+                    # The rows are held on CPU so a search that fits before the cache does not run out of memory by
+                    # keeping every batch's float64 rows on the card for the whole run (issue #194, review round 3).
+                    "rows_held_on": ("cpu, moved back to the reference device for each batch the KL is read on"
+                                     if getattr(self, "_base_logits_cache", None) is not None else
+                                     "nothing: this run read no cached batch, so no rows are held (issue #194, "
+                                     "review round 3)"),
                     "read_as": ("the base side is read once per batch the run put, not once per trial, when the "
                                 "run has a base model its own trials do not edit and the prompt set the KL is read "
                                 "on does not change between trials. When the caller handed the same model for both "
@@ -1736,8 +1749,10 @@ class StrengthSearch:
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
                 # The candidate's own readings, kept with the candidate that took them (issue #194, review round 1).
-                "readings_taken_from_the_trace": (result.get("duplicate_work") or {}).get(
-                    "alphas_read_from_the_trace", {}).get("points", 0),
+                "readings_taken_from_the_trace": int((result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("points", 0)),
+                "readings_from_the_trace": (result.get("duplicate_work") or {}).get(
+                    "alphas_read_from_the_trace", {}).get("reuses", []),
                 # The front of this rank's own trace (issue #141). A choice made over ranks cannot be read as a
                 # choice made over one pooled front: each rank measured a different subspace, so a trial that is
                 # on rank 3's front is not on rank 2's.
@@ -2104,7 +2119,11 @@ class StrengthSearch:
             "trials_measured": sum(1 for t in shape_trials if t.get("trials")),
             # The count above is the measurements the run made. A point it read from the trace is not a second
             # comparison, so it is named apart here instead of being counted as one it made (issue #194).
-            "readings_taken_from_the_trace": getattr(self, "_reuses_across_trials", 0),
+            # The candidates' own counts are put on their entries, so the whole shape search is read as their sum:
+            # a counter that names only the last candidate would call a search that reused nothing on its last
+            # point a search that reused nothing (issue #194, review round 3).
+            "readings_taken_from_the_trace": sum(int(t.get("readings_taken_from_the_trace") or 0)
+                                                  for t in shape_trials),
             "readings_named_by": ("the points the run measured once and read again from the trace, counted over "
                                   "the whole shape search: each candidate's own count is put on its entry, and the "
                                   "floor this record describes is read on the measurements the run made across all "
