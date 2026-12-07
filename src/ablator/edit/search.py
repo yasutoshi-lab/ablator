@@ -99,6 +99,24 @@ def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: i
             "decidable": True}
 
 
+def distinct_strength(trials: list[dict]) -> list[dict]:
+    """The trials, one per strength the run read (issue #142, review round 7).
+
+    The stage winner is evaluated again after the stage search, so the trace can hold the same point twice. A top k
+    that spends two slots on one point leaves another candidate out of the second reading, and the record would read
+    two trials as two candidates when the run measured one point.
+    """
+    seen: set[tuple] = set()
+    out: list[dict] = []
+    for t in trials:
+        point = (t["alpha_attn"], t["alpha_mlp"])
+        if point in seen:
+            continue
+        seen.add(point)
+        out.append(t)
+    return out
+
+
 @dataclass
 class SearchTrace:
     trials: list[dict] = field(default_factory=list)
@@ -1160,13 +1178,17 @@ class StrengthSearch:
             # A pruned trial has no reading on the measure the rule ranks, so it cannot be put on the second
             # reading either: ranking it by an energy value or by nothing read would rescore a trial the rule
             # could not have chosen (issue #142, review round 6).
+            # The stage winner is evaluated again after the stage search, so the trace can hold the same strength
+            # more than once. The top k is read on distinct strengths: two slots on one point would spend the
+            # second reading on the same edit and leave another candidate out (issue #142, review round 7).
             readable_before_rescore = [t for t in self.trace.trials if not t.get("pruned_from_generation")]
             feasible_before_rescore = [t for t in readable_before_rescore if self._feasible(t)]
-            top = sorted(feasible_before_rescore or readable_before_rescore,
-                         key=self._select_key)[: self.rescore_top_k]
-            rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first. A trial "
-                                      "whose generation was skipped has no reading to rank (issue #142, review "
-                                      "rounds 2 and 6)")
+            top = distinct_strength(sorted(feasible_before_rescore or readable_before_rescore,
+                                          key=self._select_key))[: self.rescore_top_k]
+            rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first, one slot "
+                                      "per strength. A trial whose generation was skipped has no reading to rank, "
+                                      "and a strength the run read twice is one point, not two candidates "
+                                      "(issue #142, review rounds 2, 6 and 7)")
             self.max_new_tokens = self._full_budget
             # The capability and degeneration references were cached on the readings the short budget produced.
             # Switching the budget has to invalidate them, or a full-budget trial is judged against a short

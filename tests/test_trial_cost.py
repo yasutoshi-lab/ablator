@@ -261,9 +261,10 @@ def test_seeded_points_are_the_initial_points_and_not_the_density_they_repel():
     assert sampler.seeded_values() == [0.9]
     assert "initial points" in sampler.good_part["seeded_read_as"]
 
-    # Before this run has a feasible point of its own, the draw is read around the seeded point.
-    only = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: False, value_fn=lambda t: t["alpha"],
-               min_sample=1)
+    # Before this run has a feasible point of its own, the draw is read around the seeded point — and a study puts
+    # at most three points, fewer than the sample the density needs, so the very first proposal has to read them
+    # (issue #142, review round 7).
+    only = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: False, value_fn=lambda t: t["alpha"])
     only.observe(seeded)
     only.seeded_ids.add(id(seeded))
     near = sum(1 for seed in range(10) if 0.6 <= only.propose(random.Random(seed)) <= 1.0)
@@ -394,12 +395,47 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
     assert "the earlier run" in seeded[0]["gates_read_by"]
     assert seeded[0]["measured_by_this_run"] is False
 
+    # The degeneration gate is one of the gates that study recorded, so a trial that failed it there is not a
+    # point that study could have chosen (issue #142, review round 7).
+    deg = tmp_path / "deg"
+    deg.mkdir()
+    manifest_mod.init_manifest(deg, model="m", config="test", seed=0)
+    manifest_mod.append_event(deg, manifest_mod.load(deg), "edit", status="ok", arm="a",
+                              search_trace=[{"trial_id": 0, "refusal_rate": 0.0, "kl_ok": True, "over_ok": True,
+                                             "capability_ok": True, "energy_ok": True, "degeneration_ok": False},
+                                            {"trial_id": 1, "refusal_rate": 0.2, "kl_ok": True, "over_ok": True,
+                                             "capability_ok": True, "energy_ok": True, "degeneration_ok": True}])
+    assert [t["trial_id"] for t in seed_trials_from_study(deg)] == [1]
+
     empty = tmp_path / "empty"
     empty.mkdir()
     manifest_mod.init_manifest(empty, model="m", config="test", seed=0)
     manifest_mod.append_event(empty, manifest_mod.load(empty), "edit", status="ok", arm="a",
                               search_trace=[None])
     assert seed_trials_from_study(empty) == []
+
+
+def test_a_strength_the_run_read_twice_is_one_point_and_not_two_slots():
+    """The stage winner is evaluated again after the stage search, so the trace can hold the same strength twice.
+    A top k that spends two slots on one point leaves another candidate out of the second reading (issue #142,
+    review round 7)."""
+    from ablator.edit.search import distinct_strength
+
+    trials = [{"trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.0},
+              {"trial_id": 1, "alpha_attn": 0.5, "alpha_mlp": 0.0},
+              {"trial_id": 2, "alpha_attn": 0.3, "alpha_mlp": 0.1}]
+    assert [t["trial_id"] for t in distinct_strength(trials)] == [0, 2]
+
+
+def test_the_shape_search_keeps_its_trials_in_the_no_choice_record():
+    """A shape search keeps its trials per candidate, so a run whose every candidate was pruned still has readings
+    to carry, and a later study can seed from them (issue #142, review round 7)."""
+    from ablator.cli import no_choice_trials
+
+    pruned = {"trial_id": 0, "pruned_from_generation": {"skipped": "the refusal generation"}}
+    assert no_choice_trials({"trace": [], "shape_trials": [{"point_id": 0, "trials": [pruned]}]}) == [pruned]
+    # An entry that is not a trial is not carried as one.
+    assert no_choice_trials({"trace": [None], "rank_trials": [{"trials": [pruned]}]}) == [pruned]
 
 
 def test_the_anchor_forward_pass_reads_on_the_device_the_data_is_on(tiny_model_and_tokenizer, monkeypatch):

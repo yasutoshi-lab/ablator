@@ -1588,6 +1588,26 @@ def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str,
     return 1
 
 
+def no_choice_trials(result: dict) -> list[dict]:
+    """The trials a run that chose nothing read, in the shape its search kept them (issue #142, review rounds 5
+    and 7).
+
+    The plain search keeps a trace, the rank search keeps its trials per rank, and the shape search keeps them per
+    candidate. A run whose every trial was pruned has no choice, but the readings that made it choose nothing — the
+    KL past the multiple, and which trials were skipped — have to survive in the record, or the run cannot be read
+    as a run that measured something. An entry that is not a trial is not carried as one, and a run that read
+    nothing is carried as nothing read.
+    """
+    trials = [t for t in (result.get("trace") or []) if isinstance(t, dict)]
+    if not trials:
+        trials = [t for rank in (result.get("rank_trials") or []) for t in rank.get("trials") or []
+                  if isinstance(t, dict)]
+    if not trials:
+        trials = [t for shape in (result.get("shape_trials") or []) for t in (shape.get("trials") or [])
+                  if isinstance(t, dict)]
+    return trials
+
+
 def seed_trials_from_study(source: Path) -> list[dict]:
     """The points an earlier study put, as the initial points this run can draw around (issue #142).
 
@@ -1600,7 +1620,11 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     events = manifest_mod.load(source).get("events") or []
     trials = [t for e in events if e.get("event") == "edit"
               for t in (e.get("details") or {}).get("search_trace") or [] if isinstance(t, dict)]
-    pool = [t for t in trials if all(t.get(k) for k in ("kl_ok", "over_ok", "capability_ok", "energy_ok"))] or trials
+    # The gates are the ones that study recorded, degeneration among them: a trial that passed four flags but
+    # failed the degeneration gate there is not a point that study could have chosen (issue #142, review round 7).
+    # A flag the source never wrote is not read as a gate this run decided, so it does not count against the trial.
+    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
+    pool = [t for t in trials if all(t.get(k, True) for k in gates)] or trials
     seeded = [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
                                                            t.get("refusal_rate") or 0.0))[:3]]
     for t in seeded:
@@ -1964,12 +1988,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The trials the run read are carried into the event. A run that pruned every trial before its refusal was
         # read has no choice, but the readings that made it choose nothing — the KL past the multiple, and which
         # trials were skipped — have to survive in the record, or the run cannot show why it applied nothing
-        # (issue #142, review round 5). The rank search keeps its trials per rank, so both shapes of the trace are
-        # carried, and an entry that is not a trial is not carried as one (issue #142, review round 6).
-        trials = [t for t in (result.get("trace") or []) if isinstance(t, dict)]
-        if not trials:
-            trials = [t for rank in (result.get("rank_trials") or []) for t in rank.get("trials") or []
-                      if isinstance(t, dict)]
+        # (issue #142, review round 5). The shape and rank searches keep their trials per candidate and per rank,
+        # so every shape of the trace is carried, and an entry that is not a trial is not carried as one (issue
+        # #142, review rounds 6 and 7).
+        trials = no_choice_trials(result)
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),

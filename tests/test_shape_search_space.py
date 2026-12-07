@@ -181,6 +181,19 @@ def test_the_shape_sampler_names_which_side_put_each_value():
     assert draw["good_part"]["seeded_excluded_from_the_good_part"] == 1
     assert "cosine" not in [p["kernel"] for p in draw["point"].items() if False] and draw["point"]["kernel"] == "trapezoid"
 
+    # A study seeds fewer points than the sample the density needs, so the first point has to be read as the
+    # initial point the run drew around, not as a draw from the range the run was given (issue #142, review round 7).
+    first = ShapeTPE(key_fn=key, feasible_fn=feasible)
+    start = {"position": 0.6, "half_width": 0.3, "min_weight": 0.0, "kernel": "cosine", "feasible": True,
+            "score": 5.0, "point_id": "s0"}
+    first.observe(start)
+    first.seeded_ids.add(id(start))
+    draw = first.propose(random.Random(3))
+    assert 0.5 <= draw["point"]["position"] <= 0.7
+    assert "drawn around" in draw["named_by"]["position"]
+    assert draw["point"]["kernel"] == "cosine"
+    assert "initial point" in draw["named_by"]["kernel"]
+
 
 def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_tokenizer):
     from ablator.edit.search import StrengthSearch

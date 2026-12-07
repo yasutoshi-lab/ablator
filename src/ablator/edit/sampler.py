@@ -162,6 +162,11 @@ class TPE:
         """
         seeded = self.seeded_values()
         if len(self.observed) < self.min_sample:
+            # A study seeds at most a few points, fewer than the sample the density needs, so the first proposals
+            # are read around those points rather than as a uniform draw over the range. Otherwise the study the
+            # run was given has no effect until its own sample is big enough (issue #142, review round 7).
+            if seeded:
+                return min(self.alpha_max, max(0.0, rng.choice(seeded) + rng.gauss(0.0, self._bandwidth(seeded))))
             return rng.uniform(0.0, self.alpha_max)
         good, bad = self._split()
         if not good:
@@ -321,18 +326,36 @@ class ShapeTPE:
         point = dict(self.fixed)
         named = {dim: "the caller fixed this value, so the sampler did not choose it" for dim in self.fixed}
 
+        seeded = self.seeded_points()
         if len(self.observed) < self.min_sample:
+            # A study seeds fewer points than the sample the density needs, so the first point is read as the
+            # initial point the run drew around, not as a draw from the range the run was given (issue #142, review
+            # round 7).
+            src = seeded[0] if seeded else None
             for dim in self.dims:
                 lo, hi = self.ranges[dim]
-                point[dim] = rng.uniform(lo, hi)
-                named[dim] = ("the sample held no point to fit density on, so this value is a draw from the range "
-                              f"the run was given ({lo} to {hi})")
+                vals = [p[dim] for p in seeded if dim in p]
+                if vals:
+                    point[dim] = min(hi, max(lo, rng.choice(vals) + rng.gauss(0.0, self._bandwidth(vals))))
+                    named[dim] = ("the value a point another study put is drawn around, because this run measured "
+                                  "no point yet. The point is not read as this run's good part, and it is not read "
+                                  "against the rest of the sample either (issue #142, review round 7)")
+                else:
+                    point[dim] = rng.uniform(lo, hi)
+                    named[dim] = ("the sample held no point to fit density on, so this value is a draw from the "
+                                  f"range the run was given ({lo} to {hi})")
             for name, choices in self.categoricals.items():
                 if not choices:
                     continue
-                point[name] = rng.choice(choices)
-                named[name] = (f"the sample held no point, so the {name} is a draw from the values the run was "
-                               "given, not a choice the density could make")
+                if src is not None and src.get(name) in choices:
+                    point[name] = src[name]
+                    named[name] = (f"the {name} a point another study put is read as the initial point this run "
+                                   "drew. The point is not this run's good part, and no density was fitted on a "
+                                   "sample this run measured (issue #142, review round 7)")
+                else:
+                    point[name] = rng.choice(choices)
+                    named[name] = (f"the sample held no point, so the {name} is a draw from the values the run was "
+                                   "given, not a choice the density could make")
             return {"point": point, "named_by": named, "good_part": dict(self.good_part)}
 
         good, rest = self._split()
