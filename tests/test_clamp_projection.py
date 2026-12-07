@@ -88,7 +88,9 @@ def test_the_firing_decision_is_read_on_the_window_and_kept_per_set():
     assert fired_rows == [(True, False), (True, False), (True, False), (True, False)], fired_rows
     record = reading.record()
     assert record["items_read"] == 2 and record["items_fired"] == 1, record
-    assert record["decisions"][1]["largest_component"] == 0.3, record
+    # The size is the largest the reading measured on the item, including the token that came after the window
+    # closed; the window only stops the hook from writing on it (issue #152).
+    assert record["decisions"][1]["largest_component"] == approx(0.7), record
     assert record["items_the_window_closed_past"] == 1, record
     assert record["fired_share"] == 0.5, record
     assert record["decisions"][0]["fired"] and record["decisions"][0]["decided_at_token"] == 1, record
