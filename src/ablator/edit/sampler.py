@@ -221,6 +221,9 @@ class ShapeTPE:
         self.front_fn = front_fn
         self.good_part: dict = {"part": None}
         self.observed: list[dict] = []
+        # The points another run measured are read as its measurements, not this run's, so they inform the density
+        # but cannot be the good part (issue #142, review round 4).
+        self.seeded_ids: set[int] = set()
 
     def observe(self, point: dict) -> None:
         self.observed.append(point)
