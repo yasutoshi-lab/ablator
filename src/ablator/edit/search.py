@@ -545,8 +545,8 @@ class StrengthSearch:
             source = earlier.get("put_by_run_named_by")
             reused["read_from_run"] = earlier.get("put_by_run")
             reused["read_as"] = (f"the point trial {earlier['trial_id']} already measured, at the same strengths, "
-                                  f"on the same rows and the same generation budget ({self.max_new_tokens}). The "
-                                  f"point was made on {source} and read by "
+                                  f"on the same rows and the same generation budget ({self.max_new_tokens}), so the "
+                                  "run did not measure it again. The point was made on " + source + " and read by "
                                   + (f"run {self._run_number} of this searcher" if self._run_number else
                                      "a call the caller made outside a run")
                                   + ", so the reading belongs to the run that made it and not to the one that took "
