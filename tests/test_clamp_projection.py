@@ -102,6 +102,7 @@ def test_the_level_is_the_percentile_of_the_components_the_set_put():
     (issue #152)."""
     reading = ClampReading(projection_form="clamped", percentile=0.5, read_on="the harmless set", named_by=NAMED)
     reading.observe = True
+    reading.measuring = True
     reading.components[3] = [0.1, 0.2, 0.9]
     level = reading.level_record()
     assert level["3"]["value"] == approx(0.2), level
@@ -168,6 +169,9 @@ def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
     assert record["level"]["1"]["value"] == approx(0.6), record["level"]
     assert record["level_pass"]["strength_named_for_this_pass"] == 0.0, record["level_pass"]
     assert "not the strength the run named for the arm" in record["level_pass"]["strength_named_by"], record
+    assert "cannot be read as the clamp taking anything out" in record["level_pass"]["took_out"], record
+    # The level the reading answered is what the arm pass applies (issue #152, review round 1).
+    assert record["level"]["1"]["value"] == clamp.reference[1], record
     # The window is read on the tokens the model generated, so the level pass decides at the first crossing
     # inside it (issue #152).
     assert record["level_pass"]["items_read"] == 1 and record["level_pass"]["items_fired"] == 1, record

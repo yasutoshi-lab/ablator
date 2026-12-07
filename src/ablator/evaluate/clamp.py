@@ -81,6 +81,10 @@ class ClampReading:
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
         self.observe = False
+        # The level pass measures the components and writes nothing, so it cannot apply a level it has not read
+        # yet. `take` returns the component unchanged on that pass and the record names it as the measurement, not
+        # as the part the clamp took out (issue #152, review round 1).
+        self.measuring = False
         self.read_on_set: str | None = None
         self.not_read: list[dict] = []
         # Rows whose component sat under the level. Counted per hooked module call, like the rows read (issue
@@ -98,6 +102,8 @@ class ClampReading:
         """
         if component is None:
             return None
+        if self.measuring:
+            return component
         if self.projection_form != "clamped":
             return component
         level = self.reference.get(int(layer))
@@ -273,10 +279,19 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     per_set: dict[str, dict] = {}
     try:
         clamp.reset(f"the level reading, on the {level_set} set the run put")
+        clamp.measuring = True
         generate(model, tokenizer, sets[level_set])
         level = clamp.level_record()
+        # The level the reading answered is what the clamp can apply from here on. A layer the set answered nothing
+        # on keeps no level, and the record names it as nothing read instead of running the clamp on an empty level.
+        for key, entry in level.items():
+            if entry.get("value") is not None:
+                clamp.reference[int(key)] = float(entry["value"])
+        clamp.measuring = False
         level_pass = clamp.record()
         level_pass["strength_named_for_this_pass"] = 0.0
+        level_pass["took_out"] = ("nothing: the level pass measured the components and put no level yet, so it "
+                                 "cannot be read as the clamp taking anything out (issue #152, review round 1)")
         level_pass["strength_named_by"] = ("the level pass writes nothing, so the components it read are the "
                                            "model's own. This is not the strength the run named for the arm (issue "
                                            "#152)")
