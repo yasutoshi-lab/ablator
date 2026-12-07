@@ -201,22 +201,22 @@ class ClampReading:
         # position answers no name, so the reading uses the batch it opened: the first forward for that batch is its
         # prompt. A caller that named the forward as a generated token is read as it named it (issue #152, review
         # round 7).
+        # The calls are counted per module for the batch, so the reading can tell a call that is still in the
+        # forward that put the prompt from a call that came after it (issue #152, review round 11).
+        calls = self.calls_for_batch[module_key] = self.calls_for_batch.get(module_key, 0) + 1
         if is_prefill is None:
             # The first forward the hook saw for the batch is its prompt, for every hooked module that was present
             # at it. The phase closes at a call that cannot be that module's first call for the batch, so a module
             # that was absent at the prompt forward does not name a second prompt for the same batch (issue #152,
             # review round 11).
-            calls = self.calls_for_batch[module_key] = self.calls_for_batch.get(module_key, 0) + 1
             is_prompt = self.batch_opened and not self.batch_started and calls == 1
-            if calls > 1:
-                self.batch_started = True
         else:
-            is_prompt = bool(is_prefill)
             # A caller that named the forward as a generated token is read as it named it, and the name it put
             # closes the batch's prompt phase for the modules that run later in that forward (issue #152, review
             # round 11).
-            if self.batch_opened and not is_prompt:
-                self.batch_started = True
+            is_prompt = bool(is_prefill)
+        if self.batch_opened and (calls > 1 or not is_prompt):
+            self.batch_started = True
         if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
