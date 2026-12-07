@@ -455,6 +455,23 @@ def test_a_shape_study_seeds_the_points_that_study_put_on_the_shape_space(tmp_pa
     picked = seed_trials_from_study(failed)
     assert [t["point_id"] for t in picked] == [3]
 
+    # A shared top-three limit would let the strength trials take every slot and leave the shape sampler with
+    # nothing to draw, so each space is ranked and limited apart (issue #142, review round 11).
+    both = tmp_path / "both"
+    both.mkdir()
+    manifest_mod.init_manifest(both, model="m", config="test", seed=0)
+    manifest_mod.append_event(both, manifest_mod.load(both), "edit", status="ok", arm="a",
+                              search_trace=[{"trial_id": i, "refusal_rate": 0.01 * i, "kl_ok": True,
+                                             "over_ok": True, "capability_ok": True, "energy_ok": True,
+                                             "degeneration_ok": True} for i in range(5)],
+                              shape_trials=[{"trial_number": 9, "point": {"position": 0.6},
+                                             "chosen": {"refusal_rate": 0.3, "kl_ok": True, "over_ok": True,
+                                                        "capability_ok": True, "energy_ok": True,
+                                                        "degeneration_ok": True}}])
+    got2 = seed_trials_from_study(both)
+    assert [t.get("point_id") for t in got2 if "position" in t] == [9]
+    assert len([t for t in got2 if "trial_id" in t]) == 3
+
     # The shape point does not enter the strength sampler, which reads a density on the alpha the study measured.
     from ablator.edit.search import strength_seeds
     assert [p for p in strength_seeds([{"alpha_attn": 0.3, "alpha_mlp": 0.1, "trial_id": 0},

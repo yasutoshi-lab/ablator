@@ -256,9 +256,13 @@ def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_toke
     search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                             harmful_dev=harmful, harmless=harmless, benign=benign,
                             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=6, batch_size=4,
-                            exclude_layers=[1])
+                            exclude_layers=[1],
+                            seed_from=[{"position": 0.5, "kernel": "cosine", "point_id": "s0"}])
     result = search.run_shape_search(direction, base, n_trials=2, iterations=1, seed=0,
                                      fixed={"min_weight": 0.0}, acquisitions=("single_layer",))
+    # A shape run that was given points records them, so the run can be audited and reproduced from the points that
+    # shaped its proposals (issue #142, review round 11).
+    assert result["seeded_from"]["n_shape_points"] == 1 and result["seeded_from"]["n_strength_points"] == 0
     space = result["shape_space"]
     assert "min_weight" in space["fixed_by_the_caller"] and "min_weight" not in space["dims_searched"]
     assert "the caller fixed" in space["named_by"]

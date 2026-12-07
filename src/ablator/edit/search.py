@@ -887,7 +887,11 @@ class StrengthSearch:
                     "around, not as measurements it made, so a choice made here is not a choice these "
                     "points earned, and they are not read against the good density either (issue #142, "
                     "review rounds 4 and 5)")
-        block = {"points": [dict(t) for t in seeds], "n": len(seeds), "named_by": named_by,
+        shape_dims = ("position", "half_width", "min_weight")
+        block = {"points": [dict(t) for t in seeds], "n": len(seeds),
+                 "n_shape_points": len([p for p in seeds if any(d in p for d in shape_dims)]),
+                 "n_strength_points": len([p for p in seeds if "alpha_attn" in p]),
+                 "named_by": named_by,
                  "strength_seeds_read": ("the points that carry a strength are read by the strength sampler. A shape "
                                          "point carries no strength, so the strength sampler does not read it "
                                          "(issue #142, review round 10)")}
@@ -1721,6 +1725,9 @@ class StrengthSearch:
             "multi_start_used": any(t.get("multi_start_used", False) for t in shape_trials),
             "search_sampler": self.search_sampler,
             "tpe_trials": self.tpe_trials,
+            # The points the run was given shaped the proposals, so a successful shape run records them as the
+            # record reads them (issue #142, review round 11).
+            "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
             "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
             "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),

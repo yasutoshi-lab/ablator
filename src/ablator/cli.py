@@ -1588,6 +1588,12 @@ def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str,
     return 1
 
 
+MAX_SEED_POINTS = 3
+# The two samplers read different spaces, so each gets its own points: a study that measured both a shape and a
+# strength can put points in both, and a shared limit would let one space take the other's slots (issue #142,
+# review round 11).
+
+
 def no_choice_trials(result: dict) -> list[dict]:
     """The trials a run that chose nothing read, in the shape its search kept them (issue #142, review rounds 5
     and 7).
@@ -1645,10 +1651,14 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # round 10).
     shape_pool = [p for p in shapes if isinstance(p.get("chosen"), dict)
                   and all(p["chosen"].get(k, True) for k in gates)]
-    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)]
-    pool = shape_pool + strength_pool or trials + shapes
-    seeded = [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
-                                                           t.get("refusal_rate") or 0.0))[:3]]
+    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)] or trials
+    # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
+    # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that
+    # measured both a shape and a strength would come to (issue #142, review round 11).
+    def ranked(pool: list[dict]) -> list[dict]:
+        return [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
+                                                             t.get("refusal_rate") or 0.0))[:MAX_SEED_POINTS]]
+    seeded = ranked(shape_pool) + ranked(strength_pool)
     for t in seeded:
         t["seeded_from_run"] = str(source)
         t["measured_by_this_run"] = False
