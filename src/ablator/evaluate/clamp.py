@@ -95,6 +95,10 @@ class ClampReading:
         # review round 7).
         self.batch_opened = False
         self.batch_started = False
+        # Which forward the reading is on, for the whole batch. The prompt is a forward, not a module call, so a
+        # module that runs after the one that named the prompt has to read the same forward as the prompt too
+        # (issue #152, review round 10).
+        self.forward_is_prompt = False
 
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
@@ -146,6 +150,7 @@ class ClampReading:
         self.next_item += int(n_items)
         self.batch_opened = True
         self.batch_started = False
+        self.forward_is_prompt = False
         if self.mapping_named_by is None:
             self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
                                      "this set's items (issue #152, review round 7)")
@@ -193,7 +198,17 @@ class ClampReading:
         # prompt. A caller that named the forward as a generated token is read as it named it (issue #152, review
         # round 7).
         if is_prefill is None:
-            is_prompt = self.batch_opened and not self.batch_started
+            # The first forward the hook saw for the batch is its prompt. The flag names the forward, not the call:
+            # the module that first read the batch opens each forward it sees, and a module that runs later in the
+            # same forward reads the same prompt. A flag flipped per call would let the second module read the
+            # prompt as a generated token and write on a position the window names as the prompt (issue #152,
+            # review round 10).
+            if module_key == self.first_module_of_set and self.batch_started:
+                self.forward_is_prompt = False
+            elif module_key == self.first_module_of_set:
+                self.forward_is_prompt = True
+                self.batch_started = True
+            is_prompt = self.batch_opened and self.forward_is_prompt
         else:
             is_prompt = bool(is_prefill)
         if is_prompt and module_key == self.first_module_of_set:
@@ -207,7 +222,9 @@ class ClampReading:
                 self.next_item += int(sizes.shape[0])
             if self.prompt_named_by is None:
                 self.prompt_named_by = (("the first forward the hook saw for the batch this reading opened, which "
-                                         "named its prompt (issue #152, review round 8)") if self.batch_opened else
+                                         "named its prompt for the whole forward: the modules that run later in that "
+                                         "forward read the same positions as the prompt, not as a generated token "
+                                         "(issue #152, review round 10)") if self.batch_opened else
                                         ("the prompt put by the module that first read this set, which named the "
                                          "items the batch holds (issue #152, review round 4)"))
         elif module_key == self.first_module_of_set and not self.batch_items:
@@ -321,6 +338,7 @@ class ClampReading:
         self.prompt_named_by = None
         self.batch_opened = False
         self.batch_started = False
+        self.forward_is_prompt = False
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
@@ -388,7 +406,11 @@ class ClampReading:
             "lookahead_tokens": self.lookahead_tokens,
             "window_named_by": self.named_by["lookahead_tokens"],
             "window_read_on": ("the tokens the model generated after the forward the prompt came through. The "
-                               "prompt positions are named as the prompt, not as part of the window (issue #152)"),
+                               "prompt positions are named as the prompt, not as part of the window (issue #152). "
+                               "A run that put no forward carrying a generated token back (a set read at "
+                               "--max-new-tokens 1, or an answer that stopped at once) puts no window row, so the "
+                               "item is named as undecided rather than as a token the window answered (issue #152, "
+                               "review round 10)"),
             "decision_read_by": ("one decision per item, shared by the layers the hook reaches. The window is "
                                  "advanced by the module that first read the item, so a run that reached several "
                                  "modules does not count the same token several times (issue #152, review round 1)"),

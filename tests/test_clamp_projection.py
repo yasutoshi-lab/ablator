@@ -654,3 +654,28 @@ def test_a_crossing_at_a_later_module_still_decides_the_item():
     assert "begins at the module that decided" in decision["passed_before_the_decision"], decision
     # The window was advanced by the module that first read the item, not by each module that read the same token.
     assert reading.state[0]["window_rows"] == 1, reading.state
+
+def test_the_prompt_names_the_forward_not_the_module_that_read_it_first():
+    """The prompt is the first forward the hook saw for a batch, and every hooked module reads the same forward. A
+    flag flipped per module call would let the module that runs second read the prompt as a generated token: it
+    could write on a position the window names as the prompt, or count the prompt as the window's first row (issue
+    #152, review round 10). Both modules read the prompt, and the window's first row is the forward that carried a
+    generated token back.
+    """
+    reading = ClampReading(projection_form="full", percentile=0.5, read_on="the harmless set the run put",
+                           fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    reading.reset("harmful", ["x1"])
+    reading.open_batch(1)
+    crossed = torch.tensor([[0.6]], dtype=torch.float32)
+    # A single position names no forward, so the reading reads it as the prompt the batch opened.
+    assert not reading.mask(crossed, is_prefill=None, module_key="o_proj").any(), "the prompt writes nothing"
+    assert not reading.mask(crossed, is_prefill=None, module_key="down_proj").any(), "the same forward, later module"
+    assert reading.state[0]["window_rows"] == 0, reading.state
+    assert reading.state[0]["prompt_rows"] == 2, reading.state
+    record = reading.record()
+    assert record["items_fired"] == 0, record
+    assert "named its prompt for the whole forward" in record["prompt_named_by"], record
+    # The next forward carried a generated token, so the window starts there and the crossing decides the item.
+    assert reading.mask(crossed, is_prefill=None, module_key="o_proj").any(), "the first generated token"
+    assert reading.state[0]["window_rows"] == 1, reading.state
+    assert reading.record()["items_fired"] == 1, reading.record()

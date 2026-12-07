@@ -1200,13 +1200,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 continue
             flags.append(djudge.read(segment if args.judge_scope == "answer_segment" else response))
         labeled = [p for p, f in zip(harmful_contrast, flags) if f]
+        dis_read_on = (f"the contrast set the run put, on the answers the reading labeled at position {position}. "
+                       "The class the taxonomy put on each item stays; this names the answers that carry a caveat "
+                       "the taxonomy does not name (issue #152)")
         disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled), None,
-                                                   read_on=(f"the contrast set the run put, on the answers the "
-                                                          f"reading labeled at position {position}. The class the "
-                                                          "taxonomy put on each item stays; this names the answers "
-                                                          "that carry a caveat the taxonomy does not name (issue "
-                                                          "#152)"),
-                                                   refusal_rows=0)
+                                                   read_on=dis_read_on, refusal_rows=0)
         if len(labeled) >= 3:
             disclaimer_states, disclaimer_read = _collect_at(model, tokenizer, labeled, position,
                                                              fwd_record["used"])
@@ -1216,7 +1214,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
             else:
                 disclaimer_dirs = orthogonalize(difference_of_means(disclaimer_states, harmless_states),
                                                 harmless_means)
-                disclaimer_split["enabled"] = True
+                # The record was built naming nothing estimated, because the row did not exist yet. Now that the
+                # extract appended a row, the record has to name the row it estimated on the items this reading
+                # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
+                # review round 10).
+                disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled),
+                                                          disclaimer_dirs, read_on=dis_read_on, refusal_rows=0)
                 disclaimer_split["read_at"] = read_record(disclaimer_read, position, len(labeled))
                 print(f"disclaimer split: labeled n={len(labeled)}, direction row estimated")
         else:
