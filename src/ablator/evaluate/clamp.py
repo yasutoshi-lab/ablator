@@ -405,7 +405,8 @@ class ClampReading:
 def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
               alphas: dict[int, float], judge, clamp: ClampReading, *, generate,
               scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
-              level_set: str = "harmless", module_strengths: dict | None = None) -> dict:
+              level_set: str = "harmless", module_strengths: dict | None = None,
+              targets: str = "out", moe_experts: str = "shared") -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -419,8 +420,12 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     if hook is None:
         # The strength the record names for each module is put on the hook, so the reading runs the intervention
         # the record compares, not one strength over every module (issue #152, review round 4).
+        # The hook reaches the modules the edit record names, so the side and the expert scope the record puts are
+        # put on the hook as well: reading only the output side of a run that recorded the input side is a different
+        # intervention (issue #152, review round 6).
         hook = AblationHook(model, layers, direction, {layer: 0.0 for layer in layers}, gammas=gammas,
-                            operation="removal", clamp=clamp, module_strengths=module_strengths)
+                            operation="removal", clamp=clamp, module_strengths=module_strengths,
+                            targets=targets, moe_experts=moe_experts)
     measure_alphas = dict(hook.alphas)
     clamp.observe = True
     # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile
@@ -502,6 +507,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         "level": level,
         "level_pass": level_pass,
         "layers_read": [int(layer) for layer in layers],
+        "side_reached": targets,
+        "side_named_by": (f"the side the edit record put ({targets}). The modules the hook reaches are the ones the "
+                          f"record names for that side, and the expert scope is the one the record names "
+                          f"({moe_experts}) (issue #152, review round 6)"),
         # The strength the hook ran on each module, as the record named it. The per-layer number is the strength the
         # attention modules or the MLP modules were read at, so the hook side is the intervention the weight edit
         # wrote, not one number over both (issue #152, review round 4).

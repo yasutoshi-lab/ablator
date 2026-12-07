@@ -159,11 +159,20 @@ class AblationHook:
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._modules: dict[str, torch.nn.Module] = {}
 
-    def strength_for(self, module_name: str, layer: int) -> float:
-        """The strength the hook runs at for this module at this forward (issue #152, review round 5)."""
+    def strength_for(self, module_name: str, layer: int, side: str = "out") -> float:
+        """The strength the hook runs at for this module at this forward (issue #152, review round 5).
+
+        The input side keeps the strength the run named for it, kept apart from the output side's: a run that read
+        the input side at a different strength cannot be read as the same intervention as the output side (issue
+        #144, review round 1; issue #152, review round 6).
+        """
         if not self.strengths_active:
-            return float(self.alphas.get(layer, 0.0))
-        return float(self.module_strengths.get(str(module_name), {}).get(layer, self.alphas.get(layer, 0.0)))
+            return 0.0
+        named = self.module_strengths.get(str(module_name), {}).get(layer)
+        if named is not None:
+            return float(named)
+        return float(self.input_alphas.get(layer, self.alphas.get(layer, 0.0))) if side == "in" \
+            else float(self.alphas.get(layer, 0.0))
 
     def _resolve_submodules(self) -> dict[str, torch.nn.Module]:
         """Find the modules the weight edit would touch, restricted to the requested layers (issue #66,
@@ -264,8 +273,7 @@ class AblationHook:
             # The strength is read at the point the forward runs, not captured at attach: the level pass runs at
             # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
             # forward that answers with it (issue #152, review round 3).
-            alpha = (self.strength_for(str(module_name), layer) if self.strengths_active
-                     else float(self.input_alphas.get(layer, self.alphas.get(layer, 0.0))))
+            alpha = self.strength_for(str(module_name), layer, side="in")
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
             # The arithmetic runs in the precision the projection uses and the result is put back into the input's

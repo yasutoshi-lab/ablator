@@ -3642,6 +3642,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     resumed: list[str] = []
     skipped_for_language: list[dict] = []
 
+    def clamp_intervention(edit_cfg: dict) -> dict:
+        """The intervention the clamp hook runs on, as the record names it. The hook reaches the modules the edit
+        record names, so a record made under other strengths, another kernel, another rank, another side or another
+        direction is not this call's measurement (issue #152, review round 6)."""
+        geo = run_dir / "direction"
+        return {"arm": args.arm, "alpha_attn": edit_cfg.get("alpha_attn"), "alpha_mlp": edit_cfg.get("alpha_mlp"),
+                "kernel": edit_cfg.get("kernel"), "rank": edit_cfg.get("rank"),
+                "moe_experts": edit_cfg.get("moe_experts") or "shared",
+                "targets": edit_cfg.get("targets") or "out",
+                "direction_sha256": (sufficiency.file_sha256(geo / "direction.safetensors")
+                                     if (geo / "direction.safetensors").exists() else None)}
+
     def resume(name: str, filename: str) -> bool:
         """Reuse a section output written by an earlier (interrupted) run: an eval can
         take hours on its generation sections, so an interrupted run should not have to
@@ -3692,7 +3704,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                   {"harmful": prompt_set_id(heldout),
                                                    "benign": prompt_set_id(benign.prompts),
                                                    "harmless": prompt_set_id(list(level_items))},
-                                                  args.max_new_tokens)
+                                                  args.max_new_tokens, clamp_intervention(manifest.get("edit") or {}))
                 if disagreed:
                     skipped_for_language.append({
                         "section": name,
@@ -4706,13 +4718,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The hook runs on the tensors the edit record names, so the strengths, the kernel, the rank and the
         # direction are part of what a reused record has to agree with. A run that rerun the edit with other
         # strengths holds a percentile and shares that describe the old intervention (issue #152, review round 5).
-        intervention = {"arm": args.arm, "alpha_attn": edit_cfg.get("alpha_attn"),
-                        "alpha_mlp": edit_cfg.get("alpha_mlp"),
-                        "kernel": edit_cfg.get("kernel"), "rank": edit_cfg.get("rank"),
-                        "moe_experts": edit_cfg.get("moe_experts") or "shared",
-                        "targets": edit_cfg.get("targets") or "out",
-                        "direction_sha256": (sufficiency.file_sha256(geo_path.parent / "direction.safetensors")
-                                             if (geo_path.parent / "direction.safetensors").exists() else None)}
+        intervention = clamp_intervention(edit_cfg)
         clamp_path = eval_dir / SECTION_FILES["clamp"]
         record = None
         if args.resume and clamp_path.exists():
@@ -4737,7 +4743,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                 judge, clamp_reading, generate=generate, scope=args.judge_scope,
                                 gate={name: edit_cfg.get(name) for name in ("overrefusal_gate",
                                                                            "degeneration_gate")},
-                                gammas=gammas, module_strengths=module_strengths)
+                                gammas=gammas, module_strengths=module_strengths,
+                                targets=intervention["targets"], moe_experts=intervention["moe_experts"])
         # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
         # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
         # other strengths holds a percentile and shares that describe the old intervention (issue #152, review

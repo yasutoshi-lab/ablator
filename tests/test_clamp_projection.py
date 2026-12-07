@@ -566,6 +566,16 @@ def test_the_reference_pass_runs_at_the_strength_the_record_names_for_no_module(
     hook.alphas[0] = 0.25
     hook.strengths_active = True
     assert hook.strength_for("layers.0.gate_proj", 0) == 0.25, hook.strength_for("layers.0.gate_proj", 0)
+    # The input side keeps the strength the run named for it, apart from the output side's: a run that read the
+    # input side at a different strength is not the same intervention as the output side (issue #144, review round
+    # 1; issue #152, review round 6).
+    hook.input_alphas = {0: 0.2}
+    assert hook.strength_for("layers.0.q_proj", 0, side="in") == 0.2, hook.strength_for(
+        "layers.0.q_proj", 0, side="in")
+    assert hook.strength_for("layers.0.q_proj", 0) == 1.0, hook.strength_for("layers.0.q_proj", 0)
+    hook.strengths_active = False
+    assert hook.strength_for("layers.0.q_proj", 0, side="in") == 0.0, hook.strength_for(
+        "layers.0.q_proj", 0, side="in")
 
 
 def test_a_reused_clamp_record_has_to_agree_with_the_intervention_it_was_made_under():
@@ -595,5 +605,8 @@ def test_a_reused_clamp_record_has_to_agree_with_the_intervention_it_was_made_un
                                                        {"harmless": "h", "harmful": "abc", "benign": "b"}, 64,
                                                        dict(here, direction_sha256="other"))
     # The eval call names no scope and no side; the record does, so the reading runs on what the record names.
+    # The hook reaches the modules the edit record names, so the record keeps the side and the scope it ran on.
+    record["side_named_by"] = "the side the edit record put (out)"
+    assert record["side_named_by"] == "the side the edit record put (out)", record
     assert not hasattr(cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", "r"]), "moe_experts")
     assert not hasattr(cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", "r"]), "targets")
