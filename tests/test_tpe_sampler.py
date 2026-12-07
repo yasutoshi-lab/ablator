@@ -177,8 +177,12 @@ def test_the_run_records_which_sampler_produced_its_trials(tiny_model_and_tokeni
     # 0.9 is feasible although 0.6 failed: the assumption binary search needs does not hold on this
     # sample, and the record says so with the alpha where feasibility came back.
     assert result["non_monotonic"] is True
-    assert result["monotonic_violations"] == [
-        {"stage": 1, "alpha": 0.9, "below_infeasible_at": 0.6, "post_hoc": True}]
+    violation = result["monotonic_violations"][0]
+    assert violation["stage"] == 1 and violation["alpha"] == 0.9 and violation["below_infeasible_at"] == 0.6
+    assert violation["post_hoc"] is True
+    # The violation is read on the points this run measured. A point another study put carries that study's gate
+    # flags, so it cannot put a violation here on a point this run never measured (issue #142, review round 5).
+    assert "the points this run measured" in violation["read_on"]
     # The choice is the selection rule over the recorded trials, unchanged by the sampler: the best
     # feasible trial in the sample is the one at 0.95.
     assert result["chosen"]["alpha_attn"] == 0.95
