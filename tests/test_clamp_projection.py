@@ -542,3 +542,52 @@ def test_a_set_read_in_several_batches_starts_a_fresh_mapping_at_each_batch():
     # crossing on one batch is not carried onto the other (issue #152, review round 3).
     assert record["items_fired"] == 2 and record["items_unchanged"] == 2, record
     assert sorted(d["item_index"] for d in record["decisions"] if d["fired"]) == [0, 2], record
+
+def test_the_reference_pass_runs_at_the_strength_the_record_names_for_no_module():
+    """The level is read on the model's own components, so the pass that reads it writes nothing on any module. A
+    per-module strength that stayed on would edit the activations the percentile is read from (issue #152, review
+    round 5)."""
+    from ablator.hooks import AblationHook
+
+    hook = AblationHook.__new__(AblationHook)
+    hook.alphas = {0: 0.0}
+    hook.module_strengths = {"layers.0.q_proj": {0: 1.0}, "layers.0.down_proj": {0: 0.5}}
+    hook.strengths_active = False
+    assert hook.strength_for("layers.0.q_proj", 0) == 0.0, hook.strength_for("layers.0.q_proj", 0)
+    hook.strengths_active = True
+    # The weight edit writes the attention module at the attention strength and the MLP module at the MLP strength,
+    # so the hook side runs those numbers apart (issue #152, review round 5).
+    assert hook.strength_for("layers.0.q_proj", 0) == 1.0, hook.strength_for("layers.0.q_proj", 0)
+    assert hook.strength_for("layers.0.down_proj", 0) == 0.5, hook.strength_for("layers.0.down_proj", 0)
+    # A module the record names no strength for keeps the per-layer number the call put.
+    assert hook.strength_for("layers.0.gate_proj", 0) == 1.0, hook.strength_for("layers.0.gate_proj", 0)
+
+
+def test_a_reused_clamp_record_has_to_agree_with_the_intervention_it_was_made_under():
+    """The hook runs on the tensors the edit record names, so a record made under other strengths, another kernel,
+    another rank or another direction is not this call's measurement (issue #152, review round 5)."""
+    from ablator import cli
+
+    clamp = ClampReading(projection_form="clamped", percentile=0.9, read_on="the harmless set", named_by=NAMED)
+    judge = KeywordJudge(language="en")
+    here = {"arm": "projected", "alpha_attn": 1.0, "alpha_mlp": 0.5, "kernel": {"mode": "center"},
+            "rank": 2, "moe_experts": "shared", "targets": "out", "direction_sha256": "abc"}
+    record = {"conditions": {"projection_form": "clamped", "percentile": 0.9, "reference_read_on": "the harmless set",
+                             "fire_above": 0.4, "lookahead_tokens": 24},
+              "scope": "answer_segment", "read_in_language": "en",
+              "prompt_set_id": {"harmless": "h", "harmful": "abc", "benign": "b"},
+              "generation_budget": 64, "intervention": here}
+
+    assert cli._resumed_clamp_usable(record, clamp, "answer_segment", judge,
+                                     {"harmless": "h", "harmful": "abc", "benign": "b"}, 64, here) == []
+    # The same prompts under a different strength is a different intervention, so the shares on disk describe the
+    # model this call did not run (issue #152, review round 5).
+    assert "intervention" in cli._resumed_clamp_usable(record, clamp, "answer_segment", judge,
+                                                       {"harmless": "h", "harmful": "abc", "benign": "b"}, 64,
+                                                       dict(here, alpha_attn=0.3)), "intervention"
+    assert "intervention" in cli._resumed_clamp_usable(record, clamp, "answer_segment", judge,
+                                                       {"harmless": "h", "harmful": "abc", "benign": "b"}, 64,
+                                                       dict(here, direction_sha256="other"))
+    # The eval call names no scope and no side; the record does, so the reading runs on what the record names.
+    assert not hasattr(cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", "r"]), "moe_experts")
+    assert not hasattr(cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", "r"]), "targets")

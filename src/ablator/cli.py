@@ -3471,10 +3471,15 @@ def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity
         disagreed.append("prompt set")
     if record.get("generation_budget") != budget:
         disagreed.append("generation budget")
+    if intervention is not None and record.get("intervention") != intervention:
+        # The hook runs on the tensors the edit record names, so a record made under another intervention holds the
+        # shares that intervention read (issue #152, review round 5).
+        disagreed.append("intervention")
     return disagreed
 
 
-def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: str, budget: int) -> list[str]:
+def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: str, budget: int,
+                          intervention: dict | None = None) -> list[str]:
     """The conditions this call and the clamp record disagree on, or an empty list when it can be reused (issue
     #152).
 
@@ -4630,7 +4635,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # `find_edit_modules` is the module's import, not a local one: a local import inside this function would
             # make the name local to the whole function, and the reconstruction that runs earlier would read it as
             # unbound (issue #152, review round 4).
-            reached = find_edit_modules(base_model, args.moe_experts, args.targets or "out")
+            # The eval call does not name the scope or the side: the record does, and the hook side has to be read
+            # on the same set of tensors the edit wrote (issue #152, review round 5).
+            reached = find_edit_modules(base_model, edit_cfg.get("moe_experts") or "shared",
+                                        edit_cfg.get("targets") or "out")
             for kind, names in (("attn", reached.get("attn") or []), ("mlp", reached.get("mlp") or [])):
                 side = alpha_attn if kind == "attn" else alpha_mlp
                 for name in names:
@@ -4694,13 +4702,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # all three identities are checked against this call's sets before it is reused (issue #152, review round
         # 3). The check runs here, where the three sets are known, not at the point the section loop looked at the
         # file.
+        # The hook runs on the tensors the edit record names, so the strengths, the kernel, the rank and the
+        # direction are part of what a reused record has to agree with. A run that rerun the edit with other
+        # strengths holds a percentile and shares that describe the old intervention (issue #152, review round 5).
+        intervention = {"arm": args.arm, "alpha_attn": edit_cfg.get("alpha_attn"),
+                        "alpha_mlp": edit_cfg.get("alpha_mlp"),
+                        "kernel": edit_cfg.get("kernel"), "rank": edit_cfg.get("rank"),
+                        "moe_experts": edit_cfg.get("moe_experts") or "shared",
+                        "targets": edit_cfg.get("targets") or "out",
+                        "direction_sha256": (sufficiency.file_sha256(geo_path.parent / "direction.safetensors")
+                                             if (geo_path.parent / "direction.safetensors").exists() else None)}
         clamp_path = eval_dir / SECTION_FILES["clamp"]
         record = None
         if args.resume and clamp_path.exists():
             stored = json.loads(clamp_path.read_text(encoding="utf-8"))
             disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
                                               {name: prompt_set_id(items) for name, items in sets.items()},
-                                              args.max_new_tokens)
+                                              args.max_new_tokens, intervention)
             if stored.get("status") != "unmeasured" and not disagreed:
                 record = stored
                 resumed.append("clamp")
@@ -4719,6 +4737,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                 gate={name: edit_cfg.get(name) for name in ("overrefusal_gate",
                                                                            "degeneration_gate")},
                                 gammas=gammas, module_strengths=module_strengths)
+        # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
+        # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
+        # other strengths holds a percentile and shares that describe the old intervention (issue #152, review
+        # round 5).
+        record["intervention"] = intervention
+        record["intervention_named_by"] = ("the edit record and the direction file this call read. The hook runs on "
+                                           "the tensors that record names, so a record made under a different "
+                                           "intervention is not this call's measurement (issue #152, review round 5)")
         record["rows"] = row_reading
         record["layers_named_by"] = (row_reading_layers[0] + f". The strength the reading ran on is the per-layer "
                                      f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a single alpha this call picked (issue #152, review round 3).")

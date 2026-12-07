@@ -423,6 +423,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                             operation="removal", clamp=clamp, module_strengths=module_strengths)
     measure_alphas = dict(hook.alphas)
     clamp.observe = True
+    # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile
+    # is read from are the model's own, and a per-module strength put on the hook has to stay off for that pass
+    # (issue #152, review round 5).
+    hook.strengths_active = False
     hook.attach()
     per_set: dict[str, dict] = {}
     try:
@@ -454,6 +458,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # strength 0, so the numbers the level names are the model's own, not the arm's (issue #152).
             for layer in layers:
                 hook.alphas[layer] = float(alphas.get(layer, 0.0))
+            # The pass that reads the shares runs at the strength the record names for each module, so the hook is
+            # the intervention the comparison is made against (issue #152, review round 5).
+            hook.strengths_active = True
             clamp.reset(set_name, items)
             responses = generate(model, tokenizer, items)
             labels = []

@@ -135,6 +135,16 @@ class AblationHook:
         # the attention modules at the attention strength and the MLP modules at the MLP strength, so a hook that
         # runs one number on both is not the intervention the record compares (issue #152, review round 4).
         self.module_strengths = module_strengths or {}
+        # The reference pass writes nothing, so the strength it runs at is 0 on every module. A per-module strength
+        # that stayed on would edit the activations the percentile is read on, and the record would name those
+        # numbers as the model's own (issue #152, review round 5).
+        self.strengths_active = True
+
+    def strength_for(self, module_name: str, layer: int) -> float:
+        """The strength the hook runs at for this module at this forward (issue #152, review round 5)."""
+        if not self.strengths_active:
+            return float(self.alphas.get(layer, 0.0))
+        return float(self.module_strengths.get(str(module_name), {}).get(layer, self.alphas.get(layer, 0.0)))
         # A clamp has no level until the reading has measured one, so the level is refused at the point the hook
         # would apply it, not here: the level pass reads the components before any level exists (issue #152,
         # review round 1). A hook that was given no reading keeps its fast path: putting a default reading would
@@ -254,8 +264,8 @@ class AblationHook:
             # The strength is read at the point the forward runs, not captured at attach: the level pass runs at
             # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
             # forward that answers with it (issue #152, review round 3).
-            alpha = self.module_strengths.get(str(module_name), {}).get(layer,
-                        self.input_alphas.get(layer, self.alphas.get(layer, 0.0)))
+            alpha = (self.strength_for(str(module_name), layer) if self.strengths_active
+                     else float(self.input_alphas.get(layer, self.alphas.get(layer, 0.0))))
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
             # The arithmetic runs in the precision the projection uses and the result is put back into the input's
@@ -328,7 +338,7 @@ class AblationHook:
         def hook(_module, _inputs, output):
             # The strength is read at the point the forward runs, and the module the record names a strength for is
             # read at that strength (issue #152, review round 4).
-            alpha = self.module_strengths.get(str(module_name), {}).get(layer, self.alphas[layer])
+            alpha = self.strength_for(str(module_name), layer)
             # A sharded model puts different layers on different cards, so the vector has to be read on the
             # device the hooked output comes back on, not on the first parameter's device (issue #66).
             first = output[0] if isinstance(output, tuple) else output
