@@ -4627,8 +4627,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         strength = {i: float(k) * alpha_mlp for i, k in enumerate(kernel)}
         module_strengths: dict[str, dict[int, float]] = {}
         if base_model is not None:
-            from .edit.weights import find_edit_modules
-
+            # `find_edit_modules` is the module's import, not a local one: a local import inside this function would
+            # make the name local to the whole function, and the reconstruction that runs earlier would read it as
+            # unbound (issue #152, review round 4).
             reached = find_edit_modules(base_model, args.moe_experts, args.targets or "out")
             for kind, names in (("attn", reached.get("attn") or []), ("mlp", reached.get("mlp") or [])):
                 side = alpha_attn if kind == "attn" else alpha_mlp
