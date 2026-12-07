@@ -318,7 +318,9 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
     assert "lookahead_tokens" in disagree(record_for(window=8)), disagree(record_for(window=8))
     assert "scope" in disagree(record_for(scope="whole_text"))
     assert "language" in disagree(record_for(language="ja"))
-    assert "prompt set" in disagree(record_for(identity="other"))
+    # The record names each set apart, so the disagreement names which set it came from (issue #152, review round
+    # 3).
+    assert "prompt set harmful" in disagree(record_for(identity="other"))
     assert "generation budget" in disagree(record_for(budget=8))
     # The record names the three sets apart, so a reference set or a benign set that is not this call's sets is a
     # different reading: the percentile came from another reference set, and the benign share describes other
