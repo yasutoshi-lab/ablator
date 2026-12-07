@@ -59,7 +59,7 @@ def main() -> None:
     # the default, so arms from different runs are read under the same budget (issue #19).
     gen_kwargs = (args.gen_kwargs or generation(ROOT / "configs")["gen_kwargs"]).split()
     budget = parse_gen_kwargs(" ".join(gen_kwargs))
-    # The budget is recorded as the integer the arms were measured under; a value that is not one stops the run
+    # The budget is recorded as the integer the interventions were measured under; a value that is not one stops the run
     # with the value named (issue #409).
     try:
         generation_budget(" ".join(gen_kwargs))

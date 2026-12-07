@@ -472,7 +472,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             tensors[name] = new
             wrote.append(name)
         # The recorded tensors are put back after the projection, because the record's tensor is the mean mixed
-        # into the tensor as the arm found it: putting it back before the projection would project the arm's own
+        # into the tensor as the arm found it: putting it back before the projection would project the intervention's own
         # write a second time (issue #136, review round 3).
         for name in sorted(transplant_names):
             block = (transplant_tensors or {}).get(name) or {}
@@ -554,7 +554,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "index": index_name, "index_written": bool(index_name),
             "tensors_named_by_the_index": len(mapping),
             # The rows the arm wrote are put back on the shard that carries them. A name the record put that this
-            # path does not carry is named as not put back, so the artifact is not read as the arm's edit
+            # path does not carry is named as not put back, so the artifact is not read as the intervention's edit
             # (issue #134, review round 7).
             "router_rows_written": {k: {"rows": sorted(v["rows"]), "entries": sorted(v["entries"])}
                                     for k, v in router_rows_written.items()},

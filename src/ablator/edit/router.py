@@ -532,7 +532,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
     layers = sorted(set(before.get("per_layer", {})) | set(after.get("per_layer", {})))
     out: dict[int, dict] = {}
     # Each layer is compared against the experts that layer's arm wrote. An expert targeted on another layer is
-    # not something this layer's arm changed, so a change there cannot be named as the arm's effect (issue #134,
+    # not something this layer's arm changed, so a change there cannot be named as the intervention's effect (issue #134,
     # review round 4).
     not_applied = {str(k): v for k, v in (not_applied or {}).items()}
     unread = {key for key, entry in not_applied.items()
@@ -590,7 +590,7 @@ def selection_shift(before: dict, after: dict, targets: dict[int, list[int]] | l
         elif entry is not None:
             # The edit did not reach this layer's routers, so what moved here is what the earlier layers' edit
             # carried down, not this layer's own (PR #444 review round 1). A target that left the selection here
-            # left it because the input changed, so it is named apart from the arm's own effect (PR #444 review
+            # left it because the input changed, so it is named apart from the intervention's own effect (PR #444 review
             # round 3).
             out[layer].update({"edit_not_applied": True, "shift_carried_from_upstream": True,
                                "edit_not_applied_reason": entry.get("reason"),
@@ -957,7 +957,7 @@ def replay_recorded_arm(model, edit_block: dict) -> dict:
             with torch.no_grad():
                 parameter[int(j)] = torch.tensor(values, dtype=parameter.dtype, device=parameter.device)
             put.append(int(j))
-        # The arm's reading of the bias entry is part of the edit it made, so the replay puts the entries it named
+        # The intervention's reading of the bias entry is part of the edit it made, so the replay puts the entries it named
         # as well. A record that named the entry as untouched put nothing there (issue #134, review round 7).
         put_entries = []
         for j, value in entries.items():

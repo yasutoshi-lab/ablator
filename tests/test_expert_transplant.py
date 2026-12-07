@@ -141,7 +141,7 @@ def test_the_layer_and_the_expert_are_two_different_parts_of_the_name():
     assert odd["expert"] == 4 and odd["unmatched"][0]["read_as"].endswith("names neither a layer nor an expert")
 
     # The arm writes on the down side only: an expert carries a gate, an up and a down projection, and the tool
-    # mixes the mean into the down one. A name that puts the up side is not read as the arm's target
+    # mixes the mean into the down one. A name that puts the up side is not read as the intervention's target
     # (issue #136, review round 4).
     assert puts_down_proj("layers.0.mlp.experts.3.down_proj.weight")["written"]
     # A family that stores the fused tensor under the name `experts.down_proj` puts the down side on the name, and a

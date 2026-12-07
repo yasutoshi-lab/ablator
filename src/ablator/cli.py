@@ -542,7 +542,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                              expert_count_named_by=expert_count_named_by)
                 for side in ("harmful", "benign")}
     current = {"side": "harmful"}
-    # The arm's flags are read with the defaults the parser puts, so a call that named no arm runs the reading the
+    # The intervention's flags are read with the defaults the parser puts, so a call that named no arm runs the reading the
     # routing call ran before the arm existed (issue #134).
     arm_mode = getattr(args, "router_mode", "none")
     arm_n = getattr(args, "router_n", 3)
@@ -751,7 +751,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 for handle in handles:
                     handle.remove()
             # Each layer is compared against the experts that layer's arm wrote, so a change on an expert the
-            # layer did not target is not named as the arm's effect (issue #134, review round 4).
+            # layer did not target is not named as the intervention's effect (issue #134, review round 4).
             # A layer can hold more than one module the arm wrote on, so the targets are read on the layer number
             # the record puts, not on the name the record is keyed by (issue #134, review round 19).
             targets: dict[int, list[int]] = {}
@@ -759,7 +759,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
                 targets.setdefault(arm.get("layer"), []).extend(int(e) for e in arm.get("targets") or [])
             # The transplant writes on the safety side only, so its targets are the experts it wrote on, read on
             # the layer number the record puts. The tensors the arm looked at but did not write are not read as the
-            # arm's effect (issue #136, review round 3).
+            # intervention's effect (issue #136, review round 3).
             transplanted_layers = []
             for entry in (transplant_record or {}).get("layers", {}).values():
                 targets.setdefault(entry.get("layer"), []).extend(
@@ -773,7 +773,7 @@ def cmd_routing(args: argparse.Namespace) -> int:
             # round 1). Only the hook path is classified: a hook acts on the module it was attached to, so a router
             # it did not attach to carries no edit. A weight edit acts on the parameter, and routers on other layers
             # can share it, so a layer the record does not name may still carry the edit (PR #444 review round 4).
-            # A layer the transplant wrote on carries that arm's edit, so it is not named as unreached (issue #136).
+            # A layer the transplant wrote on carries that intervention's edit, so it is not named as unreached (issue #136).
             not_applied = (router_arm.layers_the_edit_did_not_reach(
                 arm_record["layers"], hook_not_read,
                 counted_layers=list(logs[side_effect].table().get("per_layer") or {}),
@@ -2434,11 +2434,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The deflection row a rank search without the split left out, or None (issue #396).
         "deflection_row_left_out": deflection_left_out,
         # The arm the run named on the router rows, read apart from the projection it ran with, and the points the
-        # run put as the arm's exploration variables (issue #134).
+        # run put as the intervention's exploration variables (issue #134).
         "router_arm": router_record,
         "router_search_space": router_space,
         # The arm the run named on the expert tensors, read apart from the projection it ran with, and the points
-        # the run put as the arm's exploration variables (issue #136).
+        # the run put as the intervention's exploration variables (issue #136).
         "transplant_arm": transplant_record,
         "transplant_search_space": transplant_space,
         "kernel": kernel_shape,
@@ -2887,7 +2887,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                                           equivalence_pp=args.equivalence_pp, noise=noise, run=own_identity,
                                           benign_prompts=benign_prompts, benign_set=args.benign_set,
                                           operation="addition",
-                                          # The reading the arms ran through is named on the flags the run put
+                                          # The reading the interventions ran through is named on the flags the run put
                                           # (issue #137).
                                           residual_hook=getattr(args, "residual_hook", False),
                                           residual_floor=getattr(args, "residual_floor", None))
@@ -2915,7 +2915,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                               base=base_record,
                               op="addition", sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
-                              # The reading the arms ran through, and the hook's own firing, are part of the
+                              # The reading the interventions ran through, and the hook's own firing, are part of the
                               # conditions the claim was read on (issue #137).
                               residual_hook=record.get("residual_hook"),
                               read_as=read_as, named_by_the_run=named_by_the_run)
@@ -3568,7 +3568,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                           "paired_audit_read_as": audit_read_as})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
-        # Seeded subset (seed 0 fixed here so the same prompts are used across arms). A size the pool held before
+        # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
         # the contrast was left out but not after is capped at what is left, and the record says so (PR #442
         # review round 1).
         drawn_n = min(args.n_harmless, len(harmless.prompts))
