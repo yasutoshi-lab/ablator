@@ -123,8 +123,9 @@ class AblationHook:
         self.input_alphas = input_alphas or {}
         # A clamp has no level until the reading has measured one, so the level is refused at the point the hook
         # would apply it, not here: the level pass reads the components before any level exists (issue #152,
-        # review round 1).
-        self.clamp = clamp if clamp is not None else ClampReading()
+        # review round 1). A hook that was given no reading keeps its fast path: putting a default reading would
+        # make every forward measure and decide, a cost the run did not ask for (issue #152, review round 1).
+        self.clamp = clamp
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
         # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
         # "Dimension out of range" at attach time (issue #193).
@@ -246,12 +247,19 @@ class AblationHook:
             x32 = x.to(torch.float32)
             if r_local.dim() == 0:
                 delta = alpha * (r_local * r_local) * x32
+            elif self.clamp is None:
+                # No clamp was put, so the input side runs the whole projection, which is the path the weight edit
+                # takes (issue #152, review round 1).
+                component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
+                delta = alpha * ((component @ r_local) if component.dim() == 3
+                                 else component.unsqueeze(-1) * r_local)
             else:
                 component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
                 sizes = component_rows(component.abs())
                 self.clamp.observe_components(int(layer), component)
                 taken = apply_change(self.clamp.take(int(layer), component),
-                    self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1))
+                    self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                                    module_key=self._module_key(module_name, layer)))
                 delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
                          else alpha * taken @ r_local)
             sign = -1.0 if self.operation == "removal" else 1.0
@@ -311,12 +319,17 @@ class AblationHook:
                                                             "read on it. The control keeps the scaled-identity "
                                                             "reading (issue #152)"})
                     return alpha * (r_local * r_local) * y_eff
-                component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
-                sizes = component_rows(component.abs())
-                self.clamp.observe_components(int(layer), component)
-                taken = self.clamp.take(int(layer), component)
-                changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1)
-                taken = apply_change(taken, changed)
+                if self.clamp is None:
+                    component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
+                    taken = component
+                else:
+                    component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
+                    sizes = component_rows(component.abs())
+                    self.clamp.observe_components(int(layer), component)
+                    taken = self.clamp.take(int(layer), component)
+                    changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                                              module_key=self._module_key(module_name, layer))
+                    taken = apply_change(taken, changed)
                 if r_local.dim() == 1:
                     return alpha * taken.unsqueeze(-1) * r_local
                 return alpha * taken @ r_local
@@ -336,6 +349,11 @@ class AblationHook:
             return (y - delta if self.operation == "removal" else y + delta).to(output.dtype)
 
         return hook
+
+    def _module_key(self, module_name: str, layer: int) -> str:
+        """The name the hook was registered on, so the window is counted once per generated token per module
+        (issue #152, review round 1)."""
+        return str(module_name or f"layer {int(layer)}")
 
     def clamp_record(self) -> dict:
         """The form, the level, the window and the decision, with the side the hook ran on (issue #152).
