@@ -459,7 +459,7 @@ class StrengthSearch:
             capability_excess = capability_nll - self._base_reference_nll()
         # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
         # this trial edits them, on the rows it projected onto (issue #44).
-        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {})
+        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
         measures = self._trial_measures(responses, self.harmful_dev.prompts)
         result = {
             # The trial's number in the trace, so the front and the rule can name the trial they read
@@ -608,13 +608,15 @@ class StrengthSearch:
             return set()
         return set(scorers.pareto_front(sample, used)["front"])
 
-    def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]]) -> dict:
+    def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]],
+                      alpha_in: float | None = None) -> dict:
         """The fraction of the edit subspace's energy this trial removes.
 
         The edit subtracts `alpha * (component along the direction)` at each reachable layer, so
         the energy it takes is alpha^2 of that component's energy: alpha = 0.5 removes a quarter,
-        alpha = 1.0 removes all of it. Reported per kind (attention / MLP) and as the mean over
-        the kinds the kernel reaches, which is what `energy_budget` constrains (issue #10).
+        alpha = 1.0 removes all of it. Reported per kind (attention, MLP, and the input side when the
+        run reaches it) and as the mean over the kinds the kernel reaches, which is what
+        `energy_budget` constrains (issue #10, #144).
 
         With the component shares recorded, the same number is broken down per component
         (`by_component`, issue #44): a run at rank 4 whose decided core is 2 cannot be read as
@@ -627,15 +629,30 @@ class StrengthSearch:
 
         kinds = {}
         if self.kernel.sum() > 0:
-            for kind, alpha in (("attn", alpha_attn), ("mlp", alpha_mlp)):
+            # The input side removes the same fraction of the component's energy at the same strength, so a run
+            # that reaches it cannot read as taking nothing when the budget was set on the output sides alone
+            # (issue #144, review round 3).
+            sides = (("attn", alpha_attn), ("mlp", alpha_mlp))
+            if self.targets == "out+qkv":
+                # The modules are named by the group the finder puts, not by the kind the row list reports (issue
+                # #144, review round 3).
+                sides = sides + (("input", alpha_in or 0.0),)
+            for kind, alpha in sides:
+                names = (self.modules.get("attn_in") or []) if kind == "input" else self.modules.get(kind)
                 # A fused expert parameter is not a module, so `modules["mlp"]` can be empty while the edit still
                 # reaches the MLP kind through the shape's expert axis. The energy is read on the same kind the
                 # row list reports, or a run whose only mlp-side target is fused would measure no energy for a
                 # removal the weights did take (issue #132).
-                if self.modules[kind] or (kind == "mlp" and self._fused_names):
+                if names or (kind == "mlp" and self._fused_names):
                     kinds[kind] = float(alpha) ** 2
+
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
-        out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0), "mean": mean}
+        out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0)}
+        # A run that named no input side is not read as an input side that removed nothing: the side is named
+        # only when the run reached it (issue #144, review round 3).
+        if self.targets == "out+qkv":
+            out["input"] = kinds.get("input", 0.0)
+        out["mean"] = mean
         # A kind the trial did not act on (alpha 0, or nothing editable) measured no energy, but it is still
         # in the mean the record reports, so the breakdown averages over the same kinds: dropping it would
         # make the row list add back up to a different number than `mean`.

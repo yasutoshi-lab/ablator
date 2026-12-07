@@ -387,3 +387,102 @@ def test_the_input_side_is_sampled_on_its_own_strength(tiny_model_and_tokenizer)
     stage3 = [t for t in result["trace"] if t.get("alpha_in") is not None and t.get("alpha_mlp") is not None]
     assert any(t["alpha_in"] != t["alpha_mlp"] for t in stage3), "stage 3 learned the MLP strength"
     assert result["alpha_in"] is not None and result["targets"] == "out+qkv"
+
+
+def test_the_energy_record_names_the_input_side_it_reached():
+    """A run that reached the input side cannot report its removal on the output sides alone: the strength this
+    side takes is the same fraction of the component, so the budget read on the mean has to count it (issue #144,
+    review round 3). The record names the side it reached, and a run that named no input side is not read as an
+    input side measured at zero.
+    """
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+            self.self_attn.o_proj = nn.Linear(8, 8, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.gate_proj = nn.Linear(8, 6, bias=False)
+            self.mlp.up_proj = nn.Linear(8, 6, bias=False)
+            self.mlp.down_proj = nn.Linear(6, 8, bias=False)
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+            self.config = SimpleNamespace(num_hidden_layers=1, model_type="llama", hidden_size=8)
+
+    empty = PromptSet("e", [])
+    row = {"attn": [0.0], "mlp": [0.0], "input": [1.0]}
+
+    both = StrengthSearch(Stub(), None, kernel_weights=torch.ones(1), harmful_dev=empty, harmless=empty,
+                          benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=1,
+                          targets="out+qkv")
+    both._rank_in_use = 1
+    energy = both._trial_energy(0.0, 0.0, row, 1.0)
+    assert energy["input"] == 1.0, "the input side was left out of the removal the budget reads"
+    # The mean is read over the sides the kernel reaches, so a side that acted on nothing is still in it.
+    assert abs(energy["mean"] - 0.5) < 1e-9, energy["mean"]
+    # The breakdown places the removal on the row the input side took, on the same mean.
+    assert abs(sum(energy["by_component"]) - energy["mean"]) < 1e-6, energy["by_component"]
+
+    out_only = StrengthSearch(Stub(), None, kernel_weights=torch.ones(1), harmful_dev=empty, harmless=empty,
+                              benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=1,
+                              targets="out")
+    out_only._rank_in_use = 1
+    plain = out_only._trial_energy(0.0, 0.0, {"attn": [0.0], "mlp": [0.0]})
+    assert "input" not in plain, "a side the run never named is read as measured at zero"
+    assert abs(plain["mean"] - 0.0) < 1e-9
+
+
+def test_the_input_side_is_listed_in_the_row_breakdown_only_when_the_run_has_one(tiny_model_and_tokenizer):
+    """The row list names the energy this trial took per row and per side, so a side the run reached is named even
+    when its weights put nothing on any row; a run that reached no module on this side names no side (issue #144,
+    review round 3, and issue #44's rule that a part the breakdown cannot place is named as such)."""
+    from transformers import AutoModelForCausalLM
+
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+    from ablator.edit.weights import apply_edit, find_edit_modules
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    r = torch.zeros(int(model.get_submodule("model.layers.0.self_attn.q_proj").in_features), dtype=torch.float32)
+    r[0] = 1.0
+    layers = int(model.config.num_hidden_layers)
+    empty = PromptSet("e", [])
+    both = StrengthSearch(model, None, kernel_weights=torch.ones(layers), harmful_dev=empty, harmless=empty,
+                          benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=1,
+                          targets="out+qkv")
+    both._rank_in_use = 1
+    # A shape that cannot name its input width leaves the side as read, so the row list holds zeros the trial
+    # cannot place on a row; the side is still named, and its part is called unmeasurable rather than dropped.
+    stats = apply_edit(model, r, attn_alphas={}, mlp_alphas={}, attn_modules=[], mlp_modules=[],
+                       rows_by_layer={0: 0}, input_modules=list(both.modules["attn_in"]), input_alphas={0: 0.5},
+                       norm_mode="none", gammas={k: {} for k in both.modules})
+    reached = [n for n in both.modules["attn_in"] if int(model.get_submodule(n).in_features) == int(r.numel())]
+    assert "input" in stats["by_row"], "the side the run reached is not named in the row list"
+    if reached:
+        assert any(stats["by_row"]["input"])
+    energy = both._trial_energy(0.0, 0.0, stats["by_row"], 0.5)
+    assert energy["input"] == 0.25
+    if not reached:
+        assert "input" in (energy.get("by_component_unmeasurable_kinds") or [])
+
+    out_only = StrengthSearch(model, None, kernel_weights=torch.ones(layers), harmful_dev=empty, harmless=empty,
+                              benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=1,
+                              targets="out")
+    out_only._rank_in_use = 1
+    stats_out = apply_edit(model, r, attn_alphas={}, mlp_alphas={}, attn_modules=[], mlp_modules=[],
+                           rows_by_layer={0: 0}, input_modules=[], input_alphas={}, norm_mode="none",
+                           gammas={k: {} for k in out_only.modules})
+    assert "input" not in stats_out["by_row"]
+    assert "input" not in out_only._trial_energy(0.0, 0.0, stats_out["by_row"])

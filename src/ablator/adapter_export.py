@@ -196,7 +196,7 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     # The input side reaches the projections that read the residual; the pair holds that projection as the
     # merged path writes it, so a run that named `out+qkv` is not exported as an output-only model (issue #144,
     # review round 2).
-    for kind, side in (("attn", "out"), ("mlp", "out"), ("input", "in")):
+    for kind, side in (("attn", "out"), ("mlp", "out"), ("attn_in", "in")):
         for name in modules.get(kind) or []:
             # The pair is read from the weight, not written into it, so the read does not keep a disk-offloaded
             # weight in RAM (PR #315 review round 2).

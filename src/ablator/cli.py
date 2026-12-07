@@ -2019,8 +2019,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
             model, direction[:refusal_rows], result["alpha_attn"], result["alpha_mlp"], kernel,
             final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result),
         )
+        # Each stage's own input strength has to stay with the stage that ran it: the reconstruction and the
+        # export apply each stage at its own values, and a stage record without the input value silently drops that
+        # side (issue #144, review round 3).
         stages = [{"role": "refusal", "rows": [0, refusal_rows],
                    "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
+                   "alpha_in": result.get("alpha_in"),
                    "refusal_rows_capped": bool(rule_applied and refusal_rows < defl_row),
                    "energy_removed_by_component": result["chosen"].get("energy_removed_by_component"),
                    "energy_removed_by_component_measured_on":
@@ -2041,6 +2045,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         )
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
+                       "alpha_in": result2.get("alpha_in"),
                        # The row's share of the activation energy was never measured (it was estimated on
                        # deflection samples), so only the weight-side breakdown is recorded here (issue #44).
                        "energy_removed_by_component": result2["chosen"].get("energy_removed_by_component"),
@@ -4213,7 +4218,11 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
                            layer_count=num_layers, router_rows=recorded_rows,
                            router_entries=recorded_entries, transplant_tensors=recorded_transplant,
-                           stages=passes)
+                           stages=passes, edit_targets=edit_cfg.get("targets") or "out",
+                           # The strength on the input side is named so the path can refuse a record it cannot
+                           # replay (issue #144, review round 3).
+                           input_alphas=(by_layer(edit_cfg.get("alpha_in"))
+                                          if edit_cfg.get("targets") == "out+qkv" else None))
     if info.get("router_rows_written") or info.get("router_rows_not_put_back") or info.get("router_rows_skipped"):
         # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
         # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).

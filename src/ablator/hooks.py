@@ -123,8 +123,10 @@ class AblationHook:
         # `targets` is the side the run named; a hook that names no side is read on the output side, the way every
         # recorded run was (issue #144).
         hook_targets = getattr(self, "targets", "out")
+        # A run that named both sides reaches both, so the hook resolves the same module set the weight edit would
+        # (issue #144, review round 3).
         editable = find_edit_modules(self.model, self.moe_experts,
-                                     targets=("out+qkv" if hook_targets == "in" else "out"))
+                                     targets=("out+qkv" if hook_targets in ("in", "out+qkv") else "out"))
         found: dict[str, torch.nn.Module] = {}
         for kind in ("attn", "mlp", "attn_in"):
             # A call that named only the input side reaches only the projections that read the residual. Adding the
@@ -318,7 +320,7 @@ class AblationHook:
         def side(name: str) -> tuple[int, str]:
             layer = int(name.split("layers.")[1].split(".")[0])
             leaf = name.split(".")[-1]
-            if self.targets == "in" and leaf in INPUT_ATTENTION_SUFFIXES:
+            if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
                 # The projection that reads the residual is not the one that writes it back, so the hook is named
                 # on the side it ran (issue #144).
                 return layer, "input"
@@ -334,9 +336,9 @@ class AblationHook:
         for name, module in self._modules.items():
             layer, kind = side(name)
             gamma = (self.gammas.get(kind, {}) or {}).get(layer)
-            if self.targets == "in":
+            if kind == "input":
                 # The input side has no post-norm gain between the projection and the residual, so no gamma is
-                # applied to it (issue #144).
+                # applied to it, and the hook runs before the module reads its input (issue #144, review round 3).
                 handle = module.register_forward_pre_hook(self._make_input_hook(layer))
             else:
                 handle = module.register_forward_hook(self._make_hook(layer, gamma))

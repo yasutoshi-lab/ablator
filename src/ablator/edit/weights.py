@@ -1167,7 +1167,11 @@ def apply_edit(
                    "projection_computed_in": str(projection_compute_dtype(torch.empty(0), None)).split(".")[-1],
                    "dtype_cast_back_at": "the write, once per tensor",
                    "post_norm_correction": bool(gammas),
-                   "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0]},
+                   "by_row": {"attn": [0.0] * rows.shape[0], "mlp": [0.0] * rows.shape[0],
+                              # The input side is named only when the run has a module on it: a run that
+                              # never reached this side should not report it as measured at zero (issue
+                              # #144, review round 3).
+                              **({"input": [0.0] * rows.shape[0]} if input_modules else {})},
                    "fused": {}}
     gammas = gammas or {}
     # Every side the strengths reach is checked before any weight is written, so a refusal leaves the model as it
