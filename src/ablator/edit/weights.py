@@ -227,6 +227,20 @@ def config_blocks(config) -> list[tuple[str, Any]]:
     return blocks
 
 
+def hidden_size_from(config) -> tuple[int | None, str]:
+    """The hidden width the model put, and the block that put it (issue #192, #209, #144 review round 8).
+
+    A wrapper config keeps the model's keys on its text block, so the width has to be read from the block that
+    put it. A config that put no width answers nothing, and the edit cannot check a projection against the
+    direction.
+    """
+    for where, block in config_blocks(config):
+        value = block.get("hidden_size") if isinstance(block, dict) else getattr(block, "hidden_size", None)
+        if value is not None:
+            return int(value), f"{where} put the width"
+    return None, "no block put a hidden width"
+
+
 def expert_count_from(config) -> tuple[int | None, str | None]:
     """The expert count the model put, and the key and block that named it, read from the keys the families use
     (issue #132, PR #167 review round 1, issue #192, #209).
@@ -339,8 +353,18 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
             # is not the length the direction carries and the projection cannot be formed on the module. The name is
             # matched, and the module is named as not reached instead of read as an edit on another axis (issue
             # #144, review round 2).
-            hidden = getattr(getattr(model, "config", None), "hidden_size", None)
-            if hidden is None or int(hidden) == int(module.in_features):
+            hidden, hidden_named_by = hidden_size_from(model.config)
+            if hidden is None:
+                # A wrapper config puts the model's keys on its text block, so a reading that names the outer
+                # block answers nothing here. Without a width the projection cannot be checked against the
+                # direction, so the name is matched and the module is named as not read (issue #209's rule that a
+                # key no block put answers nothing, issue #144 review round 8).
+                excluded.append({"name": name, "kind": "input_projection",
+                                 "reason": ("the config put no hidden width on any block, so this projection's "
+                                            "input width is not checked against the direction the edit runs on "
+                                            "(issue #144, review round 8)")})
+                continue
+            if int(hidden) == int(module.in_features):
                 attn_in.append(name)
             else:
                 excluded.append({"name": name, "kind": "input_projection",

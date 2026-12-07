@@ -572,3 +572,111 @@ def test_the_reconstruction_skips_the_input_layers_the_record_named_as_excluded(
     # A run that named no input side has no strength to put back, exclusions or not.
     out_only = {"targets": "out", "alpha_in": None, "layers_excluded": {"excluded": [1], "named_by": "the flag"}}
     assert _input_strengths(out_only, out_only, kernel) is None
+
+
+def test_a_stage_put_no_input_strength_on_the_layers_it_did_not_reach():
+    """A layer the caller took out of the edit set was not read by that stage, so the saved model has no strength
+    to put on it: the model the gates were measured on and the model saved have to be the same intervention
+    (issue #140's rule, issue #144 review round 8).
+    """
+    from ablator.cli import stage_input_strengths
+
+    kernel = torch.ones(3)
+    res = {"alpha_in": 0.5}
+    assert sorted(stage_input_strengths("out+qkv", res, kernel, [1])) == [0, 2]
+    assert sorted(stage_input_strengths("out+qkv", res, kernel, None)) == [0, 1, 2]
+    # A call that named no input side has no value to put back, whatever the exclusion says.
+    assert stage_input_strengths("out", res, kernel, [1]) is None
+    assert stage_input_strengths("out+qkv", {"alpha_in": None}, kernel, [1]) is None
+
+
+def test_an_input_only_hook_on_a_fused_model_names_no_fused_parameter():
+    """The hook was asked to read the projections that read the residual. A fused expert parameter sits on the MLP
+    output side, so it is not part of this intervention, and a check that reads it would refuse a hook that can
+    attach (issue #144, review round 8). A hook that named the output side is still refused there.
+    """
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.hooks import AblationHook
+
+    class Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = nn.Parameter(torch.randn(4, 8, 6))
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.experts = Experts()
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+            self.config = SimpleNamespace(num_hidden_layers=1, model_type="qwen3_moe", hidden_size=8,
+                                          num_experts=4)
+
+    model = Stub()
+    r = torch.ones(8)
+    r = r / r.norm()
+    only_in = AblationHook(model, [0], r, {}, targets="in", input_alphas={0: 0.5}, moe_experts="all")
+    found = only_in._resolve_submodules()
+    assert list(found) == ["model.layers.0.self_attn.q_proj"], found
+    assert only_in.fused_not_read == []
+
+    # The same model on the output side names the fused parameter as not read through the hook, which is what
+    # refuses it there (issue #132).
+    out_side = AblationHook(model, [0], r, {}, targets="out", moe_experts="all")
+    try:
+        out_side._resolve_submodules()
+        raise AssertionError("expected the fused check to refuse the output-side hook")
+    except AttributeError:
+        pass
+
+
+def test_the_hidden_width_is_read_from_the_block_the_config_put_it_on():
+    """A wrapper config puts the model's keys on its text block, so a reading that names only the outer block
+    answers nothing, and a projection that reads a narrower latent would be taken as reached (issue #209's rule,
+    issue #144 review round 8).
+    """
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.edit.weights import find_edit_modules, hidden_size_from
+
+    wrapped = SimpleNamespace(hidden_size=None, text_config=SimpleNamespace(hidden_size=8))
+    width, named_by = hidden_size_from(wrapped)
+    assert width == 8 and "the text block" in named_by
+    quiet = SimpleNamespace(hidden_size=None)
+    assert hidden_size_from(quiet)[0] is None and "no block put a hidden width" in hidden_size_from(quiet)[1]
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_b_proj = nn.Linear(4, 8)   # reads the latent, not the residual
+
+    class Stub(nn.Module):
+        def __init__(self, config):
+            super().__init__()
+            self.config = config
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+
+    # The text block put the width, so the projection is checked against it and named as not reached.
+    reached = find_edit_modules(Stub(wrapped), "shared", targets="out+qkv")
+    assert reached["attn_in"] == []
+    assert any(e.get("kind") == "input_projection" and "q_b_proj" in e["name"] for e in reached["excluded"])
+
+    # A config that put no width cannot check the projection against the direction, so the name is matched and the
+    # module is named as not read.
+    blind = find_edit_modules(Stub(SimpleNamespace(hidden_size=None)), "shared", targets="out+qkv")
+    assert blind["attn_in"] == []
+    assert any("put no hidden width" in e.get("reason", "") for e in blind["excluded"])

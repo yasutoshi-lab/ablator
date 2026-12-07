@@ -146,10 +146,14 @@ class AblationHook:
             for name in editable[kind]:
                 if any(w in name for w in wanted):
                     found[name] = modules[name]
-        self.fused_not_read = [{"parameter": e["parameter"],
-                                "read_as": "the module that reads this parameter sums the experts, so projecting "
-                                           "its output projects the sum and not this expert's slice"}
-                               for e in editable["fused"] if any(w in e["parameter"] for w in wanted)]
+        # A fused expert parameter is on the MLP output side. A hook that named only the input side reaches the
+        # projections that read the residual, so no fused parameter is part of that intervention, and the check
+        # would refuse a hook that can attach (issue #144, review round 8).
+        self.fused_not_read = ([] if hook_targets == "in" else
+                               [{"parameter": e["parameter"],
+                                 "read_as": "the module that reads this parameter sums the experts, so projecting "
+                                            "its output projects the sum and not this expert's slice"}
+                                for e in editable["fused"] if any(w in e["parameter"] for w in wanted)])
         if self.fused_not_read:
             if self.frozen_ega:
                 # The fused side is not read through the module that holds it for a weight edit, but a hook that

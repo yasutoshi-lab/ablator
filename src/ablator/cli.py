@@ -1967,11 +1967,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
     def final_modules() -> dict:
         return find_edit_modules(model, args.moe_experts, targets=edit_target)
 
-    def final_input_alphas(res: dict) -> dict | None:
-        if edit_target != "out+qkv":
-            return None
-        strength = res.get("alpha_in")
-        return {i: float(strength or 0.0) for i in range(len(kernel))}
+    def final_input_alphas(res: dict, excluded: list[int] | None = None) -> dict | None:
+        # A layer the caller took out of the edit set was not read by this stage, so the saved model has no
+        # strength to put there: the model the gates measured and the model saved have to be the same
+        # intervention (issue #140's rule, issue #144 review round 8).
+        strength = stage_input_strengths(edit_target, res, kernel, excluded)
+        return strength
 
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
     # What the cap actually covered, so a run that could not apply it is not recorded as having run under
@@ -2017,7 +2018,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             stable_block["stage"] = "refusal stage"
         stage1_stats = apply_final_edit(
             model, direction[:refusal_rows], result["alpha_attn"], result["alpha_mlp"], kernel,
-            final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result),
+            final_modules(), norm_mode=args.norm_mode,
+            input_alphas=final_input_alphas(result, search.excluded["excluded"]),
+            excluded=search.excluded["excluded"],
         )
         # Each stage's own input strength has to stay with the stage that ran it: the reconstruction and the
         # export apply each stage at its own values, and a stage record without the input value silently drops that
@@ -2041,7 +2044,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             return _no_choice(result2)
         stage2_stats = apply_final_edit(
             model, direction[defl_row:defl_row + 1], result2["alpha_attn"], result2["alpha_mlp"],
-            kernel, final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result2),
+            kernel, final_modules(), norm_mode=args.norm_mode,
+            input_alphas=final_input_alphas(result2, search2.excluded["excluded"]),
+            excluded=search2.excluded["excluded"],
         )
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
@@ -3961,6 +3966,21 @@ def _direction_width(direction) -> int | None:
     (PR #331 review round 1). None for an object that carries no shape."""
     shape = getattr(direction, "shape", None)
     return int(shape[-1]) if shape is not None else None
+
+
+def stage_input_strengths(edit_target: str, res: dict, kernel, excluded: list[int] | None) -> dict | None:
+    """The strength a stage ran on the input side, per layer that stage reached (issue #144, review round 8).
+
+    A layer the caller took out of the edit set was not read there, so the saved model has no strength to put on
+    it. A call that named no input side has no value to put back at all.
+    """
+    if edit_target != "out+qkv":
+        return None
+    strength = res.get("alpha_in")
+    if strength is None:
+        return None
+    skip = set(excluded or [])
+    return {i: float(strength) for i in range(len(kernel)) if i not in skip}
 
 
 def _strengths_by_side(edit_cfg: dict, kernel) -> tuple[dict, dict]:
