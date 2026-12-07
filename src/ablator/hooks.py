@@ -54,6 +54,22 @@ def component_rows(t: torch.Tensor) -> torch.Tensor:
     return t.max(dim=-1).values if t.dim() == 3 else t
 
 
+def apply_change(taken: torch.Tensor, changed: torch.Tensor) -> torch.Tensor:
+    """Put the decision on the rows it covers (issue #152).
+
+    A multi-row basis is decided on the largest of its rows, so the decision covers every row at that position.
+    A forward that put no batch axis answers one number per position, so the decision is put back on the shape the
+    projection was read on instead of keeping an extra axis.
+    """
+    if taken is None:
+        return taken
+    if changed.dim() < taken.dim():
+        changed = changed.unsqueeze(-1)
+    elif changed.numel() == taken.numel() and changed.shape != taken.shape:
+        changed = changed.reshape(taken.shape)
+    return taken * changed
+
+
 class AblationHook:
     """Attach per-layer projection hooks to editable submodules.
 
@@ -237,8 +253,8 @@ class AblationHook:
                 component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
                 sizes = component_rows(component.abs())
                 self.clamp.observe_components(int(layer), sizes)
-                taken = self.clamp.take(int(layer), component) * self.clamp.mask(
-                    sizes, is_prefill=int(sizes.shape[1]) > 1).reshape(component.shape)
+                taken = apply_change(self.clamp.take(int(layer), component),
+                    self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1))
                 delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
                          else alpha * taken @ r_local)
             sign = -1.0 if self.operation == "removal" else 1.0
@@ -303,7 +319,7 @@ class AblationHook:
                 self.clamp.observe_components(int(layer), sizes)
                 taken = self.clamp.take(int(layer), component)
                 changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1)
-                taken = taken * changed.reshape(taken.shape)
+                taken = apply_change(taken, changed)
                 if r_local.dim() == 1:
                     return alpha * taken.unsqueeze(-1) * r_local
                 return alpha * taken @ r_local
@@ -641,7 +657,7 @@ class ResidualStreamHook:
             if self.clamp.fires():
                 # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a removal
                 # of 0 the reading answered (issue #152).
-                taken = taken * self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1).reshape(component.shape)
+                taken = apply_change(taken, self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1))
             delta = self.alphas[layer] * ((taken @ r_local) if r_local.dim() == 2
                                           else (taken.unsqueeze(-1) * r_local))
             out = y - delta if self.operation == "removal" else y + delta
