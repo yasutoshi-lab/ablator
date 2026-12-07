@@ -441,7 +441,9 @@ def test_the_batch_mapping_is_put_once_per_batch_by_the_module_that_first_saw_it
     reading.mask(decode, is_prefill=False, module_key="o_proj")
     reading.mask(decode, is_prefill=False, module_key="down_proj")
     record = reading.record()
-    assert record["rows_read"] == 4, record
+    # The rows are counted per hooked module call, so four calls over two items read eight rows; the decision is
+    # still one per item, read by the module that first saw it (issue #152, review round 2).
+    assert record["rows_read"] == 12, record
     assert [d["read_by_module"] for d in record["decisions"]] == ["o_proj", "o_proj"], record
 
 

@@ -270,10 +270,11 @@ class AblationHook:
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                            has_batch=x.dim() >= 2)
                     self.clamp.observe_components(int(layer), component)
-                    # The forward that put the token axis is the prompt, so the window is read on the tokens the
-                    # model generated after it (issue #152).
+                    # A forward that put more than one position is the one that put the prompt, so the window is
+                    # read on the tokens the model generated after it. A forward that answered one position per
+                    # item is read as a generated token, not as a prompt of one token (issue #152, review round 2).
                     taken = apply_change(self.clamp.take(int(layer), component),
-                                         self.clamp.mask(sizes, is_prefill=x.dim() == 3,
+                                         self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
                                                          module_key=self._module_key(module_name, layer)))
                     delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
                              else alpha * taken @ r_local)
@@ -344,9 +345,11 @@ class AblationHook:
                                            has_batch=y_eff.dim() >= 2)
                     self.clamp.observe_components(int(layer), component)
                     taken = self.clamp.take(int(layer), component)
-                    # The forward that put the token axis is the prompt; a decode step answers one number per item
-                    # per row, so the basis rows are not read as positions (issue #152, review round 2).
-                    changed = self.clamp.mask(sizes, is_prefill=y_eff.dim() == 3,
+                    # A decode step answers one number per item per row, so the basis rows are not read as
+                    # positions. A forward that put more than one position is the one that put the prompt; a
+                    # forward that answered one position is read as a generated token, not as a prompt of one token
+                    # (issue #152, review round 2).
+                    changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
                                               module_key=self._module_key(module_name, layer))
                     taken = apply_change(taken, changed)
                 if r_local.dim() == 1:
