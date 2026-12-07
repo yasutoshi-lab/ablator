@@ -43,12 +43,14 @@ def test_the_clamp_takes_only_the_part_past_the_level():
     assert [round(v, 6) for v in taken.tolist()[0]] == [0.0, 0.3, 0.0], taken
     assert reading.rows_under_level == 2, reading.rows_under_level
 
-    full = ClampReading(named_by=NAMED)
+    # Nothing put the form, so the default is named as the default and not as the call's choice.
+    full = ClampReading()
     # The form is named as the default: nothing put it, so the whole component is taken out, which is the path the
     # weight edit takes.
     assert full.projection_form == "full"
-    assert "nothing put the form" not in full.named_by["projection_form"]
-    assert "whole component" in full.named_by["projection_form"]
+    assert "the run named no form" in full.named_by["projection_form"], full.named_by["projection_form"]
+    assert "whole component" in full.named_by["projection_form"], full.named_by["projection_form"]
+    assert "flag" not in full.named_by["projection_form"], full.named_by["projection_form"]
     assert [round(v, 6) for v in full.take(2, component).tolist()[0]] == [0.2, 0.8, -0.3], full
 
 

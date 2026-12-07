@@ -114,6 +114,12 @@ class ClampReading:
         """
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
         if self.fire_above is None:
+            # No level was named, so the hook writes on every row it reads. The rows are counted so the record can
+            # say how much of the answer the hook changed, which is the whole reading (issue #152).
+            for position in range(int(sizes.shape[0])):
+                state = self.state.setdefault(position, self._new_state())
+                state["rows_read"] += int(sizes.shape[1])
+                state["rows_changed"] += int(sizes.shape[1])
             return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
         for position in range(int(sizes.shape[0])):
             state = self.state.setdefault(position, self._new_state())
