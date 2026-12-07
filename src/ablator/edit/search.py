@@ -859,13 +859,14 @@ class StrengthSearch:
         results. The run has to record the points it was given at the level the record reads, or a later study
         cannot be audited or reproduced from the seeds that shaped its proposals (issue #142, review round 8).
         """
-        if not self.seed_from:
+        seeds = getattr(self, "seed_from", None)
+        if not seeds:
             return None
         named_by = ("the points an earlier run measured. This run reads them as the initial points it drew "
                     "around, not as measurements it made, so a choice made here is not a choice these "
                     "points earned, and they are not read against the good density either (issue #142, "
                     "review rounds 4 and 5)")
-        block = {"points": [dict(t) for t in self.seed_from], "n": len(self.seed_from), "named_by": named_by}
+        block = {"points": [dict(t) for t in seeds], "n": len(seeds), "named_by": named_by}
         if getattr(self, "_seeds_read_as", None):
             block["points_read_as"] = self._seeds_read_as
         return block
@@ -1531,7 +1532,7 @@ class StrengthSearch:
         # A point from another study seeds the shape space only when it carries a dimension of the space this run
         # searches. A study that searched no shape puts no shape, so its points cannot be read as the initial
         # points this run drew, and the record says which points carried one (issue #142, review round 8).
-        if sampler is not None and self.seed_from:
+        if sampler is not None and getattr(self, "seed_from", None):
             carried = [p for p in self.seed_from if any(d in p for d in sampler.dims)]
             for point in carried:
                 sampler.observe(point)

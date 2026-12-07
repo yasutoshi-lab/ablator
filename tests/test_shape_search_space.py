@@ -214,7 +214,7 @@ def test_a_shape_run_records_the_points_it_took_from_another_study():
     basis = torch.tensor([[3.0, 4.0, 0.0], [0.0, 0.0, 2.0]])
     block = search.run_shape_search(basis, None, n_trials=0)["seeded_from"]
     assert block and block["n"] == 1
-    assert "this run drew around" in block["named_by"]
+    assert "the initial points it drew around" in block["named_by"]
     assert "this run's shape space" in block["points_read_as"]
 
     # A study that searched no shape puts no shape, so its points carry nothing this run can draw.
