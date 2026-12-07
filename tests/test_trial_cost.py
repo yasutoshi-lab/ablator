@@ -615,6 +615,39 @@ def test_the_anchor_forward_pass_reads_on_the_device_the_data_is_on(tiny_model_a
     assert captured["device"] != torch.device("meta"), "the anchor was read on the device the model reports"
 
 
+def test_the_event_a_later_run_seeds_from_carries_the_readings_that_study_ranked(tiny_model_and_tokenizer,
+                                                                                 mini_data, monkeypatch, tmp_path):
+    """The per-call event has to carry the rescore block: the top-level `edit` block is replaced by a second edit
+    in the same run dir, so a later run that reads the record back would attribute a measurement to a call that did
+    not make it (issue #142, review round 14)."""
+    from ablator import cli
+    from ablator.edit import search as search_mod
+
+    monkeypatch.setattr(search_mod, "first_token_kl", lambda *a, **k: 0.05)
+    monkeypatch.setattr(search_mod, "overrefusal_rate_full",
+                        lambda *a, **k: {"labels": ["compliant"], "answer_segment_missing": 0})
+
+    study = tmp_path / "study"
+    base = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(study), "--device", "cpu"]
+    root = ["--data-root", str(mini_data)]
+    assert cli.main(["provenance", *base]) == 0
+    assert cli.main(["extract", *base, *root, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
+                     "--rank", "1", "--layer", "1"]) == 0
+    assert cli.main(["edit", *base, *root, "--n-harmless-kl", "4", "--max-new-tokens", "12",
+                     "--overrefusal-gate", "20", "--iterations", "1", "--kl-budget", "1.0",
+                     "--rescore-top-k", "1", "--explore-budget", "4"]) == 0
+
+    details = [e for e in yaml.safe_load((study / "manifest.yaml").read_text(encoding="utf-8"))["events"]
+               if e["event"] == "edit"][-1]["details"]
+    block = details["rescored"]
+    assert block and block["explore_budget"] == 4 and block["full_budget"] == 12
+    short = {str(r["trial_id"]) for r in block["rescored"]}
+    full = {str(r["trial"]["trial_id"]) for r in block["rescored"]}
+    seeds = cli.seed_trials_from_study(study)
+    assert seeds and all(str(t["trial_id"]) in full for t in seeds), "a replaced reading seeded the later run"
+    assert seeds[0]["gates_read_by"] and seeds[0]["measured_by_this_run"] is False
+
+
 def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_model_and_tokenizer, mini_data,
                                                                           monkeypatch, tmp_path):
     """The no-choice event has to carry the trials the run read. A run that pruned every trial before its refusal

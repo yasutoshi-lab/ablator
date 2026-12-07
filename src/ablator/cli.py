@@ -1655,8 +1655,17 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # A study that read at two budgets ranked its trials on the readings the full budget produced: a short-budget
     # reading it replaced is not the point that study ranked, so seeding from it would steer the new proposals
     # around a point the source study did not put on its own ranking (issue #142, review round 13).
-    replaced = {str(r["trial_id"]) for detail in details for r in detail.get("rescored") or []
-                if isinstance(r, dict) and isinstance(r.get("trial"), dict)}
+    # The rescore block holds its own list, and the rank and shape searches keep it per candidate, so the replaced
+    # readings are read out of the blocks rather than as a flat list (issue #142, review round 14).
+    replaced = set()
+    for detail in details:
+        blocks = [detail.get("rescored")] + [t.get("rescored") for t in
+                                             (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                                             if isinstance(t, dict)]
+        for block in blocks:
+            for row in (block or {}).get("rescored") or []:
+                if isinstance(row, dict) and row.get("trial_id") is not None:
+                    replaced.add(str(row["trial_id"]))
     shape_pool = [p for p in shapes if isinstance(p.get("chosen"), dict)
                   and all(p["chosen"].get(k, True) for k in gates)]
     strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)
@@ -2609,6 +2618,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # call overwrote the `edit` block (issue #141, #20).
         objective=result.get("objective"),
         **scorer_block,
+        # The readings a later run seeds from have to be in the per-call event. The top-level `edit` block is
+        # replaced by a second edit in the same run dir, so reading the record back would attribute a measurement
+        # to a call that did not make it (issue #142, review round 14).
+        shape_trials=result.get("shape_trials"),
+        rank_trials=result.get("rank_trials"),
+        rescored=result.get("rescored"),
+        seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
         non_monotonic=result.get("non_monotonic", False),
         monotonicity_checked=result.get("monotonicity_checked", False),
