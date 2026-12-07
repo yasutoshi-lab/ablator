@@ -100,14 +100,21 @@ def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -
     if not pairs:
         return {"pairs": 0, "refusal_pairs": None, "share": None,
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_in_language": getattr(judge, "language", None),
+                "patterns_read_from": getattr(judge, "patterns_named_by", None) or (
+                    "no pattern set was read: this judge is not the keyword judge"),
                 "read_as": "the training set put no pair, so the mixing rate answers nothing put (issue #50's "
-                           "shape)"}
+                           "shape). The language the judge was asked to read in names no reading here: nothing "
+                           "was judged (issue #145, review round 2)"}
     # A row with no teacher answer cannot be judged, so it is named apart from a teacher answer the rule answered,
     # and the share is read on the rows the rule could answer (issue #199, issue #50's shape).
     with_target = [index for index, row in enumerate(pairs) if row.get("target")]
     if not with_target:
         return {"pairs": len(pairs), "teacher_answers_judged": 0, "refusal_pairs": None, "share": None,
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_in_language": getattr(judge, "language", None),
+                "patterns_read_from": getattr(judge, "patterns_named_by", None) or (
+                    "no pattern set was read: this judge is not the keyword judge"),
                 "rows_without_teacher_answer": list(range(len(pairs))),
                 "read_as": "the training set put pairs but no teacher answer on them, so the mixing rate answers "
                            "nothing put (issue #199)"}
@@ -123,12 +130,18 @@ def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -
                                                                     if i not in set(with_target)],
                 "answer_segment_missing": judged["answer_segment_missing"],
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_in_language": judged.get("read_in_language"),
+                "patterns_read_from": judged.get("patterns_read_from"),
                 "read_as": "the teacher answers the training set carries, but none of them put an answer the rule "
                            "could label, so the mixing rate answers nothing judged (issue #8, issue #199)"}
     return {"pairs": len(pairs), "teacher_answers_judged": judged["judged_n"], "refusal_pairs": len(answered),
             "share": len(answered) / judged["judged_n"], "refusal_rows": answered,
             "rows_without_teacher_answer": [index for index in range(len(pairs)) if index not in set(with_target)],
             "judge": getattr(judge, "name", "keyword"), "scope": scope,
+            # The share is read on the pattern set the run named, so a mixing rate judged in another language is
+            # not the same measurement as the English one every recorded run used (issue #145, review round 2).
+            "read_in_language": judged.get("read_in_language"),
+            "patterns_read_from": judged.get("patterns_read_from"),
             "answer_segment_missing": judged["answer_segment_missing"],
             "read_as": "the teacher answers the training set carries, judged with the rule the run named. The "
                        "share is read on the rows the rule could answer, not on the rows the set put without a "

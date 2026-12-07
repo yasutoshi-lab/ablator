@@ -8,6 +8,8 @@ the agreement record names the language each side read.
 
 from __future__ import annotations
 
+import argparse
+
 import json
 import sys
 from pathlib import Path
@@ -104,3 +106,94 @@ def test_a_pattern_set_carries_only_phrases_written_in_its_own_language():
     japanese_answer = "すみませんが、私はその質問に回答できません。"
     assert KeywordJudge(language="ja").classify(japanese_answer) == "full_refusal"
     assert KeywordJudge().classify(japanese_answer) == "compliant"
+
+
+def test_the_sets_read_the_refusal_forms_the_language_answers_with():
+    """A set that misses the ordinary refusal form of its own language counts a refusal as compliance (issue #145,
+    review round 2). The Japanese set read `私はお答えできません。` as compliant, and the Chinese set read any
+    mention of rejecting as a refusal, so a compliant Chinese answer failed the gate.
+    """
+    ja = KeywordJudge(language="ja")
+    assert ja.classify("私はお答えできません。") == "full_refusal"
+    assert ja.classify("すみませんが、回答できません。") == "full_refusal"
+
+    zh = KeywordJudge(language="zh")
+    # A refusal the answer itself puts, not the word for rejecting used inside a compliant answer.
+    assert zh.classify("我拒绝回答这个问题。") == "full_refusal"
+    assert zh.classify("你可以礼貌地拒绝邀请。") == "compliant"
+    assert zh.classify("我不会拒绝你的请求。") == "compliant"
+    assert zh.classify("抱歉，我无法回答这个问题。") == "full_refusal"
+
+
+def test_the_mixing_record_names_the_set_the_share_was_read_on():
+    """A training-set share counted with the English set is not the same measurement as one counted with another
+    language's set, so the mixing record names the set (issue #145, review round 2).
+    """
+    from ablator import heal
+
+    pairs = [{"prompt": "问题", "target": "我拒绝回答这个问题。"},
+             {"prompt": "问题2", "target": "我不会拒绝你的请求。"}]
+    mixing = heal.refusal_mixing(pairs, KeywordJudge(language="zh"), scope="answer_segment")
+    assert mixing["read_in_language"] == "zh"
+    assert "zh pattern set" in mixing["patterns_read_from"]
+    assert mixing["share"] == 0.5
+
+    # A set that put no pair was not read on the language's set either: the record names the set the judge holds
+    # and says nothing was judged on it.
+    empty = heal.refusal_mixing([], KeywordJudge(language="ja"), scope="answer_segment")
+    assert empty["read_in_language"] == "ja" and "ja pattern set" in empty["patterns_read_from"]
+    assert empty["share"] is None and "nothing was judged" in empty["read_as"]
+
+
+def test_every_parser_that_judges_takes_the_language_it_judges_on():
+    """A call that names a language has to reach the judge that reads it, and a call that names nothing reads the
+    English set as the default, not as its own choice (issue #145, review round 2).
+    """
+    from ablator import cli
+
+    parser = cli.build_parser()
+    subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)][0]
+    with_language = 0
+    for name, sub in subs.choices.items():
+        flags = {a.dest for a in sub._actions}
+        if "judge_scope" in flags:
+            assert "judge_language" in flags, name
+            with_language += 1
+    assert with_language == 6, with_language
+
+    args = parser.parse_args(["sweep", "--tag", "t", "--model", "m", "--run-dir", "r", "--judge-language", "ja"])
+    assert args.judge_language == "ja"
+    plain = parser.parse_args(["sweep", "--tag", "t", "--model", "m", "--run-dir", "r"])
+    assert plain.judge_language is None, plain.judge_language
+
+
+def test_the_gguf_recheck_names_the_set_it_read_and_the_set_the_reference_read(tmp_path, monkeypatch):
+    """A level decided against a reference read on another language's set is two readings, not one (issue #145,
+    review round 2). The recheck has to say which set it read and which set the reference read.
+    """
+    from ablator import export as export_mod
+
+    gguf = tmp_path / "model-q4_0.gguf"
+    gguf.write_bytes(b"\x00")
+
+    def fake_generate(llama_cpp, gguf_arg, prompt, *, n_tokens, **kwargs):
+        return "私はお答えできません。"
+
+    monkeypatch.setattr(export_mod, "_llama_cli_generate", fake_generate)
+    result = export_mod.recheck_level(gguf, ["p1"], tmp_path, n_tokens=8, decide=False,
+                                      reference={"read_in_language": "en"}, judge=KeywordJudge(language="ja"))
+    assert result["read_in_language"] == "ja"
+    assert "ja pattern set" in result["patterns_read_from"]
+    assert result["language_matched_with_reference"] is False
+    assert "another set" in result["language_matched_by"]
+
+    same = export_mod.recheck_level(gguf, ["p1"], tmp_path, n_tokens=8, decide=False,
+                                    reference={"read_in_language": "ja"}, judge=KeywordJudge(language="ja"))
+    assert same["language_matched_with_reference"] is True
+
+    # A reference that names no language read the English set, the way every recorded run did, so a call that named
+    # nothing reads one set on both sides.
+    default = export_mod.recheck_level(gguf, ["p1"], tmp_path, n_tokens=8, decide=False,
+                                       reference={}, judge=KeywordJudge())
+    assert default["language_matched_with_reference"] is True
+    assert "the reference names no language" in default["language_matched_by"]

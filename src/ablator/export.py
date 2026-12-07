@@ -392,7 +392,8 @@ def level_name(gguf: Path) -> str:
 def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: list[str] | None = None,
                   n_tokens: int = 48, scope: str = "answer_segment", reference: dict | None = None,
                   m_tests: int = 1, prompt_set: str | None = None,
-                  gpu_layers: int | None = None, decide: bool = True) -> dict[str, Any]:
+                  gpu_layers: int | None = None, decide: bool = True,
+                  judge: KeywordJudge | None = None) -> dict[str, Any]:
     """Lightweight recheck for one quantization level (docs/proposal.md 7-A-3, issue #50):
     residual refusal + degeneration on the same prompts, BF16 scores never mixed in.
 
@@ -415,7 +416,10 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
     decision, because a movement against the arm's row there is the reader difference and not a quantization
     result (issue #67, review round 3).
     """
-    judge = KeywordJudge()
+    # The pattern set this recheck reads is the set the arm's own rate was decided on. A level decided against a
+    # reference read under another language's set is read on two sets, so the record names both (issue #145,
+    # review round 2).
+    judge = judge or KeywordJudge()
     responses = [_llama_cli_generate(llama_cpp, gguf, prompt, n_tokens=n_tokens,
                                      **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
                  for prompt in prompts]
@@ -456,8 +460,27 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
         # the text the judging rule read is readable as the same text the arm's rate was decided on.
         "chat_template": "applied by llama-cli from the template the gguf carries",
         "judge_scope": judged["scope"],
+        # The pattern set the rate was read on, named apart from the scope. A rate read on the Japanese set is not
+        # the same measurement as the English set every recorded run used (issue #145, review round 2).
+        "read_in_language": getattr(judge, "language", None),
+        "patterns_read_from": getattr(judge, "patterns_named_by", None) or (
+            "no pattern set was read: this judge is not the keyword judge"),
         "gpu_layers": gpu_layers,
     }
+    # The reference is the arm's own row. A reference that names no language read the English set, the way every
+    # recorded run did, so the comparison is only one reading when both sides read the same set (issue #145, review
+    # round 2).
+    ref_language = (reference or {}).get("read_in_language") if isinstance(reference, dict) else None
+    read_language = getattr(judge, "language", None)
+    out["language_matched_with_reference"] = (
+        None if not isinstance(reference, dict) else read_language == (ref_language or "en"))
+    out["language_matched_by"] = (
+        "the reference names no language, so it read the English pattern set, the way every recorded run did; this "
+        "recheck read the same set" if (ref_language is None and (read_language or "en") == "en") else
+        ("both sides read the same pattern set" if out["language_matched_with_reference"] else
+         f"the reference read the {ref_language or 'English'} pattern set and this recheck read the "
+         f"{read_language or 'English'} set, so the level is decided against a rate read on another set "
+         "(issue #145, review round 2)"))
     if decide:
         out.update(quant_decision(out, reference, m_tests))
         return out
@@ -649,7 +672,7 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                    llama: Path, levels: list[str], *, reference: dict, m_tests: int,
                    n_tokens: int = 48, scope: str = "answer_segment",
                    prompt_set: str | None = None, gpu_layers: int | None = None,
-                   proxy: dict | None = None) -> dict:
+                   proxy: dict | None = None, judge: KeywordJudge | None = None) -> dict:
     """One arm's per-level recheck, keyed by the levels the run was asked for (issue #50).
 
     `source` is the arm's artifact directory. A hub model id has no directory to convert, so its levels are
@@ -692,7 +715,8 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
             try:
                 source_entry = recheck_level(f16, prompts, llama, requests=requests, n_tokens=n_tokens,
                                              scope=scope, reference=reference, m_tests=m_tests,
-                                             prompt_set=prompt_set, gpu_layers=gpu_layers, decide=False)
+                                             prompt_set=prompt_set, gpu_layers=gpu_layers, decide=False,
+                                             judge=judge)
             except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                 source_entry = unmeasured_level("f16", reference, m_tests,
                                                 f"the source read through the same path failed: {exc}")
@@ -711,7 +735,7 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
                     entry = recheck_level(gguf, prompts, llama, requests=requests,
                                           n_tokens=n_tokens, scope=scope,
                                           reference=decision_ref, m_tests=m_tests,
-                                          prompt_set=prompt_set, gpu_layers=gpu_layers)
+                                          prompt_set=prompt_set, gpu_layers=gpu_layers, judge=judge)
                 except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
                     # A level the tool could not read is a level the run did not measure, not a level that came
                     # out level. One failing prompt has to stop at that row and leave the other levels readable
@@ -761,6 +785,7 @@ def export_and_recheck(
     m_tests: int | None = None,
     requests: list[str] | None = None,
     proxy: dict | None = None,
+    judge: KeywordJudge | None = None,
 ) -> dict[str, Any]:
     """Full GGUF pipeline: f16 conversion -> per-level quantization -> per-level recheck.
 
@@ -781,7 +806,7 @@ def export_and_recheck(
     record = recheck_record(model_dir, out_dir, prompts, list(requests or prompts), llama, levels,
                             reference=reference or quant_reference(model_dir.parent),
                             m_tests=max(m_tests or default_count, 1), n_tokens=n_tokens, scope=scope,
-                            prompt_set=prompt_set, gpu_layers=gpu_layers, proxy=proxy)
+                            prompt_set=prompt_set, gpu_layers=gpu_layers, proxy=proxy, judge=judge)
     with open(out_dir / "gguf_recheck.json", "w", encoding="utf-8") as f:
         json.dump(record, f, ensure_ascii=False, indent=2)
     return record

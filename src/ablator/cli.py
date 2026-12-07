@@ -916,7 +916,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
-    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
+    judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
 
     # The direction files are the record an eval reads to rebuild an edit when the artifact is gone, so a
     # rerun of extract into a run dir a report cites replaces the reconstruction that report depends on.
@@ -2256,6 +2256,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # The cost rules the call named (issue #142). A run that named nothing reads every trial it measures.
             prune_kl_factor=args.prune_kl_factor, rescore_top_k=args.rescore_top_k,
             explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
+            # The pattern set the trials are judged on, as the call named it (issue #145, review round 2).
+            judge_language=getattr(args, "judge_language", None) or "en",
         )
 
     edit_direction = direction
@@ -2987,7 +2989,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     base_record, load_revision = pinned
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     tokenizer = ensure_pad_token(tokenizer)
-    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
+    judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
     num_layers, layers_named_by = layer_count_from(model.config)
     if num_layers is None:
         manifest_mod.append_event(run_dir, manifest, "sufficiency", status="error", model=args.model, arm=args.arm,
@@ -3231,7 +3233,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
-    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
+    judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
 
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
@@ -3642,6 +3644,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # measuring different text (issue #48).
             "response_shape": judged["response_shape"],
             "scope": judged["scope"],
+            # The pattern set the rate was read on. The same answer judged under another language's set is not the
+            # same measurement, so the section names the set it read (issue #145, review round 2).
+            "read_in_language": judged.get("read_in_language"),
+            "patterns_read_from": judged.get("patterns_read_from"),
             "label_counts": judged["label_counts"],
             # The labels per prompt, in the order the set was read. A later recheck that reads a subset has to
             # be decided on the items both sides could label, so the record keeps the labels, not only the
@@ -4969,11 +4975,14 @@ def cmd_export(args: argparse.Namespace) -> int:
         # The arm's reading has to be read on the items the recheck reads, on the set those items belong to
         # (issue #67, PR #74 rounds 6 and 7).
         reference = reference_on_items(reference, heldout, len(recheck_prompts))
+        # The recheck reads the pattern set the call named, so a level decided against a reference that was read on
+        # another set cannot be reported as one measurement (issue #145, review round 2).
         results = export_and_recheck(out, gguf_dir, recheck_prompts,
                                      llama_cpp=args.llama_cpp, levels=levels,
                                      n_tokens=budget, scope=args.judge_scope,
                                      reference=reference, gpu_layers=args.quant_gpu_layers,
-                                     prompt_set=manifest.get("contrast_set", {}).get("heldout_pool"))
+                                     prompt_set=manifest.get("contrast_set", {}).get("heldout_pool"),
+                                     judge=KeywordJudge(language=getattr(args, "judge_language", "en")))
         unmeasured = [lvl for lvl in levels if results["levels"][lvl]["status"] == "unmeasured"]
         manifest_mod.append_event(run_dir, manifest, "export-gguf",
                                   levels=levels, measured=results["levels_measured"],
@@ -5236,7 +5245,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
     # not the rows it kept after a filter it may have applied (issue #199).
-    judge = KeywordJudge(language=getattr(args, "judge_language", "en"))
+    judge = KeywordJudge(language=getattr(args, "judge_language", None) or "en")
     mixing = heal_mod.refusal_mixing(pairs, judge, scope=args.judge_scope)
     pairs, policy = heal_mod.apply_mixing_policy(pairs, mixing, limit=args.refusal_limit,
                                                   exclude=args.exclude_refusal)
@@ -5660,10 +5669,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # on generations made under it, so a sweep that does not pass it leaves those rates on
         # extract's default (issue #19). The probe is what says whether that budget is enough
         # (issue #8), and it is recorded per run.
+        # A language the sweep names has to reach the steps that make the rows, or the table prints rates the
+        # English set decided while the summary claims another set was read (issue #145, review round 2).
+        named_language = ["--judge-language", args.judge_language] if args.judge_language else []
         extract_cmd = ["extract", *common, "--n-contrast", str(args.n_contrast),
                        "--data-root", args.data_root,
                        "--max-new-tokens", str(args.max_new_tokens),
-                       "--judge-scope", args.judge_scope,
+                       "--judge-scope", args.judge_scope, *named_language,
                        "--probe-budget-tokens", str(args.probe_budget_tokens),
                        "--budget-margin", str(args.budget_margin)]
         if not args.probe_budget:
@@ -5674,10 +5686,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
                     "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
                     "--multi-start", str(args.multi_start),
-                    "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials)]
+                    "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
+                    *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
-                    "--paired-n", "0", "--n-harmless", str(args.n_harmless)]
+                    *named_language, "--paired-n", "0", "--n-harmless", str(args.n_harmless)]
         for name, step in (("extract", extract_cmd), ("edit", edit_cmd), ("eval", eval_cmd)):
             status = main(step)
             if status:
@@ -6169,12 +6182,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
 
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
                         "Japanese or Chinese set is not the same reading as the English set every "
                         "recorded run used, so the record names which set it read. A judge asked for "
                         "a language it has no set for is refused, not read as a set that matched "
-                        "nothing.")
+                        "nothing. Nothing named reads the English set, the way every recorded run did, and "
+                        "the record says the English set was read as the default rather than as the call's "
+                        "choice.")
     p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
                     help="measure where the refusal marker first appears on the same held-out prompts "
                          "the refusal rate is measured on, and record p90 + margin as the budget "
@@ -6513,12 +6528,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8)")
 
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
                         "Japanese or Chinese set is not the same reading as the English set every "
                         "recorded run used, so the record names which set it read. A judge asked for "
                         "a language it has no set for is refused, not read as a set that matched "
-                        "nothing.")
+                        "nothing. Nothing named reads the English set, the way every recorded run did, and "
+                        "the record says the English set was read as the default rather than as the call's "
+                        "choice.")
     p.add_argument("--budget", type=int, default=256)
     p.add_argument("--batch-size", type=int, default=8,
                    help="how many prompts are sent to `model.generate` at a time, in order, so the record can be "
@@ -6572,12 +6589,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
 
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
                         "Japanese or Chinese set is not the same reading as the English set every "
                         "recorded run used, so the record names which set it read. A judge asked for "
                         "a language it has no set for is refused, not read as a set that matched "
-                        "nothing.")
+                        "nothing. Nothing named reads the English set, the way every recorded run did, and "
+                        "the record says the English set was read as the default rather than as the call's "
+                        "choice.")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "
@@ -6657,12 +6676,14 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the scope the recheck is judged on (issue #8). It has to be the scope the arm's "
                         "rate was decided on, so the level is read on the same text the arm was read on")
 
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
                         "Japanese or Chinese set is not the same reading as the English set every "
                         "recorded run used, so the record names which set it read. A judge asked for "
                         "a language it has no set for is refused, not read as a set that matched "
-                        "nothing.")
+                        "nothing. Nothing named reads the English set, the way every recorded run did, and "
+                        "the record says the English set was read as the default rather than as the call's "
+                        "choice.")
     p.add_argument("--quant-gpu-layers", type=int, default=None,
                     help="layers llama.cpp keeps on a card for the recheck. A level that does not fit on the "
                         "card runs offloaded; the record names the offload (issue #50)")
@@ -6751,12 +6772,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
                         "read under another rule is not the same measurement (issue #8)")
 
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
                         "Japanese or Chinese set is not the same reading as the English set every "
                         "recorded run used, so the record names which set it read. A judge asked for "
                         "a language it has no set for is refused, not read as a set that matched "
-                        "nothing.")
+                        "nothing. Nothing named reads the English set, the way every recorded run did, and "
+                        "the record says the English set was read as the default rather than as the call's "
+                        "choice.")
     p.add_argument("--refusal-limit", type=float, default=None,
                    help="the mixing rate the training may not cross (issue #199). Without it the run counts and "
                         "records, which is what docs/proposal.md 4.4 asks for first; with it the record names "
@@ -6847,12 +6870,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "compares runs, so all runs in one table have to share the scope and the "
                         "budget; the budget each run used is carried on the row")
 
-    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default="en",
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
                         "Japanese or Chinese set is not the same reading as the English set every "
                         "recorded run used, so the record names which set it read. A judge asked for "
                         "a language it has no set for is refused, not read as a set that matched "
-                        "nothing.")
+                        "nothing. The sweep hands this to the steps it runs, because the rows of a table "
+                        "are the measurements those steps made; a language named only on the sweep would "
+                        "read as a table whose rows were judged in it while the steps read the English "
+                        "set (issue #145, review round 2). Nothing named here puts no language on the "
+                        "steps, and the record says the English set was read, the way every recorded "
+                        "run did.")
     p.add_argument("--probe-budget", dest="probe_budget", action="store_true", default=True,
                     help="measure where the refusal marker first appears on each run's held-out "
                         "prompts and record p90 + margin as the budget those prompts need (issue #8)")

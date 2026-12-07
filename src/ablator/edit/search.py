@@ -239,6 +239,7 @@ class StrengthSearch:
         max_new_tokens: int = 48,
         batch_size: int = 8,
         judge_scope: str = "answer_segment",
+        judge_language: str = "en",
         component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
         decided_k: int | None = None,  # the K the split-half stability rule decided (issue #44)
         rank_rule: str | None = None,  # the rule the caller restricted the rank with, if any
@@ -324,8 +325,11 @@ class StrengthSearch:
                              "count as nothing put, not as a count of zero (issue #209)")
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size
-        self.judge = KeywordJudge()
+        # The pattern set the trials' rates are read on. A run that names another language is not read on the
+        # English set every recorded run used, so the judge names the set it holds (issue #145, review round 2).
+        self.judge = KeywordJudge(language=judge_language)
         self.judge_scope = judge_scope
+        self.judge_language = judge_language
         self.prune_kl_factor = prune_kl_factor
         self.rescore_top_k = rescore_top_k
         self.explore_budget = explore_budget
@@ -613,6 +617,10 @@ class StrengthSearch:
             # a rate over nothing is not a measurement, and the same prompts judged on the whole
             # text give a different number (issue #8).
             "judge_scope": judged["scope"], "judged_n": len(labels),
+            # The set the trial's rate was read on. The same prompts judged under another language's set give a
+            # different number, so the trial names the set (issue #145, review round 2).
+            "read_in_language": judged.get("read_in_language"),
+            "patterns_read_from": judged.get("patterns_read_from"),
             "answer_segment_missing": judged["answer_segment_missing"],
             "decidable": bool(labels),
             "capability_nll": capability_nll, "capability_excess": capability_excess,
