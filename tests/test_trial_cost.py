@@ -1030,7 +1030,7 @@ def test_the_anchor_scores_the_word_as_the_model_generates_it():
         def encode(self, text, add_special_tokens=False):
             return [self.table[p] for p in text.split(" ") if p in self.table]
 
-    ids2, how2 = answer_first_token_ids(Spaceless(), "prompt Sorry", "Sorry")
+    ids2, how2 = answer_first_token_ids(Spaceless(), "prompt ", "Sorry")
     assert ids2 == [1] and "as the model would generate it" in how2
 
     # When the prompt's own tokens do not stay the same under the longer encoding, the context read no first token
