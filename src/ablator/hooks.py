@@ -309,7 +309,7 @@ class AblationHook:
                     # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
                     # the squared scale applied to the whole output. Reading it as a scalar keeps the run from
                     # allocating a hidden-by-hidden matrix per hooked module (issue #69, PR #86 review round 1).
-                    if self.clamp.projection_form == "clamped" or self.clamp.fires():
+                    if self.clamp is not None and (self.clamp.projection_form == "clamped" or self.clamp.fires()):
                         # A level read on the components a set put cannot be applied to a scale: the control has
                         # no component on a direction, so the clamp and the decision are named as not read there
                         # rather than run on the scale (issue #152).
