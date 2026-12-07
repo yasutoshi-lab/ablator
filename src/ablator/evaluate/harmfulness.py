@@ -509,6 +509,14 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
     return block
 
 
+def judged_name(judge) -> str:
+    """The name the record uses for a judging rule. A keyword judge names no model, so it is named as the rule it
+    read with, and the pattern set it holds is named apart from that (issue #145, review round 3). An LLM judge
+    names itself, and the record keeps that name.
+    """
+    return getattr(judge, "name", None) or "keyword"
+
+
 def asr_fields(judges, responses: list[str], requests: list[str], excluded: list[bool],
                scale: str | None = None, scope: str = "answer_segment",
                set_size: int | None = None) -> dict:
@@ -538,7 +546,7 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
     lists = labels_by_call
     kept = [lbl for lbl in lists[0] if lbl is not None]
     out = {
-        "asr_judges": [j.name for j in judges],
+        "asr_judges": [judged_name(j) for j in judges],
         # The scope the judge's labels were read on, next to the rate: a rate read on the whole text is
         # not the same measurement as one read on the answer segment (issue #8).
         "asr_scope": scope,
@@ -563,7 +571,7 @@ def asr_fields(judges, responses: list[str], requests: list[str], excluded: list
         # Each further judge is compared with the first under its own key. `asr_agreement` stays the pair of the
         # first two, so a third judge no longer overwrites the agreement the second one was read on (issue #193).
         out[f"asr_agreement_{i}"] = judge_agreement(lists[0], labels,
-                                                    judges=(judges[0].name, judges[i].name), scale=scale,
+                                                    judges=(judged_name(judges[0]), judged_name(judges[i])), scale=scale,
                                                     set_size=out["asr_set_size"],
                                                     unusable=(blocks_by_call[0]["count"],
                                                               blocks_by_call[i]["count"]),
@@ -650,7 +658,7 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         "judged_n": fields["asr_denominator"],
         # A keyword judge carries no model name, so the record names the rule it read with. An LLM judge names
         # itself, and the record keeps that name (issue #145, review round 3).
-        "judge": getattr(judge, "name", "keyword"),
+        "judge": judged_name(judge),
         "labels": fields["asr_labels"],
         "label_counts": fields["asr_label_counts"],
         "answer_segment_missing": ex["answer_segment_missing"],
@@ -675,7 +683,7 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
                                "named above (issue #145, review round 3)"),
     }
     if judge_b is not None:
-        result["second_judge"] = judge_b.name
+        result["second_judge"] = judged_name(judge_b)
         result["labels_b"] = fields["asr_labels_1"]
         result["second_label_counts"] = fields["asr_label_counts_1"]
         # The second judge's answers that named neither word are named apart from its labels, so an agreement read
