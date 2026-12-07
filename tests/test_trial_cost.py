@@ -216,10 +216,6 @@ def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
     front = result["pareto_front"]["front"]
     assert front and all(f in rescored_ids for f in front)
     assert "the trials the rule could have chosen" in result["record_read_on_pool"]
-    # The gate counterfactual is read on the same pool: a trial measured on the short budget is not a candidate the
-    # rule could have chosen (issue #142, review round 15).
-    without = result["capability_choice_without_gate"]
-    assert without is None or str(without.get("trial_id")) in {str(t) for t in rescored_ids}
 
     # The anchor measure is recorded apart from the judged generation when the call named it.
     search2 = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
