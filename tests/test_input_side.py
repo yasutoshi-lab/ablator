@@ -502,18 +502,19 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path):
     adapter on those projections. An adapter read on the output side alone writes no pair for them, which is not
     the recorded edit (issue #144, review round 7).
     """
-    from safetensors.torch import load_file
-    from transformers import LlamaConfig, LlamaForCausalLM
+    from safetensors.torch import load_file, save_file
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from ablator import manifest as manifest_mod
     from ablator.cli import main
 
-    torch.manual_seed(0)
-    model = LlamaForCausalLM(LlamaConfig(vocab_size=300, hidden_size=4, intermediate_size=6,
-                                         num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2,
-                                         max_position_embeddings=64))
+    # The fixture carries the tokenizer the export path reads; a saved model alone would name none.
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
     base = tmp_path / "base"
     model.save_pretrained(base)
+    AutoTokenizer.from_pretrained(tiny_model_and_tokenizer).save_pretrained(base)
+    layers = int(model.config.num_hidden_layers)
+    hidden = int(model.get_submodule("model.layers.0.self_attn.q_proj").in_features)
     run_dir = tmp_path / "run"
     manifest = manifest_mod.init_manifest(run_dir, model=str(base), config="export", seed=0)
     manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"},
@@ -522,8 +523,7 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path):
                               "rank": 1, "layers_excluded": {"excluded": [], "named_by": "nothing named"}})
     manifest_mod.write(run_dir, manifest)
     (run_dir / "direction").mkdir()
-    from safetensors.torch import save_file
-    r = torch.zeros(4, dtype=torch.float32)
+    r = torch.zeros(hidden, dtype=torch.float32)
     r[0] = 1.0
     save_file({"direction": r}, run_dir / "direction" / "direction.safetensors")
 
@@ -534,10 +534,11 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path):
     q_keys = [k for k in keys if "q_proj" in k]
     assert q_keys, keys
     assert any("o_proj" in k for k in keys), keys
+    assert layers >= 1
     row = [k for k in q_keys if "lora_A" in k][0]
     col = [k for k in q_keys if "lora_B" in k][0]
     # The pair on the input side is the column projection this run took, not the row one.
-    W = model.model.layers[0].self_attn.q_proj.weight.to(torch.float32)
+    W = model.get_submodule("model.layers.0.self_attn.q_proj").weight.to(torch.float32)
     assert torch.allclose(wrote[col][0].to(torch.float32), -0.5 * (W @ r), atol=1e-5), wrote[col][0]
     assert torch.allclose(wrote[row][0].to(torch.float32), r, atol=1e-6)
 
