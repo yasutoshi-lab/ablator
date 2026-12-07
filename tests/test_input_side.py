@@ -625,14 +625,15 @@ def test_an_input_only_hook_on_a_fused_model_names_no_fused_parameter():
     model = Stub()
     r = torch.ones(8)
     r = r / r.norm()
-    only_in = AblationHook(model, [0], r, {}, targets="in", input_alphas={0: 0.5}, moe_experts="all")
+    only_in = AblationHook(model, [0], r, {0: 0.0}, targets="in", input_alphas={0: 0.5},
+                          moe_experts="all")
     found = only_in._resolve_submodules()
     assert list(found) == ["model.layers.0.self_attn.q_proj"], found
     assert only_in.fused_not_read == []
 
     # The same model on the output side names the fused parameter as not read through the hook, which is what
     # refuses it there (issue #132).
-    out_side = AblationHook(model, [0], r, {}, targets="out", moe_experts="all")
+    out_side = AblationHook(model, [0], r, {0: 0.5}, targets="out", moe_experts="all")
     try:
         out_side._resolve_submodules()
         raise AssertionError("expected the fused check to refuse the output-side hook")
