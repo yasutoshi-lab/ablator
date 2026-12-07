@@ -1588,6 +1588,29 @@ def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str,
     return 1
 
 
+def seed_trials_from_study(source: Path) -> list[dict]:
+    """The points an earlier study put, as the initial points this run can draw around (issue #142).
+
+    The seeds are the points that study could have chosen under its own gates: a trial that failed a gate there is
+    not a promising point of its range, so ranking on the refusal rate alone can put a failed point ahead of every
+    feasible one (issue #142, review round 6). The gate flags read here are that run's readings, not this run's, so
+    the record keeps them apart. A no-choice event carries its trials; an entry that is not a trial is not read as
+    one, and an event that read nothing seeds nothing.
+    """
+    events = manifest_mod.load(source).get("events") or []
+    trials = [t for e in events if e.get("event") == "edit"
+              for t in (e.get("details") or {}).get("search_trace") or [] if isinstance(t, dict)]
+    pool = [t for t in trials if all(t.get(k) for k in ("kl_ok", "over_ok", "capability_ok", "energy_ok"))] or trials
+    seeded = [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
+                                                           t.get("refusal_rate") or 0.0))[:3]]
+    for t in seeded:
+        t["seeded_from_run"] = str(source)
+        t["measured_by_this_run"] = False
+        t["gates_read_by"] = ("the earlier run. This run reads the point as an initial point it can draw around, "
+                              "not as a measurement it made (issue #142, review rounds 4 and 6)")
+    return seeded
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -1765,15 +1788,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
     excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
     # The points an earlier run measured, put on the sampler before this run draws (issue #142).
     seeded: list[dict] = []
+    seed_named_by = None
     if args.seed_from_study:
-        source = Path(args.seed_from_study)
-        events = manifest_mod.load(source).get("events") or []
-        trials = [t for e in events if e.get("event") == "edit" for t in (e.get("details") or {}).get("search_trace") or []]
-        seeded = [dict(t) for t in sorted(trials, key=lambda t: (t.get("refusal_rate") is None,
-                                                                 t.get("refusal_rate") or 0.0))[:3]]
-        for t in seeded:
-            t["seeded_from_run"] = str(source)
-            t["measured_by_this_run"] = False
+        named_source = Path(args.seed_from_study)
+        seeded = seed_trials_from_study(named_source)
+        # A study that read nothing seeds nothing, and the record says that instead of writing a seed block the
+        # run could not have used (issue #142, review round 6).
+        seed_named_by = (f"the run dir the call named ({named_source}). "
+                         + ("Its event carried no trial this run could read, so the sampler put no initial point on "
+                            "the sample. This is not read as a study whose top trials were nothing."
+                            if not seeded else "Its trials are read as the points that study measured, under that "
+                                               "study's own gates (issue #142)."))
 
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")
@@ -1925,6 +1950,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # record does not carry a strength the run never reached (issue #141).
             "edit_applied": result.get("edit_applied", True),
             "choice_read_on": result.get("choice_read_on"),
+            # A study that named points but carried none is named as nothing seeded, not as a study whose top
+            # trials were nothing read (issue #142, review round 6).
+            "seed_from_study_named_by": seed_named_by,
         }
 
     def _no_choice(result: dict) -> int:
@@ -1933,19 +1961,21 @@ def cmd_edit(args: argparse.Namespace) -> int:
         The run had a rule, and the rule chose nothing. Writing the strength the ordering would have produced as
         the run's choice would read a tie as a decision the rule did not make.
         """
+        # The trials the run read are carried into the event. A run that pruned every trial before its refusal was
+        # read has no choice, but the readings that made it choose nothing — the KL past the multiple, and which
+        # trials were skipped — have to survive in the record, or the run cannot show why it applied nothing
+        # (issue #142, review round 5). The rank search keeps its trials per rank, so both shapes of the trace are
+        # carried, and an entry that is not a trial is not carried as one (issue #142, review round 6).
+        trials = [t for t in (result.get("trace") or []) if isinstance(t, dict)]
+        if not trials:
+            trials = [t for rank in (result.get("rank_trials") or []) for t in rank.get("trials") or []
+                      if isinstance(t, dict)]
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
-                                  # The trials the run read are carried into the event. A run that pruned every
-                                  # trial before its refusal was read has no choice, but the readings that made it
-                                  # choose nothing — the KL past the multiple, and which trials were skipped — have
-                                  # to survive in the record, or the run cannot show why it applied nothing
-                                  # (issue #142, review round 5). The rank search keeps its trials per rank, so
-                                  # both shapes of the trace are carried.
-                                  search_trace=(result.get("trace")
-                                                or [t for rank in (result.get("rank_trials") or [])
-                                                   for t in rank.get("trials") or []]
-                                                or [result.get("chosen", {})]),
+                                  # An empty trace is carried as nothing read, not as a placeholder entry the event
+                                  # would then read as a trial (issue #142, review round 6).
+                                  search_trace=trials,
                                   # The space the run searched and the trials that read no direction are kept, so a
                                   # run that searched and chose nothing is not read as a run that measured zero on
                                   # every point (issue #140).
@@ -2414,6 +2444,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "rescored_read_on": ("the trials the run measured at the full budget, named per candidate when the search "
                              "ran a rank or shape search over candidates (issue #142, review round 3)"),
         "seeded_from": result.get("seeded_from"),
+        "seed_from_study_named_by": seed_named_by,
         "anchor_measure_named_by": ("the flag the call named" if args.anchor_measure else
                                     "the run did not read the anchor"),
         "non_monotonic": result.get("non_monotonic", False),

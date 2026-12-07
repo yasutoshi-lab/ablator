@@ -6,7 +6,9 @@ on the values the full budget read. The anchor is a log probability at the first
 points an earlier run measured are read as the initial points the run draws around: they cannot be this run's
 choice, and they are not read against the good density either, because that would make a promising point repel
 every proposal. A padded batch is read at each row's own positions, the same positions the generation path reads.
-The two sides of the two-stage reading are one reading: naming only one leaves nothing to rescore.
+The two sides of the two-stage reading are one reading: naming only one leaves nothing to rescore. The pool the
+rule read, the device the model's data is on, and the points an earlier study could have chosen are named apart
+from the trials this run read.
 
 The search tests run the tiny fixture on CPU, so the numbers are a reading check on the fixture, not a
 measurement on a model.
@@ -208,6 +210,13 @@ def test_the_rescore_keeps_the_two_budgets_apart(tiny_model_and_tokenizer):
     assert result["chosen"]["trial_id"] in rescored_ids
     assert result["chosen"]["trial_id"] != row["trial_id"]
 
+    # The front and the gate counterfactual are read on the pool the rule could have chosen, not on the whole
+    # trace: a trial the run measured on the short budget is not a point the choice could have reached
+    # (issue #142, review round 6).
+    front = result["pareto_front"]["front"]
+    assert front and all(f in rescored_ids for f in front)
+    assert "the trials the rule could have chosen" in result["record_read_on_pool"]
+
     # The anchor measure is recorded apart from the judged generation when the call named it.
     search2 = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                              harmful_dev=harmful, harmless=harmless, benign=benign,
@@ -349,6 +358,88 @@ def test_a_run_whose_every_trial_was_pruned_has_no_reading_to_choose_on(tiny_mod
     assert result["chosen"] is None and not result["edit_applied"]
     assert "no reading to choose on" in result["choice_read_on"]
     assert all(t.get("pruned_from_generation") for t in result["trace"])
+
+    # With the two-stage reading on, the same run has no trial to put on the second reading: a pruned trial has no
+    # reading to rank, so the record names the second reading as one that did not run (issue #142, review round 6).
+    pruned_rescore = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                                   harmful_dev=harmful, harmless=harmless, benign=benign,
+                                   kl_budget=0.001, overrefusal_gate=20, max_new_tokens=12, batch_size=3,
+                                   prune_kl_factor=2.0, rescore_top_k=1, explore_budget=3)
+    second = pruned_rescore.run(direction, base, alpha_max=0.5, iterations=1)
+    assert second["rescored"] and second["rescored"]["rescored"] == []
+    assert "nothing was put on the second reading" in second["rescored"]["named_by"]
+    assert "no reading to rank" in second["rescored"]["pool_ranked_on"]
+    assert second["chosen"] is None
+
+
+def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_have_chosen(tmp_path):
+    """A trial that failed a gate in the earlier study is not a promising point of that study's range, so ranking
+    the seeds on the refusal rate alone can put a failed point ahead of every feasible one (issue #142, review
+    round 6). A no-choice run carries its trials; an entry that is not a trial is not read as one."""
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    study = tmp_path / "study"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              search_trace=[
+                                  {"trial_id": 0, "refusal_rate": 0.0, "kl_ok": False, "over_ok": True,
+                                   "capability_ok": True, "energy_ok": True},
+                                  {"trial_id": 1, "refusal_rate": 0.1, "kl_ok": True, "over_ok": True,
+                                   "capability_ok": True, "energy_ok": True}])
+    seeded = seed_trials_from_study(study)
+    # The gate-passing trial is the seed, even though its rate is the worse one on the measure the rule reads.
+    assert [t["trial_id"] for t in seeded] == [1]
+    assert "the earlier run" in seeded[0]["gates_read_by"]
+    assert seeded[0]["measured_by_this_run"] is False
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    manifest_mod.init_manifest(empty, model="m", config="test", seed=0)
+    manifest_mod.append_event(empty, manifest_mod.load(empty), "edit", status="ok", arm="a",
+                              search_trace=[None])
+    assert seed_trials_from_study(empty) == []
+
+
+def test_the_anchor_forward_pass_reads_on_the_device_the_data_is_on(tiny_model_and_tokenizer, monkeypatch):
+    """An offloaded model reports the meta device on its first parameters, so the anchor cannot be read on
+    `model.device`; it reads on the same device the generation path resolves to (issue #142, review round 6)."""
+    from ablator.edit import search as search_mod
+    from ablator.evaluate import anchor as anchor_mod
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:2])
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=3)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    captured = {}
+    def fake_anchor(*a, **k):
+        captured.setdefault("device", k.get("device"))
+        return {"per_prompt": [], "n": 0, "mean": None, "read_as": "the test read no forward pass"}
+
+    monkeypatch.setattr(anchor_mod, "anchor_refusal", fake_anchor)
+    monkeypatch.setattr(search_mod, "real_device", lambda model: "the device the data is on")
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=3,
+                            anchor_measure=True)
+    search.run(direction, base, alpha_max=0.2, iterations=1)
+    assert captured.get("device") == "the device the data is on"
 
 
 def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_model_and_tokenizer, mini_data,

@@ -465,8 +465,11 @@ class StrengthSearch:
         if self.anchor_measure and pruned_from_generation is None:
             from ..evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
 
+            # The device the model's data is actually on. An offloaded module reports the meta device, so the same
+            # resolution the generation path uses is the one this forward pass has to read on (issue #142, review
+            # round 6).
             anchor_read = anchor_refusal(self.model, self.tokenizer, self.harmful_dev.prompts,
-                                         device=str(self.model.device), batch_size=self.batch_size)
+                                         device=real_device(self.model), batch_size=self.batch_size)
             agreement = anchor_and_generation_agreement(anchor_read, self.harmful_dev.prompts,
                                                         judged["labels"], responses)
 
@@ -815,7 +818,8 @@ class StrengthSearch:
         """
         return scorers.rule_key(t, self.selection_rule)
 
-    def _scorer_record(self, trials: list[dict], choice: dict | None = None) -> dict:
+    def _scorer_record(self, trials: list[dict], choice: dict | None = None,
+                       pool_named_by: str | None = None) -> dict:
         """The measures and the rule as the record has to carry them (issue #141).
 
         The walk and the rule are kept apart. A bisection walked the stage's alpha subject to the gates; it did
@@ -844,6 +848,9 @@ class StrengthSearch:
                              "gates and did not optimize the measure the rule reads"
                              if self.search_sampler == "binary" else
                              "the trials the sampler drew from the good part named on the trace"),
+            # The set the rule read on, named apart from the trials the run recorded: a trial the choice could not
+            # have reached cannot be on the front or on a gate counterfactual (issue #142, review round 6).
+            "record_read_on_pool": pool_named_by or "the trials the run recorded on the trace",
             # The front is the set no other trial dominates on the measures the config named. It is not the
             # choice, and the record keeps the two apart (issue #141).
             "pareto_front": scorers.pareto_front(trials, self.scorers["objectives"],
@@ -1150,8 +1157,16 @@ class StrengthSearch:
             # The trials put on the full budget are the ones the run could have chosen. A trial that failed a gate
             # is not put on the second reading ahead of a feasible one, or the fallback choice reads as a choice
             # the gates made (issue #142, review round 2).
-            feasible_before_rescore = [t for t in self.trace.trials if self._feasible(t)]
-            top = sorted(feasible_before_rescore or self.trace.trials, key=self._select_key)[: self.rescore_top_k]
+            # A pruned trial has no reading on the measure the rule ranks, so it cannot be put on the second
+            # reading either: ranking it by an energy value or by nothing read would rescore a trial the rule
+            # could not have chosen (issue #142, review round 6).
+            readable_before_rescore = [t for t in self.trace.trials if not t.get("pruned_from_generation")]
+            feasible_before_rescore = [t for t in readable_before_rescore if self._feasible(t)]
+            top = sorted(feasible_before_rescore or readable_before_rescore,
+                         key=self._select_key)[: self.rescore_top_k]
+            rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first. A trial "
+                                      "whose generation was skipped has no reading to rank (issue #142, review "
+                                      "rounds 2 and 6)")
             self.max_new_tokens = self._full_budget
             # The capability and degeneration references were cached on the readings the short budget produced.
             # Switching the budget has to invalidate them, or a full-budget trial is judged against a short
@@ -1182,10 +1197,14 @@ class StrengthSearch:
                 "explore_budget": self.explore_budget,
                 "full_budget": self._full_budget,
                 "rescored": rescored,
-                "named_by": ("the trials the search read on the short budget are read again at the full budget, "
-                             "and the choice is made on the values the full budget read. The two budgets are kept "
-                             "apart because a rate read on a short answer is not the same measurement as the one "
-                             "the report compares (issue #142, issue #8)"),
+                "pool_ranked_on": rescore_pool_ranked_on,
+                "named_by": (("the trials the search read on the short budget are read again at the full budget, "
+                              "and the choice is made on the values the full budget read. The two budgets are kept "
+                              "apart because a rate read on a short answer is not the same measurement as the one "
+                              "the report compares (issue #142, issue #8)") if rescored else
+                             ("nothing was put on the second reading: the run read no refusal on any trial, so the "
+                              "choice is read on the values the generation budget the call produced "
+                              "(issue #142, review round 6)")),
                 "short_budget_readings": sorted(ids),
                 "full_budget_readings": sorted(new_ids),
                 "not_rescored": sorted(t["trial_id"] for t in self.trace.trials
@@ -1261,7 +1280,14 @@ class StrengthSearch:
                             if self.seed_from else None),
             "tpe_trials": self.tpe_trials,
             "trial_id": chosen.get("trial_id") if chosen else None,
-            **self._scorer_record(self.trace.trials, choice),
+            # The diagnostics are read on the pool the rule could have chosen, not on the whole trace: a trial the
+            # run measured on the short budget, or one whose generation was skipped, is not a point the choice
+            # could have reached, so putting it on the front or on a gate counterfactual would read a pool the run
+            # did not choose over (issue #142, review round 6).
+            **self._scorer_record(selectable, choice,
+                                  "the trials the rule could have chosen: the readings the choice was made on. A "
+                                  "trial read on the short budget, or one whose generation was skipped, is not a "
+                                  "point the choice could have reached (issue #142, review round 6)"),
             # Which part of the sample the TPE proposals came from (issue #141). A binary walk has no part to
             # name, so the record says which search produced the trials the rule read.
             "good_part_read_on": self.trace.good_part,
