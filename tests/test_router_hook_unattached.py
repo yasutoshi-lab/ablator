@@ -50,7 +50,7 @@ def test_a_layer_below_an_edited_one_keeps_the_shift_it_carried():
                               not_applied={1: {"reason": "the hook could not attach", "edited_upstream": True}})
     layer = shift["per_layer"][1]
     assert layer["top_k_agreement"] == 0.0
-    # The target left the selection because the input changed, not because the arm reached it (round 3).
+    # The target left the selection because the input changed, not because the intervention reached it (round 3).
     assert layer["targets_moved_off"] == [] and layer["targets_moved_off_by_upstream"] == [1]
     assert layer["edit_not_applied"] is True and layer["shift_carried_from_upstream"] is True
     assert shift["layers_read"] == [0, 1] and shift["layers_edit_not_applied"] == [1]

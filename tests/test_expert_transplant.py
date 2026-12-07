@@ -35,7 +35,7 @@ def test_the_static_classification_scores_the_router_row_and_names_the_side_that
     read = classify_experts({}, EXPERTS, DIRECTION, "static_projection", tensors=TENSORS, rows=ROWS)
     assert read["safety"] == [5, 4] and read["capability"] == [0, 1, 2, 3]
     assert "read as 6 // 3" in read["safety_count_named_by"]
-    # The score is read on the row the name puts for the expert, not on the matrix the arm writes on.
+    # The score is read on the row the name puts for the expert, not on the matrix the intervention writes on.
     assert read["scored_on"] == "the router row the name puts for each expert, read against the direction"
 
     # A count the run named is a different side from the divisor the tool puts.
@@ -50,7 +50,7 @@ def test_the_static_classification_scores_the_router_row_and_names_the_side_that
                              rows={0: torch.ones(HIDDEN), 1: torch.ones(HIDDEN)})
     assert small["safety"] == [] and "answers no safety expert" in small["safety_count_named_by"]
 
-    # A count past the rows the arm read cannot name more experts than the router put.
+    # A count past the rows the intervention read cannot name more experts than the router put.
     short = classify_experts({}, EXPERTS, DIRECTION, "static_projection", tensors={0: torch.ones(HIDDEN),
                                                                                   1: torch.ones(HIDDEN)},
                              rows={0: torch.tensor([2.0, 0.0, 0.0]), 1: torch.tensor([1.0, 0.0, 0.0])},
@@ -69,7 +69,7 @@ def test_the_static_classification_scores_the_router_row_and_names_the_side_that
                               rows={0: torch.ones(4), 1: torch.ones(4)})
     assert unread["safety"] == [] and unread["not_scored"] == [0, 1]
 
-    # A direction that read nothing answers no score, so every row ties and the order the arm read the experts
+    # A direction that read nothing answers no score, so every row ties and the order the intervention read the experts
     # decides the set. The record names which side decided it, and names the direction the run put.
     tied = classify_experts({}, EXPERTS, torch.zeros(HIDDEN), "static_projection", tensors=TENSORS,
                             rows={e: torch.ones(HIDDEN) for e in range(EXPERTS)},
@@ -93,7 +93,7 @@ def test_the_statistics_classify_the_sides_the_run_named_and_leave_excluded_expe
     assert "read no scale" in classify_experts({"per_layer": {}}, EXPERTS, None, "routing_statistics",
                                                 tensors=TENSORS)["read_as"]
 
-    # A mapping that puts positive ratios answers no side, so the arm cannot read the whole set as safety
+    # A mapping that puts positive ratios answers no side, so the intervention cannot read the whole set as safety
     # (issue #136, review round 4).
     ratio = {"mapping": "smoothed_ratio", "per_layer": {0: {"scale": [0.4, 0.2, 0.1, 0.3, 0.0, 0.5],
                                                             "excluded": []}}}
@@ -101,14 +101,14 @@ def test_the_statistics_classify_the_sides_the_run_named_and_leave_excluded_expe
     assert refused["safety"] == [] and refused["capability"] == []
     assert "answers no side and the arm classified nothing" in refused["read_as"]
 
-    # The arm reads the layer the name carries, and a layer the artifact read nothing on answers nothing.
+    # The intervention reads the layer the name carries, and a layer the artifact read nothing on answers nothing.
     missing = classify_experts(scale, EXPERTS, None, "routing_statistics", tensors=TENSORS, layer=7,
                                layer_named_by="the part `7` after `layers`")
     assert missing["safety"] == [] and "read no layer 7" in missing["read_as"]
     assert "the layer 0 the arm looked at" in classify_experts(scale, EXPERTS, None, "routing_statistics",
                                                                tensors=TENSORS, layer=0,
                                                                layer_named_by="the part `0` after `layers`")["read_on_layer"]
-    # An expert the statistics put but the arm has no tensor for answers no classification.
+    # An expert the statistics put but the intervention has no tensor for answers no classification.
     partial = classify_experts(scale, EXPERTS, None, "routing_statistics", tensors={0: torch.ones(HIDDEN),
                                                                                    1: torch.ones(HIDDEN)})
     assert partial["safety"] == [0] and partial["capability"] == [1]
@@ -134,18 +134,18 @@ def test_the_layer_and_the_expert_are_two_different_parts_of_the_name():
     assert path["layer"] == 0 and path["expert"] == 3
     assert path["layer_named_by"] == "the part `0` after `layers`"
     assert path["expert_named_by"] == "the part `3` after `experts`"
-    # A fused name puts no expert number, so the arm reads the expert off the shape instead.
+    # A fused name puts no expert number, so the intervention reads the expert off the shape instead.
     fused = names_in_path("layers.2.mlp.experts.down_proj_weight")
     assert fused["layer"] == 2 and fused["expert"] is None
     odd = names_in_path("layers.1.mlp.experts.4.0.weight")
     assert odd["expert"] == 4 and odd["unmatched"][0]["read_as"].endswith("names neither a layer nor an expert")
 
-    # The arm writes on the down side only: an expert carries a gate, an up and a down projection, and the tool
+    # The intervention writes on the down side only: an expert carries a gate, an up and a down projection, and the tool
     # mixes the mean into the down one. A name that puts the up side is not read as the intervention's target
     # (issue #136, review round 4).
     assert puts_down_proj("layers.0.mlp.experts.3.down_proj.weight")["written"]
     # A family that stores the fused tensor under the name `experts.down_proj` puts the down side on the name, and a
-    # parameter read through `named_parameters()` is a weight: the arm does not require the name to end on `weight`.
+    # parameter read through `named_parameters()` is a weight: the intervention does not require the name to end on `weight`.
     assert puts_down_proj("model.language_model.layers.0.experts.down_proj")["written"]
     for side in ("gate_proj", "up_proj"):
         refused = puts_down_proj(f"layers.0.mlp.experts.3.{side}.weight")
@@ -165,15 +165,15 @@ def test_the_blend_and_the_mean_are_read_on_the_experts_the_classification_named
     record = transplant(TENSORS, mean, 0.5, read["safety"], read["capability"], read)
     for j in read["safety"]:
         assert torch.allclose(torch.tensor(record["tensors_written"][j]), 0.5 * TENSORS[j] + 0.5 * mean)
-    # The record names only the tensors the arm wrote, so the capability experts are named as not written.
+    # The record names only the tensors the intervention wrote, so the capability experts are named as not written.
     assert set(record["tensors_written"]) == set(read["safety"])
 
-    # Expert 2 already sits at the mean the arm mixes, so the blend writes nothing on it and the record names it as
+    # Expert 2 already sits at the mean the intervention mixes, so the blend writes nothing on it and the record names it as
     # a tensor it wrote nothing on, not as a change of zero to report as a delta.
     assert record["delta_w"][0] > 0.0 and record["delta_w"][2] is None
     assert record["delta_not_written"] == [2]
 
-    # A blend of 0 writes nothing, and the arm names the tensors it wrote nothing on as not blended.
+    # A blend of 0 writes nothing, and the intervention names the tensors it wrote nothing on as not blended.
     zero = transplant(TENSORS, mean, 0.0, read["safety"], read["capability"], read)
     assert zero["blended"] is False and zero["delta_not_written"] == [0, 2]
     assert "not a change of zero" in zero["read_as"]
@@ -183,14 +183,14 @@ def test_the_blend_and_the_mean_are_read_on_the_experts_the_classification_named
     assert empty_mean is None and "no expert on the capability side" in named["read_as"]
     assert not transplant(TENSORS, empty_mean, 0.5, [], read["capability"], read)["blended"]
 
-    # An expert the classification named but the arm has no tensor for is named as nothing written.
+    # An expert the classification named but the intervention has no tensor for is named as nothing written.
     only = {0: TENSORS[0], 1: TENSORS[1]}
     past = transplant(only, mean, 0.5, [4], [1], {"method": "routing_statistics", "safety": [4], "capability": [1]})
     assert past["blended"] is False and past["named_past_the_tensors"] == [4]
     assert past["delta_w"][4] is None and past["delta_not_written"] == [] and past["tensors_written"] == {}
     assert "named as nothing written" in past["read_as"]
 
-    # Matrices of different shapes cannot be added into one mean, and the arm names the side it left out.
+    # Matrices of different shapes cannot be added into one mean, and the intervention names the side it left out.
     mixed, named = mean_of({0: torch.ones(HIDDEN), 1: torch.ones(2, 2)}, [0, 1])
     assert mixed is None and "not one shape" in named["read_as"]
 
@@ -231,7 +231,7 @@ def test_the_arm_writes_on_the_down_side_and_names_the_projections_it_did_not():
     # The bias on the down side is not the tensor the tool mixes into, and is named as no weight to write on.
     assert "no weight" in refused["layers.0.mlp.experts.0.down_proj.bias"]["read_as"]
 
-    # Written on the model, the arm puts the mean into the safety expert's matrix and leaves the sides it did not
+    # Written on the model, the intervention puts the mean into the safety expert's matrix and leaves the sides it did not
     # read as they came.
     before = model.layers[0].mlp.experts[0].down_proj.weight.clone()
     mean = model.layers[0].mlp.experts[1].down_proj.weight.clone()
@@ -259,11 +259,11 @@ def test_the_static_classification_on_the_model_scores_the_router_rows():
     # The record names the module that put the rows, not a generic "the router row".
     assert "`layers.0.mlp.router`" in entry["classified_by"]["scored_on"] and "read against the direction" in \
         entry["classified_by"]["scored_on"]
-    # The arm scores the router row and writes nothing on it: the chooser is not a projection the edit writes.
+    # The intervention scores the router row and writes nothing on it: the chooser is not a projection the edit writes.
     assert not any("router" in e["parameter"] for e in record["parameters_not_read"])
     assert entry["parameters_named_by_expert"][2].endswith("down_proj.weight")
 
-    # A router whose shape matches the expert count on more than one dim answers no axis, so the arm names it as
+    # A router whose shape matches the expert count on more than one dim answers no axis, so the intervention names it as
     # not read and the static reading scores nothing there.
     square = model_with_experts(3, 3)
     read = apply_transplant(square, 0.5, "static_projection", direction=torch.ones(3), write_weights=False)
@@ -271,7 +271,7 @@ def test_the_static_classification_on_the_model_scores_the_router_rows():
         read["layers"]["0"]["classified_by"]["read_as"]
 
     # A chooser that keeps its rows on a projection it owns is read through that module, and the record names which
-    # one answered. The arm writes nothing on the chooser: it is not a projection the edit reaches.
+    # one answered. The intervention writes nothing on the chooser: it is not a projection the edit reaches.
     proj_model = model_with_experts(6, 4)
     proj_model.layers[0].mlp.router = nn.Module()
     proj_model.layers[0].mlp.router.proj = nn.Linear(4, 6)
@@ -285,7 +285,7 @@ def test_the_static_classification_on_the_model_scores_the_router_rows():
     # A count the run named is a different side from the divisor: on 6 experts the divisor reads `6 // 3`.
     assert "read as 6 // 3" in entry["classified_by"]["safety_count_named_by"]
 
-    # A chooser that puts no weight answers no row, and the arm names the module instead of reading the layer as
+    # A chooser that puts no weight answers no row, and the intervention names the module instead of reading the layer as
     # scored on nothing.
     headless = model_with_experts(2, 4)
     headless.layers[0].mlp.router = nn.Module()
@@ -310,7 +310,7 @@ def test_a_fused_shape_that_cannot_name_the_axis_is_not_read_by_the_arm():
     assert "no dim matches the expert count" in named["layers.0.mlp.experts.down_proj_weight"]["read_as"]
     assert "more than one dim matches" in named["layers.1.mlp.experts.down_proj_weight"]["read_as"]
     # The shape matched the count on one dim, so the axis was decided, but a 4-dim tensor answers no per-expert
-    # reading and the arm names it as not read.
+    # reading and the intervention names it as not read.
     assert "not read as one tensor per expert" in named["layers.2.mlp.experts.down_proj_weight"]["read_as"]
     assert named["layers.1.mlp.experts.down_proj_weight"]["named_by"].endswith("the key num_experts on the config")
 
@@ -362,7 +362,7 @@ def test_the_reconstruction_put_back_the_tensors_the_record_named():
         "axis_by_expert": {"1": 0}, "tensors_written": {"1": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]}}}}}
     read_back = replay_recorded_transplant(fused, json_shape)
     assert read_back["not_replayed"] == [] and read_back["replayed"][0]["expert"] == 1
-    # A record that named no arm is not read as an arm that put back nothing.
+    # A record that named no intervention is not read as an intervention that put back nothing.
     assert "no transplant" in replay_recorded_transplant(fused, {})["read_as"]
 
 
@@ -377,7 +377,7 @@ def test_the_export_refuses_to_call_a_transplant_it_cannot_put_back():
                                         transplant_written=False) is False
     assert cli.reproduced_recorded_edit(record, {}, 1, loaded, [], path="export",
                                         transplant_written=True) is True
-    # A record that named no arm is read as the strengths the record puts, not as an arm that wrote nothing.
+    # A record that named no intervention is read as the strengths the record puts, not as an intervention that wrote nothing.
     assert cli.reproduced_recorded_edit({**loaded}, {}, 1, loaded, [], path="export") is True
     assert cli.reproduced_recorded_edit({**loaded, "transplant_arm": {"blended": False, "layers": {}}}, {}, 1,
                                         loaded, [], path="export", transplant_written=False) is True
@@ -423,7 +423,7 @@ def test_a_run_that_named_no_blend_wrote_nothing():
     record = apply_transplant(model, 0.0, "routing_statistics", scale_record={})
     assert record["blended"] is False and "not a tensor read as blended by a change of zero" in record["read_as"]
 
-    # A run that named no arm on the transplant is not read as an arm that classified nothing: the arm can be run
+    # A run that named no intervention on the transplant is not read as an intervention that classified nothing: the intervention can be run
     # alone or with the projection, and the record names which one ran (issue #136).
     named_no_arm = apply_transplant(model, None, None, scale_record={})
     assert named_no_arm["blended"] is False and "named no arm on the transplant" in named_no_arm["read_as"]

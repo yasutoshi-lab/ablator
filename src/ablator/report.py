@@ -1483,7 +1483,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         failed = entry.get("failed_call")
         if failed:
             # The call the card did not read, named next to the side it was for (issue #388).
-            # The call names its own arm, so a failure of another arm is not read as a later try at this one
+            # The call names its own intervention, so a failure of another intervention is not read as a later try at this one
             # (PR #427 review round 2).
             lines.append(f"  - the last {side} call for arm `{failed.get('arm') or 'unnamed arm'}` at {failed['time']} "
                          f"ended with status `{failed['status']}` "

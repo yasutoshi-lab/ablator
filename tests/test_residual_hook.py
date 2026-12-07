@@ -213,7 +213,7 @@ def test_the_run_refuses_a_residual_reading_that_fired_nowhere(monkeypatch):
         sufficiency._generate_side(model, None, ["p"], arm, "addition", None, 1, 1, residual_hook=True)
     assert "fired nowhere" in str(exc.value)
 
-    # A reading that fired names the arm it ran on, so the card can see which side the rate was read on.
+    # A reading that fired names the intervention it ran on, so the card can see which side the rate was read on.
     def read_with_forward(m, t, p, b, s):
         with torch.no_grad():
             m(torch.ones(1, HIDDEN))
