@@ -57,12 +57,16 @@ def _search(model, tokenizer, sets, direction, base, skip=True):
 def test_the_weight_copy_is_taken_once_and_the_trials_restore_from_it(tiny_model_and_tokenizer):
     model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
     model.eval()
+    # A base model the trials do not edit, so the run can read its rows once per batch. A searcher handed the same
+    # model for both sides cannot, because a trial edits the side it is compared against (issue #194, review round 1).
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     sets = _sets()
     direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
                                     collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
 
-    search = _search(model, tokenizer, sets, direction, model)
+    search = _search(model, tokenizer, sets, direction, base)
     copies: list[int] = []
     real_save = search._save
     search._save = lambda: (copies.append(1), real_save())[1]
@@ -238,8 +242,11 @@ def test_a_second_run_on_another_direction_does_not_answer_from_the_first_run(ti
     # The second run read a direction the first run never measured, so it could not answer from the first run's
     # cache: the cache holds only the points this run measured, one entry per measurement.
     assert len(calls) > measured, (calls, measured)
-    assert len(search._measured_by_point) == len(search.trace.trials), (search._measured_by_point, search.trace.trials)
-    assert all(t.get("measured_again") is None for t in search.trace.trials), search.trace.trials
+    # `run()` does not start a new trace for the second direction, so the cache is the part that names which run a
+    # point belongs to: it holds only the point this run measured.
+    assert len(second["trace"]) == 1, second["trace"]
+    assert len(search._measured_by_point) == 1, search._measured_by_point
+    assert all(t.get("measured_again") is None for t in second["trace"]), second["trace"]
 
 
 def test_the_base_side_is_not_cached_when_one_model_is_read_on_both_sides(tiny_model_and_tokenizer):
