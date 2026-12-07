@@ -517,10 +517,10 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path, tiny_model
     hidden = int(model.get_submodule("model.layers.0.self_attn.q_proj").in_features)
     run_dir = tmp_path / "run"
     manifest = manifest_mod.init_manifest(run_dir, model=str(base), config="export", seed=0)
-    manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"},
-                        edit={"arm": "test", "kernel": {}, "norm_mode": "none",
-                              "targets": "out+qkv", "alpha_attn": 1.0, "alpha_mlp": 0.0, "alpha_in": 0.5,
-                              "rank": 1, "layers_excluded": {"excluded": [], "named_by": "nothing named"}})
+    edit = {"arm": "test", "kernel": {}, "norm_mode": "none",
+            "targets": "out+qkv", "alpha_attn": 1.0, "alpha_mlp": 0.0, "alpha_in": 0.5, "rank": 1,
+            "layers_excluded": {"excluded": [], "named_by": "the caller named no layer to exclude"}}
+    manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"}, edit=edit)
     manifest_mod.write(run_dir, manifest)
     (run_dir / "direction").mkdir()
     r = torch.zeros(hidden, dtype=torch.float32)
@@ -556,18 +556,26 @@ def test_the_adapter_write_covers_the_side_the_record_named(tmp_path, tiny_model
     # adapter would change a weight the recorded edit did not touch (issue #140's rule, issue #144 review round 9).
     from ablator.edit.kernel import kernel_weights as shape_kernel
 
-    skip_record = dict(edit, layers_excluded={"excluded": [1], "named_by": "the flag the caller named"})
-    manifest_mod.update(manifest, edit=skip_record)
-    manifest_mod.write(run_dir, manifest)
-    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--format", "adapter"]) == 0
-    skipped = load_file(run_dir / "adapter" / "adapter_model.safetensors")
+    layers_count = int(model.config.num_hidden_layers)
+    kernel = shape_kernel(layers_count, {})
+    run2 = tmp_path / "run-skipped"
+    manifest2 = manifest_mod.init_manifest(run2, model=str(base), config="export", seed=0)
+    manifest_mod.update(manifest2, provenance={"source": str(base), "revision": "local"},
+                        edit=dict(edit, layers_excluded={"excluded": [1], "named_by": "the flag the caller named"}))
+    manifest_mod.write(run2, manifest2)
+    (run2 / "direction").mkdir()
+    save_file({"direction": r}, run2 / "direction" / "direction.safetensors")
+    assert main(["export", "--run-dir", str(run2), "--model", str(base), "--format", "adapter"]) == 0
+    skipped = load_file(run2 / "adapter" / "adapter_model.safetensors")
     got = sorted(k for k in skipped if "q_proj" in k)
-    layers = sorted({int(k.split(".layers.")[1].split(".")[0]) for k in got})
-    kernel = shape_kernel(int(model.config.num_hidden_layers), {})
+    wrote_layers = sorted({int(k.split(".layers.")[1].split(".")[0]) for k in got})
     # The default shape puts nothing on layer 0, so the layers the pair can write are the ones the shape reached
     # and the record did not name as excluded.
-    expected = [i for i in range(int(model.config.num_hidden_layers)) if float(kernel[i]) > 0.0 and i != 1]
-    assert layers == expected, (layers, expected)
+    expected = [i for i in range(layers_count) if float(kernel[i]) > 0.0 and i != 1]
+    assert wrote_layers == expected, (wrote_layers, expected)
+    # The write names the excluded layer as not reached, so a reader can tell the pair from the recorded edit.
+    event = [e for e in manifest_mod.load(run2).get("events", []) if e.get("event") == "export"][-1]
+    assert (event.get("details") or {}).get("layers_excluded") == [1], event
 
 
 def test_the_reconstruction_skips_the_input_layers_the_record_named_as_excluded():
