@@ -225,7 +225,12 @@ class ClampReading:
             is_prompt = bool(is_prefill)
             if self.batch_opened:
                 if is_prompt:
-                    self.batch_prompt_named_by = module_key
+                    # The caller read the shape and named this forward as the prompt, so every hooked module that
+                    # ran in it read the prompt. The name still belongs to the call that put it first, and the
+                    # phase is closed by this name: a module that reads a single-position call after it cannot be
+                    # told from a generated token (issue #152, review round 12).
+                    if self.batch_prompt_named_by is None:
+                        self.batch_prompt_named_by = module_key
                 else:
                     self.batch_started = True
         if is_prompt and module_key == self.first_module_of_set:
