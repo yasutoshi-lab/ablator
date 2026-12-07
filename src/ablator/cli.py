@@ -3081,7 +3081,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     seg = direction[st["rows"][0]: st["rows"][1]]
                     _afe(edited_model, seg, st["alpha_attn"], st["alpha_mlp"], kernel,
                          modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
-                         input_alphas=_input_strengths(edit_cfg, st, kernel))
+                         input_alphas=_input_strengths(edit_cfg, st, kernel),
+                         # A layer the record names as excluded was not read by that run, so the replay writes no
+                         # strength there: a model with the excluded layers edited is not the model the run saved
+                         # (issue #140's rule, issue #144 review round 12).
+                         excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
             else:
                 if direction.dim() == 2:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
@@ -4539,7 +4543,8 @@ def cmd_export(args: argparse.Namespace) -> int:
             applied = direction[:rows] if direction.dim() == 2 else direction
             _afe(model, applied, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                  modules, norm_mode=edit_cfg.get("norm_mode", "none"),
-                 input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel))
+                 input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
+                 excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
             applied_rows = rows
         # The same reading as the evaluation: an intervention the record names wrote rows this reconstruction cannot
         # produce from the strengths, so they are put back before the artifact is written, on the staged path as
