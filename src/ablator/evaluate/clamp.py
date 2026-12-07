@@ -83,6 +83,11 @@ class ClampReading:
         # #152, review round 1).
         self.batch_items: dict[int, int] = {}
         self.next_item = 0
+        # The order this set put its items, kept so a forward that never put a prompt can still name which item a
+        # position belongs to (issue #152, review round 1).
+        self.set_items: list | None = None
+        self.mapping_named_by = None
+        self.first_module_of_set = None
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
         self.observe = False
@@ -132,8 +137,16 @@ class ClampReading:
         A set read in several batches puts the same positions on every batch, so a position cannot name the item.
         The forward that put the prompt starts a batch, and the positions it holds are the items in the order the
         prompts were put.
+
+        A reading that never saw a prompt put has no mapping of its own, so the position is read as the item's
+        place in the order the run put this set. That is named as the order the run put, not as a prompt put the
+        reading read (issue #152, review round 1).
         """
-        return self.batch_items[batch_position]
+        if batch_position in self.batch_items:
+            return self.batch_items[batch_position]
+        raise KeyError(f"the reading has no item for batch position {batch_position}: the prompt put that maps a "
+                       "position to an item was not read for this batch, so the decision cannot name which item it "
+                       "made on (issue #152, review round 1)")
 
     def mask(self, sizes: torch.Tensor, is_prefill: bool, module_key: str = "hook") -> torch.Tensor:
         """Which rows this forward changes, and the decision state it updates (issue #152).
@@ -145,7 +158,20 @@ class ClampReading:
         before the tokens it names (issue #152, review round 1).
         """
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
-        if is_prefill or not self.batch_items:
+        if self.first_module_of_set is None:
+            self.first_module_of_set = module_key
+        if is_prefill:
+            # The forward that put the prompt names the items its positions hold (issue #152, review round 1).
+            self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
+            self.next_item += int(sizes.shape[0])
+        elif self.set_items is not None and module_key == self.first_module_of_set:
+            # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
+            # that first read the set names the batch, so a set read in several batches does not advance the order
+            # once per hooked module for the same forward (issue #152, review round 1).
+            if self.mapping_named_by is None:
+                self.mapping_named_by = ("no prompt put was read for this set, so each batch is named by the order "
+                                         "the run put this set's items, not by a prompt put the reading read "
+                                         "(issue #152, review round 1)")
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
         if sizes.device.type == "meta":
@@ -215,7 +241,7 @@ class ClampReading:
                 "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0,
                 "first_module": None}
 
-    def reset(self, set_name: str) -> None:
+    def reset(self, set_name: str, items: list | None = None) -> None:
         """Start the decision record for the set this reading names (issue #152).
 
         The same window read on the harmful items and read on the benign items is two readings, so the share that
@@ -226,6 +252,13 @@ class ClampReading:
         # was read on one set and the shares are kept per set (issue #152, review round 1).
         self.rows_under_level = 0
         self.read_on_set = set_name
+        # The mapping belongs to the set this reading names, so it does not carry over from the set read before it
+        # (issue #152, review round 1).
+        self.batch_items = {}
+        self.next_item = 0
+        self.set_items = list(items) if items is not None else None
+        self.mapping_named_by = None
+        self.first_module_of_set = None
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
@@ -315,6 +348,8 @@ class ClampReading:
                                    "three modules counts the same token three times, so this is not a count of "
                                    "tokens (issue #152)"),
             "prompt_rows": sum(self.state[p]["prompt_rows"] for p in items) if items else 0,
+            "item_mapping_named_by": (self.mapping_named_by if self.mapping_named_by is not None else
+                                      "the prompt put the reading read, which named the items each batch holds"),
             "decisions": [{"item_index": p, "read_by_module": self.state[p]["first_module"],
                            "fired": (self.state[p]["fired"] if self.fire_above is not None else None),
                            "window_closed": self.state[p]["window_closed"],
@@ -362,7 +397,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     hook.attach()
     per_set: dict[str, dict] = {}
     try:
-        clamp.reset(f"the level reading, on the {level_set} set the run put")
+        clamp.reset(f"the level reading, on the {level_set} set the run put", sets[level_set])
         clamp.measuring = True
         generate(model, tokenizer, sets[level_set])
         level = clamp.level_record()
@@ -386,7 +421,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # strength 0, so the numbers the level names are the model's own, not the arm's (issue #152).
             for layer in layers:
                 hook.alphas[layer] = float(alphas.get(layer, 0.0))
-            clamp.reset(set_name)
+            clamp.reset(set_name, items)
             responses = generate(model, tokenizer, items)
             labels = []
             for response in responses:
