@@ -50,6 +50,23 @@ def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
     return logits.to(ref_device)
 
 
+def _cached_row(cached: torch.Tensor, ref_device) -> torch.Tensor:
+    """The row the cache holds as the KL reads it (issue #194, review rounds 3 and 4).
+
+    The rows are held on CPU, not on the reference device, so the run's memory does not grow with the whole prompt
+    set on an accelerator: a search that fits before the cache can run out of memory if every batch's float64 rows
+    stay on the card for the whole run. They are moved back for the computation, so the number the KL answers is the
+    number a forward on that device answers.
+
+    A reference device that cannot carry the float64 the KL is read on cannot be moved back to. MPS is such a
+    device, and the forward that made the row kept it on CPU for that reason, so the cache answers the same
+    placement (issue #204, issue #194 review round 4).
+    """
+    if getattr(ref_device, "type", "") == "mps":
+        return cached
+    return cached if cached.device.type == ref_device.type else cached.to(ref_device)
+
+
 def _kl(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """KL(a || b) over the vocabulary, log-probs computed stably, on rows held in float64 (issue #204).
 
@@ -86,8 +103,13 @@ def first_token_kl(
     position numbers of its own batch, and that is a different reading. The counters name which batches the run
     forwarded and which it read from the cache, so a run that read everything from the cache is not read as a run
     that measured nothing.
+
+    The `device` argument is read as a device, not as its name: the cache has to say whether a row is already on the
+    device the computation reads on, and a name the caller put is not a device (issue #194, review round 4).
     """
     device = device or real_device(model_base)
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
     total, count = 0.0, 0
     for start in range(0, len(prompt_set.prompts), batch_size):
         batch = prompt_set.prompts[start : start + batch_size]
@@ -96,12 +118,7 @@ def first_token_kl(
         if base_cache is not None:
             cached = base_cache.get(tuple(batch))
             if cached is not None:
-                # The rows are held on CPU, not on the reference device, so the run's memory does not grow with the
-                # whole prompt set on an accelerator: a search that fits before the cache can run out of memory if
-                # every batch's float64 rows stay on the card for the whole run. They are moved back for the
-                # computation, so the number the KL answers is the number a forward on that device answers (issue
-                # #194, review round 3).
-                base_logits = cached if cached.device.type == device.type else cached.to(device)
+                base_logits = _cached_row(cached, device)
                 if cache_reads is not None:
                     cache_reads["batches_read_from_cache"] = cache_reads.get("batches_read_from_cache", 0) + 1
         if base_logits is None:

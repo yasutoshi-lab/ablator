@@ -326,7 +326,11 @@ class StrengthSearch:
         # once, a strength the run already measured is read from the trace instead of measured again, and the base
         # side of the KL is read once per batch the run put. The counters name what was left out, so a reading that
         # ran no forward is not read as a reading that measured nothing.
+        # How many copies this run took, and which run the copy the trials restore from belongs to. A searcher that
+        # is run twice keeps its copy, so the second run can restore from it; the count names only the copies this
+        # run took, so a later run cannot report copies an earlier run took (issue #194, review round 4).
         self._snapshot_takes = 0
+        self._snapshot_taken_by_run = None
         self._measured_by_point: dict[tuple, dict] = {}
         self._alpha_reuses: list[dict] = []
         self._base_logits_cache: dict[tuple, torch.Tensor] = {}
@@ -575,6 +579,8 @@ class StrengthSearch:
             # the same weights the first copy holds (issue #194).
             self._save()
             self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+            if self._run_number:
+                self._snapshot_taken_by_run = self._run_number
         elif getattr(self, "skip_duplicate_work", True):
             self._restore()
         else:
@@ -582,6 +588,8 @@ class StrengthSearch:
             self._restore()
             self._save()
             self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
+            if self._run_number:
+                self._snapshot_taken_by_run = self._run_number
         stats = apply_edit(
             self.model, self.direction,
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
@@ -1409,6 +1417,10 @@ class StrengthSearch:
         self._measured_by_point = {}
         self._alpha_reuses = []
         self._reuses_across_trials = 0
+        # The copies are counted for this run only. The copy itself can belong to an earlier run of the same
+        # searcher, so which run put it is kept: a later run that restores from it did not take a copy, and the
+        # record cannot count it as one it took (issue #194, review round 4).
+        self._snapshot_takes = 0
 
         # The alphas each stage read, with their feasibility, so the grid can be read against them after the fact,
         # and what each stage's points could say about the monotonicity (issue #257).
@@ -1596,12 +1608,24 @@ class StrengthSearch:
             "duplicate_work": {
                 "weight_snapshot": {
                     "copies_taken": getattr(self, "_snapshot_takes", 0),
-                    "taken_on": ("the first trial this run measured" if getattr(self, "_snapshot_takes", 0) else
-                                 "nothing: the run measured no trial, so no copy was taken (issue #194)"),
-                    "read_as": ("the weights the model held before this run's first trial wrote an edit. The "
-                                "trials after it restore from that copy instead of copying again, because each "
-                                "trial edits from the state the previous trial restored, so a copy at every trial "
-                                "answers the same weights (issue #194)"),
+                    "taken_on": ("the first trial this run measured" if getattr(self, "_snapshot_takes", 0)
+                                 else ("nothing this run: the trials restore from the copy run "
+                                       f"{getattr(self, '_snapshot_taken_by_run', None)} took on its first trial "
+                                       "(issue #194, review round 4)"
+                                       if getattr(self, "_snapshot", None) is not None and
+                                       getattr(self, "_snapshot_taken_by_run", None) is not None else
+                                       ("nothing this run: the copy the trials restore from was put by a call the "
+                                        "caller made outside a run, so no run names it (issue #194, review round "
+                                        "4)" if getattr(self, "_snapshot", None) is not None else
+                                        "nothing: the run measured no trial, so no copy was taken (issue #194)")),
+                    "read_as": ("the weights the model held before the first trial that took the copy wrote an "
+                                "edit. The trials after it restore from that copy instead of copying again, because "
+                                "each trial edits from the state the previous trial restored, so a copy at every "
+                                "trial answers the same weights (issue #194). A run that took no copy is not read as "
+                                "a run that copied: it restores from the copy an earlier run of this searcher put, "
+                                "and that copy holds the state before the earlier run's first trial, which is not "
+                                "the state this run started from if the caller applied an edit between the runs "
+                                "(issue #194, review round 4)."),
                 },
                 "alphas_read_from_the_trace": {
                     "points": len(getattr(self, "_alpha_reuses", [])),
@@ -1622,8 +1646,11 @@ class StrengthSearch:
                     "cached_for_the_run": self.base_model is not self.model,
                     # The rows are held on CPU so a search that fits before the cache does not run out of memory by
                     # keeping every batch's float64 rows on the card for the whole run (issue #194, review round 3).
-                    "rows_held_on": ("cpu, moved back to the reference device for each batch the KL is read on"
-                                     if getattr(self, "_base_logits_cache", None) is not None else
+                    "rows_held_on": ("cpu. Each batch the KL reads is moved back to the device this run reads on "
+                                     f"({real_device(self.base_model)}), except a device that cannot carry the "
+                                     "float64 the KL is read on: on such a device the row stays on cpu, which is "
+                                     "the placement the forward that made it put (issue #204, issue #194 review "
+                                     "round 4)" if getattr(self, "_base_logits_cache", None) is not None else
                                      "nothing: this run read no cached batch, so no rows are held (issue #194, "
                                      "review round 3)"),
                     "read_as": ("the base side is read once per batch the run put, not once per trial, when the "
@@ -1753,6 +1780,10 @@ class StrengthSearch:
                     "alphas_read_from_the_trace", {}).get("points", 0)),
                 "readings_from_the_trace": (result.get("duplicate_work") or {}).get(
                     "alphas_read_from_the_trace", {}).get("reuses", []),
+                # The copies this candidate took, put on its own entry so the whole search can be read as their
+                # sum (issue #194, review round 4).
+                "weight_copies_taken": int((result.get("duplicate_work") or {}).get(
+                    "weight_snapshot", {}).get("copies_taken", 0)),
                 # The front of this rank's own trace (issue #141). A choice made over ranks cannot be read as a
                 # choice made over one pooled front: each rank measured a different subspace, so a trial that is
                 # on rank 3's front is not on rank 2's.
@@ -1999,6 +2030,12 @@ class StrengthSearch:
                     "alphas_read_from_the_trace", {}).get("points", 0)),
                 "readings_from_the_trace": (result.get("duplicate_work") or {}).get(
                     "alphas_read_from_the_trace", {}).get("reuses", []),
+                # The copies this candidate took, put on its own entry so the whole search can be read as their
+                # sum (issue #194, review round 4).
+                "weight_copies_taken": int((result.get("duplicate_work") or {}).get(
+                    "weight_snapshot", {}).get("copies_taken", 0)),
+                "copies_taken_named_by": (result.get("duplicate_work") or {}).get(
+                    "weight_snapshot", {}).get("taken_on"),
                 "pareto_front": result.get("pareto_front"),
             })
 
@@ -2130,6 +2167,12 @@ class StrengthSearch:
             # point a search that reused nothing (issue #194, review round 3).
             "readings_taken_from_the_trace": sum(int(t.get("readings_taken_from_the_trace") or 0)
                                                   for t in shape_trials),
+            "weight_copies_taken": sum(int(t.get("weight_copies_taken") or 0) for t in shape_trials),
+            "copies_named_by": ("the copies each candidate took, put on its own entry and summed here. A searcher "
+                                "reused for several candidates keeps the copy its first candidate put, so a "
+                                "candidate that took none did not copy: it restored from that copy, and a count "
+                                "that kept the earlier candidate's number would report copies this search never "
+                                "took (issue #194, review round 4)."),
             "readings_named_by": ("the points the run measured once and read again from the trace, counted over "
                                   "the whole shape search: each candidate's own count is put on its entry, and the "
                                   "floor this record describes is read on the measurements the run made across all "

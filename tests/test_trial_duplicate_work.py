@@ -361,3 +361,101 @@ def test_the_shape_record_reads_the_reuses_over_its_candidates(tiny_model_and_to
     # its last point would read as a search that reused nothing (issue #194, review round 3).
     assert counts[-1] < sum(counts) or len(counts) > 1, counts
     assert result["m_tests_read_on"]["readings_taken_from_the_trace"] == sum(counts), result["m_tests_read_on"]
+
+
+def test_a_reference_device_that_cannot_carry_the_float64_keeps_the_row_where_the_forward_put_it():
+    """MPS carries no float64, so the forward that made the row kept it on CPU. A cache that moved the row back to
+    MPS would drop the side the KL is read on, and the record would name a placement the run did not use (issue
+    #204, issue #194, review round 4)."""
+    row = torch.zeros(1, 4, dtype=torch.float64)
+    assert divergence._cached_row(row, torch.device("mps")) is row, "the row was moved onto a device that cannot carry it"
+    assert divergence._cached_row(row, torch.device("cpu")) is row, row.device
+    # A device the row is not on, read without needing a card: meta stands for the move back.
+    moved = divergence._cached_row(row, torch.device("meta"))
+    assert moved.device.type == "meta", moved.device
+
+
+def test_a_device_the_caller_put_as_a_name_is_read_as_a_device(tiny_model_and_tokenizer):
+    """The cache has to say whether a row is already on the device the computation reads on, and a name the caller
+    put is not a device (issue #194, review round 4)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    cache: dict = {}
+    reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
+    first = divergence.first_token_kl(base, model, tokenizer, sets[1], batch_size=4, device="cpu",
+                                      base_cache=cache, cache_reads=reads)
+    second = divergence.first_token_kl(base, model, tokenizer, sets[1], batch_size=4, device="cpu",
+                                       base_cache=cache, cache_reads=reads)
+    assert reads == {"batches_forwarded": 1, "batches_read_from_cache": 1}, reads
+    assert first == second, (first, second)
+    assert next(iter(cache.values())).device.type == "cpu", cache
+
+
+def test_the_copies_are_counted_for_the_run_that_took_them(tiny_model_and_tokenizer):
+    """A searcher run twice keeps the copy its first run put, so the second run restores from it and took no copy.
+    A count that kept the earlier run's number would report copies this run never took (issue #194, review round 4)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction, base)
+
+    first_run = search.run(direction, base, alpha_max=1.0, iterations=2)
+    work1 = first_run["duplicate_work"]["weight_snapshot"]
+    assert work1["copies_taken"] == 1, work1
+    assert work1["taken_on"] == "the first trial this run measured", work1
+
+    second_run = search.run(direction, base, alpha_max=1.0, iterations=2)
+    work2 = second_run["duplicate_work"]["weight_snapshot"]
+    assert work2["copies_taken"] == 0, work2
+    assert "run 1" in work2["taken_on"], work2
+    assert "not read as a run that copied" in work2["read_as"], work2
+    # The second run took no copy, so it measured its own points on the weights the first run's copy holds: the
+    # numbers are the same readings, not the readings a second copy would have answered.
+    own = [t for t in second_run["trace"] if t.get("put_by_run") == 2]
+    assert own, second_run["trace"]
+    for t in own:
+        earlier = [u for u in first_run["trace"] if u["alpha_attn"] == t["alpha_attn"] and u["alpha_mlp"] == t["alpha_mlp"]]
+        assert earlier, (t["alpha_attn"], t["alpha_mlp"], first_run["trace"])
+        assert t["kl"] == earlier[0]["kl"], (t["kl"], earlier[0]["kl"])
+
+    # The run that copies at every trial still counts only its own copies: the count is the copies this run took,
+    # not the copies the searcher has taken over its runs (issue #194, review round 4).
+    search.skip_duplicate_work = False
+    run3 = search.run(direction, base, alpha_max=1.0, iterations=2)
+    work3 = run3["duplicate_work"]["weight_snapshot"]
+    measured_this_run = sum(1 for t in run3["trace"] if t.get("put_by_run") == 3)
+    assert work3["copies_taken"] == measured_this_run, (work3, measured_this_run)
+    assert work3["taken_on"] == "the first trial this run measured", work3
+
+
+def test_the_shape_record_counts_the_copies_its_candidates_took(tiny_model_and_tokenizer):
+    """The copy is taken once for the searcher, so the candidates after the first took none. A record that named the
+    last candidate's count would read the whole search as a search that never copied (issue #194, review round 4)."""
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    sets = _sets()
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
+                                    collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
+    search = _search(model, tokenizer, sets, direction, base)
+    result = search.run_shape_search(direction, base, n_trials=2, iterations=1, seed=0,
+                                     acquisitions=("single_layer",))
+    counts = [t["weight_copies_taken"] for t in result["shape_trials"]]
+    assert result["m_tests_read_on"]["weight_copies_taken"] == sum(counts), result["m_tests_read_on"]
+    assert counts[0] == 1 and counts[-1] == 0, counts
+    assert sum(counts) > counts[-1], counts
+    assert "would report copies this search never took" in result["m_tests_read_on"]["copies_named_by"], \
+        result["m_tests_read_on"]
+    assert "nothing this run" in result["shape_trials"][-1]["copies_taken_named_by"], \
+        result["shape_trials"][-1]["copies_taken_named_by"]
