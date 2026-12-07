@@ -102,8 +102,11 @@ class AblationHook:
                  # edit. A hook asked for the input side is not the same reading as a hook on the output side.
                  targets: str = "out",
                  input_alphas: dict[int, float] | None = None,
-                 # The strength the record names for each module name, by layer (issue #152, review round 4).
+                 # The strength the record names for each module name, by layer (issue #152, review round 4). The
+                 # input side keeps its own names, because the strength the run named for it is kept apart from the
+                 # output side's (issue #144, review round 1; issue #152, review round 6).
                  module_strengths: dict[str, dict[int, float]] | None = None,
+                 input_module_strengths: dict[str, dict[int, float]] | None = None,
                  # The clamp level and the conditional firing the run named (issue #152). None runs the whole
                  # projection on every row, which is the weight edit the module docstring's equivalence describes.
                  clamp: ClampReading | None = None):
@@ -135,6 +138,7 @@ class AblationHook:
         # the attention modules at the attention strength and the MLP modules at the MLP strength, so a hook that
         # runs one number on both is not the intervention the record compares (issue #152, review round 4).
         self.module_strengths = module_strengths or {}
+        self.input_module_strengths = input_module_strengths or {}
         # The reference pass writes nothing, so the strength it runs at is 0 on every module. A per-module strength
         # that stayed on would edit the activations the percentile is read on, and the record would name those
         # numbers as the model's own (issue #152, review round 5).
@@ -168,9 +172,11 @@ class AblationHook:
         """
         if not self.strengths_active:
             return 0.0
-        named = self.module_strengths.get(str(module_name), {}).get(layer)
+        named = (self.input_module_strengths if side == "in" else self.module_strengths).get(
+            str(module_name), {}).get(layer)
         if named is not None:
             return float(named)
+        # A module the record names no strength for keeps the per-layer number the run named for its side.
         return float(self.input_alphas.get(layer, self.alphas.get(layer, 0.0))) if side == "in" \
             else float(self.alphas.get(layer, 0.0))
 

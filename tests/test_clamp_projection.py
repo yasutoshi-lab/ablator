@@ -570,6 +570,7 @@ def test_the_reference_pass_runs_at_the_strength_the_record_names_for_no_module(
     # input side at a different strength is not the same intervention as the output side (issue #144, review round
     # 1; issue #152, review round 6).
     hook.input_alphas = {0: 0.2}
+    hook.input_module_strengths = {}
     assert hook.strength_for("layers.0.q_proj", 0, side="in") == 0.2, hook.strength_for(
         "layers.0.q_proj", 0, side="in")
     assert hook.strength_for("layers.0.q_proj", 0) == 1.0, hook.strength_for("layers.0.q_proj", 0)

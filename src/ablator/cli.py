@@ -4644,6 +4644,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # record names. One number over both would be a different intervention (issue #152, review round 4).
         strength = {i: float(k) * alpha_mlp for i, k in enumerate(kernel)}
         module_strengths: dict[str, dict[int, float]] = {}
+        # The names the input side puts are kept apart from the names the output side puts, so the strength the run
+        # named for the input side is not read as the output side's (issue #144, review round 1; issue #152, review
+        # round 6).
+        input_module_strengths: dict[str, dict[int, float]] = {}
         if base_model is not None:
             # `find_edit_modules` is the module's import, not a local one: a local import inside this function would
             # make the name local to the whole function, and the reconstruction that runs earlier would read it as
@@ -4652,14 +4656,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # on the same set of tensors the edit wrote (issue #152, review round 5).
             reached = find_edit_modules(base_model, edit_cfg.get("moe_experts") or "shared",
                                         edit_cfg.get("targets") or "out")
-            for kind, names in (("attn", reached.get("attn") or []), ("mlp", reached.get("mlp") or [])):
-                side = alpha_attn if kind == "attn" else alpha_mlp
+            alpha_in = edit_cfg.get("alpha_in")
+            for kind, names, by in (("attn", reached.get("attn") or [], module_strengths),
+                                    ("mlp", reached.get("mlp") or [], module_strengths),
+                                    ("attn_in", reached.get("attn_in") or [], input_module_strengths)):
+                side = (float(alpha_in) if alpha_in is not None else None) if kind == "attn_in" else (
+                    alpha_attn if kind == "attn" else alpha_mlp)
+                if side is None:
+                    continue
                 for name in names:
                     parts = str(name).split(".")
                     if "layers" not in parts:
                         continue
                     layer_of_module = int(parts[parts.index("layers") + 1])
-                    module_strengths[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * side}
+                    by[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * side}
         geo_path = run_dir / "direction" / "geometry.json"
         geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
         layer = geo.get("direction_layer_used")
@@ -4744,7 +4754,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                 gate={name: edit_cfg.get(name) for name in ("overrefusal_gate",
                                                                            "degeneration_gate")},
                                 gammas=gammas, module_strengths=module_strengths,
-                                targets=intervention["targets"], moe_experts=intervention["moe_experts"])
+                                targets=intervention["targets"], moe_experts=intervention["moe_experts"],
+                                input_module_strengths=input_module_strengths)
         # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
         # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
         # other strengths holds a percentile and shares that describe the old intervention (issue #152, review

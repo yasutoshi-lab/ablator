@@ -406,7 +406,8 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               alphas: dict[int, float], judge, clamp: ClampReading, *, generate,
               scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
               level_set: str = "harmless", module_strengths: dict | None = None,
-              targets: str = "out", moe_experts: str = "shared") -> dict:
+              targets: str = "out", moe_experts: str = "shared",
+              input_module_strengths: dict | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -425,7 +426,8 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         # intervention (issue #152, review round 6).
         hook = AblationHook(model, layers, direction, {layer: 0.0 for layer in layers}, gammas=gammas,
                             operation="removal", clamp=clamp, module_strengths=module_strengths,
-                            targets=targets, moe_experts=moe_experts)
+                            targets=targets, moe_experts=moe_experts,
+                            input_module_strengths=input_module_strengths)
     measure_alphas = dict(hook.alphas)
     clamp.observe = True
     # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile
