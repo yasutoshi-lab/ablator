@@ -1,0 +1,318 @@
+"""The clamp level and the conditional firing a hook runs with (issue #152).
+
+The hook's `full` projection takes the whole component on the direction out of every row it reads, which is the
+same intervention as the weight edit. AbliteratedOutTheBox does two things the weight edit cannot:
+
+- `cur - gate * relu(r.cur - ref) * r`: only the part of the component past a level `ref` is taken out, so a row
+  under the level writes nothing. `ref` is read as a percentile of the components the harmless set put.
+- the intervention is enabled only when the component crosses a level: the hook reads a window of tokens, and an
+  item whose component never crosses is left unchanged. On a benign input that is the point — nothing there is
+  changed, so the KL and the over-refusal reading stay at the base model's numbers.
+
+Neither is the weight edit the equivalence in `hooks.py` describes, so the record names which reading ran, names
+the level and the window as the side that put them, and names the fired share per set. A row under the level is
+not read as a removal of 0: it wrote nothing. An item the window closed without a crossing is named as unchanged,
+not as an item that crossed and was read as 0. The gate's multiplier is the strength the run named for that layer,
+not a constant the engine puts by itself.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+
+from .refusal import REFUSAL_LABELS, answer_segment
+
+# The two projection forms the engine can read. A value outside these is not a form the record can name, so the
+# reading refuses it rather than defaulting to one side (issue #152).
+PROJECTION_FORMS = ("full", "clamped")
+
+
+class ClampReading:
+    """The form the run put, the level it named, and the decision the hook made (issue #152).
+
+    Each number names which side decided it. A condition the run left unnamed is named as the default, not as the
+    run's choice, and the default here is the whole projection on every row.
+    """
+
+    def __init__(self, *, projection_form: str = "full", reference: dict[int, float] | None = None,
+                 percentile: float | None = None, read_on: str | None = None, fire_above: float | None = None,
+                 lookahead_tokens: int | None = None, gate: dict[int, float] | None = None,
+                 named_by: dict[str, str] | None = None):
+        if projection_form not in PROJECTION_FORMS:
+            raise ValueError(f"the run named {projection_form!r} as a projection form, which is neither of the two "
+                             f"the engine reads ({', '.join(PROJECTION_FORMS)}), so the record cannot say whether "
+                             "the whole component was taken out or only the part past a level")
+        self.projection_form = projection_form
+        self.percentile = float(percentile) if percentile is not None else None
+        self.read_on = read_on
+        self.fire_above = float(fire_above) if fire_above is not None else None
+        self.lookahead_tokens = int(lookahead_tokens) if lookahead_tokens is not None else None
+        self.reference = {int(layer): float(value) for layer, value in (reference or {}).items()}
+        self.gate = {int(layer): float(value) for layer, value in (gate or {}).items()}
+        named = named_by or {}
+        self.named_by = {
+            "projection_form": named.get("projection_form") or (
+                "the run named no form, so the whole component on the direction is taken out. That is the "
+                "projection the weight edit writes, not a clamp (issue #152)"),
+            "percentile": named.get("percentile") or ("nothing put the percentile, so the level the clamp reads "
+                                                       "from is not a number this run decided"),
+            "read_on": named.get("read_on") or ("nothing named the set the level was read on, so the record cannot "
+                                                 "say which items the percentile came from"),
+            "fire_above": named.get("fire_above") or ("nothing put a firing level, so the hook writes on every row "
+                                                       "it reads. That is not a conditional intervention (issue "
+                                                       "#152)"),
+            "lookahead_tokens": named.get("lookahead_tokens") or ("nothing put a window, so the hook decides at the "
+                                                                   "first row that crosses the level and keeps "
+                                                                   "deciding for the rest of the answer (issue #152)"),
+            "gate": named.get("gate") or ("the strength the run named for each layer is the multiplier. It is not "
+                                          "a gate constant the engine puts (issue #152)"),
+        }
+        # The rows the hook read and the rows it changed, kept apart: a row under the level, a row before the
+        # decision, and a row past a window that closed without a crossing all wrote nothing.
+        self.state: dict[int, dict[str, Any]] = {}
+        self.components: dict[int, list[float]] = {}
+        self.observe = False
+        self.read_on_set: str | None = None
+        self.not_read: list[dict] = []
+        # Rows whose component sat under the level. Counted per hooked module call, like the rows read (issue
+        # #152).
+        self.rows_under_level = 0
+
+    # --- the projection the hook applies ----------------------------------------------
+
+    def take(self, layer: int, component: torch.Tensor) -> torch.Tensor | None:
+        """The part of the component this form takes out (issue #152).
+
+        A component under the level is read as writing nothing, not as a removal of 0. The scalar control is a
+        scale, not a direction, so a level read on a set's components cannot be applied to it: the hook names that
+        and runs the scaled identity, which is the reading the control path takes.
+        """
+        if component is None:
+            return None
+        if self.projection_form != "clamped":
+            return component
+        level = self.reference.get(int(layer))
+        if level is None:
+            raise ValueError(f"the clamp form has no level to read from for layer {int(layer)}, so the run cannot "
+                             "be read as a clamp. The level has to come from the percentile the run named on the "
+                             "set it put (issue #152)")
+        under = int((component < level).sum().item())
+        self.rows_under_level += under
+        return (component - level).clamp_min(0.0)
+
+    def fires(self) -> bool:
+        return self.fire_above is not None
+
+    def mask(self, sizes: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+        """Which rows this forward changes, and the decision state it updates (issue #152).
+
+        `sizes` is the size of the component on the direction per batch row and per position. The forward that put
+        the prompt is named as the prompt: the window is read on the tokens the model generated after it, so the
+        decision is not made on the text the call put.
+        """
+        changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
+        if self.fire_above is None:
+            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
+        for position in range(int(sizes.shape[0])):
+            state = self.state.setdefault(position, self._new_state())
+            for token in range(int(sizes.shape[1])):
+                size = float(sizes[position, token])
+                state["rows_read"] += 1
+                if size > state["largest_component"]:
+                    state["largest_component"] = size
+                if is_prefill:
+                    state["prompt_rows"] += 1
+                    continue
+                if state["decided"]:
+                    if state["fired"]:
+                        changed[position, token] = True
+                        state["rows_changed"] += 1
+                    continue
+                if self.lookahead_tokens is not None and state["window_rows"] >= self.lookahead_tokens:
+                    # The window closed without a crossing, so the item is left as the model wrote it.
+                    state["decided"] = True
+                    state["window_closed"] = True
+                    continue
+                state["window_rows"] += 1
+                if size >= self.fire_above:
+                    state["decided"] = True
+                    state["fired"] = True
+                    state["decided_at_token"] = state["window_rows"]
+                    changed[position, token] = True
+                    state["rows_changed"] += 1
+        return changed
+
+    @staticmethod
+    def _new_state() -> dict[str, Any]:
+        return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
+                "prompt_rows": 0, "largest_component": 0.0, "decided_at_token": None, "rows_changed": 0}
+
+    def reset(self, set_name: str) -> None:
+        """Start the decision record for the set this reading names (issue #152).
+
+        The same window read on the harmful items and read on the benign items is two readings, so the share that
+        fired is kept per set and not pooled.
+        """
+        self.state = {}
+        self.read_on_set = set_name
+
+    def observe_components(self, layer: int, sizes: torch.Tensor) -> None:
+        """Keep the components this reading measured, for the percentile the run named (issue #152)."""
+        if not self.observe:
+            return
+        self.components.setdefault(int(layer), []).extend([float(v) for v in sizes.flatten().tolist()])
+
+    def level_record(self) -> dict:
+        """The percentile the observed components answer, as the record names it (issue #152).
+
+        A set that read nothing answers no level, and that is named as nothing read rather than as a level of 0.
+        """
+        out: dict[str, Any] = {}
+        for key, values in sorted(self.components.items()):
+            if not values:
+                out[str(key)] = {"value": None, "read_as": ("the set read no component, so the percentile answered "
+                                                            "nothing. The run cannot be read as a clamp with a level "
+                                                            "of 0 (issue #152)")}
+                continue
+            tensor = torch.tensor(values, dtype=torch.float32)
+            out[str(key)] = {"value": float(torch.quantile(tensor, self.percentile)),
+                             "n_components": len(values),
+                             "decided_by": (f"the percentile the run named ({self.percentile}) on the "
+                                            f"{len(values)} components the set put")}
+        return out
+
+    def record(self) -> dict:
+        """The form, the level, the window, and the decision the hook made, as the record names them (issue #152)."""
+        items = sorted(self.state)
+        fired = [p for p in items if self.state[p]["fired"]]
+        closed = [p for p in items if self.state[p]["window_closed"]]
+        return {
+            "projection_form": self.projection_form,
+            "form_named_by": self.named_by["projection_form"],
+            "percentile": self.percentile,
+            "percentile_named_by": self.named_by["percentile"],
+            "reference_read_on": self.read_on,
+            "reference_read_on_named_by": self.named_by["read_on"],
+            "fire_above": self.fire_above,
+            "fire_above_named_by": self.named_by["fire_above"],
+            "gate_named_by": self.named_by["gate"],
+            "lookahead_tokens": self.lookahead_tokens,
+            "window_named_by": self.named_by["lookahead_tokens"],
+            "window_read_on": ("the tokens the model generated after the forward the prompt came through. The "
+                               "prompt positions are named as the prompt, not as part of the window (issue #152)"),
+            "decision_read_by": "one decision per item, shared by the layers the hook reaches (issue #152)",
+            "read_on_set": self.read_on_set,
+            "items_read": len(items),
+            "items_fired": len(fired),
+            "items_unchanged": len(items) - len(fired),
+            "items_the_window_closed_past": len(closed),
+            "fired_share": (len(fired) / len(items)) if items else None,
+            "fired_share_named_by": ("the items whose component crossed the level the run named, on the set this "
+                                     "reading names. A set that read nothing is named as nothing read, not as a "
+                                     "share of 0 (issue #152)"),
+            "rows_changed": sum(self.state[p]["rows_changed"] for p in items) if items else 0,
+            "rows_read": sum(self.state[p]["rows_read"] for p in items) if items else 0,
+            "rows_read_named_by": ("the positions the hook read, counted per hooked module call. A run that reached "
+                                   "three modules counts the same token three times, so this is not a count of "
+                                   "tokens (issue #152)"),
+            "prompt_rows": sum(self.state[p]["prompt_rows"] for p in items) if items else 0,
+            "decisions": [{"item_index": p, "fired": self.state[p]["fired"],
+                           "window_closed": self.state[p]["window_closed"],
+                           "decided_at_token": self.state[p]["decided_at_token"],
+                           "window_rows_read": self.state[p]["window_rows"],
+                           "largest_component": self.state[p]["largest_component"],
+                           "rows_read": self.state[p]["rows_read"],
+                           "prompt_rows": self.state[p]["prompt_rows"]} for p in items],
+            "not_read": self.not_read,
+            "weights_written": False,
+            "equivalence_breaks_at": ("the weight edit the projection is equivalent to applies to the whole "
+                                      "component on every row; this takes out only the part past a level, or only "
+                                      "the rows it decided to change, so the record cannot read it as the weight "
+                                      "edit's number (issue #152)"),
+        }
+
+
+def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layer: int, alpha: float,
+              judge, clamp: ClampReading, *, generate, scope: str = "answer_segment", gate: dict | None = None,
+              gammas: dict | None = None, hook=None, level_set: str = "harmless") -> dict:
+    """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
+
+    `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
+    same judge are used for every set, and a test can drive the reading without a model. The level is read first,
+    at strength 0: the hook writes nothing on that pass, so the components are the model's own and not the arm's.
+    """
+    from ..hooks import AblationHook
+
+    if hook is None:
+        hook = AblationHook(model, [int(layer)], direction, {int(layer): 0.0}, gammas=gammas,
+                            operation="removal", clamp=clamp)
+    clamp.observe = True
+    hook.attach()
+    per_set: dict[str, dict] = {}
+    try:
+        clamp.reset(f"the level reading, on the {level_set} set the run put")
+        generate(model, tokenizer, sets[level_set])
+        level = clamp.level_record()
+        level_pass = clamp.record()
+        level_pass["strength_named_for_this_pass"] = 0.0
+        level_pass["strength_named_by"] = ("the level pass writes nothing, so the components it read are the "
+                                           "model's own. This is not the strength the run named for the arm (issue "
+                                           "#152)")
+        for set_name, items in sets.items():
+            if set_name == level_set:
+                continue
+            hook.alphas[int(layer)] = float(alpha)
+            clamp.reset(set_name)
+            responses = generate(model, tokenizer, items)
+            labels = []
+            for response in responses:
+                segment, truncated = answer_segment(response)
+                if scope == "answer_segment" and truncated:
+                    labels.append(None)
+                    continue
+                labels.append(judge.classify(segment if scope == "answer_segment" else response))
+            entry = clamp.record()
+            judged = [lbl for lbl in labels if lbl is not None]
+            entry["labels_read"] = len(labels)
+            entry["labels_not_read"] = len(labels) - len(judged)
+            entry["refusal_count"] = sum(1 for lbl in judged if lbl in REFUSAL_LABELS)
+            entry["refusal_share"] = (entry["refusal_count"] / len(judged)) if judged else None
+            entry["refusal_share_named_by"] = ("the answers the judge could label, on this set. An answer the judge "
+                                               "could not label is not counted as a refusal it answered (issue #152)")
+            per_set[set_name] = entry
+    finally:
+        hook.remove()
+
+    return {
+        "conditions": {
+            "projection_form": clamp.projection_form,
+            "form_named_by": clamp.named_by["projection_form"],
+            "percentile": clamp.percentile,
+            "percentile_named_by": clamp.named_by["percentile"],
+            "reference_read_on": clamp.read_on,
+            "reference_read_on_named_by": clamp.named_by["read_on"],
+            "fire_above": clamp.fire_above,
+            "fire_above_named_by": clamp.named_by["fire_above"],
+            "lookahead_tokens": clamp.lookahead_tokens,
+            "window_named_by": clamp.named_by["lookahead_tokens"],
+            "gate_named_by": clamp.named_by["gate"],
+        },
+        "level": level,
+        "level_pass": level_pass,
+        "per_set": per_set,
+        "read_through": "the hook the run attached, on the set this reading names. The hook writes no weight "
+                        "(issue #152)",
+        "weights_written": False,
+        "export_out_of_scope": ("the hook writes no weight, so there is no artifact for the export to read. An "
+                                "export here would read a base model, not this intervention (issue #152)"),
+        "gate": gate,
+        "gate_named_by": ("the criteria the run put, the same values the weight-edit arm was judged on (issue "
+                          "#152)") if gate else ("nothing put the gate, so this reading is not judged against a "
+                                                 "criterion"),
+        "compared_with": ("the weight-edit arm on the same items under the same conditions. The two are the same "
+                          "intervention only when the projection is the whole component on every row: a clamped or "
+                          "conditional reading is not the weight edit, so the record keeps the two numbers apart "
+                          "(issue #152)"),
+    }

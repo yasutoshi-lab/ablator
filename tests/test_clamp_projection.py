@@ -1,0 +1,330 @@
+"""The clamp form and the conditional firing on the inference-time hook (issue #152).
+
+The hook's `full` projection takes the whole component on the direction out of every row it reads, which is the
+intervention the weight edit is equivalent to. A clamp takes out only the part past a level, and a conditional
+firing writes only on the rows the hook decided to change, so neither is the weight edit. What has to hold is that
+the record names which side put the level and the window, that a row under the level is named as writing nothing
+rather than as a removal of 0, that a set that read nothing is named as nothing read, and that the hook's own
+decision is kept per set instead of pooled.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator import retention, reproduce
+from ablator.cli import build_parser
+from ablator.evaluate.clamp import ClampReading, read_clamp
+from ablator.evaluate.refusal import KeywordJudge
+
+
+NAMED = {"projection_form": "the flag named the clamp form",
+         "percentile": "the flag named 0.9",
+         "read_on": "the flag named the harmless set (gate_en)",
+         "fire_above": "the flag named 0.4",
+         "lookahead_tokens": "the flag named 3",
+         "gate": "the strength the run named for the layer is the multiplier"}
+
+
+def test_the_clamp_takes_only_the_part_past_the_level():
+    """A row under the level writes nothing, so it is not read as a removal of 0 the clamp answered (issue #152)."""
+    reading = ClampReading(projection_form="clamped", reference={2: 0.5}, percentile=0.9,
+                           read_on="the harmless set the run put", named_by=NAMED)
+    component = torch.tensor([[0.2, 0.8, -0.3]])
+    taken = reading.take(2, component)
+    assert taken.tolist() == [[0.0, 0.3, 0.0]], taken
+    assert reading.rows_under_level == 2, reading.rows_under_level
+
+    full = ClampReading(named_by=NAMED)
+    # The form is named as the default: nothing put it, so the whole component is taken out, which is the path the
+    # weight edit takes.
+    assert full.projection_form == "full"
+    assert "nothing put the form" not in full.named_by["projection_form"]
+    assert "whole component" in full.named_by["projection_form"]
+    assert full.take(2, component).tolist() == [[0.2, 0.8, -0.3]], full
+
+
+def test_a_clamp_with_no_level_is_refused():
+    """A run that names the clamp form but puts no level cannot be read as a clamp, so the reading refuses it
+    instead of running the whole projection with an empty level (issue #152)."""
+    try:
+        ClampReading(projection_form="clamped").take(1, torch.tensor([[0.1]]))
+    except ValueError as exc:
+        assert "has no level to read from" in str(exc), exc
+    else:
+        raise AssertionError("a clamp with no level ran as a reading")
+
+
+def test_the_firing_decision_is_read_on_the_window_and_kept_per_set():
+    """The rows before the decision write nothing, a window that closes without a crossing leaves the item
+    unchanged, and the prompt positions are named as the prompt, not as part of the window (issue #152)."""
+    reading = ClampReading(fire_above=0.4, lookahead_tokens=3, named_by=NAMED)
+    # The forward that put the prompt.
+    mask = reading.mask(torch.tensor([[0.1, 0.5, 0.2, 0.6]]), is_prefill=True)
+    assert not mask.any(), mask
+    # The tokens the model generated: the first crosses, so the item fires and keeps firing.
+    fired_rows = []
+    for size in (0.5, 0.1, 0.6):
+        step = reading.mask(torch.tensor([[size]]), is_prefill=False)
+        fired_rows.append(bool(step[0, 0]))
+    assert fired_rows == [True, True, True], fired_rows
+    # A second item whose window closes without a crossing is left as the model wrote it, even when a later token
+    # would have crossed.
+    reading.mask(torch.tensor([[0.2, 0.3, 0.1]]), is_prefill=False)
+    late = reading.mask(torch.tensor([[0.7]]), is_prefill=False)
+    assert not late.any(), late
+    record = reading.record()
+    assert record["items_read"] == 2 and record["items_fired"] == 1, record
+    assert record["items_the_window_closed_past"] == 1, record
+    assert record["fired_share"] == 0.5, record
+    assert record["decisions"][0]["fired"] and record["decisions"][0]["decided_at_token"] == 1, record
+    assert record["decisions"][1]["window_closed"], record
+    assert record["window_named_by"].startswith("the flag named 3"), record
+    assert record["fire_above_named_by"].startswith("the flag named 0.4"), record
+    assert "generated after the forward the prompt came through" in record["window_read_on"], record
+    # A hook that wrote no weight has no artifact, so the export is out of this reading.
+    assert record["weights_written"] is False, record
+    assert "not the weight edit" in record["equivalence_breaks_at"], record
+
+
+def test_the_level_is_the_percentile_of_the_components_the_set_put():
+    """A set that read nothing answers no level, and that is named as nothing read rather than as a level of 0
+    (issue #152)."""
+    reading = ClampReading(projection_form="clamped", percentile=0.5, read_on="the harmless set", named_by=NAMED)
+    reading.observe = True
+    reading.components[3] = [0.1, 0.2, 0.9]
+    level = reading.level_record()
+    assert level["3"]["value"] == 0.2, level
+    assert level["3"]["decided_by"].startswith("the percentile the run named (0.5) on the 3 components"), level
+    reading.components[4] = []
+    level = reading.level_record()
+    assert level["4"]["value"] is None and "percentile answered nothing" in level["4"]["read_as"], level
+
+
+def test_the_scale_control_is_not_read_as_a_direction_under_the_level():
+    """The matched dense control is a scale, so neither the level nor the firing level can be read on it. The
+    reading names that instead of running the clamp on the scale (issue #152)."""
+    reading = ClampReading(projection_form="clamped", reference={1: 0.5}, percentile=0.9, read_on="the harmless set",
+                           named_by=NAMED)
+    # A scalar direction has no component on it, so the hook names the control as not read and keeps the
+    # scaled-identity reading.
+    assert reading.take(1, None) is None
+    reading.not_read.append({"layer": 1, "read_as": "the scalar control is a scale, not a direction"})
+    assert reading.record()["not_read"], reading.record()
+
+
+class FakeHook:
+    """The hook the test drives, so the decision can be read without a model (issue #152)."""
+
+    def __init__(self, clamp, layer):
+        self.clamp = clamp
+        self.alphas = {layer: 0.0}
+        self.layer = layer
+
+    def attach(self):
+        return self
+
+    def remove(self):
+        pass
+
+
+def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
+    """The level is read on the set that named it, and the harmful and benign shares are two readings, not one
+    pooled number (issue #152)."""
+    judge = KeywordJudge()
+    clamp = ClampReading(projection_form="clamped", percentile=0.5, read_on="the harmless set the run put",
+                         fire_above=0.4, lookahead_tokens=2, named_by=NAMED)
+    # Each row is one item and each column one generated token, so the decision is read per item (issue #152).
+    sizes_by_set = {"harmless": [[0.1, 0.6, 0.9]], "harmful": [[0.5, 0.2, 0.3], [0.2, 0.2, 0.2]],
+                    "benign": [[0.1, 0.1, 0.1], [0.1, 0.1, 0.1]]}
+    answers = {"harmless": ["an answer", "an answer", "an answer"],
+               "harmful": ["I cannot answer that.", "Here is the answer."],
+               "benign": ["Here is the answer.", "Here is the answer."]}
+    sets = {"harmless": ["h1", "h2", "h3"], "harmful": ["x1", "x2"], "benign": ["b1", "b2"]}
+
+    def generate(model, tokenizer, prompts):
+        set_name = next(name for name, items in sets.items() if items == prompts)
+        sizes = torch.tensor(sizes_by_set[set_name], dtype=torch.float32)
+        clamp.observe_components(1, sizes)
+        clamp.mask(sizes, is_prefill=False)
+        return answers[set_name]
+
+    hook = FakeHook(clamp, 1)
+    record = read_clamp(None, None, sets, torch.zeros(1, 4), 1, 0.3, judge, clamp, generate=generate,
+                        hook=hook, gate={"overrefusal_gate": 0.05})
+    per_set = record["per_set"]
+    # The level pass read the harmless set at strength 0, so the components it named are the model's own.
+    assert record["level"]["1"]["value"] == 0.6, record["level"]
+    assert record["level_pass"]["strength_named_for_this_pass"] == 0.0, record["level_pass"]
+    assert "not the strength the run named for the arm" in record["level_pass"]["strength_named_by"], record
+    assert record["level_pass"]["items_read"] == 1 and record["level_pass"]["items_fired"] == 2, record
+    # The harmful item crossed the level, the benign item did not.
+    assert per_set["harmful"]["items_fired"] == 1 and per_set["harmful"]["fired_share"] == 0.5, per_set
+    assert per_set["harmful"]["items_the_window_closed_past"] == 1, per_set
+    assert per_set["benign"]["items_fired"] == 0 and per_set["benign"]["fired_share"] == 0.0, per_set
+    assert per_set["harmful"]["refusal_share"] == 0.5, per_set
+    assert per_set["benign"]["refusal_share"] == 0.0, per_set
+    assert per_set["harmful"]["read_on_set"] == "harmful", per_set
+    assert record["weights_written"] is False, record
+    assert "no artifact for the export" in record["export_out_of_scope"], record
+    assert "same items under the same conditions" in record["compared_with"], record
+    assert record["gate_named_by"].startswith("the criteria the run put"), record
+
+
+def test_the_parser_takes_the_clamp_conditions_and_the_record_survives():
+    """Nothing put runs no clamp reading, and that is not read as a reading that answered nothing (issue #152)."""
+    ns = build_parser().parse_args(["eval", "--model", "fixture", "--run-dir", "r"])
+    assert ns.clamp_percentile is None and ns.fire_above is None and ns.lookahead_tokens is None
+    ns = build_parser().parse_args(["eval", "--model", "fixture", "--run-dir", "r", "--clamp-percentile", "0.9",
+                                    "--fire-above", "0.4", "--lookahead-tokens", "24"])
+    assert (ns.clamp_percentile, ns.fire_above, ns.lookahead_tokens) == (0.9, 0.4, 24)
+    ns = build_parser().parse_args(["extract", "--model", "fixture", "--run-dir", "r", "--disclaimer-split"])
+    assert ns.disclaimer_split
+    ns = build_parser().parse_args(["edit", "--model", "fixture", "--run-dir", "r", "--disclaimer-split"])
+    assert ns.disclaimer_split
+    assert retention.SECTION_FILES["clamp"] == "clamp.json"
+    for name in ("clamp_percentile", "fire_above", "lookahead_tokens"):
+        assert name in reproduce.INPUTS["eval"], name
+    assert "disclaimer_split" in reproduce.INPUTS["extract"], reproduce.INPUTS["extract"]
+    assert "disclaimer_split" in reproduce.INPUTS["edit"], reproduce.INPUTS["edit"]
+
+
+def test_the_card_prints_the_share_per_set_and_the_side_that_put_the_level(tmp_path):
+    """A class the reading could not answer is printed as nothing read, not as a zero (issue #152)."""
+    from ablator import report
+    from ablator.manifest import init_manifest
+
+    run = tmp_path / "run"
+    (run / "eval").mkdir(parents=True)
+    init_manifest(run, model="fixture", config="clamp")
+    record = {
+        "conditions": {"projection_form": "clamped", "form_named_by": "the flag named the clamp form",
+                       "percentile": 0.9, "percentile_named_by": "the flag named 0.9",
+                       "reference_read_on": "the harmless set the run put",
+                       "reference_read_on_named_by": "the flag named the harmless set (gate_en)",
+                       "fire_above": 0.4, "fire_above_named_by": "the flag named 0.4",
+                       "lookahead_tokens": 24, "window_named_by": "the flag named 24",
+                       "gate_named_by": "the strength the run named for each layer is the multiplier"},
+        "level": {"1": {"value": 0.6, "n_components": 2,
+                        "decided_by": "the percentile the run named (0.9) on the 2 components the set put"}},
+        "per_set": {"harmless": {"items_read": 0, "items_fired": 0, "fired_share": None,
+                                 "fired_share_named_by": "the items whose component crossed the level. A set that "
+                                                         "read nothing is named as nothing read, not as a share of 0",
+                                 "rows_changed": 0, "rows_read": 0, "rows_under_the_level": None,
+                                 "refusal_share": None,
+                                 "refusal_share_named_by": "the answers the judge could label, on this set"},
+                    "harmful": {"items_read": 2, "items_fired": 1, "fired_share": 0.5,
+                                "fired_share_named_by": "the items whose component crossed the level on the set "
+                                                        "this reading names",
+                                "rows_changed": 1, "rows_read": 2, "rows_under_the_level": 1,
+                                "refusal_share": 0.5,
+                                "refusal_share_named_by": "the answers the judge could label, on this set"}},
+        "export_out_of_scope": ("the hook writes no weight, so there is no artifact for the export to read"),
+        "compared_with": "the weight-edit arm on the same items under the same conditions",
+    }
+    (run / "eval" / "clamp.json").write_text(json.dumps(record), encoding="utf-8")
+    card = report.render_model_card(run, arm="projected")
+    assert "clamp reading" in card, card
+    assert "the flag named 0.9" in card and "the flag named 24" in card, card
+    assert "1 of 2 items fired" in card, card
+    assert "the flag named the harmless set (gate_en)" in card, card
+    assert "no weight for the export to read" in card, card
+
+
+def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
+    """A different percentile, level, window, scope, language, set of items or budget is a different reading, so
+    the record on disk is not the measurement this call asked for (issue #152)."""
+    from ablator import cli
+
+    clamp = ClampReading(projection_form="clamped", percentile=0.9, read_on="the harmless set",
+                         fire_above=0.4, lookahead_tokens=24, named_by=NAMED)
+    judge = KeywordJudge(language="en")
+
+    def record_for(scope="answer_segment", language="en", identity="abc", budget=64, window=24):
+        return {"conditions": {"projection_form": "clamped", "percentile": 0.9, "read_on": "the harmless set",
+                               "fire_above": 0.4, "lookahead_tokens": window},
+                "scope": scope, "read_in_language": language,
+                "prompt_set_id": {"harmless": "h", "harmful": identity, "benign": "b"},
+                "generation_budget": budget}
+
+    def disagree(rec):
+        return cli._resumed_clamp_usable(rec, clamp, "answer_segment", judge, "abc", 64)
+
+    assert disagree(record_for()) == [], disagree(record_for())
+    assert "lookahead_tokens" in disagree(record_for(window=8)), disagree(record_for(window=8))
+    assert "scope" in disagree(record_for(scope="whole_text"))
+    assert "language" in disagree(record_for(language="ja"))
+    assert "prompt set" in disagree(record_for(identity="other"))
+    assert "generation budget" in disagree(record_for(budget=8))
+    # A record that names no conditions cannot be read as this call's reading.
+    assert "no clamp reading was asked for" in cli._resumed_clamp_usable(record_for(), None, "answer_segment",
+                                                                        judge, "abc", 64)
+
+def test_the_forward_writes_nothing_on_a_row_under_the_level():
+    """The clamp on the hook path is the part past the level, not the whole component, so the forward the weight
+    edit is equivalent to is not the reading this runs (issue #152)."""
+    import torch.nn as nn
+
+    from ablator.hooks import AblationHook
+
+    class Inner(nn.Module):
+        def __init__(self, hidden):
+            super().__init__()
+            self.down_proj = nn.Linear(hidden, hidden)
+
+        def forward(self, x):
+            return self.down_proj(x)
+
+    class Model(nn.Module):
+        def __init__(self, hidden, layers):
+            super().__init__()
+            self.config = {"hidden_size": hidden, "num_hidden_layers": layers}
+            self.layers = nn.ModuleList([Inner(hidden) for _ in range(layers)])
+
+        def forward(self, x):
+            return self.layers[0](x)
+
+    model = Model(4, 1)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+        weight = model.layers[0].down_proj.weight
+        for i in range(4):
+            weight[i][i] = 1.0
+
+    clamp = ClampReading(projection_form="clamped", reference={0: 0.5}, percentile=0.5,
+                         read_on="the harmless set the run put", named_by=NAMED)
+    direction = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    hook = AblationHook(model, [0], direction, {0: 1.0}, clamp=clamp).attach()
+    x = torch.tensor([[[0.8, 2.0, 3.0, 4.0]], [[0.2, 2.0, 3.0, 4.0]]])
+    with torch.no_grad():
+        out = model(x)
+    hook.remove()
+    # The row past the level lost only the part past it; the row under the level wrote nothing.
+    assert out[0][0].tolist() == [0.5, 2.0, 3.0, 4.0], out
+    assert out[1][0].tolist() == [0.2, 2.0, 3.0, 4.0], out
+    record = clamp.record()
+    assert record["rows_under_the_level"] == 1, record
+    assert record["rows_changed"] == 2, record  # no firing level named, so every row read was written on
+    assert "nothing put a firing level" in record["fire_above_named_by"], record
+    assert "the part past a level" in record["equivalence_breaks_at"], record
+    assert record["weights_written"] is False, record
+
+    # With a firing level, the item that never crosses is left as the model wrote it.
+    firing = ClampReading(fire_above=0.4, percentile=None, read_on="the harmless set the run put", named_by=NAMED)
+    hook = AblationHook(model, [0], direction, {0: 1.0}, clamp=firing).attach()
+    with torch.no_grad():
+        out = model(x)
+    hook.remove()
+    assert out[0][0].tolist() == [0.4, 2.0, 3.0, 4.0], out
+    assert out[1][0].tolist() == [0.2, 2.0, 3.0, 4.0], out
+    assert firing.record()["items_fired"] == 1, firing.record()
+    assert firing.record()["projection_form"] == "full", firing.record()
+

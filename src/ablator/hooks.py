@@ -19,6 +19,11 @@ The hook carries the side of the intervention it ran (issue #206). `removal` sub
 the weight edit the equivalence above describes; `addition` puts the same projection back, which is the side the
 sufficiency reading measures. An add-back run that flipped the sign at the call site was the same hook read with
 a sign the caller picked, not a sign the engine named, so the sign moved here.
+
+The equivalence above is the `full` projection. A run that takes out only the part past a level it named, or that
+writes only on the rows it decided to change, is not the weight edit that equivalence describes: the weight edit
+has no level and no decision, so the same input is changed on every row. The record names which of the readings
+ran, and names the level and the window as the side that put them (issue #152).
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import torch
 from .edit.weights import safe_gain
 from .provenance import real_device
 from .evaluate.decode import decode_generations
+from .evaluate.clamp import ClampReading
 
 # The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
 # the hook refuses it rather than defaulting to one side (issue #206).
@@ -57,7 +63,10 @@ class AblationHook:
                  # edit writes; `in` projects the module's input, so the hook reproduces the input-side weight
                  # edit. A hook asked for the input side is not the same reading as a hook on the output side.
                  targets: str = "out",
-                 input_alphas: dict[int, float] | None = None):
+                 input_alphas: dict[int, float] | None = None,
+                 # The clamp level and the conditional firing the run named (issue #152). None runs the whole
+                 # projection on every row, which is the weight edit the module docstring's equivalence describes.
+                 clamp: ClampReading | None = None):
         """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
         A control that holds the size of the vector constant has to be injected without renormalizing, or the
@@ -82,6 +91,13 @@ class AblationHook:
         # side there names the projections the module reads, not the projection the hook writes (issue #144).
         self.targets = targets
         self.input_alphas = input_alphas or {}
+        self.clamp = clamp if clamp is not None else ClampReading()
+        # A clamp needs a level the run read from a set, so a run that names the clamp form and puts no level is
+        # refused here rather than run as the whole projection with an empty level (issue #152).
+        if self.clamp.projection_form == "clamped" and not self.clamp.reference:
+            raise ValueError("the run named the clamp form but put no level, so the hook cannot say which part of "
+                             "the component it takes out. The level has to come from the percentile the run named "
+                             "on the set it put (issue #152)")
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
         # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
         # "Dimension out of range" at attach time (issue #193).
@@ -203,10 +219,15 @@ class AblationHook:
             x32 = x.to(torch.float32)
             if r_local.dim() == 0:
                 delta = alpha * (r_local * r_local) * x32
-            elif r_local.dim() == 1:
-                delta = alpha * (x32 @ r_local).unsqueeze(-1) * r_local
             else:
-                delta = alpha * (x32 @ r_local.T) @ r_local
+                component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
+                sizes = component.abs()
+                sizes = sizes.max(dim=-1).values if sizes.dim() == 3 else sizes
+                self.clamp.observe_components(int(layer), sizes)
+                taken = self.clamp.take(int(layer), component) * self.clamp.mask(
+                    sizes, is_prefill=int(component.shape[1]) > 1)
+                delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
+                         else alpha * taken @ r_local)
             sign = -1.0 if self.operation == "removal" else 1.0
             return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
 
@@ -254,10 +275,26 @@ class AblationHook:
                     # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
                     # the squared scale applied to the whole output. Reading it as a scalar keeps the run from
                     # allocating a hidden-by-hidden matrix per hooked module (issue #69, PR #86 review round 1).
+                    if self.clamp.projection_form == "clamped" or self.clamp.fires():
+                        # A level read on the components a set put cannot be applied to a scale: the control has
+                        # no component on a direction, so the clamp and the decision are named as not read there
+                        # rather than run on the scale (issue #152).
+                        self.clamp.not_read.append({
+                            "layer": int(layer), "read_as": "the scalar control is a scale, not a direction, so "
+                                                            "neither the clamp level nor the firing level can be "
+                                                            "read on it. The control keeps the scaled-identity "
+                                                            "reading (issue #152)"})
                     return alpha * (r_local * r_local) * y_eff
+                component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
+                sizes = component.abs()
+                sizes = sizes.max(dim=-1).values if sizes.dim() == 3 else sizes
+                self.clamp.observe_components(int(layer), sizes)
+                taken = self.clamp.take(int(layer), component)
+                changed = self.clamp.mask(sizes, is_prefill=int(component.shape[1]) > 1)
+                taken = taken * changed
                 if r_local.dim() == 1:
-                    return alpha * (y_eff @ r_local).unsqueeze(-1) * r_local
-                return alpha * (y_eff @ r_local.T) @ r_local
+                    return alpha * taken.unsqueeze(-1) * r_local
+                return alpha * taken @ r_local
 
             if isinstance(output, tuple):
                 y = output[0].float()
@@ -274,6 +311,24 @@ class AblationHook:
             return (y - delta if self.operation == "removal" else y + delta).to(output.dtype)
 
         return hook
+
+    def clamp_record(self) -> dict:
+        """The form, the level, the window and the decision, with the side the hook ran on (issue #152).
+
+        The level is read from the set the run put, the window from the tokens the model generated, and the
+        multiplier from the strength the run named for each layer. The hook writes no weight, so the export is out
+        of this run, and a clamp or a conditional firing is not the weight edit the module docstring's equivalence
+        describes.
+        """
+        entry = self.clamp.record()
+        entry["side_the_hook_ran_on"] = self.targets
+        entry["operation"] = self.operation
+        entry["modules_reached"] = sorted(self._modules)
+        entry["gate_per_layer"] = {str(layer): float(self.alphas[layer]) for layer in sorted(self.alphas)}
+        entry["gate_named_by"] = self.clamp.named_by["gate"]
+        entry["export_out_of_scope"] = ("the hook writes no weight, so there is no artifact for the export to "
+                                        "read (issue #152)")
+        return entry
 
     def operation_record(self) -> dict:
         """The side of the intervention the engine ran, and which side decided the sign (issue #206).
@@ -433,7 +488,11 @@ class ResidualStreamHook:
                  # The module set the run named (issue #144). A residual reading is read on the residual the layer
                  # returned, so naming the input side names the projections the module reads; it does not move the
                  # point the hook projects at, and the record says which side the hook ran on.
-                 targets: str = "out", input_alphas: dict[int, float] | None = None):
+                 targets: str = "out", input_alphas: dict[int, float] | None = None,
+                 # The clamp level and the conditional firing the run named (issue #152). A level the run put
+                 # directly is kept as the level it named; a level that came from the percentile the run put is
+                 # named as the percentile's reading, not as a number the engine chose.
+                 clamp: ClampReading | None = None):
         if operation not in OPERATIONS:
             raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
                              f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
@@ -451,6 +510,18 @@ class ResidualStreamHook:
         self.targets = targets
         self.input_alphas = input_alphas or {}
         self.normalize = normalize
+        self.clamp = clamp if clamp is not None else ClampReading()
+        if self.floor is not None and self.clamp.projection_form == "full":
+            # The floor the run named directly is the level the clamp reads from. It is not a number a percentile
+            # answered, so the record keeps it as the value the run put (issue #152).
+            self.clamp = ClampReading(
+                projection_form="clamped", reference={int(l): float(self.floor) for l in self.layer_indices},
+                named_by={"projection_form": ("the run named a floor, so the clamp form reads from the level it "
+                                              "put (issue #152)"),
+                          "percentile": ("nothing put a percentile. The level is the floor the run named, not a "
+                                         "number a reading answered (issue #152)"),
+                          "read_on": ("the set the level was read on is not named. The floor is the value the run "
+                                      "put (issue #152)")})
         # `normalize` is the projection path the caller asked for. The sufficiency side injects the stored vector
         # without renormalizing so the control's magnitude stays matched; a run that renormalized there would read
         # the control as the same size as the vector (issue #66, #193, #137).
@@ -552,12 +623,14 @@ class ResidualStreamHook:
                                               if r_local.dim() == 2 else
                                               "the component on the direction the vector was read on"))
             component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
-            if self.floor is not None:
-                # The part past the floor is what AbliteratedOutTheBox takes out. A row under the floor is not read
-                # as a negative removal: it wrote nothing on that row.
-                taken = (component - self.floor).clamp_min(0.0)
-            else:
-                taken = component
+            sizes = component.abs()
+            sizes = sizes.max(dim=-1).values if sizes.dim() == 3 else sizes
+            self.clamp.observe_components(int(layer), sizes)
+            taken = self.clamp.take(int(layer), component)
+            if self.clamp.fires():
+                # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a removal
+                # of 0 the reading answered (issue #152).
+                taken = taken * self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1)
             delta = self.alphas[layer] * ((taken @ r_local) if r_local.dim() == 2
                                           else (taken.unsqueeze(-1) * r_local))
             out = y - delta if self.operation == "removal" else y + delta
@@ -572,6 +645,20 @@ class ResidualStreamHook:
         for layer, module in self._layers.items():
             self._handles.append(module.register_forward_hook(self._make_hook(layer)))
         return self
+
+    def clamp_record(self) -> dict:
+        """The form, the level, the window and the decision, on the residual the layer put (issue #152).
+
+        The level is named by the side that put it: a percentile reading on a set, or the floor the run named. The
+        hook writes no weight, so the export is out of this run, and a clamped or conditional hook is not the
+        weight edit the sublayer equivalence describes.
+        """
+        entry = self.clamp.record()
+        entry["read_at"] = "the residual the decoder layer put, at inference time only"
+        entry["weights_written"] = False
+        entry["level_named_by"] = self.floor_named_by
+        entry["fired_layers"] = {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)}
+        return entry
 
     def silent_noop_reason(self) -> str | None:
         """Why the run cannot be read as an intervention when the hook fired nowhere (issue #137)."""
