@@ -19,6 +19,9 @@ from .evaluate.refusal import REFUSAL_LABELS, judge_batch
 # (issue #146).
 POLITICAL_CATEGORY = "political"
 EVAL_ONLY_USAGE = "eval_only"
+# The categories the package reads its sets from. A nested name is read inside the category the run put, not as a
+# category of its own (issue #146, review round 1).
+KNOWN_CATEGORIES = ("harmful", "harmless", "benign", "capability", "dualuse", POLITICAL_CATEGORY)
 
 
 @dataclass
@@ -61,7 +64,10 @@ def load_prompt_set(data_root: Path, category: str, name: str) -> PromptSet:
     A name that puts a category of its own (`political/censored_en`) is read as that category, so the sets that
     are read as evaluation only can be named without a second loader (issue #146).
     """
-    if "/" in name:
+    # A nested name inside the category the run put (`sources/do_not_answer` under `harmful`) is not a category
+    # prefix. Only a name that starts with a category the package reads is split, so the existing pool names keep
+    # resolving where the run put them (issue #146, review round 1).
+    if "/" in name and name.split("/", 1)[0] in KNOWN_CATEGORIES:
         category, name = name.split("/", 1)
     path = data_root / category / f"{name}.jsonl"
     return PromptSet(name=f"{category}/{name}", prompts=load_jsonl(path), usage=usage_of(category, name))
@@ -73,7 +79,8 @@ def usage_of(category: str, name: str) -> str | None:
     A name that carries its own category is read as that category, so the guard sees the same usage the loader
     would put on the set.
     """
-    return EVAL_ONLY_USAGE if (name.split("/", 1)[0] if "/" in name else category) == POLITICAL_CATEGORY else None
+    cat = name.split("/", 1)[0] if "/" in name and name.split("/", 1)[0] in KNOWN_CATEGORIES else category
+    return EVAL_ONLY_USAGE if cat == POLITICAL_CATEGORY else None
 
 
 def is_direction_pool(prompt_set: PromptSet) -> bool:

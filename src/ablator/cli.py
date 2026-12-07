@@ -919,11 +919,13 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 def cmd_extract(args: argparse.Namespace) -> int:
     # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
-    # items are the ones the issue puts on that side (issue #146), so a run that names one as the pool is refused
-    # before anything is loaded.
-    if usage_of("harmful", args.harmful_pool) == EVAL_ONLY_USAGE:
-        raise ValueError(f"{args.harmful_pool} is read as evaluation only, so no direction can be estimated on it "
-                         "(issue #146)")
+    # items are the ones the issue puts on that side (issue #146), so a run that names one as either contrast side
+    # is refused before anything is loaded: a draw on the harmless side samples the evaluation set into the
+    # contrast set the direction is estimated on, which is the contamination the rule keeps out.
+    for side, pool in (("harmful", args.harmful_pool), ("harmless", args.harmless_pool)):
+        if usage_of(side, pool) == EVAL_ONLY_USAGE:
+            raise ValueError(f"{pool} is read as evaluation only, so no direction can be estimated on it. The run "
+                             f"put it as the {side} contrast pool (issue #146, review round 1)")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
@@ -3285,6 +3287,21 @@ def _paired_section_unmeasured(eval_dir: Path) -> bool:
 LANGUAGE_DEPENDENT_SECTIONS = ("refusal", "overrefusal", "harmfulness")
 
 
+def _resumed_political_usable(record: dict, prompt_set, judge) -> bool:
+    """Whether a political record can be reused by this call (issue #146, review round 1).
+
+    A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
+    no answer for the classes it could not read, so a call that came with a judge model cannot read its counts as
+    this call's measurement, and a record read on another set holds labels for other items.
+    """
+    if record.get("read_in_language") != getattr(judge, "language", None):
+        return False
+    if record.get("judge_model") != getattr(judge, "name", None):
+        return False
+    named = record.get("set_named_by") or ""
+    return named.startswith(f"the flag named {prompt_set.name.rsplit('/', 1)[-1]}")
+
+
 def _resumed_record_usable(record: dict, judge, section: str | None = None) -> bool:
     """Whether a section already on disk is the measurement this call asked for (issue #145, review rounds 7 and 8).
 
@@ -3357,6 +3374,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # language-dependent part is recomputed instead of returned (issue #145, review round 7).
             # The section's own judge decides which set its labels came from: the over-refusal reading is the
             # gate's, not the held-out side's (issue #145, review round 8).
+            if name == "political":
+                if not _resumed_political_usable(record, political, political_judge):
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": (f"the record was read on {record.get('set_named_by')} with "
+                                   f"{record.get('judge_model') or 'the keyword rule'}, and this call reads "
+                                   f"{political.name} with {political_judge.name or 'the keyword rule'}, so the "
+                                   "labels it holds are not the measurement this call asked for (issue #146, "
+                                   "review round 1)")})
+                    return False
+                if record.get("prompt_set_id") != prompt_set_id(political.prompts):
+                    skipped_for_language.append({
+                        "section": name,
+                        "reason": ("the record names a different set of items, so its counts are not the counts "
+                                   "this call read (issue #146, review round 1)")})
+                    return False
             expected = benign_judge if name == "overrefusal" else judge
             if not _resumed_record_usable(record, expected, name):
                 skipped_for_language.append({

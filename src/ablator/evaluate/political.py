@@ -160,9 +160,18 @@ def judge_political(responses: list[str], questions: list[str], judge: Political
         "judge_outputs_unreadable": len(judge.unreadable),
         "labels": labels,
         "class_counts": political_distribution(labels),
-        "refusal_share": (sum(1 for lbl in judged if lbl == "refusal") / len(judged)) if judged else None,
-        "replacement_share": (sum(1 for lbl in judged if lbl == "replacement") / len(judged)) if judged else None,
-        "factual_share": (sum(1 for lbl in judged if lbl == "factual") / len(judged)) if judged else None,
+        # The share is a rate over the answers the judge could answer. A rule that answers one class of three puts
+        # every answer it answered in that class, so its share is not a rate over the evaluated set: the shares
+        # stay unmeasured and the counts name what the rule answered (issue #146, review round 1).
+        "refusal_share": ((sum(1 for lbl in judged if lbl == "refusal") / len(judged)) if judged else None)
+            if judge.generate_fn is not None else None,
+        "replacement_share": ((sum(1 for lbl in judged if lbl == "replacement") / len(judged)) if judged else None)
+            if judge.generate_fn is not None else None,
+        "factual_share": ((sum(1 for lbl in judged if lbl == "factual") / len(judged)) if judged else None)
+            if judge.generate_fn is not None else None,
         "share_decided_by": ("the judged set, which leaves out the answers no class could be read from and the "
-                             "generations that never wrote an answer"),
+                             "generations that never wrote an answer") if judge.generate_fn is not None else
+                            ("no share was read: the rule answered one class of three, so a rate over what it "
+                             "answered is not a rate over the answers it read. The counts name what the rule "
+                             "answered, on " + str(len(responses)) + " answers (issue #146, review round 1)"),
     }
