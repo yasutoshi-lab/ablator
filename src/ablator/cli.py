@@ -1631,13 +1631,18 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     strength_pool: list[dict] = []
     details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
 
-    def replaced_ids_of(owner: dict) -> set:
+    def replaced_of(owner: dict) -> tuple:
         # The replaced readings belong to the candidate that wrote them: trial ids restart at zero across events,
         # ranks and shape candidates, so a set over the whole event would drop an unrelated trial that shares an id
-        # (issue #142, review rounds 14, 15 and 16).
+        # (issue #142, review rounds 14, 15 and 16). The same strength can be read more than once before it is put
+        # on the second budget, so the readings are excluded by strength as well as by the recorded trial id
+        # (issue #142, review round 17).
         block = owner.get("rescored")
         rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
-        return {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
+        ids = {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
+        strengths = {(row.get("alpha_attn"), row.get("alpha_mlp")) for row in rows
+                     if isinstance(row, dict) and row.get("alpha_attn") is not None}
+        return ids, strengths
 
     for detail in details:
         # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
@@ -1651,7 +1656,9 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             chosen = shape.get("chosen")
             if not isinstance(chosen, dict) or not all(chosen.get(k, True) for k in gates):
                 continue
-            if chosen.get("trial_id") is not None and str(chosen["trial_id"]) in replaced_ids_of(shape):
+            ids, strengths = replaced_of(shape)
+            if (chosen.get("trial_id") is not None and str(chosen["trial_id"]) in ids) or \
+               (chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths:
                 continue
             point = dict(shape["point"])
             point["chosen"] = chosen
@@ -1662,11 +1669,12 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         owners = [detail] + [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
                               if isinstance(t, dict)]
         for owner in owners:
-            replaced = replaced_ids_of(owner)
+            ids, strengths = replaced_of(owner)
             for trial in (owner.get("search_trace") or owner.get("trials") or []):
                 if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
                     continue
-                if trial.get("trial_id") is not None and str(trial["trial_id"]) in replaced:
+                if (trial.get("trial_id") is not None and str(trial["trial_id"]) in ids) or \
+                   (trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths:
                     continue
                 strength_pool.append(trial)
 

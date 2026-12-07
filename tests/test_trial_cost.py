@@ -432,6 +432,19 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
                                            dict(good, trials=[dict(good, trial_id=0, refusal_rate=0.02)])])
     got3 = seed_trials_from_study(cand)
     assert len(got3) == 1 and got3[0]["refusal_rate"] == 0.02
+    # The same strength can be read more than once before it is put on the second budget. A short reading of a
+    # rescored strength is not a measurement the source study ranked, so every reading of that strength is excluded,
+    # not only the trial the block names (issue #142, review round 17).
+    dup = tmp_path / "dup"
+    dup.mkdir()
+    manifest_mod.init_manifest(dup, model="m", config="test", seed=0)
+    manifest_mod.append_event(dup, manifest_mod.load(dup), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.4, alpha_mlp=0.0, refusal_rate=0.01),
+                                            dict(good, trial_id=1, alpha_attn=0.4, alpha_mlp=0.0, refusal_rate=0.05),
+                                            dict(good, trial_id=2, alpha_attn=0.6, alpha_mlp=0.0, refusal_rate=0.2)],
+                              rescored=[dict(good, trial_id=0, alpha_attn=0.4, alpha_mlp=0.0,
+                                             trial={"trial_id": 2})])
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(dup)] == ["2"]
 
     empty = tmp_path / "empty"
     empty.mkdir()

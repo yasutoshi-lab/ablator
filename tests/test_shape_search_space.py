@@ -384,3 +384,22 @@ def test_the_shape_search_decides_on_the_count_the_run_measured(tiny_model_and_t
     assert search.m_tests == 1
     assert result["m_tests"] == planned
     assert "gates and its selection decided on" in result["m_tests_read_on"]["decided_on_named_by"]
+
+
+def test_a_seeded_shape_point_that_reaches_the_sample_threshold_still_shapes_the_categorical():
+    """Four seed points are enough for the sample threshold, but none of them is a point this run measured, so the
+    good part is empty. A categorical-only search that then draws at random reads as a search that used nothing it
+    was given (issue #142, review round 17)."""
+    import random
+
+    from ablator.edit.sampler import ShapeTPE
+
+    sampler = ShapeTPE(key_fn=lambda p: -p.get("score", 0.0), feasible_fn=lambda p: True,
+                       fixed={"position": 0.5, "half_width": 0.3, "min_weight": 0.0})
+    for i in range(4):
+        point = {"kernel": "cosine", "point_id": f"s{i}"}
+        sampler.observe(point)
+        sampler.seeded_ids.add(id(point))
+    draw = sampler.propose(random.Random(2))
+    assert draw["point"]["kernel"] == "cosine"
+    assert "a point another study put" in draw["named_by"]["kernel"]

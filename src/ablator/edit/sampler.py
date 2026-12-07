@@ -407,9 +407,20 @@ class ShapeTPE:
             # put on the good side (issue #140, review round 1).
             present = [c for c in choices if good_counts[c]]
             if not present:
-                point[name] = rng.choice(choices)
-                named[name] = (f"the good part held no point with this {name}, so the value is a draw from the "
-                               "space the run was given, not a choice the density could make")
+                # When the sample has no point this run measured, the value another study put is what the run can
+                # draw. A seed pool that reaches the sample threshold leaves the good part empty, so a categorical
+                # search that ignores the seeded value reads as a search that used nothing it was given (issue
+                # #142, review round 17).
+                seeded_cat = [p.get(name) for p in seeded if p.get(name) in choices]
+                if seeded_cat:
+                    point[name] = rng.choice(seeded_cat)
+                    named[name] = (f"the good part held no point this run measured, so the {name} is the value a "
+                                   "point another study put, read as the initial point this run drew. The point is "
+                                   "not read as this run's good part (issue #142, review round 17)")
+                else:
+                    point[name] = rng.choice(choices)
+                    named[name] = (f"the good part held no point with this {name}, so the value is a draw from the "
+                                   "space the run was given, not a choice the density could make")
                 continue
             best_c = max(present, key=lambda c: math.log(good_counts[c]) - math.log(max(rest_counts[c], 1e-12)))
             point[name] = best_c
