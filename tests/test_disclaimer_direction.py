@@ -119,5 +119,7 @@ def test_a_split_edit_that_named_the_disclaimer_reading_applies_both_stages(tiny
     # decided on; the stage ran at the strength it searched on that row alone (issue #152, review round 1).
     disclaimer_stage = edit["taxonomy_stages"][-1]
     assert disclaimer_stage["rows"] == [2, 3], disclaimer_stage
-    assert "not one of the rows the K was decided on" in edit.get("stage_order_named_by", ""), edit
-    assert "1..2 (deflection stage)" in edit.get("stage_order_named_by", ""), edit
+    order = (edit.get("module_stats") or {}).get("stage_order_named_by", "")
+    assert "not one of the rows the K was decided on" in order, edit
+    assert "1..2 (deflection stage)" in order, edit
+    assert "then 2..3 (disclaimer stage)" in order, edit
