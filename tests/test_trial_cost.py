@@ -1130,9 +1130,10 @@ def test_the_seed_set_is_read_on_the_candidate_that_put_the_reading(tmp_path):
     manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
                               rank_trials=[cand_a, cand_b])
     picked = seed_trials_from_study(study)
-    # Candidate b's short reading is not a point the study could have chosen, and candidate a's full reading is
-    # named only inside its own block.
-    assert picked == [], picked
+    # Candidate b's short reading is not a point the study could have chosen. Candidate a's full reading is named
+    # inside its own block, so it is read through candidate a, not through the number another candidate put on the
+    # event's flattened list (issue #142, review round 24).
+    assert [str(t["trial_id"]) for t in picked] == ["1"], picked
 
 
 def test_the_anchor_names_the_side_that_decided_the_positions():
