@@ -4406,7 +4406,7 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     # A pair holds one tensor per target, so a fused parameter the scope reached has no pair. The record names
     # those parameters apart from the pairs it wrote, and the write is not read as reproducing an edit that
     # acted on them (issue #132, PR #167 review round 1).
-    omitted = fused_omitted(model, segments, modules, kernel)
+    omitted = fused_omitted(model, segments, modules, kernel, excluded=excluded_layers)
     record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
     record["fused_not_written"] = omitted
     # A pair is a delta on the weight, so the biases the edit projected are not in the write either (issue #262).

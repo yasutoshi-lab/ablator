@@ -706,3 +706,53 @@ def test_the_hidden_width_is_read_from_the_block_the_config_put_it_on():
     blind = find_edit_modules(Stub(SimpleNamespace(hidden_size=None)), "shared", targets="out+qkv")
     assert blind["attn_in"] == []
     assert any("put no hidden width" in e.get("reason", "") for e in blind["excluded"])
+
+
+def test_a_fused_parameter_on_an_excluded_layer_is_not_named_as_an_omitted_edit():
+    """A fused expert parameter on a layer the record names as excluded was not edited, so the adapter that writes
+    nothing there reproduces the recorded edit, and the write is not read as incomplete for that parameter
+    (issue #132's rule, issue #263, issue #144 review round 10).
+    """
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.edit.weights import find_edit_modules
+    from ablator.adapter_export import fused_omitted
+
+    class Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = nn.Parameter(torch.randn(4, 6, 8))
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+            self.mlp = nn.Module()
+            self.mlp.experts = Experts()
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+            self.config = SimpleNamespace(num_hidden_layers=1, model_type="qwen3_moe", hidden_size=8,
+                                          num_experts=4)
+
+    model = Stub()
+    modules = find_edit_modules(model, "all", targets="out+qkv")
+    r = torch.zeros(8, dtype=torch.float32)
+    r[0] = 1.0
+    r = r / r.norm()
+    segments = [{"label": "row 0", "rows": r, "alpha_attn": 1.0, "alpha_mlp": 1.0, "alpha_in": 0.5}]
+    kernel = torch.ones(1)
+    # The parameter is reached on the layer the run read, so the pair form cannot hold it and the write names it.
+    assert fused_omitted(model, segments, modules, kernel)
+    # The same strength on a layer the record names as excluded edited nothing there, so the adapter that writes
+    # nothing there is the recorded edit.
+    assert fused_omitted(model, segments, modules, kernel, excluded=[0]) == {}
+    # A strength of zero puts nothing on the weight, so there is nothing to name as missing either.
+    zero = [dict(s, alpha_mlp=0.0) for s in segments]
+    assert fused_omitted(model, zero, modules, kernel) == {}
