@@ -57,6 +57,7 @@ from .data import (
     split_contrast_and_eval,
 )
 from .edit.acquire import ACQUISITIONS, acquire
+from .edit import scorers
 from .edit.kernel import KERNELS, excluded_layers, kernel_weights
 from .edit.kernel import kernel_weights as make_kernel, shape_reading
 from .edit.sampler import SHAPE_DIMS
@@ -1688,6 +1689,13 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # measured both a shape and a strength would come to (issue #142, review round 11). A study whose trials all
     # failed a gate puts no seed: its failed strengths were never judged as points that study could have chosen
     # (issue #142, review round 12).
+    # The points are ranked on the measure the source study ranked its own choices on. A study that put its
+    # selection rule on another measure, or read no rule, is not read as a study that minimized refusal here:
+    # an energy-maximizing study would seed its lowest-energy points under a refusal ranking, which are not the
+    # points it preferred (issue #142, review round 19). A record that names no rule is read as the rule every
+    # recorded run used.
+    rule = next((d.get("selection_rule") for d in details if d.get("selection_rule")), None)
+
     def ranked(pool: list[dict], key: tuple[str, ...]) -> list[dict]:
         """The best points in the space, read as the points the source study put.
 
@@ -1698,7 +1706,12 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         """
         seen: set = set()
         out: list[dict] = []
-        for trial in sorted(pool, key=lambda t: (t.get("refusal_rate") is None, t.get("refusal_rate") or 0.0)):
+        def rank(t: dict) -> tuple:
+            if rule is None:
+                return (t.get("refusal_rate") is None, t.get("refusal_rate") or 0.0)
+            return scorers.rule_key(t, rule)
+
+        for trial in sorted(pool, key=rank):
             # The point is read as the parts the record names for it. A trial that names none of them carries no
             # point to compare, so it stands as its own reading rather than joining the ones beside it.
             named = tuple(trial.get(f) for f in key if f in trial)

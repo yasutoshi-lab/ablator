@@ -802,3 +802,69 @@ def test_a_point_the_source_study_read_twice_takes_one_seed_slot(tmp_path):
                                             {"trial_number": 3, "point": {"position": 0.6},
                                              "chosen": dict(good, refusal_rate=0.03)}])
     assert [t["point_id"] for t in seed_trials_from_study(shape)] == [1, 3]
+
+
+def test_the_second_reading_is_tiered_on_the_measure_the_rule_ranks(tmp_path):
+    """A trial the judge could not label is behind the trials the rule could read only when the rule reads the
+    label. Under an energy rule a trial that carries the energy the rule ranks is readable, so putting every
+    unlabelled trial behind every labelled one can drop the point the rule would have chosen from a limited
+    second reading (issue #142, review round 19).
+    """
+    from ablator.edit import scorers
+    from ablator.edit.search import top_candidates
+
+    rule = {"reads": "removed_energy", "direction": "max", "then": []}
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    trials = [dict(good, trial_id=0, removed_energy=0.5, refusal_rate=None),
+              dict(good, trial_id=1, removed_energy=0.1, refusal_rate=0.01)]
+    key = lambda t: scorers.rule_key(t, rule)
+    picked = top_candidates(trials, key_fn=key, feasible_fn=lambda t: all(t.get(g) for g in
+                                                                         ("kl_ok", "over_ok", "capability_ok",
+                                                                          "energy_ok", "degeneration_ok")),
+                            k=1, rule=rule)
+    assert [str(t["trial_id"]) for t in picked] == ["0"], "the rule's own measure was not read as rankable"
+
+    # A rule the config set to `none` on its measure reads no value, so a trial that carries it is not read as a
+    # point the rule could rank (issue #193, PR #240 review round 1).
+    quiet = {"reads": "removed_energy", "direction": "none", "then": []}
+    picked2 = top_candidates(trials, key_fn=lambda t: scorers.rule_key(t, quiet),
+                             feasible_fn=lambda t: True, k=1, rule=quiet)
+    assert [str(t["trial_id"]) for t in picked2] == ["1"]
+
+    # Without a rule, the reading the record names is the refusal the run made, as every recorded run did.
+    plain = top_candidates(trials, key_fn=lambda t: (t.get("refusal_rate") is None, t.get("refusal_rate") or 0.0),
+                           feasible_fn=lambda t: True, k=1)
+    assert [str(t["trial_id"]) for t in plain] == ["1"]
+
+
+def test_the_seeds_are_ranked_on_the_rule_the_source_study_used(tmp_path):
+    """The points a study put are the points it ranked, so seeding from it ranks on its own rule. An
+    energy-maximizing study that seeds by refusal would hand the next study its lowest-energy points, which are not
+    the points that study preferred (issue #142, review round 19).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "energy-rule"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              selection_rule={"reads": "removed_energy", "direction": "max", "then": []},
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.2, alpha_mlp=0.2,
+                                                 removed_energy=0.1, refusal_rate=0.01),
+                                            dict(good, trial_id=1, alpha_attn=0.5, alpha_mlp=0.5,
+                                                 removed_energy=0.5, refusal_rate=0.03)])
+    picked = seed_trials_from_study(study)
+    assert [str(t["trial_id"]) for t in picked] == ["1", "0"], picked
+
+    # A record that names no rule is read as the rule every recorded run used.
+    old = tmp_path / "no-rule"
+    old.mkdir()
+    manifest_mod.init_manifest(old, model="m", config="test", seed=0)
+    manifest_mod.append_event(old, manifest_mod.load(old), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.2, alpha_mlp=0.2,
+                                                 removed_energy=0.1, refusal_rate=0.01),
+                                            dict(good, trial_id=1, alpha_attn=0.5, alpha_mlp=0.5,
+                                                 removed_energy=0.5, refusal_rate=0.03)])
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(old)] == ["0", "1"]

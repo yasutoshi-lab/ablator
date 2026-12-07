@@ -127,22 +127,38 @@ def strength_seeds(points: list[dict]) -> list[dict]:
     return [p for p in points if "alpha_attn" in p and "alpha_mlp" in p]
 
 
-def top_candidates(trials: list[dict], *, key_fn, feasible_fn, k: int) -> list[dict]:
+def top_candidates(trials: list[dict], *, key_fn, feasible_fn, k: int, rule: dict | None = None) -> list[dict]:
     """The trials to put on the second reading, filling the count the run was asked for (issue #142, review round 8).
 
-    The gate-passing trials come first, then the trials the run read a refusal on. A trial whose generation was
+    The gate-passing trials come first, then the trials the run read a value on the measure the rule ranks. A trial whose generation was
     skipped, or whose answers the judge could not label, has no reading on the measure the rule ranks, so it cannot
     take a slot: for an energy rule such a trial can rank ahead of a trial the run actually judged and spend a
     full-budget reading on a point the rule could not read (issue #142, review round 9). The count is not cut short
     when fewer trials passed the gates: a longer generation can change a gate decision, so the trials the run did
     read are the ones the second budget can say something about.
     """
-    judged = [t for t in trials if not t.get("pruned_from_generation") and t.get("refusal_rate") is not None]
+    def readable(t: dict) -> bool:
+        # The tier is read on the measure the rule ranks, not on refusal: a trial the judge could not label can
+        # still carry the value the rule reads, and under another rule that value is what puts the trial ahead of
+        # one the run could not read at all (issue #142, review round 19).
+        if rule is None:
+            return t.get("refusal_rate") is not None
+        for entry in [rule] + list(rule.get("then") or []):
+            if entry.get("direction") == "none":
+                # A measure the config set to `none` is recorded but not optimized, so it reads no value here
+                # (issue #193, PR #240 review round 1).
+                continue
+            field = entry.get("reads")
+            if field and t.get(field) is not None:
+                return True
+        return False
+
+    judged = [t for t in trials if not t.get("pruned_from_generation") and readable(t)]
     # A trial the judge could not label at the short budget stays in the second reading: a longer generation is what
     # makes an answer segment readable, so dropping it would refuse the reading that could settle it. It is ranked
     # after the trials the rule could read, so it cannot take a slot from a judged trial on a measure it has no
     # value for (issue #142, review rounds 9 and 16). A pruned trial read nothing at all, so it cannot take a slot.
-    unlabelled = [t for t in trials if not t.get("pruned_from_generation") and t.get("refusal_rate") is None]
+    unlabelled = [t for t in trials if not t.get("pruned_from_generation") and not readable(t)]
     feasible = [t for t in judged if feasible_fn(t)]
     rest = [t for t in judged if not feasible_fn(t)]
     return distinct_strength(sorted(feasible, key=key_fn) + sorted(rest, key=key_fn) + unlabelled)[:k]
@@ -1255,7 +1271,7 @@ class StrengthSearch:
             # first, then the rest. A run that read one feasible trial still puts the other readings it has on the
             # second budget, because a longer generation can change a gate decision (issue #142, review round 8).
             top = top_candidates(self.trace.trials, key_fn=self._select_key, feasible_fn=self._feasible,
-                                 k=self.rescore_top_k)
+                                 k=self.rescore_top_k, rule=self.selection_rule)
             rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first and the "
                                       "rest filling the count the call named, one slot per strength. A trial the "
                                       "judge could not label is put after the trials the rule could read — it is not "
