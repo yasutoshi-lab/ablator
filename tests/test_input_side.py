@@ -253,8 +253,8 @@ def test_the_input_hook_keeps_the_input_dtype_and_the_operation_the_run_named(ti
     out_remove = removed._make_input_hook(0)(q, (x,))
 
     assert out_add[0].dtype == torch.bfloat16 and out_remove[0].dtype == torch.bfloat16
-    moved_add = (out_add[0].to(torch.float32) - x.to(torch.float32)) @ r
-    moved_remove = (out_remove[0].to(torch.float32) - x.to(torch.float32)) @ r
+    moved_add = ((out_add[0].to(torch.float32) - x.to(torch.float32)) @ r).sum()
+    moved_remove = ((out_remove[0].to(torch.float32) - x.to(torch.float32)) @ r).sum()
     assert float(moved_add) > 0.0 and float(moved_remove) < 0.0, "the input hook ignored the operation it named"
 
 

@@ -1313,7 +1313,8 @@ def apply_edit(
                 # different projection, and on a grouped-query `k_proj` or `v_proj` the residual width is not the
                 # second axis, so it cannot be formed at all (issue #144, review round 1).
                 left_all = r_read
-                proj_all = W_base.to(compute) @ r_read.to(compute).transpose(-1, -2)
+                # `proj_all` stays row-major, the shape the row list is read on: one value per basis row.
+                proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
             else:
                 left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
             # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
