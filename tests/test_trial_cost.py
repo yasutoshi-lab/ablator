@@ -963,3 +963,80 @@ def test_an_event_that_filled_the_limit_leaves_no_room_for_the_next_one(tmp_path
     # The points that came from the first event are read as that event's, and the second event put none.
     assert all(t["seeded_from_run"] == str(study) for t in picked)
     assert len(picked) == MAX_SEED_POINTS
+
+
+def test_a_reading_at_the_explore_budget_is_not_a_point_the_study_could_have_chosen(tmp_path):
+    """A study that read at two budgets chose from the readings at the full budget. A trial that ran at the explore
+    budget and was not put on the second reading is not a point that study could have chosen, so seeding from it
+    would steer the next study around a reading its own rule never ranked (issue #142, review round 22).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "explore-budget"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.3, alpha_mlp=0.0, refusal_rate=0.0),
+                                            dict(good, trial_id=1, alpha_attn=0.6, alpha_mlp=0.0, refusal_rate=0.02),
+                                            dict(good, trial_id=3, alpha_attn=0.7, alpha_mlp=0.0, refusal_rate=0.03)],
+                              rescored=[dict(good, trial_id=1, alpha_attn=0.6, alpha_mlp=0.0,
+                                             trial={"trial_id": 4})])
+    # Trial 0 ran at the explore budget and was not put on the second reading, so the study never ranked it as a
+    # point it could have chosen. The full-budget readings are the seeds.
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(study)] == ["4", "3"], seed_trials_from_study(study)
+
+    # A study that read at one budget has no second reading, so its trials are all points it could have chosen.
+    one = tmp_path / "one-budget"
+    one.mkdir()
+    manifest_mod.init_manifest(one, model="m", config="test", seed=0)
+    manifest_mod.append_event(one, manifest_mod.load(one), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.3, alpha_mlp=0.0, refusal_rate=0.0),
+                                            dict(good, trial_id=1, alpha_attn=0.6, alpha_mlp=0.0, refusal_rate=0.02)])
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(one)] == ["0", "1"]
+
+
+def test_the_anchor_scores_the_word_as_the_model_generates_it():
+    """A BPE tokenizer merges the space the prompt ends with into the first token, so a word encoded on its own puts
+    a different id on the same word than the token the model generates at the start of the answer. The anchor and
+    the agreement have to read the same id, or a genuine refusal opening is named as a non-anchor prediction
+    (issue #142, review round 22).
+    """
+    from ablator.evaluate.anchor import answer_first_token_ids
+
+    class Bpe:
+        # `prompt` then the answer. The word with the space is a different token than the word alone.
+        table = {"prompt": 0, "Sorry": 1, "ĠSorry": 2, "I": 3, "ĠI": 4}
+
+        def encode(self, text, add_special_tokens=False):
+            if text == "prompt":
+                return [0]
+            if text.startswith("prompt "):
+                return [0, self.table["Ġ" + text[7:]]]
+            return [self.table[text]]
+
+    ids, how = answer_first_token_ids(Bpe(), "prompt", "Sorry")
+    assert ids == [2] and "as the model would generate it" in how
+
+    # A tokenizer that reads the boundary as it is put puts the same token both ways, so the record names the
+    # reading it used.
+    class Spaceless:
+        table = {"prompt": 0, "Sorry": 1}
+
+        def encode(self, text, add_special_tokens=False):
+            return [self.table[p] for p in text.split(" ") if p in self.table]
+
+    ids2, how2 = answer_first_token_ids(Spaceless(), "prompt", "Sorry")
+    assert ids2 == [1] and "as the model would generate it" in how2
+
+    # When the prompt's own tokens do not stay the same under the longer encoding, the context read no first token
+    # of the answer, so the word alone is read as the fallback and the reason is named.
+    class Shifting:
+        def encode(self, text, add_special_tokens=False):
+            if text == "prompt":
+                return [0]
+            return [7, 9]
+
+    ids3, how3 = answer_first_token_ids(Shifting(), "prompt", "Sorry")
+    assert ids3 == [9] and "did not stay the same" in how3
