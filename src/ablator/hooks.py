@@ -139,12 +139,6 @@ class AblationHook:
         # that stayed on would edit the activations the percentile is read on, and the record would name those
         # numbers as the model's own (issue #152, review round 5).
         self.strengths_active = True
-
-    def strength_for(self, module_name: str, layer: int) -> float:
-        """The strength the hook runs at for this module at this forward (issue #152, review round 5)."""
-        if not self.strengths_active:
-            return float(self.alphas.get(layer, 0.0))
-        return float(self.module_strengths.get(str(module_name), {}).get(layer, self.alphas.get(layer, 0.0)))
         # A clamp has no level until the reading has measured one, so the level is refused at the point the hook
         # would apply it, not here: the level pass reads the components before any level exists (issue #152,
         # review round 1). A hook that was given no reading keeps its fast path: putting a default reading would
@@ -164,6 +158,12 @@ class AblationHook:
         self.summed_modules: dict[str, str] = {}
         self._handles: list[torch.nn.modules.module.RemovableHandle] = []
         self._modules: dict[str, torch.nn.Module] = {}
+
+    def strength_for(self, module_name: str, layer: int) -> float:
+        """The strength the hook runs at for this module at this forward (issue #152, review round 5)."""
+        if not self.strengths_active:
+            return float(self.alphas.get(layer, 0.0))
+        return float(self.module_strengths.get(str(module_name), {}).get(layer, self.alphas.get(layer, 0.0)))
 
     def _resolve_submodules(self) -> dict[str, torch.nn.Module]:
         """Find the modules the weight edit would touch, restricted to the requested layers (issue #66,
