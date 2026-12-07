@@ -815,8 +815,8 @@ def test_the_second_reading_is_tiered_on_the_measure_the_rule_ranks(tmp_path):
 
     rule = {"reads": "removed_energy", "direction": "max", "then": []}
     good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
-    trials = [dict(good, trial_id=0, removed_energy=0.5, refusal_rate=None),
-              dict(good, trial_id=1, removed_energy=0.1, refusal_rate=0.01)]
+    trials = [dict(good, trial_id=0, alpha_attn=0.4, alpha_mlp=0.1, removed_energy=0.5, refusal_rate=None),
+              dict(good, trial_id=1, alpha_attn=0.3, alpha_mlp=0.2, removed_energy=0.1, refusal_rate=0.01)]
     key = lambda t: scorers.rule_key(t, rule)
     picked = top_candidates(trials, key_fn=key, feasible_fn=lambda t: all(t.get(g) for g in
                                                                          ("kl_ok", "over_ok", "capability_ok",
