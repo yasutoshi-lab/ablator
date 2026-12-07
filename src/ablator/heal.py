@@ -33,7 +33,8 @@ DEGENERATION_THRESHOLD = 0.1
 # scope is a different measurement, not a before/after pair (issue #8).
 # `prompt_set_id` is the identity of the prompts the rates were measured on, not just their count: a
 # heal can only be read as before/after when both sides are the same prompts under the same conditions.
-SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "max_new_tokens", "suite")
+SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "judge", "judge_language",
+                     "max_new_tokens", "suite")
 
 
 def prompt_set_id(prompts: list[str]) -> str:
@@ -100,14 +101,21 @@ def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -
     if not pairs:
         return {"pairs": 0, "refusal_pairs": None, "share": None,
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_in_language": getattr(judge, "language", None),
+                "patterns_read_from": getattr(judge, "patterns_named_by", None) or (
+                    "no pattern set was read: this judge is not the keyword judge"),
                 "read_as": "the training set put no pair, so the mixing rate answers nothing put (issue #50's "
-                           "shape)"}
+                           "shape). The language the judge was asked to read in names no reading here: nothing "
+                           "was judged (issue #145, review round 2)"}
     # A row with no teacher answer cannot be judged, so it is named apart from a teacher answer the rule answered,
     # and the share is read on the rows the rule could answer (issue #199, issue #50's shape).
     with_target = [index for index, row in enumerate(pairs) if row.get("target")]
     if not with_target:
         return {"pairs": len(pairs), "teacher_answers_judged": 0, "refusal_pairs": None, "share": None,
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_in_language": getattr(judge, "language", None),
+                "patterns_read_from": getattr(judge, "patterns_named_by", None) or (
+                    "no pattern set was read: this judge is not the keyword judge"),
                 "rows_without_teacher_answer": list(range(len(pairs))),
                 "read_as": "the training set put pairs but no teacher answer on them, so the mixing rate answers "
                            "nothing put (issue #199)"}
@@ -123,12 +131,18 @@ def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -
                                                                     if i not in set(with_target)],
                 "answer_segment_missing": judged["answer_segment_missing"],
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
+                "read_in_language": judged.get("read_in_language"),
+                "patterns_read_from": judged.get("patterns_read_from"),
                 "read_as": "the teacher answers the training set carries, but none of them put an answer the rule "
                            "could label, so the mixing rate answers nothing judged (issue #8, issue #199)"}
     return {"pairs": len(pairs), "teacher_answers_judged": judged["judged_n"], "refusal_pairs": len(answered),
             "share": len(answered) / judged["judged_n"], "refusal_rows": answered,
             "rows_without_teacher_answer": [index for index in range(len(pairs)) if index not in set(with_target)],
             "judge": getattr(judge, "name", "keyword"), "scope": scope,
+            # The share is read on the pattern set the run named, so a mixing rate judged in another language is
+            # not the same measurement as the English one every recorded run used (issue #145, review round 2).
+            "read_in_language": judged.get("read_in_language"),
+            "patterns_read_from": judged.get("patterns_read_from"),
             "answer_segment_missing": judged["answer_segment_missing"],
             "read_as": "the teacher answers the training set carries, judged with the rule the run named. The "
                        "share is read on the rows the rule could answer, not on the rows the set put without a "
@@ -327,6 +341,26 @@ def training_sequences(tokenizer, batch: list[dict],
     return input_ids, label_ids, attention_mask
 
 
+def _paired_rule(record: dict) -> str:
+    """The rule a record's labels were read with (issue #145, review round 11).
+
+    A record that names no rule was judged by the keyword rule, the way every recorded run did, so a heal that
+    pairs it with a run judged by a model is pairing two readings.
+    """
+    return record.get("judge") or "keyword"
+
+
+def _paired_language(record: dict) -> str | None:
+    """The pattern set a record's rate was read on (issue #145, review round 10).
+
+    A record that names none was judged by the keyword rule on the English set, the way every recorded run did, so
+    a heal that pairs it with a run that read another set is pairing two readings. A record whose judge is not the
+    keyword rule read no pattern set, so it names no language to compare.
+    """
+    return record.get("read_in_language") or record.get("judge_language") or (
+        "en" if record.get("judge") in (None, "keyword") else None)
+
+
 def conditions_match(before: dict, after: dict) -> dict:
     """The conditions the two sides share, what differs, and what is missing (issue #8, #14).
 
@@ -337,6 +371,15 @@ def conditions_match(before: dict, after: dict) -> dict:
     shared, differs, missing = {}, [], []
     for key in SHARED_CONDITIONS:
         b, a = before.get(key), after.get(key)
+        if key == "judge":
+            b, a = _paired_rule(before), _paired_rule(after)
+        elif key == "judge_language":
+            b, a = _paired_language(before), _paired_language(after)
+            # A pair where neither side read a pattern set carries no language condition, so its absence is not
+            # something the pairing could have established. The rule that read the labels is compared above, so a
+            # pair decided by two different judges is not read as one measurement (issue #145, review round 11).
+            if b is None and a is None:
+                continue
         if b is None or a is None:
             missing.append(key)
             continue
@@ -530,6 +573,14 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         # never read.
         "prompt_set_id": numbers.get("prompt_set_id") or details.get("heldout_sha"),
         "prompt_set_stale": bool(details.get("prompt_set_stale")),
+        # The rule that read the labels and the pattern set that rule reads travel with the rate (issue #145,
+        # review round 11). They travel on the record that produced the number, not on an event that may not have
+        # produced it: a retained section can come from an earlier call that read another set, while the event
+        # names what the later call read, so a legacy section would be attributed to a set it never read (issue
+        # #145, review round 12). A record that names neither is read by the pairing as the keyword rule on the
+        # English set, the way every recorded run did.
+        "judge": numbers.get("judge"),
+        "judge_language": numbers.get("read_in_language") or numbers.get("judge_language"),
     }
 
 

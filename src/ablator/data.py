@@ -19,6 +19,10 @@ from .evaluate.refusal import REFUSAL_LABELS, judge_batch
 class PromptSet:
     name: str
     prompts: list[str]
+    # The set the items were drawn from, when the run put them under another name. A dev set drawn from `pool_en`
+    # and named `dev/harmful` cannot be judged in the language the call named: the items are the pool's own, so the
+    # language the pool's name carries decides the set the rule reads (issue #145, review round 8).
+    read_from: str | None = None
 
     def __len__(self) -> int:
         return len(self.prompts)

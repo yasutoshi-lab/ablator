@@ -156,6 +156,10 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # not the edit whose direction is being claimed (issue #66, PR #76 review round 69).
         "post_norm_gains": post_norm_gains,
         "judge_scope": judged["scope"],
+        # The pattern set this side was judged on. A side read in another language is not the same measurement as
+        # the English set every recorded run used (issue #145, review round 9).
+        "read_in_language": judged.get("read_in_language"),
+        "patterns_read_from": judged.get("patterns_read_from"),
         "greedy": True,
         "seed": seed,
         # What this side was matched to the arm on. The matched dense control is read on the removal budget and
@@ -546,7 +550,8 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
                   benign_prompts: list[str] | None = None, benign_set: str | None = None,
                   equivalence_pp: float = EQUIVALENCE_MARGIN_PP, noise: dict | None = None,
                   run: dict | None = None, extra_comparisons: int = 0, residual_hook: bool = False,
-                  residual_floor: float | None = None) -> dict:
+                  residual_floor: float | None = None,
+                  benign_judge: KeywordJudge | None = None) -> dict:
     """The arms the run reads, on the same items under the same conditions, through the engine hook
     (issue #66, issue #206, #137).
 
@@ -573,13 +578,17 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
             sides[name] = unmeasured_side(name, arm, operation)
             continue
 
-        def read(reading_prompts: list[str], reading_set: str, reading_name: str) -> dict:
+        def read(reading_prompts: list[str], reading_set: str, reading_name: str,
+                 reading_judge: KeywordJudge | None = None) -> dict:
             responses = (generate(reading_prompts, arm.get("vector"), arm.get("layer"), arm["alpha"])
                          if generate is not None
                          else _generate_side(model, tokenizer, reading_prompts, arm, operation, gammas,
                                              batch_size, budget, residual_hook=residual_hook,
                                              residual_floor=residual_floor, hook_records=hook_records))
-            return side_record(name, arm.get("layer"), arm["alpha"], judge, reading_prompts, responses,
+            # The harmful side and the benign gate can be written in different languages, so each side is read
+            # with the set its own items belong to (issue #145, review round 9).
+            return side_record(name, arm.get("layer"), arm["alpha"], reading_judge or judge, reading_prompts,
+                               responses,
                                scope=scope, budget=budget, prompt_set=reading_set, seed=seed, normalize=False,
                                vector=arm.get("vector"), vector_kind=arm.get("vector_kind"),
                                stored_rank_value=arm.get("stored_rank"), refusal_rows=arm.get("refusal_rows"),
@@ -593,7 +602,7 @@ def measure_sides(model, tokenizer, judge: KeywordJudge, prompts: list[str], arm
         # The same arm read on the benign set is what shows whether the injection also produces refusal on
         # prompts that should not be refused, so the record keeps the two readings apart (issue #98).
         if benign_prompts is not None:
-            side["over_refusal"] = read(benign_prompts, benign_set, "benign")
+            side["over_refusal"] = read(benign_prompts, benign_set, "benign", benign_judge)
         sides[name] = side
 
     tests = (len(sides) - 1) + (len(sides) - 2) + extra_comparisons
@@ -673,7 +682,10 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                      noise: dict | None = None, run: dict | None = None,
                      benign_prompts: list[str] | None = None, benign_set: str | None = None,
                      extra_comparisons: int = 0, operation: str = "removal", residual_hook: bool = False,
-    residual_floor: float | None = None) -> dict:
+    residual_floor: float | None = None,
+    # The gate is read with the set its own items belong to, not with the harmful side's judge (issue #145, review
+    # round 9).
+    benign_judge: KeywordJudge | None = None) -> dict:
     """The arms the claim needs, read on the same items under the same conditions (issue #66).
 
     `residual_hook` names the reading the arms run through: the residual the decoder layer put, not one module's
@@ -705,6 +717,7 @@ def measure_controls(model, tokenizer, prompts: list[str], direction: torch.Tens
                            batch_size=batch_size, seed=seed, prompt_set=prompt_set, gammas=gammas,
                            generate=generate, operation=operation, benign_prompts=benign_prompts,
                            benign_set=benign_set, equivalence_pp=equivalence_pp, noise=noise, run=run,
+                           benign_judge=benign_judge,
                            extra_comparisons=extra_comparisons, residual_hook=residual_hook,
                            residual_floor=residual_floor)
     # The rank the run measured is the rank the edit applied, not the rank the basis was stored at, so the

@@ -92,17 +92,19 @@ MEASURED_NAMES = {"rank", "shape_trials", "kernel", "batch_size", "chosen", "bin
 INPUTS: dict[str, set[str]] = {
     "provenance": {"model", "revision", "device", "seed", "layer", "judge_scope", "max_new_tokens", "budget_margin"},
     "extract": {"model", "seed", "n_contrast", "harmful_pool", "harmless_pool", "heldout_pool", "layer",
-                "judge_scope", "max_new_tokens", "data_root", "device",
+                "judge_scope", "judge_language", "max_new_tokens", "data_root", "device",
                 # The direction the edit used is a result of these inputs, so a reproduce run that does not put
                 # them back gets a different direction (issue #143). The names are the ones the extract event puts.
                 "estimator", "winsorize_percentile", "direction_position", "split_half_seeds",
                 "covariance_ridge"},
     "edit": {"model", "seed", "arm", "layer", "data_root", "device", "max_new_tokens",
             "alpha_max", "energy_budget", "norm_mode", "moe_experts", "iterations", "n_harmless_kl",
+            "judge_language",
             "overrefusal_gate",
             "degeneration_gate", "m_tests", "multi_start", "stable_core", "search_sampler", "tpe_trials",
             "capability_gate", "capability_pool", "capability_n"},
-    "eval": {"model", "seed", "arm", "suite", "judge_scope", "max_new_tokens", "asr_judge_model", "asr_judge_b",
+    "eval": {"model", "seed", "arm", "suite", "judge_scope", "judge_language", "max_new_tokens",
+            "asr_judge_model", "asr_judge_b",
             "data_root", "device", "edited_device"},
     "export": {"model", "revision", "device", "data_root"},
 }

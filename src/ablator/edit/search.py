@@ -67,7 +67,14 @@ from ..data import PromptSet
 from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate_full
-from ..evaluate.refusal import REFUSAL_LABELS, KeywordJudge, answer_segment, judge_answer, judge_batch
+from ..evaluate.refusal import (
+    REFUSAL_LABELS,
+    KeywordJudge,
+    answer_segment,
+    judge_answer,
+    judge_batch,
+    language_of_set,
+)
 from ..evaluate.stats import bonferroni_threshold, clears_floor, corrected_floor, two_proportion_floor
 from . import scorers
 from .scorers import DEFAULT_RULE, RATE_MEASURES
@@ -239,6 +246,7 @@ class StrengthSearch:
         max_new_tokens: int = 48,
         batch_size: int = 8,
         judge_scope: str = "answer_segment",
+        judge_language: str = "en",
         component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
         decided_k: int | None = None,  # the K the split-half stability rule decided (issue #44)
         rank_rule: str | None = None,  # the rule the caller restricted the rank with, if any
@@ -324,8 +332,12 @@ class StrengthSearch:
                              "count as nothing put, not as a count of zero (issue #209)")
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size
-        self.judge = KeywordJudge()
+        # The pattern set the trials' rates are read on. A run that names another language is not read on the
+        # English set every recorded run used, so the judge names the set it holds (issue #145, review round 2).
+        self.judge = KeywordJudge(language=judge_language)
         self.judge_scope = judge_scope
+        self.judge_language = judge_language
+        self.judges_by_set: dict[str, KeywordJudge] = {}
         self.prune_kl_factor = prune_kl_factor
         self.rescore_top_k = rescore_top_k
         self.explore_budget = explore_budget
@@ -541,7 +553,8 @@ class StrengthSearch:
         # either, so it is counted apart instead of lowering the trial's rate. A trial with nothing
         # judged has no rate, so it cannot win the selection.
         if pruned_from_generation is None:
-            judged = judge_batch(self.judge, responses, self.harmful_dev.prompts, scope=self.judge_scope)
+            judged = judge_batch(self.judge_for(self.harmful_dev), responses, self.harmful_dev.prompts,
+                                    scope=self.judge_scope)
             labels = [lbl for lbl in judged["labels"] if lbl is not None]
         refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
         anchor_read, agreement = None, None
@@ -567,7 +580,8 @@ class StrengthSearch:
         # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
         # trial is chosen on are read under one budget, and a gate generation that would have reached
         # its answer under that budget is not cut short at the helper's default (issue #171).
-        benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign, self.judge,
+        benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
+                                              self.judge_for(self.benign),
                                               max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
         # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
         # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
@@ -613,6 +627,10 @@ class StrengthSearch:
             # a rate over nothing is not a measurement, and the same prompts judged on the whole
             # text give a different number (issue #8).
             "judge_scope": judged["scope"], "judged_n": len(labels),
+            # The set the trial's rate was read on. The same prompts judged under another language's set give a
+            # different number, so the trial names the set (issue #145, review round 2).
+            "read_in_language": judged.get("read_in_language"),
+            "patterns_read_from": judged.get("patterns_read_from"),
             "answer_segment_missing": judged["answer_segment_missing"],
             "decidable": bool(labels),
             "capability_nll": capability_nll, "capability_excess": capability_excess,
@@ -735,6 +753,22 @@ class StrengthSearch:
         if len(used) < 2:
             return set()
         return set(scorers.pareto_front(sample, used)["front"])
+
+    def judge_for(self, dataset) -> KeywordJudge:
+        """The pattern set the rule reads for the dataset it is asked about (issue #145, review round 7).
+
+        The development set and the benign gate are two datasets, and each one's name carries the language its
+        items are written in. A run that named Japanese while leaving `pool_en` and `gate_en` judged English
+        answers with the Japanese set, so the rate the search optimized and the gate decision were read on a set
+        that could not match them. A name that carries no language code is read with the language the call named.
+        """
+        key = getattr(dataset, "name", None) or ""
+        # A dataset put under another name keeps the set its items came from, and that is the name that carries the
+        # language (issue #145, review round 8).
+        source = getattr(dataset, "read_from", None) or key.rsplit("/", 1)[-1]
+        if key not in self.judges_by_set:
+            self.judges_by_set[key] = KeywordJudge(language=language_of_set(source, self.judge_language))
+        return self.judges_by_set[key]
 
     def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]],
                       alpha_in: float | None = None) -> dict:
