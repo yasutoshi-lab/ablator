@@ -57,6 +57,7 @@ from .data import (
     split_contrast_and_eval,
 )
 from .edit.acquire import ACQUISITIONS, acquire
+from .edit import scorers
 from .edit.kernel import KERNELS, excluded_layers, kernel_weights
 from .edit.kernel import kernel_weights as make_kernel, shape_reading
 from .edit.sampler import SHAPE_DIMS
@@ -1588,6 +1589,232 @@ def _refuse(args: argparse.Namespace, run_dir: Path, manifest: dict, event: str,
     return 1
 
 
+MAX_SEED_POINTS = 3
+# The two samplers read different spaces, so each gets its own points: a study that measured both a shape and a
+# strength can put points in both, and a shared limit would let one space take the other's slots (issue #142,
+# review round 11).
+
+
+def no_choice_trials(result: dict) -> list[dict]:
+    """The trials a run that chose nothing read, in the shape its search kept them (issue #142, review rounds 5
+    and 7).
+
+    The plain search keeps a trace, the rank search keeps its trials per rank, and the shape search keeps them per
+    candidate. A run whose every trial was pruned has no choice, but the readings that made it choose nothing — the
+    KL past the multiple, and which trials were skipped — have to survive in the record, or the run cannot be read
+    as a run that measured something. An entry that is not a trial is not carried as one, and a run that read
+    nothing is carried as nothing read.
+    """
+    trials = [t for t in (result.get("trace") or []) if isinstance(t, dict)]
+    if not trials:
+        trials = [t for rank in (result.get("rank_trials") or []) for t in rank.get("trials") or []
+                  if isinstance(t, dict)]
+    if not trials:
+        trials = [t for shape in (result.get("shape_trials") or []) for t in (shape.get("trials") or [])
+                  if isinstance(t, dict)]
+    return trials
+
+
+def seed_trials_from_study(source: Path) -> list[dict]:
+    """The points an earlier study put, as the initial points this run can draw around (issue #142).
+
+    The seeds are the points that study could have chosen under its own gates: a trial that failed a gate there is
+    not a promising point of its range, so ranking on the refusal rate alone can put a failed point ahead of every
+    feasible one (issue #142, review round 6). The gate flags read here are that run's readings, not this run's, so
+    the record keeps them apart. An event that read nothing seeds nothing.
+    """
+    events = manifest_mod.load(source).get("events") or []
+    gates = ("kl_ok", "over_ok", "capability_ok", "energy_ok", "degeneration_ok")
+    # The points are read per event: trial ids restart at zero across events, ranks and candidates, so a set of
+    # replaced ids built over the whole record would drop an unrelated trial that shares an id (issue #142, review
+    # round 15).
+    # Each point is read with the rule the event that put it recorded, so a study directory with two edit events
+    # that ranked on different measures does not rank the later event's points by the earlier one's rule (issue
+    # #142, review round 20).
+    shape_pool: list[tuple[int, dict | None, dict]] = []
+    strength_pool: list[tuple[int, dict | None, dict]] = []
+    details = [e.get("details") or {} for e in events if e.get("event") == "edit"]
+
+    def replaced_of(owner: dict) -> tuple:
+        # The replaced readings belong to the candidate that wrote them: trial ids restart at zero across events,
+        # ranks and shape candidates, so a set over the whole event would drop an unrelated trial that shares an id
+        # (issue #142, review rounds 14, 15 and 16). The same strength can be read more than once before it is put
+        # on the second budget, so the readings are excluded by strength as well as by the recorded trial id
+        # (issue #142, review round 17).
+        block = owner.get("rescored")
+        rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
+        ids = {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
+        strengths = {(row.get("alpha_attn"), row.get("alpha_mlp")) for row in rows
+                     if isinstance(row, dict) and row.get("alpha_attn") is not None}
+        # The reading that stands in for a replaced strength is the one the study ranked on, so it is kept even
+        # though it carries the same strength (issue #142, review round 17).
+        kept = {str(row["trial"]["trial_id"]) for row in rows if isinstance(row, dict)
+                and isinstance(row.get("trial"), dict) and row["trial"].get("trial_id") is not None}
+        if isinstance(block, dict) and block.get("top_k") is not None and block.get("explore_budget") is not None:
+            # A record that names a count of 0 or less on either side read no second reading, so its trials are
+            # read as the readings the generation budget the call produced, not as short readings a rescore would
+            # have replaced (issue #142, review round 5).
+            two = int(block["top_k"]) > 0 and int(block["explore_budget"]) > 0
+        else:
+            two = bool(rows)
+        return ids, strengths, kept, two
+
+    for event_number, detail in enumerate(details):
+        # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
+        # strength trial carries no dimension of this run's space, so reading only the strength trials would leave
+        # the shape sampler with nothing to draw around (issue #142, review round 9). A shape point carries the
+        # gates on the trial that study measured it on, not on itself, so a point with no trial behind it read no
+        # gate and is not read as a point that study could have chosen (issue #142, review round 10).
+        # The second reading is read on the whole event: a candidate that named no full reading contributed no
+        # point that study could have chosen, and a trial the event's flattened trace lists without its candidate's
+        # block cannot be read apart from the candidate that measured it (issue #142, review rounds 22 and 23).
+        candidates = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                      if isinstance(t, dict)]
+        owners = [detail] + candidates
+        event_two_stage = False
+        event_kept: set[str] = set()
+        event_short: set[str] = set()
+        candidate_rescored = False
+        for owner in owners:
+            ids, _, kept, two = replaced_of(owner)
+            event_two_stage = event_two_stage or two
+            event_kept |= kept
+            event_short |= ids
+            if owner is not detail and two:
+                candidate_rescored = True
+        for shape in detail.get("shape_trials") or []:
+            if not isinstance(shape, dict) or not isinstance(shape.get("point"), dict):
+                continue
+            chosen = shape.get("chosen")
+            if not isinstance(chosen, dict) or not all(chosen.get(k, True) for k in gates):
+                continue
+            ids, strengths, kept, _ = replaced_of(shape)
+            held = str(chosen.get("trial_id"))
+            # A study that read at two budgets chose from the readings at the full budget. A trial that ran at the
+            # explore budget and was not put on the second reading is not a point that study could have chosen, so
+            # seeding from it would steer the next study around a reading its own rule never ranked (issue #142,
+            # review rounds 22 and 23). A point that belongs to a candidate is checked against that candidate's own
+            # set, because an id the record puts is a number inside the list it sits on (issue #142, review round
+            # 24).
+            if event_two_stage and held not in kept:
+                continue
+            if held in ids or ((chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths and held not in kept):
+                continue
+            point = dict(shape["point"])
+            point["chosen"] = chosen
+            point["point_id"] = shape.get("trial_number")
+            # The measure the ranking reads is the value that study read on the point, not a value this run read.
+            point["refusal_rate"] = chosen.get("refusal_rate")
+            shape_pool.append((event_number, detail.get("selection_rule"), point))
+        # A no-choice event stores the flattened trace next to the trials each candidate measured. The trials in
+        # the flattened list carry no rescore provenance, so they are read through the candidate that measured
+        # them, where the second reading is named; a feasible short trial that was never eligible for the
+        # full-budget choice is not a point that study could have chosen (issue #142, review rounds 13 and 23).
+        candidates = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                      if isinstance(t, dict)]
+        owners = [detail] + candidates
+        for owner in owners:
+            ids, strengths, kept, _ = replaced_of(owner)
+            # A candidate's own list is read against that candidate's set. On the event's flattened list, a number
+            # a candidate named as its short reading is read as that short reading, not as a full reading another
+            # candidate put under the same number (issue #142, review round 24).
+            against = kept if owner is not detail else (event_kept - event_short)
+            # A candidate's own list, and the reading its block names as the one put on the second budget, are the
+            # trials it measured. The event's flattened list is a copy of the candidates' readings: when a candidate
+            # put a reading on the second budget, a number on the copy cannot be read as that candidate's reading,
+            # so the copy is not read as its own owner (issue #142, review round 24).
+            if owner is detail and event_two_stage and candidate_rescored:
+                continue
+            # A candidate's own list and the reading its own block names are the trials it measured; the event's
+            # block names readings by number only, so its list is read as the trials, not with the block's entries
+            # added again (issue #142, review rounds 2 and 24).
+            for trial in ((owner.get("search_trace") or owner.get("trials") or [])
+                          + ([row["trial"] for row in (owner.get("rescored") or [])
+                              if isinstance(row, dict) and isinstance(row.get("trial"), dict)]
+                             if owner is not detail else [])):
+                if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
+                    continue
+                held = str(trial.get("trial_id"))
+                # The same reading as above: only the full-budget readings were in the set that study chose from.
+                if event_two_stage and held not in against:
+                    continue
+                if held in ids or ((trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths
+                                   and held not in kept):
+                    continue
+                strength_pool.append((event_number, detail.get("selection_rule"), trial))
+
+    # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
+    # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that
+    # measured both a shape and a strength would come to (issue #142, review round 11). A study whose trials all
+    # failed a gate puts no seed: its failed strengths were never judged as points that study could have chosen
+    # (issue #142, review round 12).
+    # The points are ranked on the measure the study that put them ranked its own choices on. A study that put
+    # its selection rule on another measure, or read no rule, is not read as a study that minimized refusal here:
+    # an energy-maximizing study would seed its lowest-energy points under a refusal ranking, which are not the
+    # points it preferred (issue #142, review rounds 19 and 20). A record that names no rule is read as the rule
+    # every recorded run used.
+    def measures_of(t: dict) -> dict:
+        # A shape point carries the measures that study read on the trial it measured the point on, not on itself,
+        # so a rule that reads energy or KL sees nothing on the outer point and the ranking falls back to the order
+        # the record lists them in (issue #142, review round 20).
+        return t.get("chosen") or t
+
+    def rank_of(rule: dict | None, t: dict) -> tuple:
+        read = measures_of(t)
+        if rule is None:
+            return (read.get("refusal_rate") is None, read.get("refusal_rate") or 0.0)
+        return scorers.rule_key(read, rule)
+
+    def ranked(pool: list[tuple[int, dict | None, dict]], key: tuple[str, ...]) -> list[dict]:
+        """The best points in the space, read as the points the source study put.
+
+        The same point can be put twice: a search reevaluates its stage winner, and a reading the run replaced
+        stands in for the trial that wrote it. Counting one point once keeps the limit from spending its slots on
+        one point, which would leave the next study without the other promising readings it could have drawn
+        around (issue #142, review round 18).
+
+        Points are ordered within the event that put them, on the rule that event recorded, and the events are
+        read in the order the record lists them: two events that ranked on different measures cannot be put in one
+        ordering, because a measure one rule reads is not the value the other rule ranked (issue #142, review
+        round 20).
+        """
+        seen: set = set()
+        out: list[dict] = []
+        by_event: dict[int, list[tuple[dict | None, dict]]] = {}
+        for event_number, rule, trial in pool:
+            by_event.setdefault(event_number, []).append((rule, trial))
+        for event_number in sorted(by_event):
+            for rule, trial in sorted(by_event[event_number], key=lambda pair: rank_of(pair[0], pair[1])):
+                # The point is read as the parts the record names for it. A trial that names none of them carries
+                # no point to compare, so it stands as its own reading rather than joining the ones beside it.
+                named = tuple(trial.get(f) for f in key if f in trial)
+                if named:
+                    if named in seen:
+                        continue
+                    seen.add(named)
+                out.append(dict(trial))
+                if len(out) == MAX_SEED_POINTS:
+                    break
+            if len(out) == MAX_SEED_POINTS:
+                # The limit is on the points in the space, so an event that filled it is not read as a place the
+                # later events can still add to. Stopping only the inner loop would let a following event put a
+                # point in, and the pool would grow past the count the rule names (issue #142, review round 21).
+                break
+        return out
+
+    seeded = ranked(shape_pool, ("position", "half_width", "min_weight", "kernel", "acquisition")) + \
+             ranked(strength_pool, ("alpha_attn", "alpha_mlp"))
+    for t in seeded:
+        t["seeded_from_run"] = str(source)
+        t["measured_by_this_run"] = False
+        t["gates_read_by"] = ("the earlier run. This run reads the point as an initial point it can draw around, "
+                              "not as a measurement it made (issue #142, review rounds 4 and 6)")
+        t["read_from"] = ("the shape trials that study put, as the point the shape space can draw around"
+                          if any(d in t for d in ("position", "half_width", "min_weight"))
+                          else "the strength trials that study put")
+    return seeded
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -1618,6 +1845,45 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # at a blend of 0 (issue #136).
     if getattr(args, "transplant_classification", None) and getattr(args, "transplant_blend", None) is None:
         print("REFUSED: the transplant arm was named without a blend, so no tensor was written (issue #136)")
+        return 2
+
+    # A multiple below 1 puts the pruning threshold below the gate itself, so a trial that could have won the
+    # selection would be skipped before its refusal was read (issue #142, review round 3). Read before the model
+    # is loaded, so a call that cannot run is refused without computing.
+    if getattr(args, "prune_kl_factor", None) is not None and args.prune_kl_factor < 1.0:
+        print(f"REFUSED: --prune-kl-factor {args.prune_kl_factor} is below 1, so the skip threshold is below the "
+              "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
+        return 2
+
+    # The two-stage reading is one reading with two sides, so naming only one leaves the run with no short reading
+    # or no second reading, and the record would say nothing about what it read. A count of 0 or less puts no
+    # trial on the second reading, and a short budget equal to the full one is not a second reading at all
+    # (issue #142, review round 5). Read before the model is loaded.
+    top_k, short_budget = getattr(args, "rescore_top_k", None), getattr(args, "explore_budget", None)
+    if top_k is not None or short_budget is not None:
+        if top_k is None or short_budget is None:
+            print("REFUSED: --rescore-top-k and --explore-budget are the two sides of one reading, so naming only "
+                  "one of them leaves the run nothing to read at the short budget or nothing to read again "
+                  "(issue #142)", file=sys.stderr)
+            return 2
+        if top_k < 1 or short_budget < 1:
+            print(f"REFUSED: --rescore-top-k {top_k} and --explore-budget {short_budget} have to be at least 1. "
+                  "A count of 0 or less puts no trial in front of the choice (issue #142)", file=sys.stderr)
+            return 2
+        if short_budget >= args.max_new_tokens:
+            print(f"REFUSED: --explore-budget {short_budget} is not shorter than the generation budget "
+                  f"--max-new-tokens {args.max_new_tokens}, so the run read one budget twice and not two. The "
+                  "record keeps the two readings apart only when they are two readings (issue #142)",
+                  file=sys.stderr)
+            return 2
+
+    # The binary search has no sample, so it has no place to draw a point from an earlier study around. A run that
+    # named such points would report points it never used (issue #142, review rounds 3 and 5).
+    if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
+        print(f"REFUSED: --seed-from-study names initial points for the sampler, but this run reads the "
+              f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample and draws "
+              "around nothing. Run with --search-sampler tpe, or without --seed-from-study (issue #142)",
+              file=sys.stderr)
         return 2
 
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
@@ -1724,6 +1990,21 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The layers the call took out of the edit set (issue #140). A name the call put is not a layer the shape
     # reached at zero, and a layer the model does not have is not an exclusion.
     excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
+    # The points an earlier run measured, put on the sampler before this run draws (issue #142).
+    seeded: list[dict] = []
+    seed_named_by = None
+    if args.seed_from_study:
+        named_source = Path(args.seed_from_study)
+        seeded = seed_trials_from_study(named_source)
+        # A study that read nothing seeds nothing, and the record says that instead of writing a seed block the
+        # run could not have used (issue #142, review round 6).
+        seed_named_by = (f"the run dir the call named ({named_source}). "
+                         + ("Its event carried no point that study could have chosen under its own gates, so the "
+                            "sampler put no initial point on the sample. This is not read as a study whose top "
+                            "trials were nothing read."
+                            if not seeded else "Its points are read as the trials that study could have chosen, "
+                                               "under that study's own gates (issue #142, review rounds 7 and 12)."))
+
     # Kernel center follows the selected direction layer when one was chosen.
     direction_layer = manifest.get("direction_layer")
     half_width = args.kernel_half_width if args.kernel_half_width is not None else 0.4
@@ -1874,6 +2155,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # record does not carry a strength the run never reached (issue #141).
             "edit_applied": result.get("edit_applied", True),
             "choice_read_on": result.get("choice_read_on"),
+            # A study that named points but carried none is named as nothing seeded, not as a study whose top
+            # trials were nothing read (issue #142, review round 6).
+            "seed_from_study_named_by": seed_named_by,
         }
 
     def _no_choice(result: dict) -> int:
@@ -1882,9 +2166,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         The run had a rule, and the rule chose nothing. Writing the strength the ordering would have produced as
         the run's choice would read a tie as a decision the rule did not make.
         """
+        # The trials the run read are carried into the event. A run that pruned every trial before its refusal was
+        # read has no choice, but the readings that made it choose nothing — the KL past the multiple, and which
+        # trials were skipped — have to survive in the record, or the run cannot show why it applied nothing
+        # (issue #142, review round 5). The shape and rank searches keep their trials per candidate and per rank,
+        # so every shape of the trace is carried, and an entry that is not a trial is not carried as one (issue
+        # #142, review rounds 6 and 7).
+        trials = no_choice_trials(result)
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
+                                  # An empty trace is carried as nothing read, not as a placeholder entry the event
+                                  # would then read as a trial (issue #142, review round 6).
+                                  search_trace=trials,
                                   # The space the run searched and the trials that read no direction are kept, so a
                                   # run that searched and chose nothing is not read as a run that measured zero on
                                   # every point (issue #140).
@@ -1892,6 +2186,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   m_tests_read_on=result.get("m_tests_read_on"),
                                   shape_trials=result.get("shape_trials"),
                                   layers_excluded=excluded_layers(num_layers, excluded),
+                                  # A run that chose nothing still has to say which trials it read at which budget,
+                                  # and which points another study put, so the record can be read and reproduced
+                                  # from a no-choice event as well. The rank search keeps its rescore blocks per
+                                  # rank, so they are carried with the ranks they belong to (issue #142, review
+                                  # rounds 8 and 9).
+                                  rescored=result.get("rescored"),
+                                  rank_trials=result.get("rank_trials"),
+                                  seeded_from=result.get("seeded_from"),
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
@@ -1951,6 +2253,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             objectives_named_by_config=obj_cfg["objective_named_by_the_config"],
             # The layers the call took out of the edit set (issue #140).
             exclude_layers=excluded,
+            # The cost rules the call named (issue #142). A run that named nothing reads every trial it measures.
+            prune_kl_factor=args.prune_kl_factor, rescore_top_k=args.rescore_top_k,
+            explore_budget=args.explore_budget, anchor_measure=args.anchor_measure, seed_from=seeded,
         )
 
     edit_direction = direction
@@ -2375,6 +2680,28 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   if args.alpha_in is not None else
                                   "the call named no strength for the input side"),
         "input_side_decided_by": result.get("input_side_decided_by"),
+        # The cost rules the call named, and the trials it skipped or re-read (issue #142).
+        "prune_kl_factor_named_by": ("the multiple the call named" if args.prune_kl_factor is not None
+                                     else "the call named no multiple, so no trial was pruned"),
+        # The cost rules the call named, and the trials it skipped or re-read (issue #142).
+        "prune_kl_factor_named_by": ("the multiple the call named" if args.prune_kl_factor is not None
+                                     else "the call named no multiple, so no trial was pruned"),
+        # The rescore reading is carried by the search that ran the trials. A rank or shape search calls the trial
+        # search inside each candidate, so the block has to come from the reading the choice was made on, not from
+        # the outer call alone (issue #142, review round 3).
+        # The rescore reading is carried by the search that ran the trials. A rank or shape search calls the trial
+        # search inside each candidate, so the block has to name the candidate each reading came from: a flat block
+        # over the outer call cannot say which candidate's trials were read at which budget (issue #142, review
+        # round 3).
+        "rescored": result.get("rescored") or [t.get("rescored") for t in
+                                                (result.get("shape_trials") or result.get("rank_trials") or [])
+                                                if t.get("rescored")],
+        "rescored_read_on": ("the trials the run measured at the full budget, named per candidate when the search "
+                             "ran a rank or shape search over candidates (issue #142, review round 3)"),
+        "seeded_from": result.get("seeded_from"),
+        "seed_from_study_named_by": seed_named_by,
+        "anchor_measure_named_by": ("the flag the call named" if args.anchor_measure else
+                                    "the run did not read the anchor"),
         "non_monotonic": result.get("non_monotonic", False),
         # Whether the run's points could have shown a violation: a bisection without the grid cannot, so its
         # `non_monotonic: false` is not a reading that the assumption held (issue #257, PR #324 review round 2).
@@ -2462,6 +2789,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # call overwrote the `edit` block (issue #141, #20).
         objective=result.get("objective"),
         **scorer_block,
+        # The readings a later run seeds from have to be in the per-call event. The top-level `edit` block is
+        # replaced by a second edit in the same run dir, so reading the record back would attribute a measurement
+        # to a call that did not make it (issue #142, review round 14).
+        shape_trials=result.get("shape_trials"),
+        rank_trials=result.get("rank_trials"),
+        rescored=result.get("rescored"),
+        seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
         non_monotonic=result.get("non_monotonic", False),
         monotonicity_checked=result.get("monotonicity_checked", False),
@@ -3091,7 +3425,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     direction = direction[: edit_cfg.get("rank", direction.shape[0])]
                 _afe(edited_model, direction, edit_cfg["alpha_attn"], edit_cfg["alpha_mlp"], kernel,
                      modules_e, norm_mode=edit_cfg.get("norm_mode", "none"),
-                     input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel))
+                     # A layer the record names as excluded was not read by the run, so this replay writes no
+                     # strength on it (issue #140's rule, issue #144 review round 12).
+                     input_alphas=_input_strengths(edit_cfg, edit_cfg, kernel),
+                     excluded=(edit_cfg.get("layers_excluded") or {}).get("excluded"))
             # The rows the intervention wrote are not something the strengths can produce, so a reconstruction that reads
             # the recorded edit back has to put them on the model it measures (issue #134, review round 6).
             replayed_arm = router_arm.replay_recorded_arm(edited_model, manifest.get("edit", {}))
@@ -6090,6 +6427,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help=">0: extended search over kernel shape with this many trials (phase 5). A single "
                         "direction only: a stored basis is searched over its rank, so the flag is refused on "
                         "one (issue #292)")
+    p.add_argument("--prune-kl-factor", type=float, default=None,
+                   help="a trial whose KL is past this multiple of the budget skips the refusal generation. The "
+                        "skip is recorded with the KL, and a pruned trial is not read as a trial that refused "
+                        "nothing (issue #142)")
+    p.add_argument("--rescore-top-k", type=int, default=None,
+                   help="re-read this many top trials at the full budget after the search ran on --explore-budget. "
+                        "The choice is made on the values the full budget read, and the two budgets are recorded "
+                        "apart (issue #142)")
+    p.add_argument("--explore-budget", type=int, default=None,
+                   help="the generation budget the search reads on. With --rescore-top-k the trials are read again "
+                        "at --max-new-tokens, and the choice is made on those values (issue #142)")
+    p.add_argument("--anchor-measure", action="store_true",
+                   help="read the refusal anchor's log probability at the first token next to the judged "
+                        "generation, and record the agreement between the two (issue #142)")
+    p.add_argument("--seed-from-study", default=None,
+                   help="a run dir whose top trials seed the sampler's initial points. They are named as "
+                        "measurements of the earlier run, not of this one (issue #142)")
     p.add_argument("--iterations", type=int, default=6,
                    help="binary search iterations per stage. Each iteration evaluates one trial "
                         "(KL + refusal + over-refusal), so this is the cost knob: a small value "
