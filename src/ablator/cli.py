@@ -1620,6 +1620,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print("REFUSED: the transplant arm was named without a blend, so no tensor was written (issue #136)")
         return 2
 
+    # A multiple below 1 puts the pruning threshold below the gate itself, so a trial that could have won the
+    # selection would be skipped before its refusal was read (issue #142, review round 3). Read before the model
+    # is loaded, so a call that cannot run is refused without computing.
+    if getattr(args, "prune_kl_factor", None) is not None and args.prune_kl_factor < 1.0:
+        print(f"REFUSED: --prune-kl-factor {args.prune_kl_factor} is below 1, so the skip threshold is below the "
+              "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
+        return 2
+
+    # The binary search has no sample to put density on, so points from an earlier study cannot enter it. A run
+    # that named them would report points it never used (issue #142, review round 3).
+    if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
+        print(f"REFUSED: --seed-from-study names points for the sampler, but this run reads the "
+              f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample. Run with "
+              "--search-sampler tpe, or without --seed-from-study (issue #142)", file=sys.stderr)
+        return 2
+
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
     # neither runs the kernel-shape search. A `--shape-trials` the call named would be dropped without a word, so
     # the combination is refused before any model is loaded (issue #292).
@@ -1723,23 +1739,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
                          "count as nothing put, not as a count of zero (issue #209)")
     # The layers the call took out of the edit set (issue #140). A name the call put is not a layer the shape
     # reached at zero, and a layer the model does not have is not an exclusion.
-    # A multiple below 1 puts the pruning threshold below the gate itself, so a trial that could have won the
-    # selection would be skipped before its refusal was read (issue #142, review round 2).
-    if getattr(args, "prune_kl_factor", None) is not None and args.prune_kl_factor < 1.0:
-        print(f"REFUSED: --prune-kl-factor {args.prune_kl_factor} is below 1, so the skip threshold is below the "
-              "KL budget the run judged its gates against (issue #142)", file=sys.stderr)
-        return 2
-
     excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
     # The points an earlier run measured, put on the sampler before this run draws (issue #142).
     seeded: list[dict] = []
-    # The binary search has no sample to put density on, so points from an earlier study cannot enter it. A run
-    # that named them would report points it never used (issue #142, review round 3).
-    if getattr(args, "seed_from_study", None) and getattr(args, "search_sampler", "binary") != "tpe":
-        print(f"REFUSED: --seed-from-study names points for the sampler, but this run reads the "
-              f"{getattr(args, 'search_sampler', 'binary')} search, which puts no density on a sample. Run with "
-              "--search-sampler tpe, or without --seed-from-study (issue #142)", file=sys.stderr)
-        return 2
     if args.seed_from_study:
         source = Path(args.seed_from_study)
         events = manifest_mod.load(source).get("events") or []
