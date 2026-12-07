@@ -111,8 +111,11 @@ class ClampReading:
             raise ValueError(f"the clamp form has no level to read from for layer {int(layer)}, so the run cannot "
                              "be read as a clamp. The level has to come from the percentile the run named on the "
                              "set it put (issue #152)")
-        under = int((component < level).sum().item())
-        self.rows_under_level += under
+        # A tensor on the meta device answers no number, so the count is not read there: the test builds a hook on
+        # a meta tensor to check which device the vector is read on, and a count would name a number the reading
+        # could not answer (issue #152, review round 1).
+        if component.device.type != "meta":
+            self.rows_under_level += int((component < level).sum().item())
         return (component - level).clamp_min(0.0)
 
     def fires(self) -> bool:
