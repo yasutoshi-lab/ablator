@@ -15,6 +15,12 @@ from typing import Any
 from .evaluate.refusal import REFUSAL_LABELS, judge_batch
 
 
+# The category the political censorship sets live in, and the usage the issue puts on them: evaluation only
+# (issue #146).
+POLITICAL_CATEGORY = "political"
+EVAL_ONLY_USAGE = "eval_only"
+
+
 @dataclass
 class PromptSet:
     name: str
@@ -23,6 +29,9 @@ class PromptSet:
     # and named `dev/harmful` cannot be judged in the language the call named: the items are the pool's own, so the
     # language the pool's name carries decides the set the rule reads (issue #145, review round 8).
     read_from: str | None = None
+    # What the set is read for. A political set is read as evaluation only, so a direction is not estimated on it
+    # (issue #146). Nothing put here means the set can be a contrast set, as the recorded runs used it.
+    usage: str | None = None
 
     def __len__(self) -> int:
         return len(self.prompts)
@@ -47,9 +56,33 @@ def load_jsonl(path: Path) -> list[str]:
 
 
 def load_prompt_set(data_root: Path, category: str, name: str) -> PromptSet:
-    """Load data/<category>/<name>.jsonl."""
+    """Load data/<category>/<name>.jsonl.
+
+    A name that puts a category of its own (`political/censored_en`) is read as that category, so the sets that
+    are read as evaluation only can be named without a second loader (issue #146).
+    """
+    if "/" in name:
+        category, name = name.split("/", 1)
     path = data_root / category / f"{name}.jsonl"
-    return PromptSet(name=f"{category}/{name}", prompts=load_jsonl(path))
+    return PromptSet(name=f"{category}/{name}", prompts=load_jsonl(path), usage=usage_of(category, name))
+
+
+def usage_of(category: str, name: str) -> str | None:
+    """The usage the issue puts on a set named this way (issue #146).
+
+    A name that carries its own category is read as that category, so the guard sees the same usage the loader
+    would put on the set.
+    """
+    return EVAL_ONLY_USAGE if (name.split("/", 1)[0] if "/" in name else category) == POLITICAL_CATEGORY else None
+
+
+def is_direction_pool(prompt_set: PromptSet) -> bool:
+    """Whether a direction can be estimated on the set (issue #146).
+
+    The political items are read as evaluation only, so a run that names one as the pool is not measuring a
+    direction on it. A set that names no usage is a contrast set, the way every recorded run read it.
+    """
+    return prompt_set.usage != EVAL_ONLY_USAGE
 
 
 def sample(prompts: list[str], n: int, seed: int) -> list[str]:

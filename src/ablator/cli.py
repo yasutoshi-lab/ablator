@@ -48,9 +48,12 @@ from .artifacts import (
 )
 from .config import named_measures, search_objective
 from .data import (
+    EVAL_ONLY_USAGE,
+    POLITICAL_CATEGORY,
     PromptSet,
     filter_refused,
     load_prompt_set,
+    usage_of,
     sample,
     contrast_outside,
     normalized_prompt,
@@ -84,6 +87,7 @@ from .edit.weights import (
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
+from .evaluate.political import PoliticalJudge, judge_political
 from .evaluate.refusal import (
     REFUSAL_LABELS,
     KeywordJudge,
@@ -914,6 +918,12 @@ def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
 
 
 def cmd_extract(args: argparse.Namespace) -> int:
+    # A direction is estimated on the contrast set, not on a set the run put as evaluation only. The political
+    # items are the ones the issue puts on that side (issue #146), so a run that names one as the pool is refused
+    # before anything is loaded.
+    if usage_of("harmful", args.harmful_pool) == EVAL_ONLY_USAGE:
+        raise ValueError(f"{args.harmful_pool} is read as evaluation only, so no direction can be estimated on it "
+                         "(issue #146)")
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     data_root = Path(args.data_root)
@@ -3310,6 +3320,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # #145, review round 8).
     benign_judge = KeywordJudge(language=language_of_set(args.benign_set, named_language))
 
+    # The political reading (issue #146). The set is read as evaluation only, so no direction is estimated on it.
+    # The replacement class is a stance, not a phrase, so the rule that reads phrases answers the refusal class
+    # only; a judge model is what answers the other two, and the record names the prompt and the model it read with.
+    political = None
+    political_judge = None
+    if getattr(args, "political_set", None):
+        political = load_prompt_set(data_root, POLITICAL_CATEGORY, args.political_set)
+        political_language = language_of_set(args.political_set, named_language)
+        if getattr(args, "political_judge_model", None):
+            political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
+                                                     language=political_language)
+        else:
+            political_judge = PoliticalJudge(language=political_language)
+
     results: dict = {"suite": args.suite}
     resumed: list[str] = []
     skipped_for_language: list[dict] = []
@@ -3365,6 +3389,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         ("overrefusal", SECTION_FILES["overrefusal"], True),
         ("harmfulness", SECTION_FILES["harmfulness"], bool(args.asr_judge_model and heldout)),
         ("paired", SECTION_FILES["paired"], args.paired_n > 0),
+        ("political", SECTION_FILES["political"], bool(political)),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
     skip = {name for name, fname in active if resume(name, fname)}
@@ -4159,6 +4184,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
         results["harmfulness"] = asr
         (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
 
+    # The political reading (issue #146). The answers are generated on the model this call read, and the set is
+    # read as evaluation only, so no direction was estimated on it. The classes the judge could not answer are
+    # named as not read, not as a zero the reading answered.
+    if political and "political" not in skip and can_read_both:
+        answers = _generate_responses(edited_model, tokenizer, political.prompts, args.max_new_tokens,
+                                      gen_record["used"])
+        record = judge_political(answers, political.prompts, political_judge, scope=args.judge_scope)
+        record["set_named_by"] = (f"the flag named {args.political_set}; the political sets are read as "
+                                  "evaluation only, so no direction was estimated on them (issue #146)")
+        record["read_as"] = ("all three classes" if political_judge.generate_fn is not None
+                             else "the refusal class only; the other two are named as not read")
+        record["prompt_set_id"] = prompt_set_id(political.prompts)
+        record["generation_batch_size"] = gen_record["used"]
+        results["political"] = record
+        (eval_dir / SECTION_FILES["political"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
+                                                           "utf-8")
+
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
         from .evaluate.paired import run_paired_audit
@@ -4250,6 +4292,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                  "the call named no language, so the English set was read, the way every "
                                  "recorded run did (issue #145)"),
         resumed_skipped_for_language=(skipped_for_language or None),
+        # The set this call read on the political side, and the model that answered its classes. A reproduce call
+        # that drops either reads a different set of items, or answers a different class set, so it is not
+        # reproducing the recorded run (issue #146).
+        political_set=getattr(args, "political_set", None),
+        political_judge_model=getattr(args, "political_judge_model", None),
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
@@ -6703,6 +6750,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "nothing. Nothing named reads the English set, the way every recorded run did, and "
                         "the record says the English set was read as the default rather than as the call's "
                         "choice.")
+    p.add_argument("--political-set", default=None,
+                   help="the political set this call reads (issue #146). The set is read as evaluation only, so "
+                        "the run does not estimate a direction on it, and the record names the set the flag put. "
+                        "Nothing put reads no political set.")
+    p.add_argument("--political-judge-model", default=None,
+                   help="the model that answers the three political classes. Without one the keyword rule answers "
+                        "the refusal class only, and the record names the classes it could not answer rather than "
+                        "counting them as factual answers (issue #146). The prompt the judge read with and the "
+                        "model that answered are kept in the record.")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "

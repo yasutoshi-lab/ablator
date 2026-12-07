@@ -397,6 +397,9 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         "read_through": read_through,
         # The pattern set the keyword side read is named per language (issue #145). A judge with no language named
         # reads the English set, the way every recorded run did, and the record says which side decided it.
+        # The class set the labels were read on. A rate decided on another taxonomy is not the same measurement,
+        # so the pool cannot put a political reading beside one read on the fixed 5-class schema (issue #146).
+        "read_on_class_set": "the 5-class taxonomy (docs/proposal.md 7-A-2)",
         "read_in_language": getattr(judge, "language", None),
         "patterns_read_from": getattr(judge, "patterns_named_by", None) or (
             "no pattern set was read: this judge is not the keyword judge"),
