@@ -39,7 +39,7 @@ def _sets():
     return harmful, harmless, benign
 
 
-def _search(model, tokenizer, sets, direction, skip=True):
+def _search(model, tokenizer, sets, direction, base, skip=True):
     search = StrengthSearch(model, tokenizer,
                             kernel_weights=torch.ones(model.config.num_hidden_layers),
                             harmful_dev=sets[0], harmless=sets[1], benign=sets[2],
@@ -49,6 +49,7 @@ def _search(model, tokenizer, sets, direction, skip=True):
     search._rank_in_use = 1
     search.direction = direction
     search._read_fused_names()
+    search.base_model = base
     search.skip_duplicate_work = skip
     return search
 
@@ -61,7 +62,7 @@ def test_the_weight_copy_is_taken_once_and_the_trials_restore_from_it(tiny_model
     direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
                                     collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
 
-    search = _search(model, tokenizer, sets, direction)
+    search = _search(model, tokenizer, sets, direction, model)
     copies: list[int] = []
     real_save = search._save
     search._save = lambda: (copies.append(1), real_save())[1]
@@ -87,7 +88,7 @@ def test_a_point_the_run_measured_is_read_from_the_trace_and_not_measured_again(
     sets = _sets()
     direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
                                     collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
-    search = _search(model, tokenizer, sets, direction)
+    search = _search(model, tokenizer, sets, direction, model)
 
     calls: list[int] = []
     real_generate = search._generate
@@ -137,7 +138,7 @@ def test_the_base_side_rows_are_read_once_per_batch_the_run_put(tiny_model_and_t
 
     divergence._last_position_logits = counted
     try:
-        search = _search(model, tokenizer, sets, direction)
+        search = _search(model, tokenizer, sets, direction, base)
         first = search._evaluate_trial(0.2, 0.0, alpha_in=0.0)
         second = search._evaluate_trial(0.5, 0.0, alpha_in=0.0)
         assert forwards == [4], forwards
@@ -145,7 +146,7 @@ def test_the_base_side_rows_are_read_once_per_batch_the_run_put(tiny_model_and_t
             search._base_cache_reads
         # The trials are different points, so their KL numbers are their own; only the base side was read once.
         assert first["kl"] != second["kl"], (first["kl"], second["kl"])
-        no_skip = _search(model, tokenizer, sets, direction, skip=False)
+        no_skip = _search(model, tokenizer, sets, direction, base, skip=False)
         assert abs(no_skip._evaluate_trial(0.5, 0.0, alpha_in=0.0)["kl"] - second["kl"]) < 1e-9, \
             (no_skip._base_cache_reads, second["kl"])
     finally:
@@ -162,8 +163,8 @@ def test_the_trace_and_the_choice_are_the_same_when_the_work_is_done_again(tiny_
     direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
                                     collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
 
-    left_out = _search(model, tokenizer, sets, direction).run(direction, base, alpha_max=1.0, iterations=3)
-    again = _search(model, tokenizer, sets, direction, skip=False).run(direction, base, alpha_max=1.0, iterations=3)
+    left_out = _search(model, tokenizer, sets, direction, base).run(direction, base, alpha_max=1.0, iterations=3)
+    again = _search(model, tokenizer, sets, direction, base, skip=False).run(direction, base, alpha_max=1.0, iterations=3)
 
     by_point = {t["trial_id"]: t for t in again["trace"]}
     for t in left_out["trace"]:
@@ -194,7 +195,7 @@ def test_a_run_that_left_nothing_out_names_no_reuse(tiny_model_and_tokenizer):
     sets = _sets()
     direction = difference_of_means(collect_hidden_states(model, tokenizer, sets[0], batch_size=4),
                                     collect_hidden_states(model, tokenizer, sets[1], batch_size=4))[-1]
-    search = _search(model, tokenizer, sets, direction, skip=False)
+    search = _search(model, tokenizer, sets, direction, model, skip=False)
     record = search.run(direction, model, alpha_max=0.0, iterations=1)
     work = record["duplicate_work"]
     assert work["weight_snapshot"]["copies_taken"] == len(record["trace"]), work
