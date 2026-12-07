@@ -249,8 +249,9 @@ class ClampReading:
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
         # The first forward of the batch this reading opened named its prompt; the forwards after it are read as the
-        # tokens the model generated (issue #152, review round 7).
-        self.batch_started = True
+        # tokens the model generated (issue #152, review round 7). The phase is closed by the call that cannot be
+        # that forward, which is put above, so the modules that run later in the same forward still read it as the
+        # prompt (issue #152, review round 11).
         if sizes.device.type == "meta":
             # A meta tensor carries a shape, not a number, so the level cannot be read against it. The reading names
             # the decision as not read there; a run that named no level writes on every row it reads, which is the
