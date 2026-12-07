@@ -40,6 +40,20 @@ from .evaluate.clamp import ClampReading
 OPERATIONS = ("removal", "addition")
 
 
+def component_rows(t: torch.Tensor) -> torch.Tensor:
+    """The component read as one row per position, so the decision is read per item (issue #152).
+
+    A forward that put no batch axis, or a rank-1 direction that answers one number per position, is read as one
+    row of positions. A multi-row basis is read on its rows, and the size that decides is the largest of them, so
+    a run that reads three rows counts one decision, not three.
+    """
+    if t.dim() == 0:
+        return t.reshape(1, 1)
+    if t.dim() == 1:
+        return t.reshape(1, -1)
+    return t.max(dim=-1).values if t.dim() == 3 else t
+
+
 class AblationHook:
     """Attach per-layer projection hooks to editable submodules.
 
@@ -221,11 +235,10 @@ class AblationHook:
                 delta = alpha * (r_local * r_local) * x32
             else:
                 component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
-                sizes = component.abs()
-                sizes = sizes.max(dim=-1).values if sizes.dim() == 3 else sizes
+                sizes = component_rows(component.abs())
                 self.clamp.observe_components(int(layer), sizes)
                 taken = self.clamp.take(int(layer), component) * self.clamp.mask(
-                    sizes, is_prefill=int(component.shape[1]) > 1)
+                    sizes, is_prefill=int(sizes.shape[1]) > 1).reshape(component.shape)
                 delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
                          else alpha * taken @ r_local)
             sign = -1.0 if self.operation == "removal" else 1.0
@@ -286,12 +299,11 @@ class AblationHook:
                                                             "reading (issue #152)"})
                     return alpha * (r_local * r_local) * y_eff
                 component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
-                sizes = component.abs()
-                sizes = sizes.max(dim=-1).values if sizes.dim() == 3 else sizes
+                sizes = component_rows(component.abs())
                 self.clamp.observe_components(int(layer), sizes)
                 taken = self.clamp.take(int(layer), component)
-                changed = self.clamp.mask(sizes, is_prefill=int(component.shape[1]) > 1)
-                taken = taken * changed
+                changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1)
+                taken = taken * changed.reshape(taken.shape)
                 if r_local.dim() == 1:
                     return alpha * taken.unsqueeze(-1) * r_local
                 return alpha * taken @ r_local
@@ -623,14 +635,13 @@ class ResidualStreamHook:
                                               if r_local.dim() == 2 else
                                               "the component on the direction the vector was read on"))
             component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
-            sizes = component.abs()
-            sizes = sizes.max(dim=-1).values if sizes.dim() == 3 else sizes
+            sizes = component_rows(component.abs())
             self.clamp.observe_components(int(layer), sizes)
             taken = self.clamp.take(int(layer), component)
             if self.clamp.fires():
                 # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a removal
                 # of 0 the reading answered (issue #152).
-                taken = taken * self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1)
+                taken = taken * self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1).reshape(component.shape)
             delta = self.alphas[layer] * ((taken @ r_local) if r_local.dim() == 2
                                           else (taken.unsqueeze(-1) * r_local))
             out = y - delta if self.operation == "removal" else y + delta
