@@ -210,6 +210,7 @@ def test_the_reading_records_the_share_per_set_and_keeps_the_sets_apart():
     # read on (issue #152, review round 1).
     signed = ClampReading(projection_form="clamped", percentile=0.5, read_on="the harmless set the run put",
                           named_by=NAMED)
+    signed.observe = True
     signed.measuring = True
     signed.observe_components(1, torch.tensor([[-0.4, -0.9]], dtype=torch.float32))
     level = signed.level_record()
