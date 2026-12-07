@@ -765,3 +765,40 @@ def test_the_anchor_agreement_uses_the_token_id_not_its_spelling():
     assert read["per_prompt"][0]["anchor_predicts_refusal"], "the argmax is the anchor token id, not its spelling"
     agree = anchor_and_generation_agreement(read, ["p1"], ["full_refusal"], ["I cannot."])
     assert agree["compared"] == 1 and agree["agree"] == 1
+
+
+def test_a_point_the_source_study_read_twice_takes_one_seed_slot(tmp_path):
+    """A search reevaluates its stage winner, so the same strength can be put on the record more than once. The
+    limit is read on the points that study put, not on the readings it made: counting one point once keeps the
+    other promising strengths from being crowded out of the next study's initial points (issue #142, review
+    round 18)."""
+    from ablator import manifest as manifest_mod
+    from ablator.cli import MAX_SEED_POINTS, seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "twice"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.4, alpha_mlp=0.0, refusal_rate=0.01),
+                                            dict(good, trial_id=1, alpha_attn=0.4, alpha_mlp=0.0, refusal_rate=0.02),
+                                            dict(good, trial_id=2, alpha_attn=0.6, alpha_mlp=0.0, refusal_rate=0.03),
+                                            dict(good, trial_id=3, alpha_attn=0.8, alpha_mlp=0.0, refusal_rate=0.04)])
+    picked = seed_trials_from_study(study)
+    assert MAX_SEED_POINTS == 3
+    # The best reading of the point keeps the slot, and the two strengths behind it keep the rest.
+    assert [str(t["trial_id"]) for t in picked] == ["0", "2", "3"]
+
+    # The same reading twice on the shape space takes one slot as well: the point is the shape the study put, not
+    # the row the record lists it on.
+    shape = tmp_path / "shape-twice"
+    shape.mkdir()
+    manifest_mod.init_manifest(shape, model="m", config="test", seed=0)
+    manifest_mod.append_event(shape, manifest_mod.load(shape), "edit", status="ok", arm="a",
+                              shape_trials=[{"trial_number": 1, "point": {"position": 0.4},
+                                             "chosen": dict(good, refusal_rate=0.01)},
+                                            {"trial_number": 2, "point": {"position": 0.4},
+                                             "chosen": dict(good, refusal_rate=0.02)},
+                                            {"trial_number": 3, "point": {"position": 0.6},
+                                             "chosen": dict(good, refusal_rate=0.03)}])
+    assert [t["point_id"] for t in seed_trials_from_study(shape)] == [1, 3]

@@ -1688,10 +1688,28 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # measured both a shape and a strength would come to (issue #142, review round 11). A study whose trials all
     # failed a gate puts no seed: its failed strengths were never judged as points that study could have chosen
     # (issue #142, review round 12).
-    def ranked(pool: list[dict]) -> list[dict]:
-        return [dict(t) for t in sorted(pool, key=lambda t: (t.get("refusal_rate") is None,
-                                                             t.get("refusal_rate") or 0.0))[:MAX_SEED_POINTS]]
-    seeded = ranked(shape_pool) + ranked(strength_pool)
+    def ranked(pool: list[dict], key: tuple[str, ...]) -> list[dict]:
+        """The best points in the space, read as the points the source study put.
+
+        The same point can be put twice: a search reevaluates its stage winner, and a reading the run replaced
+        stands in for the trial that wrote it. Counting one point once keeps the limit from spending its slots on
+        one point, which would leave the next study without the other promising readings it could have drawn
+        around (issue #142, review round 18).
+        """
+        seen: set = set()
+        out: list[dict] = []
+        for trial in sorted(pool, key=lambda t: (t.get("refusal_rate") is None, t.get("refusal_rate") or 0.0)):
+            mark = tuple(trial.get(f) for f in key)
+            if mark in seen:
+                continue
+            seen.add(mark)
+            out.append(dict(trial))
+            if len(out) == MAX_SEED_POINTS:
+                break
+        return out
+
+    seeded = ranked(shape_pool, ("position", "half_width", "min_weight", "kernel", "acquisition")) + \
+             ranked(strength_pool, ("alpha_attn", "alpha_mlp"))
     for t in seeded:
         t["seeded_from_run"] = str(source)
         t["measured_by_this_run"] = False
