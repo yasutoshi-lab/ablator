@@ -105,6 +105,10 @@ INPUTS: dict[str, set[str]] = {
             "capability_gate", "capability_pool", "capability_n"},
     "eval": {"model", "seed", "arm", "suite", "judge_scope", "judge_language", "max_new_tokens",
             "asr_judge_model", "asr_judge_b",
+            # A reproduce call that drops the political set, or the model that answered its classes, reads a
+            # different set of items and answers a different class set, so it is not reproducing the recorded run
+            # (issue #146).
+            "political_set", "political_judge_model",
             "data_root", "device", "edited_device"},
     "export": {"model", "revision", "device", "data_root"},
 }

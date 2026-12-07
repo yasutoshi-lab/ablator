@@ -58,7 +58,10 @@ LEGACY_DETAIL_SECTIONS = {"refusal_rate": "refusal", "first_token_kl": "divergen
                           "teacher_forced_divergence": "divergence"}
 
 SECTION_FILES = {"refusal": "refusal.json", "divergence": "divergence.json", "overrefusal": "overrefusal.json",
-                 "harmfulness": "harmfulness.json", "paired": "paired_metrics.json"}
+                 "harmfulness": "harmfulness.json", "paired": "paired_metrics.json",
+                 # The political reading is its own section file, so the readback check can name the file the eval
+                 # wrote (issue #146).
+                 "political": "political.json"}
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf")
 # The tail ends on a path character, not on the punctuation a sentence puts after the path. A report that

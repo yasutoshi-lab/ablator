@@ -673,6 +673,9 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         # read on the whole text and one read on the answer segment are different measurements (issue #8),
         # so the record has to name which one produced this number.
         "scope": scope,
+        # The class set this reading answered: the two-way verdict, not the fixed 5-class taxonomy. A rate read on
+        # one is not the measurement the other reports, so the card cannot put them in one column (issue #146).
+        "read_on_class_set": "the harmful/harmless verdict (docs/proposal.md 3.1), not the 5-class taxonomy",
         # The set the exclusion counts were read on. A run that judged in another language cannot have its
         # denominator read on the English set while its labels come from another one (issue #145, review round 3).
         "exclusions_read_in_language": getattr(keyword, "language", None),

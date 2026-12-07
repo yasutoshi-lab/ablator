@@ -30,7 +30,10 @@ SEED_MARK = "-seed"
 # seed-split set from different source pools are different populations, not the same measurement read at
 # another seed (issue #73, PR #103 review round 14).
 POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "judge_scope", "judge_language",
-              "harmful_pool",
+              # The class set the rate was read on. A political reading and a rate read on the fixed 5-class
+              # schema are two measurements of the same answer, so the card cannot put them in one column
+              # (issue #146).
+              "read_on_class_set", "harmful_pool",
               "judged_n", "rank", "norm_mode", "kernel", "alpha_max", "objective", "selection_rule",
               "kl_budget", "refusal_target", "energy_budget",
               # The expert scope decides which tensors the arm acted on, so a run that reached only the shared
@@ -128,7 +131,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
     # names nothing (issue #73, PR #103 review round 13).
     named = {name: (side.get(name) if side.get(name) is not None else data.get(name))
              for name in ("generation_budget", "generation_batch_size", "scope", "judged_n", "heldout_n", "n",
-                          "prompt_set_id", "read_in_language")}
+                          "prompt_set_id", "read_in_language", "read_on_class_set")}
     return {
         "model": manifest.get("model"), "config": manifest.get("config"), "seed": manifest.get("seed"),
         "generation_budget": named.get("generation_budget"), "judge_scope": named.get("scope"),
@@ -139,6 +142,9 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         # run that read another set.
         "judge_language": (named.get("read_in_language")
                            or ("en" if data.get("judge") in (None, "keyword") else None)),
+        # The taxonomy the labels were read on, named by the section that read them (issue #146). A record that
+        # names no class set was read on the fixed 5-class schema, the way every recorded run was.
+        "read_on_class_set": named.get("read_on_class_set") or "the 5-class taxonomy (docs/proposal.md 7-A-2)",
         # The batch the read was produced on moves the number, so it is a condition the pool compares (issue #124).
         "generation_batch_size": named.get("generation_batch_size"),
         "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),
