@@ -1630,23 +1630,15 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     shape_pool: list[dict] = []
     strength_pool: list[dict] = []
 
-    def replaced_ids(detail: dict) -> set:
-        # A study that read at two budgets ranked its trials on the readings the full budget produced: a
-        # short-budget reading it replaced is not the point that study put on its own ranking (issue #142, review
-        # rounds 13 and 14). The rescore block holds its own list, and the rank and shape searches keep it per
-        # candidate, so the replaced readings are read out of the blocks rather than as a flat list.
-        blocks = [detail.get("rescored")] + [t.get("rescored") for t in
-                                             (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
-                                             if isinstance(t, dict)]
-        out = set()
-        for block in blocks:
-            for row in (block if isinstance(block, list) else (block or {}).get("rescored") or []):
-                if isinstance(row, dict) and row.get("trial_id") is not None:
-                    out.add(str(row["trial_id"]))
-        return out
+    def replaced_ids_of(owner: dict) -> set:
+        # The replaced readings belong to the candidate that wrote them: trial ids restart at zero across events,
+        # ranks and shape candidates, so a set over the whole event would drop an unrelated trial that shares an id
+        # (issue #142, review rounds 14, 15 and 16).
+        block = owner.get("rescored")
+        rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
+        return {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
 
-    for detail in [e.get("details") or {} for e in events if e.get("event") == "edit"]:
-        replaced = replaced_ids(detail)
+    for detail in details:
         # A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
         # strength trial carries no dimension of this run's space, so reading only the strength trials would leave
         # the shape sampler with nothing to draw around (issue #142, review round 9). A shape point carries the
@@ -1658,18 +1650,24 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             chosen = shape.get("chosen")
             if not isinstance(chosen, dict) or not all(chosen.get(k, True) for k in gates):
                 continue
+            if chosen.get("trial_id") is not None and str(chosen["trial_id"]) in replaced_ids_of(shape):
+                continue
             point = dict(shape["point"])
             point["chosen"] = chosen
             point["point_id"] = shape.get("trial_number")
             # The measure the ranking reads is the value that study read on the point, not a value this run read.
             point["refusal_rate"] = chosen.get("refusal_rate")
             shape_pool.append(point)
-        for trial in detail.get("search_trace") or []:
-            if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
-                continue
-            if str(trial.get("trial_id")) in replaced:
-                continue
-            strength_pool.append(trial)
+        owners = [detail] + [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                              if isinstance(t, dict)]
+        for owner in owners:
+            replaced = replaced_ids_of(owner)
+            for trial in (owner.get("search_trace") or owner.get("trials") or []):
+                if not isinstance(trial, dict) or not all(trial.get(k, True) for k in gates):
+                    continue
+                if trial.get("trial_id") is not None and str(trial["trial_id"]) in replaced:
+                    continue
+                strength_pool.append(trial)
 
     # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
     # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that

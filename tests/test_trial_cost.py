@@ -420,6 +420,18 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
                               search_trace=[{"trial_id": 0, "refusal_rate": 0.2, "kl_ok": True, "over_ok": True,
                                              "capability_ok": True, "energy_ok": True, "degeneration_ok": True}])
     assert [str(t["trial_id"]) for t in seed_trials_from_study(crossed)] == ["0"]
+    # The replaced reading belongs to the candidate that wrote it. Trial ids restart at zero per rank, so a set
+    # taken over the event would drop a trial another candidate measured (issue #142, review round 16).
+    cand = tmp_path / "cand"
+    cand.mkdir()
+    manifest_mod.init_manifest(cand, model="m", config="test", seed=0)
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    manifest_mod.append_event(cand, manifest_mod.load(cand), "edit", status="ok", arm="a",
+                              rank_trials=[dict(good, trials=[dict(good, trial_id=0, refusal_rate=0.01)],
+                                                rescored=[dict(good, trial_id=0, trial={"trial_id": 1})]),
+                                           dict(good, trials=[dict(good, trial_id=0, refusal_rate=0.02)])])
+    got3 = seed_trials_from_study(cand)
+    assert len(got3) == 1 and got3[0]["refusal_rate"] == 0.02
 
     empty = tmp_path / "empty"
     empty.mkdir()
@@ -556,6 +568,12 @@ def test_the_second_reading_fills_the_count_from_the_trials_the_run_read():
     picked = top_candidates(trials, key_fn=lambda t: (t["refusal_rate"] is None, t["refusal_rate"] or 0.0),
                             feasible_fn=lambda t: t["ok"], k=3)
     assert [t["trial_id"] for t in picked] == [0, 1, 2]
+    # With room for it, the unlabelled trial takes the slot after the judged ones: a longer generation is what
+    # could make its answer readable, which is what the second reading is for. The pruned trial stays out because
+    # it read nothing at all (issue #142, review round 16).
+    assert [t["trial_id"] for t in top_candidates(trials, key_fn=lambda t: (t["refusal_rate"] is None,
+                                                                           t["refusal_rate"] or 0.0),
+                                                   feasible_fn=lambda t: t["ok"], k=4)] == [0, 1, 2, 4]
     # The gate-passing trial is first even though its rate is the worse one, because the rule reads the gates
     # before it ranks (issue #142, review round 2).
     assert picked[0]["trial_id"] == 0

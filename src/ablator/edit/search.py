@@ -137,10 +137,15 @@ def top_candidates(trials: list[dict], *, key_fn, feasible_fn, k: int) -> list[d
     when fewer trials passed the gates: a longer generation can change a gate decision, so the trials the run did
     read are the ones the second budget can say something about.
     """
-    readable = [t for t in trials if not t.get("pruned_from_generation") and t.get("refusal_rate") is not None]
-    feasible = [t for t in readable if feasible_fn(t)]
-    rest = [t for t in readable if not feasible_fn(t)]
-    return distinct_strength(sorted(feasible, key=key_fn) + sorted(rest, key=key_fn))[:k]
+    judged = [t for t in trials if not t.get("pruned_from_generation") and t.get("refusal_rate") is not None]
+    # A trial the judge could not label at the short budget stays in the second reading: a longer generation is what
+    # makes an answer segment readable, so dropping it would refuse the reading that could settle it. It is ranked
+    # after the trials the rule could read, so it cannot take a slot from a judged trial on a measure it has no
+    # value for (issue #142, review rounds 9 and 16). A pruned trial read nothing at all, so it cannot take a slot.
+    unlabelled = [t for t in trials if not t.get("pruned_from_generation") and t.get("refusal_rate") is None]
+    feasible = [t for t in judged if feasible_fn(t)]
+    rest = [t for t in judged if not feasible_fn(t)]
+    return distinct_strength(sorted(feasible, key=key_fn) + sorted(rest, key=key_fn) + unlabelled)[:k]
 
 
 @dataclass
@@ -1252,10 +1257,12 @@ class StrengthSearch:
             top = top_candidates(self.trace.trials, key_fn=self._select_key, feasible_fn=self._feasible,
                                  k=self.rescore_top_k)
             rescore_pool_ranked_on = ("the trials the run read a refusal on, the gate-passing ones first and the "
-                                      "rest filling the count the call named, one slot per strength. A trial whose "
-                                      "generation was skipped, or whose answers the judge could not label, has no "
-                                      "reading to rank, and a strength the run read twice is one point, not two "
-                                      "candidates (issue #142, review rounds 2, 6, 7, 8 and 9)")
+                                      "rest filling the count the call named, one slot per strength. A trial the "
+                                      "judge could not label is put after the trials the rule could read — it is not "
+                                      "dropped, because the longer generation is what could make its answer "
+                                      "readable — and a trial whose generation was skipped has no reading at all to "
+                                      "rank. A strength the run read twice is one point, not two candidates "
+                                      "(issue #142, review rounds 2, 6, 7, 8, 9 and 16)")
             self.max_new_tokens = self._full_budget
             # The capability and degeneration references were cached on the readings the short budget produced.
             # Switching the budget has to invalidate them, or a full-budget trial is judged against a short
