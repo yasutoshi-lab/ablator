@@ -441,8 +441,10 @@ def test_the_resume_check_reads_the_language_where_the_record_kept_it():
     from ablator import cli
 
     ja = KeywordJudge(language="ja")
-    assert not cli._resumed_record_usable({"judge": "keyword"}, ja)
-    assert cli._resumed_record_usable({"judge": "keyword", "read_in_language": "ja"}, ja)
+    # A record that names no language is read as the set the rule that wrote it used, and the section says which
+    # rule that was.
+    assert not cli._resumed_record_usable({"judge": "keyword"}, ja, "refusal")
+    assert cli._resumed_record_usable({"judge": "keyword", "read_in_language": "ja"}, ja, "refusal")
     nested = {"edited": {"read_in_language": "ja"}, "base": {"read_in_language": "ja"}}
     assert cli._resumed_record_usable(nested, ja)
     assert not cli._resumed_record_usable({"edited": {"read_in_language": "en"}}, ja)
