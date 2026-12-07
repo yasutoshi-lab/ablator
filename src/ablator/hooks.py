@@ -121,13 +121,10 @@ class AblationHook:
         # side there names the projections the module reads, not the projection the hook writes (issue #144).
         self.targets = targets
         self.input_alphas = input_alphas or {}
+        # A clamp has no level until the reading has measured one, so the level is refused at the point the hook
+        # would apply it, not here: the level pass reads the components before any level exists (issue #152,
+        # review round 1).
         self.clamp = clamp if clamp is not None else ClampReading()
-        # A clamp needs a level the run read from a set, so a run that names the clamp form and puts no level is
-        # refused here rather than run as the whole projection with an empty level (issue #152).
-        if self.clamp.projection_form == "clamped" and not self.clamp.reference:
-            raise ValueError("the run named the clamp form but put no level, so the hook cannot say which part of "
-                             "the component it takes out. The level has to come from the percentile the run named "
-                             "on the set it put (issue #152)")
         # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
         # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
         # "Dimension out of range" at attach time (issue #193).

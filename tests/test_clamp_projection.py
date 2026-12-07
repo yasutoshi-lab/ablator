@@ -54,11 +54,15 @@ def test_the_clamp_takes_only_the_part_past_the_level():
     assert [round(v, 6) for v in full.take(2, component).tolist()[0]] == [0.2, 0.8, -0.3], full
 
 
-def test_a_clamp_with_no_level_is_refused():
-    """A run that names the clamp form but puts no level cannot be read as a clamp, so the reading refuses it
-    instead of running the whole projection with an empty level (issue #152)."""
+def test_a_clamp_with_no_level_is_refused_at_the_point_it_would_apply():
+    """The level pass reads the components before any level exists, so the reading cannot refuse the run at the
+    start; it refuses at the point the clamp would apply the level (issue #152, review round 1)."""
+    reading = ClampReading(projection_form="clamped")
+    reading.measuring = True
+    assert reading.take(1, torch.tensor([[0.1]])).tolist() == [[0.1]], reading
+    reading.measuring = False
     try:
-        ClampReading(projection_form="clamped").take(1, torch.tensor([[0.1]]))
+        reading.take(1, torch.tensor([[0.1]]))
     except ValueError as exc:
         assert "has no level to read from" in str(exc), exc
     else:
