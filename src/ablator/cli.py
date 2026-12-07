@@ -2457,9 +2457,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # Each stage's own input strength has to stay with the stage that ran it: the reconstruction and the
         # export apply each stage at its own values, and a stage record without the input value silently drops that
         # side (issue #144, review round 3).
+        # Each stage keeps the strengths it searched and the stats it wrote, so a later stage cannot replace them
+        # with its own single-row choice, and a reconstruction that reads the record back can apply each stage at
+        # its own strengths (issue #152, review round 4; the same rule as issue #149).
         stages = [{"role": "refusal", "rows": [0, refusal_rows],
                    "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
                    "alpha_in": result.get("alpha_in"),
+                   "stats": stage1_stats,
                    "refusal_rows_capped": bool(rule_applied and refusal_rows < defl_row),
                    "energy_removed_by_component": result["chosen"].get("energy_removed_by_component"),
                    "energy_removed_by_component_measured_on":
@@ -2483,6 +2487,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         stages.append({"role": "deflection", "rows": [defl_row, defl_row + 1],
                        "alpha_attn": result2["alpha_attn"], "alpha_mlp": result2["alpha_mlp"],
                        "alpha_in": result2.get("alpha_in"),
+                       "stats": stage2_stats,
                        # The row's share of the activation energy was never measured (it was estimated on
                        # deflection samples), so only the weight-side breakdown is recorded here (issue #44).
                        "energy_removed_by_component": result2["chosen"].get("energy_removed_by_component"),
@@ -2494,9 +2499,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # totals (issue #44).
         edit_stats = {"norm_mode": args.norm_mode,
                       "post_norm_correction": bool(stage1_stats.get("post_norm_correction")),
-                      "stages": [{"role": "refusal", "rows": [0, refusal_rows], "stats": stage1_stats},
-                                 {"role": "deflection", "rows": [defl_row, defl_row + 1],
-                                  "stats": stage2_stats}]}
+                      "stages": stages}
         result = result2  # overall metrics: stage 2's KL/refusal vs the original base
     elif direction.dim() == 2:
         search = _make_search()
@@ -4616,7 +4619,25 @@ def cmd_eval(args: argparse.Namespace) -> int:
                              "nothing put, not as a count of zero (issue #209)")
         edit_cfg = manifest.get("edit") or {}
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
-        strength = {i: float(k) * float(edit_cfg.get("alpha_mlp") or 0.0) for i, k in enumerate(kernel)}
+        alpha_attn = float(edit_cfg.get("alpha_attn") or 0.0)
+        alpha_mlp = float(edit_cfg.get("alpha_mlp") or 0.0)
+        # The weight edit writes each side at its own strength, so the hook side has to run the same: the attention
+        # modules at the attention strength, the MLP modules at the MLP strength, each scaled by the kernel the
+        # record names. One number over both would be a different intervention (issue #152, review round 4).
+        strength = {i: float(k) * alpha_mlp for i, k in enumerate(kernel)}
+        module_strengths: dict[str, dict[int, float]] = {}
+        if base_model is not None:
+            from .edit.weights import find_edit_modules
+
+            reached = find_edit_modules(base_model, args.moe_experts, args.targets or "out")
+            for kind, names in (("attn", reached.get("attn") or []), ("mlp", reached.get("mlp") or [])):
+                side = alpha_attn if kind == "attn" else alpha_mlp
+                for name in names:
+                    parts = str(name).split(".")
+                    if "layers" not in parts:
+                        continue
+                    layer_of_module = int(parts[parts.index("layers") + 1])
+                    module_strengths[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * side}
         geo_path = run_dir / "direction" / "geometry.json"
         geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
         layer = geo.get("direction_layer_used")
@@ -4696,7 +4717,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                 judge, clamp_reading, generate=generate, scope=args.judge_scope,
                                 gate={name: edit_cfg.get(name) for name in ("overrefusal_gate",
                                                                            "degeneration_gate")},
-                                gammas=gammas)
+                                gammas=gammas, module_strengths=module_strengths)
         record["rows"] = row_reading
         record["layers_named_by"] = (row_reading_layers[0] + f". The strength the reading ran on is the per-layer "
                                      f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a single alpha this call picked (issue #152, review round 3).")

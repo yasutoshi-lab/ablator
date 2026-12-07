@@ -102,6 +102,8 @@ class AblationHook:
                  # edit. A hook asked for the input side is not the same reading as a hook on the output side.
                  targets: str = "out",
                  input_alphas: dict[int, float] | None = None,
+                 # The strength the record names for each module name, by layer (issue #152, review round 4).
+                 module_strengths: dict[str, dict[int, float]] | None = None,
                  # The clamp level and the conditional firing the run named (issue #152). None runs the whole
                  # projection on every row, which is the weight edit the module docstring's equivalence describes.
                  clamp: ClampReading | None = None):
@@ -129,6 +131,10 @@ class AblationHook:
         # side there names the projections the module reads, not the projection the hook writes (issue #144).
         self.targets = targets
         self.input_alphas = input_alphas or {}
+        # The strength the record names per module, kept apart from the per-layer strength: the weight edit writes
+        # the attention modules at the attention strength and the MLP modules at the MLP strength, so a hook that
+        # runs one number on both is not the intervention the record compares (issue #152, review round 4).
+        self.module_strengths = module_strengths or {}
         # A clamp has no level until the reading has measured one, so the level is refused at the point the hook
         # would apply it, not here: the level pass reads the components before any level exists (issue #152,
         # review round 1). A hook that was given no reading keeps its fast path: putting a default reading would
@@ -248,7 +254,8 @@ class AblationHook:
             # The strength is read at the point the forward runs, not captured at attach: the level pass runs at
             # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
             # forward that answers with it (issue #152, review round 3).
-            alpha = self.input_alphas.get(layer, self.alphas.get(layer, 0.0))
+            alpha = self.module_strengths.get(str(module_name), {}).get(layer,
+                        self.input_alphas.get(layer, self.alphas.get(layer, 0.0)))
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
             # The arithmetic runs in the precision the projection uses and the result is put back into the input's
@@ -319,7 +326,9 @@ class AblationHook:
             return (projected, *inputs[1:])
 
         def hook(_module, _inputs, output):
-            alpha = self.alphas[layer]
+            # The strength is read at the point the forward runs, and the module the record names a strength for is
+            # read at that strength (issue #152, review round 4).
+            alpha = self.module_strengths.get(str(module_name), {}).get(layer, self.alphas[layer])
             # A sharded model puts different layers on different cards, so the vector has to be read on the
             # device the hooked output comes back on, not on the first parameter's device (issue #66).
             first = output[0] if isinstance(output, tuple) else output
@@ -701,7 +710,11 @@ class ResidualStreamHook:
                                               if r_local.dim() == 2 else
                                               "the component on the direction the vector was read on"))
             component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
-            sizes = component_rows(component.abs())
+            # The basis axis is reduced before the decision is read, so a multi-row basis is not read as positions
+            # (issue #152, review round 4).
+            sizes = component_rows(component.abs(),
+                                   basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
+                                   has_batch=y.dim() >= 2)
             if self.clamp is not None:
                 self.clamp.observe_components(int(layer), component)
                 taken = self.clamp.take(int(layer), component)

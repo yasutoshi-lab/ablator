@@ -88,9 +88,9 @@ class ClampReading:
         self.set_items: list | None = None
         self.mapping_named_by = None
         self.first_module_of_set = None
-        # The last forward this reading saw, so a prompt forward after a generated token starts a new batch
-        # (issue #152, review round 3).
-        self.was_prefill = False
+        # The forward each module saw first, so a batch that put no generated token still names its own prompt
+        # (issue #152, review round 4).
+        self.saw_forward: dict[str, bool] = {}
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
         self.observe = False
@@ -163,16 +163,19 @@ class ClampReading:
         changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
         if self.first_module_of_set is None:
             self.first_module_of_set = module_key
-        if is_prefill and not self.was_prefill:
-            # The forward that put the prompt starts a batch, and the positions it holds are the items in the order
-            # the run put them. Several hooked modules read the same prompt, so the mapping is put by the module
-            # that first saw this batch; a mapping put by each of them would move the items and split the decision
-            # between them. A set read in several batches needs a fresh mapping at each batch's prompt, or the
-            # second batch answers with the first batch's items and keeps its firing decision (issue #152, review
-            # round 3).
-            if module_key == self.first_module_of_set:
-                self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
-                self.next_item += int(sizes.shape[0])
+        # The prompt is named by the forward that put it: the first forward a module sees for this set, or a later
+        # forward that put more than one position. A run that generated one token per batch (`--max-new-tokens 1`,
+        # or an answer that stopped at once) puts a prompt forward for every batch, so the batch boundary cannot be
+        # read from the length of the previous forward; it is read from this module's own first forward (issue
+        # #152, review round 4).
+        is_prompt = bool(is_prefill) or not self.saw_forward.get(module_key, False)
+        self.saw_forward[module_key] = True
+        if is_prompt and module_key == self.first_module_of_set:
+            # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
+            # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
+            # put by each of them would move the items and split the decision between them.
+            self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
+            self.next_item += int(sizes.shape[0])
         elif module_key == self.first_module_of_set and not self.batch_items:
             # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
             # that first read the set names the batch, so a set read in several batches does not advance the order
@@ -186,9 +189,6 @@ class ClampReading:
                                          "read as the same items on every batch (issue #152, review round 1)")
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
-        # The next forward is a new batch when this one put a prompt, so the reading keeps the batch order the run
-        # put instead of answering the second batch with the first batch's items (issue #152, review round 3).
-        self.was_prefill = bool(is_prefill)
         if sizes.device.type == "meta":
             # A meta tensor carries a shape, not a number, so the level cannot be read against it. The reading names
             # the decision as not read there; a run that named no level writes on every row it reads, which is the
@@ -225,7 +225,7 @@ class ClampReading:
                 state["rows_read"] += 1
                 if state["largest_component"] is None or size > state["largest_component"]:
                     state["largest_component"] = size
-                if is_prefill:
+                if is_prompt:
                     state["prompt_rows"] += 1
                     continue
                 if state["decided"]:
@@ -274,9 +274,9 @@ class ClampReading:
         self.set_items = list(items) if items is not None else None
         self.mapping_named_by = None
         self.first_module_of_set = None
-        # The batch mapping and the batch order belong to the set this reading names, so neither carries over from
-        # the set read before it (issue #152, review round 3).
-        self.was_prefill = False
+        # The batch mapping, the batch order and the first forward each module saw belong to the set this reading
+        # names, so none of them carries over from the set read before it (issue #152, review round 4).
+        self.saw_forward = {}
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
@@ -366,6 +366,10 @@ class ClampReading:
                                    "three modules counts the same token three times, so this is not a count of "
                                    "tokens (issue #152)"),
             "prompt_rows": sum(self.state[p]["prompt_rows"] for p in items) if items else 0,
+            "prompt_named_by": ("the prompt is named by the forward that put it: the first forward this module "
+                                "saw for this set, or a later forward that put more than one position. A run that "
+                                "generated no token after the prompt still names each batch's prompt, so the "
+                                "decision is not read on the text the call put (issue #152, review round 4)"),
             "item_mapping_named_by": (self.mapping_named_by if self.mapping_named_by is not None else
                                       "the prompt put the reading read, which named the items each batch holds"),
             "decisions": [{"item_index": p, "read_by_module": self.state[p]["first_module"],
@@ -396,7 +400,7 @@ class ClampReading:
 def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
               alphas: dict[int, float], judge, clamp: ClampReading, *, generate,
               scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
-              level_set: str = "harmless") -> dict:
+              level_set: str = "harmless", module_strengths: dict | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -408,8 +412,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
 
     layers = [int(layer) for layer in layers]
     if hook is None:
+        # The strength the record names for each module is put on the hook, so the reading runs the intervention
+        # the record compares, not one strength over every module (issue #152, review round 4).
         hook = AblationHook(model, layers, direction, {layer: 0.0 for layer in layers}, gammas=gammas,
-                            operation="removal", clamp=clamp)
+                            operation="removal", clamp=clamp, module_strengths=module_strengths)
     measure_alphas = dict(hook.alphas)
     clamp.observe = True
     hook.attach()
@@ -484,6 +490,17 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         "level": level,
         "level_pass": level_pass,
         "layers_read": [int(layer) for layer in layers],
+        # The strength the hook ran on each module, as the record named it. The per-layer number is the strength the
+        # attention modules or the MLP modules were read at, so the hook side is the intervention the weight edit
+        # wrote, not one number over both (issue #152, review round 4).
+        "strength_named_by": (f"the strength this call put for each layer ({', '.join(f'layer {int(l)}: {alphas[int(l)]}' for l in layers)})"
+                              if not module_strengths else
+                              ("the strength the record names per module: " +
+                               ", ".join(f"{name} at " + ", ".join(f"layer {l}: {v}" for l, v in sorted(by.items()))
+                                         for name, by in sorted(module_strengths.items())) +
+                               ". The attention modules and the MLP modules are read at the strengths the edit "
+                               "record put for each side, so the hook is the same intervention as the weight edit "
+                               "(issue #152, review round 4)")),
         "strength_per_layer_named_by": {str(layer): (f"the run named {float(alphas.get(layer, 0.0))} for this "
                                                      "layer. The level pass ran at strength 0, so it is not the same "
                                                      "number (issue #152)") for layer in layers},
