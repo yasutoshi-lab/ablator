@@ -205,8 +205,10 @@ class ClampReading:
             self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
             self.next_item += int(sizes.shape[0])
             if self.prompt_named_by is None:
-                self.prompt_named_by = ("the prompt put by the module that first read this set, which named the "
-                                        "items the batch holds (issue #152, review round 4)")
+                self.prompt_named_by = (("the first forward the hook saw for the batch this reading opened, which "
+                                         "named its prompt (issue #152, review round 8)") if self.batch_opened else
+                                        ("the prompt put by the module that first read this set, which named the "
+                                         "items the batch holds (issue #152, review round 4)"))
         elif module_key == self.first_module_of_set and not self.batch_items:
             # No prompt forward put this batch, so the batch is read as the order the run put this set. The module
             # that first read the set names the batch, so a set read in several batches does not advance the order
