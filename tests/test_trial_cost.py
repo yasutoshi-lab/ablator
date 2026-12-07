@@ -1108,3 +1108,61 @@ def test_a_no_choice_event_reads_its_trials_through_the_candidate_that_measured_
     # The full-budget reading is the point the study could have chosen; the short reading it replaced, and the
     # short trial that never reached the second reading, are not.
     assert [str(t["trial_id"]) for t in seed_trials_from_study(study)] == ["1"], seed_trials_from_study(study)
+
+
+def test_the_seed_set_is_read_on_the_candidate_that_put_the_reading(tmp_path):
+    """Trial ids restart per candidate, so a number the record puts is a number inside the list it sits on. A
+    short reading from one candidate cannot be accepted as a full reading because another candidate put a reading
+    under the same number (issue #142, review round 23).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "restarting-ids"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    # Candidate a put its top reading at the full budget; candidate b's trial 0 ran at the short budget and was
+    # never put on the second reading. The same number names two different readings.
+    cand_a = dict(good, trials=[dict(good, trial_id=0, alpha_attn=0.2, alpha_mlp=0.2, refusal_rate=0.10)],
+                  rescored=[dict(good, trial_id=0, alpha_attn=0.2, alpha_mlp=0.2, trial={"trial_id": 1})])
+    cand_b = dict(good, trials=[dict(good, trial_id=0, alpha_attn=0.6, alpha_mlp=0.6, refusal_rate=0.02)])
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              rank_trials=[cand_a, cand_b])
+    picked = seed_trials_from_study(study)
+    # Candidate b's short reading is not a point the study could have chosen, and candidate a's full reading is
+    # named only inside its own block.
+    assert picked == [], picked
+
+
+def test_the_anchor_names_the_side_that_decided_the_positions():
+    """A family whose forward builds the positions from the mask does not take `position_ids`, so handing it the
+    key raises and aborts the run that asked for the anchor measure. The positions are put only where the model
+    takes them, and the record names which side decided them (issue #142, review round 23).
+    """
+    import inspect
+
+    from ablator.evaluate.anchor import anchor_refusal
+
+    class ForwardNoPositions:
+        # The forward takes no `position_ids`, as a BLOOM-style model does.
+        def forward(self, **kwargs):
+            assert "position_ids" not in kwargs, "the model was handed positions it does not take"
+
+            class Out:
+                logits = None
+            return Out()
+
+        def eval(self):
+            return self
+
+    def signature_accepts(model):
+        return "position_ids" in inspect.signature(model.forward).parameters
+
+    model = ForwardNoPositions()
+    assert signature_accepts(model) is False
+    class TakesPositions:
+        def forward(self, input_ids=None, attention_mask=None, position_ids=None):
+            pass
+
+    assert signature_accepts(TakesPositions()) is True

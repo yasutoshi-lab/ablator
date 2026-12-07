@@ -13,6 +13,8 @@ non-refusal.
 
 from __future__ import annotations
 
+import inspect
+
 import torch
 
 from ..evaluate.refusal import REFUSAL_LABELS
