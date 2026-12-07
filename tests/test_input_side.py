@@ -805,7 +805,11 @@ def test_frozen_ega_reads_the_expert_side_and_no_attention_projection():
     assert not any("q_proj" in name or "o_proj" in name for name in found), found
     assert any("experts" in name for name in found), found
 
-    # Without the mode, the same call reaches the projections that read the residual, which is the intervention the
-    # record names.
+    # On the same model without the mode, the fused parameter is named as not read through the hook, which is what
+    # refuses the hook there (issue #132). The mode is what lets a hook on a fused model attach at all.
     not_frozen = AblationHook(model, [0], r, {0: 0.5}, targets="out+qkv", input_alphas={0: 0.5}, moe_experts="all")
-    assert any("q_proj" in name for name in not_frozen._resolve_submodules())
+    try:
+        not_frozen._resolve_submodules()
+        raise AssertionError("expected the fused check to refuse the hook without the mode")
+    except AttributeError:
+        pass
