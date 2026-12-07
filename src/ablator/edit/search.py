@@ -873,6 +873,17 @@ class StrengthSearch:
         return bool(t["kl_ok"] and t["over_ok"] and t["capability_ok"] and t["energy_ok"]
                    and (self.degeneration_gate is None or t["degeneration_ok"]))
 
+    def two_stage(self) -> bool:
+        """Whether this run reads at a short budget and then at the full one (issue #142, review rounds 5 and 23).
+
+        Both sides have to be named for there to be a short reading and a second reading, and both have to be a
+        count. A negative count is not a count: it reads no exploration and no top set, so the second reading is
+        not run. A run that named only one side read nothing at the short budget, and a top k of 0 or less leaves
+        no trial in front of the choice.
+        """
+        return bool(self.rescore_top_k and self.explore_budget
+                    and self.rescore_top_k > 0 and self.explore_budget > 0)
+
     def _select_key(self, t: dict) -> tuple:
         """The trial ordering the rule makes (issue #141, #10, #8).
 
@@ -1222,8 +1233,7 @@ class StrengthSearch:
         # Both sides have to be named for there to be a short reading and a second reading, and both have to be a
         # count: a run that named only one side read nothing at the short budget, and a top k of 0 or less leaves
         # no trial in front of the choice (issue #142, review round 5).
-        two_stage = bool(self.rescore_top_k and self.explore_budget
-                         and self.rescore_top_k > 0 and self.explore_budget > 0)
+        two_stage = self.two_stage()
         if two_stage:
             self.max_new_tokens = self.explore_budget
             # Each candidate starts its own exploration, so the references the previous candidate's full-budget
@@ -1257,7 +1267,10 @@ class StrengthSearch:
         # a rule the config set to `none` reaches no point at all, so there is nothing for the caller to apply.
         rescored_block = None
         choice_over = self.trace.trials
-        if self.rescore_top_k and self.explore_budget:
+        # The same condition as the one that put the generation budget at the explore side: a caller that handed a
+        # negative count to the search reads as no count here, not as a second reading that runs without the first,
+        # and not as a slice taken from the end of the candidates (issue #142, review round 23).
+        if two_stage:
             # The trials put on the full budget are the ones the run could have chosen. A trial that failed a gate
             # is not put on the second reading ahead of a feasible one, or the fallback choice reads as a choice
             # the gates made (issue #142, review round 2).

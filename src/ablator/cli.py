@@ -1680,8 +1680,14 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             # The measure the ranking reads is the value that study read on the point, not a value this run read.
             point["refusal_rate"] = chosen.get("refusal_rate")
             shape_pool.append((event_number, detail.get("selection_rule"), point))
-        owners = [detail] + [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
-                              if isinstance(t, dict)]
+        # A no-choice event stores the flattened trace next to the trials each candidate measured. The trials in
+        # the flattened list carry no rescore provenance, so they are read through the candidate that measured
+        # them, where the second reading is named; a feasible short trial that was never eligible for the
+        # full-budget choice is not a point that study could have chosen (issue #142, review rounds 13 and 23).
+        owners = [t for t in (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
+                  if isinstance(t, dict)]
+        if not owners:
+            owners = [detail]
         for owner in owners:
             ids, strengths, kept, two_stage = replaced_of(owner)
             for trial in (owner.get("search_trace") or owner.get("trials") or []):

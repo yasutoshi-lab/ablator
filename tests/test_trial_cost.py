@@ -1045,3 +1045,63 @@ def test_the_anchor_scores_the_word_as_the_model_generates_it():
 
     ids3, how3 = answer_first_token_ids(Shifting(), "prompt ", "Sorry")
     assert ids3 == [9] and "did not stay the same" in how3
+
+
+def test_a_negative_count_is_not_a_second_reading():
+    """A caller that hands the search a negative count reads no exploration and no top set, so the second reading
+    is not run: the generation budget stays at the full one and the candidates are not sliced from the end (issue
+    #142, review round 5 and 23).
+    """
+    from types import SimpleNamespace
+
+    import torch
+    from torch import nn
+
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(num_hidden_layers=1, model_type="llama", hidden_size=8)
+
+    empty = PromptSet("e", [])
+    def make(top_k, budget, full=48):
+        return StrengthSearch(Stub(), None, kernel_weights=torch.ones(1), harmful_dev=empty, harmless=empty,
+                              benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=full, batch_size=1,
+                              rescore_top_k=top_k, explore_budget=budget)
+
+    assert make(2, 3).two_stage() is True
+    assert make(-1, 3).two_stage() is False
+    assert make(2, -3).two_stage() is False
+    assert make(0, 3).two_stage() is False
+    assert make(None, 3).two_stage() is False
+    # A negative count leaves the generation budget at the full one, so a run that does not enter the second
+    # reading does not measure its exploration at the wrong budget either.
+    search = make(-1, 3)
+    assert search.two_stage() is False and search.max_new_tokens == 48
+
+
+def test_a_no_choice_event_reads_its_trials_through_the_candidate_that_measured_them(tmp_path):
+    """A no-choice event stores the flattened trace next to the trials each candidate measured. The flattened
+    entries carry no rescore provenance, so reading them as their own owner lets a feasible short trial that was
+    never eligible for the full-budget choice become a seed (issue #142, review rounds 13 and 23).
+    """
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "no-choice-boundaries"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    cand1 = dict(good, trials=[dict(good, trial_id=0, alpha_attn=0.3, alpha_mlp=0.1, refusal_rate=0.01)],
+                 rescored=[dict(good, trial_id=0, alpha_attn=0.3, alpha_mlp=0.1, trial={"trial_id": 1})])
+    cand2 = dict(good, trials=[dict(good, trial_id=2, alpha_attn=0.4, alpha_mlp=0.2, refusal_rate=0.02)])
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="not applied", arm="a",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=0.3, alpha_mlp=0.1, refusal_rate=0.01),
+                                            dict(good, trial_id=1, alpha_attn=0.3, alpha_mlp=0.1, refusal_rate=0.05),
+                                            dict(good, trial_id=2, alpha_attn=0.4, alpha_mlp=0.2, refusal_rate=0.02)],
+                              rank_trials=[cand1, cand2])
+    # The full-budget reading is the point the study could have chosen; the short reading it replaced, and the
+    # short trial that never reached the second reading, are not.
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(study)] == ["1"], seed_trials_from_study(study)
