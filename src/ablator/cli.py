@@ -4812,11 +4812,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # A staged run kept the rows per stage above, so this call does not put one row reading over the stages
             # (issue #152, review round 7).
             record["rows"] = row_reading
+        stage_strengths = "; ".join(f"{stage.get('role')} stage: attn {stage.get('alpha_attn')}, "
+                                    f"mlp {stage.get('alpha_mlp')}, in {stage.get('alpha_in')}"
+                                    for stage in recorded_stages)
         record["layers_named_by"] = (row_reading_layers[0] + (
-            f". Each stage ran at the strength the edit record named for it ({'; '.join(f\"{stage.get('role')} stage: "
-            f"attn {stage.get('alpha_attn')}, mlp {stage.get('alpha_mlp')}, in {stage.get('alpha_in')}\" for stage in recorded_stages)}). "
-            "The reading ran the stages apart because a single strength over the whole basis is not the intervention "
-            "the edit record describes (issue #152, review round 7)."
+            f". Each stage ran at the strength the edit record named for it ({stage_strengths}). The reading ran the "
+            "stages apart because a single strength over the whole basis is not the intervention the edit record "
+            "describes (issue #152, review round 7)."
             if recorded_stages else
             f". The strength the reading ran on is the per-layer "
             f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a "
