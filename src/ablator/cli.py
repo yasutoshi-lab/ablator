@@ -1663,7 +1663,8 @@ def seed_trials_from_study(source: Path) -> list[dict]:
                                              (detail.get("rank_trials") or []) + (detail.get("shape_trials") or [])
                                              if isinstance(t, dict)]
         for block in blocks:
-            for row in (block or {}).get("rescored") or []:
+            rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
+            for row in rows:
                 if isinstance(row, dict) and row.get("trial_id") is not None:
                     replaced.add(str(row["trial_id"]))
     shape_pool = [p for p in shapes if isinstance(p.get("chosen"), dict)

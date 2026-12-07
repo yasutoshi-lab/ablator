@@ -644,8 +644,11 @@ def test_the_event_a_later_run_seeds_from_carries_the_readings_that_study_ranked
     short = {str(r["trial_id"]) for r in block["rescored"]}
     full = {str(r["trial"]["trial_id"]) for r in block["rescored"]}
     seeds = cli.seed_trials_from_study(study)
-    assert seeds and all(str(t["trial_id"]) in full for t in seeds), "a replaced reading seeded the later run"
-    assert seeds[0]["gates_read_by"] and seeds[0]["measured_by_this_run"] is False
+    # A reading the source study replaced cannot be a seed; the reading that study ranked on can, and the trials it
+    # never replaced are read as its own measurements.
+    assert seeds and all(str(t["trial_id"]) not in short for t in seeds), "a replaced reading seeded the later run"
+    assert any(str(t["trial_id"]) in full for t in seeds), "the reading that study ranked on is not a seed"
+    assert all(t["gates_read_by"] and t["measured_by_this_run"] is False for t in seeds)
 
 
 def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_model_and_tokenizer, mini_data,
