@@ -80,10 +80,15 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
             # the key raises and aborts a run that asked for the anchor measure (issue #142, review rounds 23 and
             # 24). Where the model takes the key, the positions are put; where it does not, the record names the
             # mask as the side that decided them.
+            # A model whose call takes any keyword puts the positions there, as the recorded path did; only a
+            # forward that names its parameters and leaves `position_ids` out is read as a model that builds them
+            # from the mask itself (issue #142, review round 24).
             try:
-                accepts_positions = "position_ids" in inspect.signature(model.forward).parameters
-            except (TypeError, ValueError):
-                accepts_positions = False
+                params = inspect.signature(model.forward).parameters
+            except (AttributeError, TypeError, ValueError):
+                params = None
+            accepts_positions = params is None or (
+                "position_ids" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()))
             if accepts_positions:
                 enc["position_ids"] = (mask.cumsum(-1) - 1).clamp(min=0)
             positions_read_as = ("the model built the positions from the mask, because its forward does not take "

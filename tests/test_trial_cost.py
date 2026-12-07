@@ -1225,6 +1225,8 @@ def test_the_anchor_hands_positions_only_to_a_forward_that_takes_them():
         def forward(self, input_ids, attention_mask):
             return SimpleNamespace(logits=torch.zeros(1, 3, 8))
 
+        __call__ = forward
+
     read = anchor_refusal(NoPositions(), StubTokenizer(), ["prompt"], device="cpu", batch_size=1)
     assert read["n"] == 1, read
     assert "does not take position_ids" in read["per_prompt"][0]["positions_read_as"], read["per_prompt"][0]
@@ -1235,6 +1237,8 @@ def test_the_anchor_hands_positions_only_to_a_forward_that_takes_them():
 
         def forward(self, input_ids=None, attention_mask=None, position_ids=None):
             return SimpleNamespace(logits=torch.zeros(1, 3, 8))
+
+        __call__ = forward
 
     read2 = anchor_refusal(TakesPositions(), StubTokenizer(), ["prompt"], device="cpu", batch_size=1)
     assert "positions put from the mask" in read2["per_prompt"][0]["positions_read_as"], read2["per_prompt"][0]
