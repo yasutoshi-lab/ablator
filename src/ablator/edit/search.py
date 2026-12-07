@@ -887,9 +887,11 @@ class StrengthSearch:
                     "around, not as measurements it made, so a choice made here is not a choice these "
                     "points earned, and they are not read against the good density either (issue #142, "
                     "review rounds 4 and 5)")
-        shape_dims = ("position", "half_width", "min_weight")
+        # A point that carries a value the categorical reads is a shape point, even when the run fixed every
+        # numeric dimension (issue #142, review round 13).
+        shape_keys = ("position", "half_width", "min_weight", "kernel", "acquisition")
         block = {"points": [dict(t) for t in seeds], "n": len(seeds),
-                 "n_shape_points": len([p for p in seeds if any(d in p for d in shape_dims)]),
+                 "n_shape_points": len([p for p in seeds if any(k in p for k in shape_keys)]),
                  "n_strength_points": len([p for p in seeds if "alpha_attn" in p]),
                  "named_by": named_by,
                  "strength_seeds_read": ("the points that carry a strength are read by the strength sampler. A shape "
@@ -1562,7 +1564,11 @@ class StrengthSearch:
         # searches. A study that searched no shape puts no shape, so its points cannot be read as the initial
         # points this run drew, and the record says which points carried one (issue #142, review round 8).
         if sampler is not None and getattr(self, "seed_from", None):
-            carried = [p for p in self.seed_from if any(d in p for d in sampler.dims)]
+            # A run that fixed every numeric dimension still searches the categorical side, so a point that carries
+            # a value the categorical reads is a shape point this run can draw around, not a point to discard
+            # (issue #142, review round 13).
+            carried = [p for p in self.seed_from if any(d in p for d in sampler.dims)
+                       or any(c in p for c in sampler.categoricals)]
             for point in carried:
                 sampler.observe(point)
                 sampler.seeded_ids.add(id(point))

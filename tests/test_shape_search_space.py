@@ -231,6 +231,28 @@ def test_a_shape_run_records_the_points_it_took_from_another_study():
     assert "searched no shape" in block2["points_read_as"]
 
 
+def test_a_shape_run_that_fixed_every_dimension_seeds_from_the_value_the_categorical_reads():
+    """A run that fixed every numeric dimension still searches the categorical side, so a point another study put
+    on that side is a shape point this run can draw around, not a point to discard (issue #142, review round 13)."""
+    import torch
+
+    from ablator.edit.search import StrengthSearch
+
+    search = object.__new__(StrengthSearch)
+    search._restore = lambda: None
+    search._scorer_record = lambda trials, choice=None, pool_named_by=None: {}
+    search.scorers = {"objectives": []}
+    search.multi_start, search.search_sampler, search.tpe_trials = False, "tpe", 1
+    search.m_tests, search.num_layers = 1, 2
+    search.seed_from = [{"kernel": "cosine", "point_id": "s"}]
+    search._seeds_read_as = None
+    basis = torch.tensor([[3.0, 4.0, 0.0], [0.0, 0.0, 2.0]])
+    out = search.run_shape_search(basis, None, n_trials=0,
+                                  fixed={"position": 0.5, "half_width": 0.3, "min_weight": 0.0},
+                                  acquisitions=("single_layer",))
+    assert out["seeded_from"]["n"] == 1 and out["seeded_from"]["n_shape_points"] == 1
+
+
 def test_the_shape_search_records_the_space_the_run_searched(tiny_model_and_tokenizer):
     from ablator.edit.search import StrengthSearch
     from ablator.extract.direction import difference_of_means

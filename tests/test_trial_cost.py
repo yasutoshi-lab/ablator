@@ -496,6 +496,22 @@ def test_a_shape_study_seeds_the_points_that_study_put_on_the_shape_space(tmp_pa
     assert [t.get("point_id") for t in got2 if "position" in t] == [9]
     assert len([t for t in got2 if "trial_id" in t]) == 3
 
+    # A study that read at two budgets ranked its trials on the readings the full budget produced. The
+    # short-budget reading it replaced is not the point that study put on its own ranking, so seeding from it would
+    # steer the new proposals around a point the source study did not rank (issue #142, review round 13).
+    two = tmp_path / "two"
+    two.mkdir()
+    manifest_mod.init_manifest(two, model="m", config="test", seed=0)
+    manifest_mod.append_event(two, manifest_mod.load(two), "edit", status="ok", arm="a",
+                              search_trace=[{"trial_id": "short", "refusal_rate": 0.01, "kl_ok": True,
+                                             "over_ok": True, "capability_ok": True, "energy_ok": True,
+                                             "degeneration_ok": True},
+                                            {"trial_id": "full", "refusal_rate": 0.05, "kl_ok": True,
+                                             "over_ok": True, "capability_ok": True, "energy_ok": True,
+                                             "degeneration_ok": True}],
+                              rescored=[{"trial_id": "short", "trial": {"trial_id": "full"}}])
+    assert [t["trial_id"] for t in seed_trials_from_study(two)] == ["full"]
+
     # The shape point does not enter the strength sampler, which reads a density on the alpha the study measured.
     from ablator.edit.search import strength_seeds
     assert [p for p in strength_seeds([{"alpha_attn": 0.3, "alpha_mlp": 0.1, "trial_id": 0},

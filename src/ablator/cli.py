@@ -1652,9 +1652,15 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     # A study whose trials all failed a gate puts no seed. Its failed strengths were never judged as points that
     # study could have chosen, so reading them as promising points would steer proposals around a region that study
     # knew violated its own budget (issue #142, review round 12).
+    # A study that read at two budgets ranked its trials on the readings the full budget produced: a short-budget
+    # reading it replaced is not the point that study ranked, so seeding from it would steer the new proposals
+    # around a point the source study did not put on its own ranking (issue #142, review round 13).
+    replaced = {str(r["trial_id"]) for detail in details for r in detail.get("rescored") or []
+                if isinstance(r, dict) and isinstance(r.get("trial"), dict)}
     shape_pool = [p for p in shapes if isinstance(p.get("chosen"), dict)
                   and all(p["chosen"].get(k, True) for k in gates)]
-    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)]
+    strength_pool = [t for t in trials if all(t.get(k, True) for k in gates)
+                     and str(t.get("trial_id")) not in replaced]
     # The two samplers read different spaces, so the points are ranked and limited apart. A shared limit would let
     # one space take the other's slots and leave a sampler with nothing to draw, which is what a study that
     # measured both a shape and a strength would come to (issue #142, review round 11).
