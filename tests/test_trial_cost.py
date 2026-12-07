@@ -94,7 +94,9 @@ def test_a_padded_batch_is_read_at_its_own_positions():
     vocab = len(ANCHOR_TOKENS)
     row = [0.0] * vocab
     row[ANCHOR_TOKENS.index("I")] = float(torch.log(torch.tensor(0.4)))
-    logits = torch.tensor([[[0.0] * vocab, row]])
+    # Two rows in the batch, so the model returns a distribution per row.
+    zero = [0.0] * vocab
+    logits = torch.tensor([[zero, row], [zero, row]])
 
     class RecordingModel(FakeModel):
         def __call__(self, **kwargs):
@@ -234,6 +236,9 @@ def test_seeded_points_are_the_initial_points_and_not_the_density_they_repel():
     sampler = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: t["ok"], value_fn=lambda t: t["alpha"])
     seeded = {"alpha": 0.9, "kl": 0.2, "ok": True, "trial_id": "s1", "measured_by_this_run": False}
     sampler.observe(seeded)
+    # The search marks the points it took from another study; the sampler cannot know which points it did not
+    # measure on its own (issue #142, review round 4).
+    sampler.seeded_ids.add(id(seeded))
     for i in range(5):
         sampler.observe({"alpha": 0.1 * i, "kl": 0.3, "ok": True, "trial_id": i, "measured_by_this_run": True})
     good, rest = sampler._split()
@@ -248,8 +253,10 @@ def test_seeded_points_are_the_initial_points_and_not_the_density_they_repel():
     assert "initial points" in sampler.good_part["seeded_read_as"]
 
     # Before this run has a feasible point of its own, the draw is read around the seeded point.
-    only = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: False, value_fn=lambda t: t["alpha"])
+    only = TPE(1.0, key_fn=lambda t: t["kl"], feasible_fn=lambda t: False, value_fn=lambda t: t["alpha"],
+               min_sample=1)
     only.observe(seeded)
+    only.seeded_ids.add(id(seeded))
     near = sum(1 for seed in range(10) if 0.6 <= only.propose(random.Random(seed)) <= 1.0)
     assert near >= 7, "the proposal did not draw around the point the earlier study put"
 
@@ -357,13 +364,14 @@ def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_mo
                         lambda *a, **k: {"labels": [], "answer_segment_missing": 0})
 
     run = tmp_path / "run"
-    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run), "--device", "cpu",
-              "--data-root", str(mini_data)]
-    assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
+    base = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run), "--device", "cpu"]
+    root = ["--data-root", str(mini_data)]
+    assert cli.main(["provenance", *base]) == 0
+    assert cli.main(["extract", *base, *root, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
                      "--rank", "1", "--layer", "1"]) == 0
-    assert cli.main(["edit", *common, "--n-harmless-kl", "4", "--max-new-tokens", "8", "--overrefusal-gate", "20",
-                     "--iterations", "1", "--kl-budget", "0.01", "--prune-kl-factor", "2.0"]) == 1
+    assert cli.main(["edit", *base, *root, "--n-harmless-kl", "4", "--max-new-tokens", "8",
+                     "--overrefusal-gate", "20", "--iterations", "1", "--kl-budget", "0.01",
+                     "--prune-kl-factor", "2.0"]) == 1
 
     events = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]
     edit = [e for e in events if e["event"] == "edit"][-1]

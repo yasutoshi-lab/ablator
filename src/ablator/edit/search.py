@@ -1195,18 +1195,17 @@ class StrengthSearch:
             # The command accepted one side of the two-stage reading, so the record has to say that the second
             # reading never ran: the choice here is read on the values the generation budget the call named, not
             # on a rescore (issue #142, review round 5).
+            half = ("only one of --rescore-top-k and --explore-budget was named, so nothing was read at the short "
+                    "budget and there was no second reading"
+                    if (self.rescore_top_k is None) != (self.explore_budget is None)
+                    else "a side of the reading was named as 0 or less, so no trial could be put on the second "
+                         "reading")
             rescored_block = {
                 "top_k": self.rescore_top_k,
                 "explore_budget": self.explore_budget,
                 "rescored": None,
-                "named_by": ("the two-stage reading ran on neither side: "
-                             + ("only one of --rescore-top-k and --explore-budget was named, so nothing was read "
-                                "at the short budget and there was no second reading"
-                                if (self.rescore_top_k is None) != (self.explore_budget is None)
-                                else "a side was named as 0 or less, so no trial could be put on the second "
-                                     "reading"),
-                             ". The choice is read on the values the generation budget the call produced "
-                             "(issue #142, review round 5)"),
+                "named_by": (f"the two-stage reading did not run: {half}. The choice is read on the values the "
+                             "generation budget the call produced (issue #142, review round 5)"),
             }
 
         # A trial whose generation was skipped has no refusal reading, so it cannot stand in the fallback either:
