@@ -383,7 +383,13 @@ def test_the_shape_search_decides_on_the_count_the_run_measured(tiny_model_and_t
     assert result["m_tests_read_on"]["m_tests_decided_on"] == planned
     assert result["shape_trials"][0]["m_tests_decided_on"] == planned
     assert search.m_tests == 1
-    assert result["m_tests"] == planned
+    # The run measured two points and read the third from the trace, so the floor is read on the measurements it
+    # made, not on the readings it took. The count the gates were planned for is still named as the planned one
+    # (issue #194).
+    assert result["m_tests"] == planned - 1, result
+    assert result["m_tests_read_on"]["readings_taken_from_the_trace"] == 1, result["m_tests_read_on"]
+    assert "cannot be read as corrected for a comparison the run did not make" in \
+        result["m_tests_read_on"]["readings_named_by"], result["m_tests_read_on"]
     assert "gates and its selection decided on" in result["m_tests_read_on"]["decided_on_named_by"]
 
 

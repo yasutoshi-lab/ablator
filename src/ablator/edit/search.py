@@ -2047,6 +2047,13 @@ class StrengthSearch:
                          "comparison, and a run whose trials read nothing is not corrected for trials it did not "
                          "measure (issue #140)"),
             "trials_measured": sum(1 for t in shape_trials if t.get("trials")),
+            # The count above is the measurements the run made. A point it read from the trace is not a second
+            # comparison, so it is named apart here instead of being counted as one it made (issue #194).
+            "readings_taken_from_the_trace": len(self._alpha_reuses),
+            "readings_named_by": ("the points the run measured once and read again from the trace. The generation "
+                                  "is greedy, so a second reading of one point answers the same numbers and the "
+                                  "corrected floor cannot be read as corrected for a comparison the run did not "
+                                  "make (issue #194)"),
         }
 
     def _grid_check(self, stage: int, alpha_max: float, best: float, grid_fn) -> float:
