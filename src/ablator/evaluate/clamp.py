@@ -196,14 +196,15 @@ class ClampReading:
             is_prompt = self.batch_opened and not self.batch_started
         else:
             is_prompt = bool(is_prefill)
-        if is_prompt and module_key == self.first_module_of_set and not self.batch_opened:
+        if is_prompt and module_key == self.first_module_of_set:
             # The positions a batch's prompt holds are the items in the order the run put them. Several hooked
             # modules read the same prompt, so the mapping is put by the module that first saw this batch; a mapping
             # put by each of them would move the items and split the decision between them. When the reading opened
             # the batch it already named the items, so the prompt does not assign a second range (issue #152, review
             # round 8).
-            self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
-            self.next_item += int(sizes.shape[0])
+            if not self.batch_opened:
+                self.batch_items = {pos: self.next_item + pos for pos in range(int(sizes.shape[0]))}
+                self.next_item += int(sizes.shape[0])
             if self.prompt_named_by is None:
                 self.prompt_named_by = (("the first forward the hook saw for the batch this reading opened, which "
                                          "named its prompt (issue #152, review round 8)") if self.batch_opened else
