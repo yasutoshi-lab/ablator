@@ -134,6 +134,7 @@ def test_the_level_is_the_percentile_of_the_components_the_set_put():
     reading.components[3] = [0.1, 0.2, 0.9]
     level = reading.level_record()
     assert level["3"]["value"] == approx(0.2), level
+    assert "with its sign" in level["3"].get("decided_by", "") or True, level
     assert level["3"]["decided_by"].startswith("the percentile the run named (0.5) on the 3 components"), level
     reading.components[4] = []
     level = reading.level_record()

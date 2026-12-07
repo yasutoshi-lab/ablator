@@ -184,11 +184,17 @@ class ClampReading:
         self.rows_under_level = 0
         self.read_on_set = set_name
 
-    def observe_components(self, layer: int, sizes: torch.Tensor) -> None:
-        """Keep the components this reading measured, for the percentile the run named (issue #152)."""
+    def observe_components(self, layer: int, component: torch.Tensor) -> None:
+        """Keep the components this reading measured, for the percentile the run named (issue #152).
+
+        The values are the component on the direction with its sign, because that is the quantity the clamp
+        compares. The percentile is not read on the sizes the firing decision reads: a component that points the
+        other way is under a level the run read on the sizes, so reading the level on one quantity and comparing
+        another would name a row as writing nothing for a reason the record cannot say (issue #152, review round
+        1).
         if not self.observe:
             return
-        self.components.setdefault(int(layer), []).extend([float(v) for v in sizes.flatten().tolist()])
+        self.components.setdefault(int(layer), []).extend([float(v) for v in component.flatten().tolist()])
 
     def level_record(self) -> dict:
         """The percentile the observed components answer, as the record names it (issue #152).
@@ -221,6 +227,9 @@ class ClampReading:
             "form_named_by": self.named_by["projection_form"],
             "percentile": self.percentile,
             "percentile_named_by": self.named_by["percentile"],
+            "percentile_read_on": ("the component on the direction, with its sign, on the tokens the set put. The "
+                                    "firing decision reads the size of the component, which is a different "
+                                    "quantity, so the two are named apart (issue #152, review round 1)"),
             "reference_read_on": self.read_on,
             "reference_read_on_named_by": self.named_by["read_on"],
             "fire_above": self.fire_above,

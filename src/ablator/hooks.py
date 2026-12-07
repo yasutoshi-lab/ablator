@@ -249,7 +249,7 @@ class AblationHook:
             else:
                 component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
                 sizes = component_rows(component.abs())
-                self.clamp.observe_components(int(layer), sizes)
+                self.clamp.observe_components(int(layer), component)
                 taken = apply_change(self.clamp.take(int(layer), component),
                     self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1))
                 delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
@@ -313,7 +313,7 @@ class AblationHook:
                     return alpha * (r_local * r_local) * y_eff
                 component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
                 sizes = component_rows(component.abs())
-                self.clamp.observe_components(int(layer), sizes)
+                self.clamp.observe_components(int(layer), component)
                 taken = self.clamp.take(int(layer), component)
                 changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1)
                 taken = apply_change(taken, changed)
@@ -649,7 +649,7 @@ class ResidualStreamHook:
                                               "the component on the direction the vector was read on"))
             component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
             sizes = component_rows(component.abs())
-            self.clamp.observe_components(int(layer), sizes)
+            self.clamp.observe_components(int(layer), component)
             taken = self.clamp.take(int(layer), component)
             if self.clamp.fires():
                 # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a removal
