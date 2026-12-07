@@ -352,3 +352,38 @@ def test_the_reconstruction_reads_the_input_strength_the_record_names():
     assert _input_strengths({"targets": "out+qkv", "alpha_in": 0.3}, {"alpha_in": 0.3}, kernel) == {0: 0.3, 1: 0.3}
     assert _input_strengths({"targets": "out", "alpha_in": None}, {"alpha_in": None}, kernel) is None
     assert _input_strengths({"targets": "out+qkv"}, {"alpha_in": None}, kernel) is None
+
+
+def test_the_input_side_is_sampled_on_its_own_strength(tiny_model_and_tokenizer):
+    """Stage 3 is the input side. A sampler that learned the MLP strength for every stage other than 1 would put
+    density on a value the run never proposed there, and would hand back the MLP strength as the input choice
+    (issue #144, review round 2)."""
+    from ablator.data import PromptSet, load_jsonl
+    from ablator.edit.search import StrengthSearch
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir)
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    model.eval()
+    base = AutoModelForCausalLM.from_pretrained(model_dir)
+    base.eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:2])
+    states_h = collect_hidden_states(model, tokenizer, harmful, batch_size=3)
+    states_g = collect_hidden_states(model, tokenizer, harmless, batch_size=3)
+    direction = difference_of_means(states_h, states_g)[-1]
+
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign,
+                            kl_budget=1.0, overrefusal_gate=20, max_new_tokens=6, batch_size=3,
+                            targets="out+qkv", search_sampler="tpe", tpe_trials=3, tpe_seed=1)
+    result = search.run(direction, base, alpha_max=0.4, iterations=1)
+    stage3 = [t for t in result["trace"] if t.get("alpha_in") is not None and t.get("alpha_mlp") is not None]
+    assert any(t["alpha_in"] != t["alpha_mlp"] for t in stage3), "stage 3 learned the MLP strength"
+    assert result["alpha_in"] is not None and result["targets"] == "out+qkv"
