@@ -415,7 +415,7 @@ def test_the_study_the_run_seeds_from_is_read_on_the_trials_that_study_could_hav
     assert seed_trials_from_study(empty) == []
 
 
-def test_a_shape_study_seeds_the_points_that_study_put_on_the_shape_space():
+def test_a_shape_study_seeds_the_points_that_study_put_on_the_shape_space(tmp_path):
     """A study that searched the shape space puts its shape in the shape trials, not in the strength trials: a
     strength trial carries no dimension of this run's space, so reading only the strength trials would leave the
     shape sampler with nothing to draw around (issue #142, review round 9)."""
@@ -553,11 +553,12 @@ def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_mo
     base = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run), "--device", "cpu"]
     root = ["--data-root", str(mini_data)]
     assert cli.main(["provenance", *base]) == 0
+    # The rank search is the path that keeps its trials per rank, so the run searched two ranks.
     assert cli.main(["extract", *base, *root, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
-                     "--rank", "1", "--layer", "1"]) == 0
+                     "--rank", "2", "--layer", "1"]) == 0
     assert cli.main(["edit", *base, *root, "--n-harmless-kl", "4", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1", "--kl-budget", "0.01",
-                     "--prune-kl-factor", "2.0"]) == 1
+                     "--prune-kl-factor", "2.0", "--rank", "2"]) == 1
 
     events = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]
     edit = [e for e in events if e["event"] == "edit"][-1]
@@ -574,15 +575,18 @@ def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_mo
     assert all(t["pruned_from_generation"]["kl_over_budget"] == 5.0 for t in trace)
 
     # A no-choice run that read at two budgets still has to say which trials it read at which, and that the
-    # second reading never ran because no trial had a reading to put on it (issue #142, review round 8).
+    # second reading never ran because no trial had a reading to put on it. The rank search keeps its rescore
+    # blocks per rank, so they are carried with the ranks they belong to (issue #142, review rounds 8 and 9).
     assert cli.main(["edit", *base, *root, "--n-harmless-kl", "4", "--max-new-tokens", "12",
                      "--overrefusal-gate", "20", "--iterations", "1", "--kl-budget", "0.01",
-                     "--prune-kl-factor", "2.0", "--rescore-top-k", "1", "--explore-budget", "4"]) == 1
+                     "--prune-kl-factor", "2.0", "--rank", "2", "--rescore-top-k", "1",
+                     "--explore-budget", "4"]) == 1
     second = [e for e in yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))["events"]
               if e["event"] == "edit"][-1]["details"]
-    block = second["rescored"]
-    assert block and block["explore_budget"] == 4 and block["full_budget"] == 12
-    assert block["rescored"] == [] and "nothing was put on the second reading" in block["named_by"]
+    ranks = second["rank_trials"]
+    assert ranks and all(r.get("rescored") for r in ranks)
+    assert all(r["rescored"]["explore_budget"] == 4 and r["rescored"]["full_budget"] == 12 for r in ranks)
+    assert all("nothing was put on the second reading" in r["rescored"]["named_by"] for r in ranks)
 
 
 def test_the_anchor_agreement_uses_the_token_id_not_its_spelling():
