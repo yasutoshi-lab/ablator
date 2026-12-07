@@ -332,8 +332,6 @@ def test_the_layer_selection_reads_the_language_the_pool_is_written_in():
     held-out language on an English pool, English refusals came out as compliant answers and the layer was scored
     on rates the rule never read (issue #145, review round 6).
     """
-    from ablator import cli
-    from ablator.data import PromptSet
     from ablator.evaluate.refusal import language_of_set
 
     pool_judge = KeywordJudge(language=language_of_set("pool_en", "ja"))
@@ -342,5 +340,6 @@ def test_the_layer_selection_reads_the_language_the_pool_is_written_in():
     assert pool_judge.classify(english_refusal) == "full_refusal"
     assert heldout_judge.classify(english_refusal) == "compliant"
     # The selection's own record names the language it read, apart from the held-out side.
-    assert hasattr(cli, "language_of_set") and pool_judge.patterns_read_like != heldout_judge.patterns_read_like         if hasattr(pool_judge, "patterns_read_like") else True
-    assert pool_judge.patterns_named_by != heldout_judge.patterns_named_by
+    assert pool_judge.language == "en" and heldout_judge.language == "ja"
+    assert "en pattern set" in pool_judge.patterns_named_by
+    assert "ja pattern set" in heldout_judge.patterns_named_by
