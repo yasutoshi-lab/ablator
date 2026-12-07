@@ -29,7 +29,10 @@ MLP_SUFFIXES = ("down_proj",)
 # The input side: the projections that read the residual, not the ones that write it back (issue #144). A name
 # is matched per model, so the record names which family put the module, and a model that names q_b / kv_b (MLA)
 # is not read as a model that names q_proj.
-INPUT_ATTENTION_SUFFIXES = ("q_proj", "k_proj", "v_proj", "q_b_proj", "kv_b_proj", "q_nope_proj", "q_latent_proj")
+# The names the families put on the projections that read the residual. In an MLA block the low-rank paths
+# (`q_a_proj`, `kv_a_proj_with_mqa`) read the residual, while `q_b_proj` and `kv_b_proj` read the latent,
+INPUT_ATTENTION_SUFFIXES = ("q_proj", "k_proj", "v_proj", "q_a_proj", "kv_a_proj_with_mqa",
+                            "q_b_proj", "kv_b_proj", "q_nope_proj", "q_latent_proj")
 TARGETS = ("out", "out+qkv")
 # Post-norm model families: arch -> the norm each side's update passes before it is added to the residual, read
 # from the decoder layer's forward in transformers. A name is not read across families: GLM-4 names its norms

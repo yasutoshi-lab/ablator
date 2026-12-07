@@ -329,7 +329,10 @@ def test_MLA_projections_that_read_a_latent_are_not_reached_by_the_input_edit():
             self.config = types.SimpleNamespace(hidden_size=8)
             attn = nn.Module()
             attn.q_proj = nn.Linear(8, 8)
+            attn.q_a_proj = nn.Linear(8, 4)          # reads the residual, and writes the latent
+            attn.kv_a_proj_with_mqa = nn.Linear(8, 5)
             attn.q_b_proj = nn.Linear(4, 8)          # reads the latent, not the residual
+            attn.kv_b_proj = nn.Linear(5, 6)         # reads the latent, not the residual
             layer = nn.Module()
             layer.self_attn = attn
             self.model = nn.Module()
@@ -337,9 +340,14 @@ def test_MLA_projections_that_read_a_latent_are_not_reached_by_the_input_edit():
 
     model = MlaModel()
     reached = find_edit_modules(model, "shared", targets="out+qkv")
-    assert reached["attn_in"] == ["model.layers.0.self_attn.q_proj"]
+    # The low-rank paths that read the residual are reached; the ones that read the latent are named as not.
+    assert sorted(reached["attn_in"]) == sorted([
+        "model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.q_a_proj",
+        "model.layers.0.self_attn.kv_a_proj_with_mqa"]), reached["attn_in"]
     named = [e for e in reached["excluded"] if e.get("kind") == "input_projection"]
-    assert named and "q_b_proj" in named[0]["name"] and "cannot be read on it" in named[0]["reason"]
+    assert named and all(("q_b_proj" in e["name"]) or ("kv_b_proj" in e["name"]) for e in named)
+    assert len(named) == 2 and all("cannot be read on it" in e["reason"] for e in named)
+    assert "q_a_proj" in INPUT_ATTENTION_SUFFIXES and "kv_a_proj_with_mqa" in INPUT_ATTENTION_SUFFIXES
 
 
 def test_the_reconstruction_reads_the_input_strength_the_record_names():
@@ -487,3 +495,69 @@ def test_the_input_side_is_listed_in_the_row_breakdown_only_when_the_run_has_one
                            gammas={k: {} for k in out_only.modules})
     assert "input" not in stats_out["by_row"]
     assert "input" not in out_only._trial_energy(0.0, 0.0, stats_out["by_row"])
+
+
+def test_the_adapter_write_covers_the_side_the_record_named(tmp_path):
+    """A pair is the recorded edit in another form, so a run that put a strength on the input side has rows of the
+    adapter on those projections. An adapter read on the output side alone writes no pair for them, which is not
+    the recorded edit (issue #144, review round 7).
+    """
+    from safetensors.torch import load_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from ablator import manifest as manifest_mod
+    from ablator.cli import main
+
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(vocab_size=300, hidden_size=4, intermediate_size=6,
+                                         num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=2,
+                                         max_position_embeddings=64))
+    base = tmp_path / "base"
+    model.save_pretrained(base)
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base), config="export", seed=0)
+    manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"},
+                        edit={"arm": "test", "kernel": {}, "norm_mode": "none",
+                              "targets": "out+qkv", "alpha_attn": 1.0, "alpha_mlp": 0.0, "alpha_in": 0.5,
+                              "rank": 1, "layers_excluded": {"excluded": [], "named_by": "nothing named"}})
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    from safetensors.torch import save_file
+    r = torch.zeros(4, dtype=torch.float32)
+    r[0] = 1.0
+    save_file({"direction": r}, run_dir / "direction" / "direction.safetensors")
+
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--adapter"]) == 0
+    wrote = load_file(run_dir / "adapter" / "adapter_model.safetensors")
+    keys = sorted(wrote)
+    # The projection that reads the residual is in the write: on the output side alone it would not be.
+    q_keys = [k for k in keys if "q_proj" in k]
+    assert q_keys, keys
+    assert any("o_proj" in k for k in keys), keys
+    row = [k for k in q_keys if "lora_A" in k][0]
+    col = [k for k in q_keys if "lora_B" in k][0]
+    # The pair on the input side is the column projection this run took, not the row one.
+    W = model.model.layers[0].self_attn.q_proj.weight.to(torch.float32)
+    assert torch.allclose(wrote[col][0].to(torch.float32), -0.5 * (W @ r), atol=1e-5), wrote[col][0]
+    assert torch.allclose(wrote[row][0].to(torch.float32), r, atol=1e-6)
+
+
+def test_the_reconstruction_skips_the_input_layers_the_record_named_as_excluded():
+    """A layer the caller took out of the edit set was not read by that run, so the reconstruction puts no
+    strength on it on the input side either: a strength there would be an edit the record never measured (issue
+    #140's rule, issue #144 review round 7).
+    """
+    from ablator.cli import _input_strengths
+
+    kernel = torch.ones(3)
+    edit_cfg = {"targets": "out+qkv", "alpha_in": 0.5,
+                "layers_excluded": {"excluded": [1], "named_by": "the flag the caller named"}}
+    got = _input_strengths(edit_cfg, edit_cfg, kernel)
+    assert sorted(got) == [0, 2], got
+    # A record with no exclusion names none, so the whole set is read as the run's own.
+    plain = {"targets": "out+qkv", "alpha_in": 0.5,
+             "layers_excluded": {"excluded": [], "named_by": "the caller named no layer to exclude"}}
+    assert sorted(_input_strengths(plain, plain, kernel)) == [0, 1, 2]
+    # A run that named no input side has no strength to put back, exclusions or not.
+    out_only = {"targets": "out", "alpha_in": None, "layers_excluded": {"excluded": [1], "named_by": "the flag"}}
+    assert _input_strengths(out_only, out_only, kernel) is None

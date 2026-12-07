@@ -4009,7 +4009,11 @@ def _input_strengths(edit_cfg: dict, stage: dict, kernel) -> dict | None:
         return None
     # The strength per layer, not the kernel-scaled value: `apply_final_edit` puts the kernel on it once, the
     # way the search ran it (issue #144, review round 2).
-    return {i: float(strength) for i in range(len(kernel))}
+    # A layer the record names as excluded was not read by that run, so the reconstruction puts no strength there
+    # on this side either: a strength on an excluded layer is an edit the record never measured (issue #140 rule,
+    # issue #144 review round 7).
+    skip = set((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])
+    return {i: float(strength) for i in range(len(kernel)) if i not in skip}
 
 
 def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int, loaded: dict,
@@ -4137,13 +4141,16 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # as the edited model (issue #376, the shard side of issue #289).
     recorded_stages = edit_cfg.get("taxonomy_stages")
     if recorded_stages:
-        passes = [(direction[st["rows"][0]: st["rows"][1]], by_layer(st["alpha_attn"]), by_layer(st["alpha_mlp"]))
-                  for st in recorded_stages]
+        # Each pass names the strength that stage put on the input side, so a stage that wrote there is not lost
+        # behind the last stage's value (issue #144, review round 7).
+        passes = [(direction[st["rows"][0]: st["rows"][1]], by_layer(st["alpha_attn"]), by_layer(st["alpha_mlp"]),
+                   by_layer(st.get("alpha_in"))) for st in recorded_stages]
         applied_rows = len({r for st in recorded_stages for r in range(st["rows"][0], st["rows"][1])})
     else:
         applied_rows, _ = _rows_read_from(edit_cfg, stored_rows)
         passes = [(direction[:applied_rows] if direction.dim() == 2 else direction,
-                   by_layer(edit_cfg.get("alpha_attn")), by_layer(edit_cfg.get("alpha_mlp")))]
+                   by_layer(edit_cfg.get("alpha_attn")), by_layer(edit_cfg.get("alpha_mlp")),
+                   by_layer(edit_cfg.get("alpha_in")))]
     attn_alphas, mlp_alphas = passes[0][1], passes[0][2]
     # The shard path loads nothing, so the base it read is named by the directory: the repository and commit of a
     # hub cache snapshot, or the local sentinel. A dict without a base cannot match any record, so every streaming
@@ -4356,14 +4363,20 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
         # of their terms. One set of alphas read over the whole stored basis is a different edit (issue #149,
         # PR #165 review round 1).
         segments = [{"label": f"stage rows {st['rows'][0]}-{st['rows'][1]}", "rows": direction[st["rows"][0]: st["rows"][1]],
-                     "alpha_attn": st["alpha_attn"], "alpha_mlp": st["alpha_mlp"]} for st in stages]
+                     "alpha_attn": st["alpha_attn"], "alpha_mlp": st["alpha_mlp"], "alpha_in": st.get("alpha_in")}
+                    for st in stages]
         rows_read_from = "the stages the record names, each applied at its own alphas"
     else:
         rows_used, rows_read_from = _rows_read_from(edit_cfg, stored_rows)
         picked = direction if direction.dim() == 1 else direction[:rows_used]
         segments = [{"label": f"rows 0-{rows_used}", "rows": picked,
-                     "alpha_attn": edit_cfg["alpha_attn"], "alpha_mlp": edit_cfg["alpha_mlp"]}]
-    modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"))
+                     "alpha_attn": edit_cfg["alpha_attn"], "alpha_mlp": edit_cfg["alpha_mlp"],
+                     "alpha_in": edit_cfg.get("alpha_in")}]
+    # The pair is written for the side the record named: a run that put a strength on the input side has rows of
+    # the adapter on those projections, so an adapter built on the output side alone is not the recorded edit
+    # (issue #144, review round 7).
+    modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"),
+                                targets=edit_cfg.get("targets") or "out")
     pairs = pairs_for_model(model, segments, modules, edit_cfg.get("norm_mode", "none"), kernel)
     # A pair holds one tensor per target, so a fused parameter the scope reached has no pair. The record names
     # those parameters apart from the pairs it wrote, and the write is not read as reproducing an edit that

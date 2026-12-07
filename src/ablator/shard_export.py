@@ -229,10 +229,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     the previous pass wrote: the way the whole-model path applies a recorded taxonomy stage by stage. Without it
     the one pass is `direction` at `attn_alphas` and `mlp_alphas` (issue #376).
 
-    A record that puts a strength on the input side (`edit_targets` reads `out+qkv`, with `input_alphas`) is not
-    streamed: this path replays the projection on the output side only, so a streamed artifact would hold weights
-    the run did not write. Such a record is written by the whole-model path (issue #144, review round 3). A record
-    that named the side but put no strength on it writes nothing there, so it is streamed as any other.
+    A record that puts a strength on the input side (`edit_targets` reads `out+qkv`, with the strength named on a
+    pass) is not streamed: this path replays the projection on the output side only, so a streamed artifact would
+    hold weights the run did not write. Such a record is written by the whole-model path. Every pass counts, not
+    the last stage's, and a record that named the side but put no strength on it writes nothing there, so it is
+    streamed as any other (issue #144, review rounds 3 and 7).
     """
     artifact, out = Path(artifact), Path(out)
     mapping, index_name, pickle_shards = shard_map(artifact)
@@ -251,11 +252,15 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                           f"{', '.join(TEXT_DECODER_PATHS)}, so no tensor can be read as a decoder layer's "
                           "(issue #260)"}
 
-    passes = [(normalize_direction(d), a, m) for d, a, m in
-              (stages if stages else [(direction, attn_alphas, mlp_alphas)])]
+    raw = list(stages) if stages else [(direction, attn_alphas, mlp_alphas, input_alphas)]
+    # A pass can name the strength the record put on the input side. This path replays the output side, so the
+    # value is read only to decide whether the record can be replayed at all, and every stage counts, not the
+    # last one alone (issue #144, review round 7).
+    passes = [(normalize_direction(d), a, m, dict(i or {})) for d, a, m, *rest in raw
+              for i in [rest[0] if rest else None]]
     # Each pass projects onto its rows, which is a projection only on an orthonormal basis, as the whole-model
     # path checks (issue #396).
-    for pass_rows, _, _ in passes:
+    for pass_rows, _, _, _ in passes:
         refuse_not_orthonormal(pass_rows, "export_by_shard")
     # The hidden width every pass shares; a shape is read against it.
     rows = passes[0][0]
@@ -266,7 +271,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     targets = {name: kind_of(name, moe_experts) for name in mapping
                if kind_of(name, moe_experts) and in_decoder(name)}
-    if edit_targets == "out+qkv" and any(v for v in (input_alphas or {}).values()):
+    if edit_targets == "out+qkv" and any(v for _, _, _, i in passes for v in i.values()):
         from .edit.weights import INPUT_ATTENTION_SUFFIXES
         reached = sorted(name for name in mapping if leaf_of(name) in INPUT_ATTENTION_SUFFIXES and in_decoder(name))
         if reached:
@@ -304,8 +309,12 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         return ((attn if kind == "attn" else mlp).get(_layer_index(name), 0.0)) if kind else 0.0
 
     def passes_on(name: str) -> list[tuple[torch.Tensor, float]]:
-        """The rows and the strength of each pass that reaches the tensor, in the order they are applied."""
-        return [(r, alpha_of(name, a, m)) for r, a, m in passes if alpha_of(name, a, m) != 0.0]
+        """The rows and the strength of each pass that reaches the tensor, in the order they are applied.
+
+        The input side is not read here: a record that puts a strength on it is refused above, so a pass on this
+        path reaches a tensor through the side it replays (issue #144, review round 7).
+        """
+        return [(r, alpha_of(name, a, m)) for r, a, m, _ in passes if alpha_of(name, a, m) != 0.0]
 
     # The MLP side of a Gemma 4 MoE layer passes a norm of the dense MLP's and the experts' outputs summed, so an
     # edit that reaches it is refused; the attention side of the same layer is exact (issue #380, PR #418 review
