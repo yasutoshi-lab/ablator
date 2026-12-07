@@ -291,7 +291,7 @@ def test_the_card_prints_the_share_per_set_and_the_side_that_put_the_level(tmp_p
     assert "1 of 2 items fired" in card, card
     assert "the flag named the harmless set (gate_en)" in card, card
     assert "no artifact for the export to read" in card, card
-    assert "the numbers the weight-edit side would put are None" in card, card
+    assert "numbers the weight-edit side would put are None" in card, card
 
 
 def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
