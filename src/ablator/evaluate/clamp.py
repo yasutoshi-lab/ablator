@@ -192,6 +192,7 @@ class ClampReading:
         other way is under a level the run read on the sizes, so reading the level on one quantity and comparing
         another would name a row as writing nothing for a reason the record cannot say (issue #152, review round
         1).
+        """
         if not self.observe:
             return
         self.components.setdefault(int(layer), []).extend([float(v) for v in component.flatten().tolist()])
