@@ -222,7 +222,7 @@ class AblationHook:
             )
         return found
 
-    def _make_input_hook(self, layer: int):
+    def _make_input_hook(self, layer: int, module_name: str = ""):
         """The hook the input side runs (issue #144).
 
         `input_alphas` is the strength the run named for the input side, kept apart from `alphas`: a run that
@@ -259,7 +259,7 @@ class AblationHook:
 
         return pre_hook
 
-    def _make_hook(self, layer: int, gamma: torch.Tensor | None):
+    def _make_hook(self, layer: int, gamma: torch.Tensor | None, module_name: str = ""):
         alpha = self.alphas[layer]
         device = real_device(self.model)
         d = self.direction
@@ -345,6 +345,10 @@ class AblationHook:
         of this run, and a clamp or a conditional firing is not the weight edit the module docstring's equivalence
         describes.
         """
+        if self.clamp is None:
+            return {"read_as": ("the run put no clamp reading, so the hook took the whole component on every row. "
+                                "That is the projection the weight edit writes, not a clamp (issue #152, review "
+                                "round 1)")}
         entry = self.clamp.record()
         entry["side_the_hook_ran_on"] = self.targets
         entry["operation"] = self.operation
@@ -425,9 +429,9 @@ class AblationHook:
             if kind == "input":
                 # The input side has no post-norm gain between the projection and the residual, so no gamma is
                 # applied to it, and the hook runs before the module reads its input (issue #144, review round 3).
-                handle = module.register_forward_pre_hook(self._make_input_hook(layer))
+                handle = module.register_forward_pre_hook(self._make_input_hook(layer, name))
             else:
-                handle = module.register_forward_hook(self._make_hook(layer, gamma))
+                handle = module.register_forward_hook(self._make_hook(layer, gamma, name))
             self._handles.append(handle)
         return self
 
@@ -535,8 +539,10 @@ class ResidualStreamHook:
         self.targets = targets
         self.input_alphas = input_alphas or {}
         self.normalize = normalize
-        self.clamp = clamp if clamp is not None else ClampReading()
-        if self.floor is not None and self.clamp.projection_form == "full":
+        # The floor the run named is a level, so it is read through the clamp path; a run that named neither a
+        # clamp nor a floor keeps the fast path and measures nothing (issue #152, review round 1).
+        self.clamp = clamp if clamp is not None else (ClampReading() if self.floor is None else None)
+        if self.floor is not None and self.clamp is None:
             # The floor the run named directly is the level the clamp reads from. It is not a number a percentile
             # answered, so the record keeps it as the value the run put (issue #152).
             self.clamp = ClampReading(
@@ -649,12 +655,16 @@ class ResidualStreamHook:
                                               "the component on the direction the vector was read on"))
             component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
             sizes = component_rows(component.abs())
-            self.clamp.observe_components(int(layer), component)
-            taken = self.clamp.take(int(layer), component)
-            if self.clamp.fires():
-                # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a removal
-                # of 0 the reading answered (issue #152).
-                taken = apply_change(taken, self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1))
+            if self.clamp is not None:
+                self.clamp.observe_components(int(layer), component)
+                taken = self.clamp.take(int(layer), component)
+                if self.clamp.fires():
+                    # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a
+                    # removal of 0 the reading answered (issue #152).
+                    taken = apply_change(taken, self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                                                                module_key=f"residual layer {int(layer)}"))
+            else:
+                taken = component
             delta = self.alphas[layer] * ((taken @ r_local) if r_local.dim() == 2
                                           else (taken.unsqueeze(-1) * r_local))
             out = y - delta if self.operation == "removal" else y + delta
@@ -677,6 +687,12 @@ class ResidualStreamHook:
         hook writes no weight, so the export is out of this run, and a clamped or conditional hook is not the
         weight edit the sublayer equivalence describes.
         """
+        if self.clamp is None:
+            return {"read_at": "the residual the decoder layer put, at inference time only",
+                    "weights_written": False,
+                    "read_as": ("the run put no clamp reading and named no floor, so the whole component on every "
+                                "row was taken out. That is the projection the sublayer hook is equivalent to, not "
+                                "a clamp (issue #152, review round 1)")}
         entry = self.clamp.record()
         entry["read_at"] = "the residual the decoder layer put, at inference time only"
         entry["weights_written"] = False

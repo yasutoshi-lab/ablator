@@ -3435,7 +3435,7 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
     if not conditions:
         disagreed.append("conditions the record does not name")
     for key, mine in (("projection_form", reading.projection_form), ("percentile", reading.percentile),
-                      ("read_on", reading.read_on), ("fire_above", reading.fire_above),
+                      ("reference_read_on", reading.read_on), ("fire_above", reading.fire_above),
                       ("lookahead_tokens", reading.lookahead_tokens)):
         if conditions.get(key) != mine:
             disagreed.append(key)

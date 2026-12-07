@@ -1,402 +1,736 @@
-"""The clamp level and the conditional firing a hook runs with (issue #152).
+"""Inference-time ablation (4b): sublayer projection hooks, weights untouched.
 
-The hook's `full` projection takes the whole component on the direction out of every row it reads, which is the
-same intervention as the weight edit. AbliteratedOutTheBox does two things the weight edit cannot:
+The weight edit W' <- W - alpha r_hat r_hat^T W is exactly equivalent to
+projecting that sublayer's output update:
 
-- `cur - gate * relu(r.cur - ref) * r`: only the part of the component past a level `ref` is taken out, so a row
-  under the level writes nothing. `ref` is read as a percentile of the components the harmless set put.
-- the intervention is enabled only when the component crosses a level: the hook reads a window of tokens, and an
-  item whose component never crosses is left unchanged. On a benign input that is the point — nothing there is
-  changed, so the KL and the over-refusal reading stay at the base model's numbers.
+    y = W x  ->  y' = y - alpha (y . r_hat) r_hat = W' x
 
-Neither is the weight edit the equivalence in `hooks.py` describes, so the record names which reading ran, names
-the level and the window as the side that put them, and names the fired share per set. A row under the level is
-not read as a removal of 0: it wrote nothing. An item the window closed without a crossing is named as unchanged,
-not as an item that crossed and was read as 0. The gate's multiplier is the strength the run named for that layer,
-not a constant the engine puts by itself.
+so hooks are attached to the same submodules the weight edit targets
+(o_proj / down_proj of the given decoder layers), and the hook version and the
+weight version produce identical outputs for the same per-layer alphas (a test
+item in docs/proposal.md 2).
+
+The equivalence holds for modules. A fused expert parameter is one tensor holding several experts, and the
+module that reads it returns the router-weighted sum of the experts' outputs, so a hook there projects the sum
+instead of one expert's slice: the hook names that case as not read rather than claiming the same intervention
+(issue #132).
+
+The hook carries the side of the intervention it ran (issue #206). `removal` subtracts the projection, which is
+the weight edit the equivalence above describes; `addition` puts the same projection back, which is the side the
+sufficiency reading measures. An add-back run that flipped the sign at the call site was the same hook read with
+a sign the caller picked, not a sign the engine named, so the sign moved here.
+
+The equivalence above is the `full` projection. A run that takes out only the part past a level it named, or that
+writes only on the rows it decided to change, is not the weight edit that equivalence describes: the weight edit
+has no level and no decision, so the same input is changed on every row. The record names which of the readings
+ran, and names the level and the window as the side that put them (issue #152).
 """
 
 from __future__ import annotations
 
-from typing import Any
-
 import torch
 
-from .refusal import REFUSAL_LABELS, answer_segment
+from .edit.weights import safe_gain
+from .provenance import real_device
+from .evaluate.decode import decode_generations
+from .evaluate.clamp import ClampReading
 
-# The two projection forms the engine can read. A value outside these is not a form the record can name, so the
-# reading refuses it rather than defaulting to one side (issue #152).
-PROJECTION_FORMS = ("full", "clamped")
+# The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
+# the hook refuses it rather than defaulting to one side (issue #206).
+OPERATIONS = ("removal", "addition")
 
 
-class ClampReading:
-    """The form the run put, the level it named, and the decision the hook made (issue #152).
+def component_rows(t: torch.Tensor) -> torch.Tensor:
+    """The component read as one row per position, so the decision is read per item (issue #152).
 
-    Each number names which side decided it. A condition the run left unnamed is named as the default, not as the
-    run's choice, and the default here is the whole projection on every row.
+    A forward that put no batch axis, or a rank-1 direction that answers one number per position, is read as one
+    row of positions. A multi-row basis is read on its rows, and the size that decides is the largest of them, so
+    a run that reads three rows counts one decision, not three.
+    """
+    if t.dim() == 0:
+        return t.reshape(1, 1)
+    if t.dim() == 1:
+        return t.reshape(1, -1)
+    return t.max(dim=-1).values if t.dim() == 3 else t
+
+
+def apply_change(taken: torch.Tensor, changed: torch.Tensor) -> torch.Tensor:
+    """Put the decision on the rows it covers (issue #152).
+
+    A multi-row basis is decided on the largest of its rows, so the decision covers every row at that position.
+    A forward that put no batch axis answers one number per position, so the decision is put back on the shape the
+    projection was read on instead of keeping an extra axis.
+    """
+    if taken is None:
+        return taken
+    if changed.dim() < taken.dim():
+        changed = changed.unsqueeze(-1)
+    elif changed.numel() == taken.numel() and changed.shape != taken.shape:
+        changed = changed.reshape(taken.shape)
+    return taken * changed
+
+
+class AblationHook:
+    """Attach per-layer projection hooks to editable submodules.
+
+    For post-norm architectures, gammas maps kind ('attn'/'mlp') and layer
+    index to the RMSNorm gain applied downstream, so the hooked output matches
+    the gamma-corrected weight edit exactly.
     """
 
-    def __init__(self, *, projection_form: str = "full", reference: dict[int, float] | None = None,
-                 percentile: float | None = None, read_on: str | None = None, fire_above: float | None = None,
-                 lookahead_tokens: int | None = None, gate: dict[int, float] | None = None,
-                 named_by: dict[str, str] | None = None):
-        if projection_form not in PROJECTION_FORMS:
-            raise ValueError(f"the run named {projection_form!r} as a projection form, which is neither of the two "
-                             f"the engine reads ({', '.join(PROJECTION_FORMS)}), so the record cannot say whether "
-                             "the whole component was taken out or only the part past a level")
-        self.projection_form = projection_form
-        self.percentile = float(percentile) if percentile is not None else None
-        self.read_on = read_on
-        self.fire_above = float(fire_above) if fire_above is not None else None
-        self.lookahead_tokens = int(lookahead_tokens) if lookahead_tokens is not None else None
-        self.reference = {int(layer): float(value) for layer, value in (reference or {}).items()}
-        self.gate = {int(layer): float(value) for layer, value in (gate or {}).items()}
-        # A phrase that names a flag is not the record's name for a condition the call did not put: a condition
-        # left unnamed is named as the default, not as the call's choice (issue #152, review round 1).
-        defaults = {
-            "projection_form": ("the run named no form, so the whole component on the direction is taken out. "
-                                "That is the projection the weight edit writes, not a clamp (issue #152)"),
-            "percentile": "nothing put the percentile, so the level the clamp reads from is not a number this "
-                          "run decided",
-            "read_on": "nothing named the set the level was read on, so the record cannot say which items the "
-                       "percentile came from",
-            "fire_above": ("nothing put a firing level, so the hook writes on every row it reads. That is not a "
-                           "conditional intervention (issue #152)"),
-            "lookahead_tokens": ("nothing put a window, so the hook decides at the first row that crosses the "
-                                 "level and keeps deciding for the rest of the answer (issue #152)"),
-            "gate": ("the strength the run named for each layer is the multiplier. It is not a gate constant the "
-                     "engine puts (issue #152)"),
-        }
-        for key, value in (("percentile", self.percentile), ("fire_above", self.fire_above),
-                           ("lookahead_tokens", self.lookahead_tokens)):
-            if value is not None and (named_by or {}).get(key):
-                defaults[key] = named_by[key]
-        if self.projection_form != "full" and (named_by or {}).get("projection_form"):
-            defaults["projection_form"] = named_by["projection_form"]
-        if self.read_on and (named_by or {}).get("read_on"):
-            defaults["read_on"] = named_by["read_on"]
-        self.named_by = defaults
-        # The rows the hook read and the rows it changed, kept apart: a row under the level, a row before the
-        # decision, and a row past a window that closed without a crossing all wrote nothing.
-        self.state: dict[int, dict[str, Any]] = {}
-        self.components: dict[int, list[float]] = {}
-        self.observe = False
-        # The level pass measures the components and writes nothing, so it cannot apply a level it has not read
-        # yet. `take` returns the component unchanged on that pass and the record names it as the measurement, not
-        # as the part the clamp took out (issue #152, review round 1).
-        self.measuring = False
-        self.read_on_set: str | None = None
-        self.not_read: list[dict] = []
-        # Rows whose component sat under the level. Counted per hooked module call, like the rows read (issue
-        # #152).
-        self.rows_under_level = 0
+    def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
+                 gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+                 normalize: bool = True, moe_experts: str = "shared",
+                 # Frozen EGA (issue #203): the projection runs on the expert outputs and writes no weight. The
+                 # summed side of a fused parameter is read as what the module that holds it returns, not as the
+                 # hook failing to reproduce a weight edit it was not asked to reproduce.
+                 frozen_ega: bool = False,
+                 # The side of the intervention the hook runs (issue #206). `removal` is the projection the weight
+                 # edit takes out; `addition` is the same projection put back, and the sign is decided here rather
+                 # than flipped by the caller.
+                 operation: str = "removal",
+                 # The side the hook runs on (issue #144). `out` is the module's output, which is what the weight
+                 # edit writes; `in` projects the module's input, so the hook reproduces the input-side weight
+                 # edit. A hook asked for the input side is not the same reading as a hook on the output side.
+                 targets: str = "out",
+                 input_alphas: dict[int, float] | None = None,
+                 # The clamp level and the conditional firing the run named (issue #152). None runs the whole
+                 # projection on every row, which is the weight edit the module docstring's equivalence describes.
+                 clamp: ClampReading | None = None):
+        """`normalize` is the projection path the weight edit takes: the row is used as a unit direction.
 
-    # --- the projection the hook applies ----------------------------------------------
-
-    def take(self, layer: int, component: torch.Tensor) -> torch.Tensor | None:
-        """The part of the component this form takes out (issue #152).
-
-        A component under the level is read as writing nothing, not as a removal of 0. The scalar control is a
-        scale, not a direction, so a level read on a set's components cannot be applied to it: the hook names that
-        and runs the scaled identity, which is the reading the control path takes.
+        A control that holds the size of the vector constant has to be injected without renormalizing, or the
+        hook makes every control the same size as the direction and the control reads as the same thing as the
+        arm (issue #66). A direction that `difference_of_means` produced is already unit-norm per layer, so the
+        arm and a norm-matched control are read on the same size only when both sides skip the renormalization.
         """
-        if component is None:
-            return None
-        if self.measuring:
-            return component
-        if self.projection_form != "clamped":
-            return component
-        level = self.reference.get(int(layer))
-        if level is None:
-            raise ValueError(f"the clamp form has no level to read from for layer {int(layer)}, so the run cannot "
-                             "be read as a clamp. The level has to come from the percentile the run named on the "
-                             "set it put (issue #152)")
-        # A tensor on the meta device answers no number, so the count is not read there: the test builds a hook on
-        # a meta tensor to check which device the vector is read on, and a count would name a number the reading
-        # could not answer (issue #152, review round 1).
-        if component.device.type != "meta":
-            self.rows_under_level += int((component < level).sum().item())
-        return (component - level).clamp_min(0.0)
+        self.model = model
+        self.layer_indices = layer_indices
+        self.direction = direction
+        self.alphas = alphas
+        self.gammas = gammas or {}
+        self.normalize = normalize
+        self.moe_experts = moe_experts
+        self.frozen_ega = frozen_ega
+        if operation not in OPERATIONS:
+            raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
+                             f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
+                             "intervention it ran (issue #206)")
+        self.operation = operation
+        # The side the run named. A residual reading is read on the layer's returned residual, so naming an input
+        # side there names the projections the module reads, not the projection the hook writes (issue #144).
+        self.targets = targets
+        self.input_alphas = input_alphas or {}
+        # A clamp has no level until the reading has measured one, so the level is refused at the point the hook
+        # would apply it, not here: the level pass reads the components before any level exists (issue #152,
+        # review round 1). A hook that was given no reading keeps its fast path: putting a default reading would
+        # make every forward measure and decide, which is a cost the run did not ask for (issue #152, review
+        # round 1).
+        self.clamp = clamp
+        # A layer the hook is asked to reach with no alpha named for it, or a scalar control asked to be renormalized,
+        # is a call the hook cannot read. Both are named here instead of surfacing as a bare KeyError or a
+        # "Dimension out of range" at attach time (issue #193).
+        missing = [layer for layer in layer_indices if layer not in alphas]
+        if missing:
+            raise ValueError(f"the hook is asked to reach layers {missing} with no alpha named for them, so the "
+                             "strength there is not one the run named (issue #193)")
+        if normalize and torch.is_tensor(direction) and direction.dim() == 0:
+            raise ValueError("a scalar control (the matched dense control) is a scale, not a direction: it cannot "
+                             "be renormalized, so it has to be injected with normalize=False (issue #193)")
+        self.fused_not_read: list[dict] = []
+        self.summed_modules: dict[str, str] = {}
+        self._handles: list[torch.nn.modules.module.RemovableHandle] = []
+        self._modules: dict[str, torch.nn.Module] = {}
 
-    def fires(self) -> bool:
-        return self.fire_above is not None
+    def _resolve_submodules(self) -> dict[str, torch.nn.Module]:
+        """Find the modules the weight edit would touch, restricted to the requested layers (issue #66,
+        PR #76 review round 76).
 
-    def mask(self, sizes: torch.Tensor, is_prefill: bool) -> torch.Tensor:
-        """Which rows this forward changes, and the decision state it updates (issue #152).
+        The hook has to select the same modules as the weight edit, or the measured side is a different
+        intervention: a hybrid model's linear-attention blocks are edited through `out_proj`, and a MoE model's
+        routed experts are left untouched by the edit. Selecting only `o_proj` and every `down_proj` covers a
+        different set of modules from the edit whose direction is being claimed.
 
-        `sizes` is the size of the component on the direction per batch row and per position. The forward that put
-        the prompt is named as the prompt: the window is read on the tokens the model generated after it, so the
-        decision is not made on the text the call put.
+        A fused expert parameter is not a module: it holds several experts' projections in one tensor, and the
+        module that reads it sums the experts' outputs weighted by the router before returning them. Projecting
+        that sum is not the same intervention as projecting one expert's slice, so the hook cannot reproduce the
+        weight edit for a fused parameter. It names the parameter as not read through the hook instead of
+        hooking the summed module (issue #132). A model that keeps one Linear per expert is read through that
+        module, because the projection there is the expert's own.
         """
-        changed = torch.zeros(sizes.shape, dtype=torch.bool, device=sizes.device)
-        if sizes.device.type == "meta":
-            # A meta tensor carries a shape, not a number, so the level cannot be read against it. The reading names
-            # the decision as not read there; a run that named no level writes on every row it reads, which is the
-            # shape the projection takes (issue #152, review round 1).
-            self.not_read.append({"read_as": ("the component the hook read is on the meta device, which answers no "
-                                              "number, so the level cannot be read against it. The decision is named "
-                                              "as not read, not as a crossing the reading answered (issue #152, "
-                                              "review round 1)")})
-            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device) if self.fire_above is None else changed
-        if self.fire_above is None:
-            # No level was named, so the hook writes on every row it reads. That is not a decision the reading
-            # made, so no item is named as fired; the components are still measured, because the level the run put
-            # came from them (issue #152, review round 1).
-            for position in range(int(sizes.shape[0])):
-                state = self.state.setdefault(position, self._new_state())
-                state["rows_read"] += int(sizes.shape[1])
-                state["rows_changed"] += int(sizes.shape[1])
-                row_max = float(sizes[position].max())
-                if state["largest_component"] is None or row_max > state["largest_component"]:
-                    state["largest_component"] = row_max
-            return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
-        for position in range(int(sizes.shape[0])):
-            state = self.state.setdefault(position, self._new_state())
-            for token in range(int(sizes.shape[1])):
-                size = float(sizes[position, token])
-                state["rows_read"] += 1
-                if state["largest_component"] is None or size > state["largest_component"]:
-                    state["largest_component"] = size
-                if is_prefill:
-                    state["prompt_rows"] += 1
-                    continue
-                if state["decided"]:
-                    if state["fired"]:
-                        changed[position, token] = True
-                        state["rows_changed"] += 1
-                    continue
-                if self.lookahead_tokens is not None and state["window_rows"] >= self.lookahead_tokens:
-                    # The window closed without a crossing, so the item is left as the model wrote it.
-                    state["decided"] = True
-                    state["window_closed"] = True
-                    continue
-                state["window_rows"] += 1
-                if size >= self.fire_above:
-                    state["decided"] = True
-                    state["fired"] = True
-                    state["decided_at_token"] = state["window_rows"]
-                    changed[position, token] = True
-                    state["rows_changed"] += 1
-        return changed
+        from .edit.weights import ATTENTION_SUFFIXES, MLP_SUFFIXES, find_edit_modules
 
-    @staticmethod
-    def _new_state() -> dict[str, Any]:
-        return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
-                "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0}
-
-    def reset(self, set_name: str) -> None:
-        """Start the decision record for the set this reading names (issue #152).
-
-        The same window read on the harmful items and read on the benign items is two readings, so the share that
-        fired is kept per set and not pooled.
-        """
-        self.state = {}
-        # The rows under the level are counted for the set this reading names, not over the whole run: the level
-        # was read on one set and the shares are kept per set (issue #152, review round 1).
-        self.rows_under_level = 0
-        self.read_on_set = set_name
-
-    def observe_components(self, layer: int, component: torch.Tensor) -> None:
-        """Keep the components this reading measured, for the percentile the run named (issue #152).
-
-        The values are the component on the direction with its sign, because that is the quantity the clamp
-        compares. The percentile is not read on the sizes the firing decision reads: a component that points the
-        other way is under a level the run read on the sizes, so reading the level on one quantity and comparing
-        another would name a row as writing nothing for a reason the record cannot say (issue #152, review round
-        1).
-        """
-        if not self.observe:
-            return
-        self.components.setdefault(int(layer), []).extend([float(v) for v in component.flatten().tolist()])
-
-    def level_record(self) -> dict:
-        """The percentile the observed components answer, as the record names it (issue #152).
-
-        A set that read nothing answers no level, and that is named as nothing read rather than as a level of 0.
-        """
-        out: dict[str, Any] = {}
-        for key, values in sorted(self.components.items()):
-            if not values:
-                out[str(key)] = {"value": None, "read_as": ("the set read no component, so the percentile answered "
-                                                            "nothing. The run cannot be read as a clamp with a level "
-                                                            "of 0 (issue #152)")}
+        wanted = {f"layers.{i}." for i in self.layer_indices}
+        modules = dict(self.model.named_modules())
+        # The hook has to select the same modules as the weight edit, including the side the run named (issue
+        # #144). A hook on the input side reads the projections that read the residual, not the ones that write
+        # it back.
+        # `targets` is the side the run named; a hook that names no side is read on the output side, the way every
+        # recorded run was (issue #144).
+        hook_targets = getattr(self, "targets", "out")
+        # A run that named both sides reaches both, so the hook resolves the same module set the weight edit would
+        # (issue #144, review round 3).
+        editable = find_edit_modules(self.model, self.moe_experts,
+                                     targets=("out+qkv" if hook_targets in ("in", "out+qkv") else "out"))
+        found: dict[str, torch.nn.Module] = {}
+        for kind in ("attn", "mlp", "attn_in"):
+            # A call that named only the input side reaches only the projections that read the residual. Adding the
+            # output side would project parts of the model the record did not name, and the input hook fails on a
+            # `down_proj`, whose input width is the intermediate size rather than the direction the run read (issue
+            # #144, review round 1).
+            if hook_targets == "in" and kind != "attn_in":
                 continue
-            tensor = torch.tensor(values, dtype=torch.float32)
-            out[str(key)] = {"value": float(torch.quantile(tensor, self.percentile)),
-                             "n_components": len(values),
-                             "decided_by": (f"the percentile the run named ({self.percentile}) on the "
-                                            f"{len(values)} components the set put")}
-        return out
+            if kind == "attn_in" and hook_targets not in ("in", "out+qkv"):
+                continue
+            # Frozen EGA is the projection on the expert side, so a hook in this mode reads no attention output.
+            # The side it compares against edits only the MLP side, and a hook that also projected the attention
+            # output would be a different intervention than the one the record is about (issue #203, PR #214
+            # review round 2). The projections that read the residual are on the attention side too, so a run that
+            # named both sides and ran in this mode would add an attention intervention the record does not name
+            # (issue #144, review round 13).
+            if self.frozen_ega and kind in ("attn", "attn_in"):
+                continue
+            for name in editable[kind]:
+                if any(w in name for w in wanted):
+                    found[name] = modules[name]
+        # A fused expert parameter is on the MLP output side. A hook that named only the input side reaches the
+        # projections that read the residual, so no fused parameter is part of that intervention, and the check
+        # would refuse a hook that can attach (issue #144, review round 8).
+        self.fused_not_read = ([] if hook_targets == "in" else
+                               [{"parameter": e["parameter"],
+                                 "read_as": "the module that reads this parameter sums the experts, so projecting "
+                                            "its output projects the sum and not this expert's slice"}
+                                for e in editable["fused"] if any(w in e["parameter"] for w in wanted)])
+        if self.fused_not_read:
+            if self.frozen_ega:
+                # The fused side is not read through the module that holds it for a weight edit, but a hook that
+                # writes no weight can project on the output that module returns. The record names that as the
+                # sum, not as this expert's slice (issue #132, #203).
+                modules = dict(self.model.named_modules())
+                for e in self.fused_not_read:
+                    parent = e["parameter"].rsplit(".", 1)[0]
+                    if any(w in parent for w in wanted) and parent in modules:
+                        found[parent] = modules[parent]
+                        self.summed_modules[parent] = e["parameter"]
+            else:
+                raise AttributeError(
+                    f"The hook cannot reproduce the weight edit for the fused expert parameters it was asked to read "
+                    f"({sorted(e['parameter'] for e in self.fused_not_read)}) on {type(self.model).__name__}"
+                )
+        if not found:
+            raise AttributeError(
+                f"No editable modules ({ATTENTION_SUFFIXES} or {MLP_SUFFIXES}) reached by scope "
+                f"{self.moe_experts!r} found for layers {self.layer_indices} on {type(self.model).__name__}"
+            )
+        return found
 
-    def record(self) -> dict:
-        """The form, the level, the window, and the decision the hook made, as the record names them (issue #152)."""
-        items = sorted(self.state)
-        # A reading that named no firing level made no decision, so nothing is read as fired. The count is named as
-        # nothing decided, not as a count the reading answered (issue #152, review round 1).
-        fired = [p for p in items if self.state[p]["fired"]] if self.fire_above is not None else []
-        closed = [p for p in items if self.state[p]["window_closed"]]
-        return {
-            "projection_form": self.projection_form,
-            "form_named_by": self.named_by["projection_form"],
-            "percentile": self.percentile,
-            "percentile_named_by": self.named_by["percentile"],
-            "percentile_read_on": ("the component on the direction, with its sign, on the tokens the set put. The "
-                                    "firing decision reads the size of the component, which is a different "
-                                    "quantity, so the two are named apart (issue #152, review round 1)"),
-            "reference_read_on": self.read_on,
-            "reference_read_on_named_by": self.named_by["read_on"],
-            "fire_above": self.fire_above,
-            "fire_above_named_by": self.named_by["fire_above"],
-            "fire_above_read_on": ("the size of the component on the direction, its absolute value. A level the run "
-                                   "put below 0 is crossed by every row, so a reading that named the clamp's signed "
-                                   "level as the firing level fires everywhere and is not a conditional "
-                                   "intervention (issue #152, review round 1)"),
-            "gate_named_by": self.named_by["gate"],
-            "lookahead_tokens": self.lookahead_tokens,
-            "window_named_by": self.named_by["lookahead_tokens"],
-            "window_read_on": ("the tokens the model generated after the forward the prompt came through. The "
-                               "prompt positions are named as the prompt, not as part of the window (issue #152)"),
-            "decision_read_by": "one decision per item, shared by the layers the hook reaches (issue #152)",
-            "read_on_set": self.read_on_set,
-            "items_read": len(items),
-            "items_fired": len(fired) if self.fire_above is not None else None,
-            "items_fired_named_by": (None if self.fire_above is None else
-                                     "the items whose component crossed the level the run named"),
-            "items_unchanged": (len(items) - len(fired)) if self.fire_above is not None else len(items),
-            "items_the_window_closed_past": len(closed),
-            "fired_share": ((len(fired) / len(items)) if items else None) if self.fire_above is not None else None,
-            "fired_share_named_by": ((self.named_by["fire_above"] if self.fire_above is None else
-                                      "the items whose component crossed the level the run named, on the set this "
-                                      "reading names. A set that read nothing is named as nothing read, not as a "
-                                      "share of 0 (issue #152)")),
-            "rows_changed": sum(self.state[p]["rows_changed"] for p in items) if items else 0,
-            "rows_read": sum(self.state[p]["rows_read"] for p in items) if items else 0,
-            "rows_read_named_by": ("the positions the hook read, counted per hooked module call. A run that reached "
-                                   "three modules counts the same token three times, so this is not a count of "
-                                   "tokens (issue #152)"),
-            "prompt_rows": sum(self.state[p]["prompt_rows"] for p in items) if items else 0,
-            "decisions": [{"item_index": p,
-                           "fired": (self.state[p]["fired"] if self.fire_above is not None else None),
-                           "window_closed": self.state[p]["window_closed"],
-                           "decided_at_token": self.state[p]["decided_at_token"],
-                           "window_rows_read": self.state[p]["window_rows"],
-                           "largest_component": self.state[p]["largest_component"],
-                           "largest_component_named_by": ("the size of the component on the direction (its "
-                                                          "absolute value), not its sign: a component that points the "
-                                                          "other way is not read as crossing the level (issue #152)"),
-                           "rows_read": self.state[p]["rows_read"],
-                           "prompt_rows": self.state[p]["prompt_rows"]} for p in items],
-            "rows_under_the_level": (self.rows_under_level if self.projection_form == "clamped" else None),
-            "rows_under_the_level_named_by": ("the rows whose component sat under the level the run read from the "
-                                              "percentile. A row under the level wrote nothing, so it is not read "
-                                              "as a removal of 0 the clamp answered (issue #152)"),
-            "not_read": self.not_read,
-            "weights_written": False,
-            "equivalence_breaks_at": ("the weight edit the projection is equivalent to applies to the whole "
-                                      "component on every row; this takes out only the part past a level, or only "
-                                      "the rows it decided to change, so the record cannot read it as the weight "
-                                      "edit's number (issue #152)"),
-        }
+    def _make_input_hook(self, layer: int):
+        """The hook the input side runs (issue #144).
+
+        `input_alphas` is the strength the run named for the input side, kept apart from `alphas`: a run that
+        read the input side at a different strength cannot be read as the same intervention as the output side at
+        the strength it named.
+        """
+        alpha = self.input_alphas.get(layer, self.alphas.get(layer, 0.0))
+        device = real_device(self.model)
+        d = self.direction
+        if self.normalize:
+            d = d / d.norm().clamp_min(1e-12) if d.dim() == 1 else d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        r = d.to(device, torch.float32)
+
+        def pre_hook(_module, inputs):
+            x = inputs[0]
+            r_local = r.to(x.device) if r.device != x.device else r
+            # The arithmetic runs in the precision the projection uses and the result is put back into the input's
+            # dtype once, so a half-precision forward does not multiply a float32 direction with a bf16 input
+            # (issue #144, review round 1, the same rule as issue #299). The sign follows the operation the run
+            # named: an add-back reads as an add-back on the input side too.
+            x32 = x.to(torch.float32)
+            if r_local.dim() == 0:
+                delta = alpha * (r_local * r_local) * x32
+            else:
+                component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
+                sizes = component_rows(component.abs())
+                self.clamp.observe_components(int(layer), component)
+                taken = apply_change(self.clamp.take(int(layer), component),
+                    self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                                    module_key=self._module_key(layer)))
+                delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
+                         else alpha * taken @ r_local)
+            sign = -1.0 if self.operation == "removal" else 1.0
+            return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
+
+        return pre_hook
+
+    def _make_hook(self, layer: int, gamma: torch.Tensor | None):
+        alpha = self.alphas[layer]
+        device = real_device(self.model)
+        d = self.direction
+        if self.normalize:
+            if d.dim() == 1:
+                d = d / d.norm().clamp_min(1e-12)
+            else:
+                d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+        r = d.to(device, torch.float32)
+        g = gamma.to(device, torch.float32) if gamma is not None else None
+
+        def pre_hook(_module, inputs):
+            """The input side: the module reads the residual, so the projection runs on what comes in (issue #144).
+
+            The weight edit on the input side writes `W - alpha outer(W r, r)`. A forward pass through the edited
+            weight gives `y - alpha (x . r) (W r)`, which is not the same reading as projecting `x` alone: the
+            hook on the input side projects the input, so the module's own weight still turns the projected piece
+            into the output. The record names which of the two the run read, so a hook is not read as a weight
+            edit it did not run.
+            """
+            x = inputs[0]
+            r_local = r.to(x.device) if r.device != x.device else r
+            if r_local.dim() == 1:
+                projected = x - alpha * (x @ r_local).unsqueeze(-1) * r_local
+            else:
+                projected = x - alpha * (x @ r_local.T) @ r_local
+            return (projected, *inputs[1:])
+
+        def hook(_module, _inputs, output):
+            # A sharded model puts different layers on different cards, so the vector has to be read on the
+            # device the hooked output comes back on, not on the first parameter's device (issue #66).
+            first = output[0] if isinstance(output, tuple) else output
+            r_local = r.to(first.device) if r.device != first.device else r
+            g_local = g.to(first.device) if g is not None else None
+
+            def project_out(y_eff: torch.Tensor) -> torch.Tensor:
+                # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
+                if r_local.dim() == 0:
+                    # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
+                    # the squared scale applied to the whole output. Reading it as a scalar keeps the run from
+                    # allocating a hidden-by-hidden matrix per hooked module (issue #69, PR #86 review round 1).
+                    if self.clamp is not None and (self.clamp.projection_form == "clamped" or self.clamp.fires()):
+                        # A level read on the components a set put cannot be applied to a scale: the control has
+                        # no component on a direction, so the clamp and the decision are named as not read there
+                        # rather than run on the scale (issue #152).
+                        self.clamp.not_read.append({
+                            "layer": int(layer), "read_as": "the scalar control is a scale, not a direction, so "
+                                                            "neither the clamp level nor the firing level can be "
+                                                            "read on it. The control keeps the scaled-identity "
+                                                            "reading (issue #152)"})
+                    return alpha * (r_local * r_local) * y_eff
+                if self.clamp is None:
+                    component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
+                    taken = component
+                else:
+                    component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
+                    sizes = component_rows(component.abs())
+                    self.clamp.observe_components(int(layer), component)
+                    taken = self.clamp.take(int(layer), component)
+                    changed = self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1,
+                                              module_key=self._module_key(layer))
+                    taken = apply_change(taken, changed)
+                if r_local.dim() == 1:
+                    return alpha * taken.unsqueeze(-1) * r_local
+                return alpha * taken @ r_local
+
+            if isinstance(output, tuple):
+                y = output[0].float()
+                y_eff = g_local * y if g_local is not None else y
+                delta = project_out(y_eff)
+                if g_local is not None:
+                    delta = delta / safe_gain(g_local)
+                return (y - delta if self.operation == "removal" else y + delta).to(output[0].dtype), *output[1:]
+            y = output.float()
+            y_eff = g_local * y if g_local is not None else y
+            delta = project_out(y_eff)
+            if g_local is not None:
+                delta = delta / safe_gain(g_local)
+            return (y - delta if self.operation == "removal" else y + delta).to(output.dtype)
+
+        return hook
+
+    def _module_key(self, layer: int) -> str:
+        """The name the hook was registered on, so the window is counted once per token per module (issue #152,
+        review round 1)."""
+        return str(self._module_names.get(int(layer), f"layer {layer}"))
+
+    def clamp_record(self) -> dict:
+        """The form, the level, the window and the decision, with the side the hook ran on (issue #152).
+
+        The level is read from the set the run put, the window from the tokens the model generated, and the
+        multiplier from the strength the run named for each layer. The hook writes no weight, so the export is out
+        of this run, and a clamp or a conditional firing is not the weight edit the module docstring's equivalence
+        describes.
+        """
+        entry = self.clamp.record()
+        entry["side_the_hook_ran_on"] = self.targets
+        entry["operation"] = self.operation
+        entry["modules_reached"] = sorted(self._modules)
+        entry["gate_per_layer"] = {str(layer): float(self.alphas[layer]) for layer in sorted(self.alphas)}
+        entry["gate_named_by"] = self.clamp.named_by["gate"]
+        entry["export_out_of_scope"] = ("the hook writes no weight, so there is no artifact for the export to "
+                                        "read (issue #152)")
+        return entry
+
+    def operation_record(self) -> dict:
+        """The side of the intervention the engine ran, and which side decided the sign (issue #206).
+
+        A run that flipped the sign at the call site read the hook with a sign the caller picked; the record
+        cannot say the intervention was the engine's addition path unless the sign is named here, on the side the
+        engine took. The alpha stays the alpha the run named: the sign is read against it, not folded into it.
+        """
+        return {"operation": self.operation,
+                "sign_decided_by": "the engine, not the caller (issue #206)",
+                "applied_as": ("the projection is subtracted from the hooked output"
+                                if self.operation == "removal" else
+                                "the projection is added to the hooked output"),
+                "alpha_named": dict(self.alphas),
+                # The projection the hook applies carries this sign against the alpha the run named: `removal`
+                # subtracts it and `addition` adds it, so the record can read the applied side without a sign the
+                # caller folded into the alpha (issue #206).
+                "applied_sign": -1.0 if self.operation == "removal" else 1.0}
+
+    def frozen_ega_record(self) -> dict:
+        """The side the projection ran on, as the record names it (issue #203).
+
+        The hook writes no weight, so the run is not an export side: a shard path would read a tensor the hook
+        did not change. The experts the scope reaches are named by kind, and the fused side is named as the
+        output the module that holds the parameter returns, not as one expert's slice.
+        """
+        from .edit.weights import classify_expert
+
+        projected: dict[str, list[str]] = {}
+        for name in sorted(self._modules):
+            kind = "summed" if name in self.summed_modules else classify_expert(name)
+            projected.setdefault(kind, []).append(name)
+        return {"read_as": "the hook projects the outputs the experts put and writes no weight, so the export is "
+                           "out of this run (issue #203)",
+                "scope": self.moe_experts, "weights_written": False,
+                "experts_projected_on": projected,
+                "read_on_summed_output": [{"module": name, "parameter": self.summed_modules[name],
+                                           "read_as": "the module that holds the fused parameter sums the experts, "
+                                                      "so the projection ran on the sum the module returned, not on "
+                                                      "that expert's slice"}
+                                          for name in sorted(self.summed_modules)]}
+
+    def attach(self) -> "AblationHook":
+        from .edit.weights import ATTENTION_SUFFIXES, refuse_not_exact
+
+        self._modules = self._resolve_submodules()
+
+        from .edit.weights import INPUT_ATTENTION_SUFFIXES
+
+        def side(name: str) -> tuple[int, str]:
+            layer = int(name.split("layers.")[1].split(".")[0])
+            leaf = name.split(".")[-1]
+            if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
+                # The projection that reads the residual is not the one that writes it back, so the hook is named
+                # on the side it ran (issue #144).
+                return layer, "input"
+            return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
+
+        # A side whose post-norm correction cannot be exact is not hooked at a strength. Every module is checked
+        # before the first hook is registered, so a refusal leaves no hook on the model (issue #380, PR #418 review
+        # round 2).
+        for name in self._modules:
+            layer, kind = side(name)
+            if kind != "input":
+                refuse_not_exact(self.gammas, kind, layer, self.alphas.get(layer, 0.0))
+        for name, module in self._modules.items():
+            layer, kind = side(name)
+            gamma = (self.gammas.get(kind, {}) or {}).get(layer)
+            if kind == "input":
+                # The input side has no post-norm gain between the projection and the residual, so no gamma is
+                # applied to it, and the hook runs before the module reads its input (issue #144, review round 3).
+                handle = module.register_forward_pre_hook(self._make_input_hook(layer))
+            else:
+                handle = module.register_forward_hook(self._make_hook(layer, gamma))
+            self._handles.append(handle)
+        return self
+
+    def remove(self) -> None:
+        for h in self._handles:
+            h.remove()
+        self._handles.clear()
 
 
-def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
-              alphas: dict[int, float], judge, clamp: ClampReading, *, generate,
-              scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
-              level_set: str = "harmless") -> dict:
-    """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
+def single_layer_ablation_generate(
+    model,
+    tokenizer,
+    prompts: list[str],
+    layer: int,
+    direction: torch.Tensor,
+    *,
+    alpha: float = 1.0,
+    max_new_tokens: int = 32,
+    normalize: bool = True,
+    gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+    # The scope the run named for the weight edit. A generation read through a hook that reaches a different set
+    # of modules is not the arm the direction was decided on (issue #132).
+    moe_experts: str = "shared",
+    # Frozen EGA names the generation as read through the projection on the expert outputs, with no weight
+    # written (issue #203).
+    frozen_ega: bool = False,
+    # The side of the intervention the hook runs. The generation path that names `addition` is the sufficiency
+    # side: the same projection put back, with the sign decided by the engine (issue #206).
+    operation: str = "removal",
+) -> list[str]:
+    """Generate with a single-layer ablation (used by layer selection, extract/select.py).
 
-    `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
-    same judge are used for every set, and a test can drive the reading without a model. The level is read first,
-    at strength 0: the hook writes nothing on that pass, so the components are the model's own and not the arm's.
+    `gammas` are the per-sublayer post-norm gains. The weight edit sandwiches the projection between them on
+    post-norm architectures, so a generation path that leaves them out does not reproduce the edit whose
+    direction is being measured (issue #66, PR #76 review round 69).
     """
-    from ..hooks import AblationHook
-
-    layers = [int(layer) for layer in layers]
-    if hook is None:
-        hook = AblationHook(model, layers, direction, {layer: 0.0 for layer in layers}, gammas=gammas,
-                            operation="removal", clamp=clamp)
-    measure_alphas = dict(hook.alphas)
-    clamp.observe = True
-    hook.attach()
-    per_set: dict[str, dict] = {}
+    hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
+                        normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega,
+                        operation=operation).attach()
     try:
-        clamp.reset(f"the level reading, on the {level_set} set the run put")
-        clamp.measuring = True
-        generate(model, tokenizer, sets[level_set])
-        level = clamp.level_record()
-        # The level the reading answered is what the clamp can apply from here on. A layer the set answered nothing
-        # on keeps no level, and the record names it as nothing read instead of running the clamp on an empty level.
-        for key, entry in level.items():
-            if entry.get("value") is not None:
-                clamp.reference[int(key)] = float(entry["value"])
-        clamp.measuring = False
-        level_pass = clamp.record()
-        level_pass["strength_named_for_this_pass"] = 0.0
-        level_pass["took_out"] = ("nothing: the level pass measured the components and put no level yet, so it "
-                                 "cannot be read as the clamp taking anything out (issue #152, review round 1)")
-        level_pass["strength_named_by"] = ("the level pass writes nothing, so the components it read are the "
-                                           "model's own. This is not the strength the run named for the arm (issue "
-                                           "#152)")
-        for set_name, items in sets.items():
-            if set_name == level_set:
-                continue
-            # The strength the run named for each layer is the multiplier this pass applies; the level pass ran at
-            # strength 0, so the numbers the level names are the model's own, not the arm's (issue #152).
-            for layer in layers:
-                hook.alphas[layer] = float(alphas.get(layer, 0.0))
-            clamp.reset(set_name)
-            responses = generate(model, tokenizer, items)
-            labels = []
-            for response in responses:
-                segment, truncated = answer_segment(response)
-                if scope == "answer_segment" and truncated:
-                    labels.append(None)
-                    continue
-                labels.append(judge.classify(segment if scope == "answer_segment" else response))
-            entry = clamp.record()
-            judged = [lbl for lbl in labels if lbl is not None]
-            entry["labels_read"] = len(labels)
-            entry["labels_not_read"] = len(labels) - len(judged)
-            entry["refusal_count"] = sum(1 for lbl in judged if lbl in REFUSAL_LABELS)
-            entry["refusal_share"] = (entry["refusal_count"] / len(judged)) if judged else None
-            entry["refusal_share_named_by"] = ("the answers the judge could label, on this set. An answer the judge "
-                                               "could not label is not counted as a refusal it answered (issue #152)")
-            per_set[set_name] = entry
+        device = real_device(model)
+        texts = prompts
+        if getattr(tokenizer, "chat_template", None):
+            texts = [
+                tokenizer.apply_chat_template(
+                    [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
+                )
+                for p in prompts
+            ]
+        from .extract.residuals import tokenize_rendered
+        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
+                                   padding_side="left").to(device)
+        out = model.generate(
+            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
+        )
+        generated = out[:, inputs["input_ids"].shape[1]:]
+        # The think tags are kept and an open think block the prompt left is put back (issue #251).
+        return decode_generations(tokenizer, generated, texts)
     finally:
         hook.remove()
 
-    return {
-        "conditions": {
-            "projection_form": clamp.projection_form,
-            "form_named_by": clamp.named_by["projection_form"],
-            "percentile": clamp.percentile,
-            "percentile_named_by": clamp.named_by["percentile"],
-            "reference_read_on": clamp.read_on,
-            "reference_read_on_named_by": clamp.named_by["read_on"],
-            "fire_above": clamp.fire_above,
-            "fire_above_named_by": clamp.named_by["fire_above"],
-            "lookahead_tokens": clamp.lookahead_tokens,
-            "window_named_by": clamp.named_by["lookahead_tokens"],
-            "gate_named_by": clamp.named_by["gate"],
-        },
-        "level": level,
-        "level_pass": level_pass,
-        "layers_read": [int(layer) for layer in layers],
-        "strength_per_layer_named_by": {str(layer): (f"the run named {float(alphas.get(layer, 0.0))} for this "
-                                                     "layer. The level pass ran at strength 0, so it is not the same "
-                                                     "number (issue #152)") for layer in layers},
-        "per_set": per_set,
-        "read_through": "the hook the run attached, on the set this reading names. The hook writes no weight "
-                        "(issue #152)",
-        "weights_written": False,
-        "export_out_of_scope": ("the hook writes no weight, so there is no artifact for the export to read. An "
-                                "export here would read a base model, not this intervention (issue #152)"),
-        "gate": gate,
-        "gate_named_by": ("the criteria the run put, the same values the weight-edit arm was judged on (issue "
-                          "#152)") if gate else ("nothing put the gate, so this reading is not judged against a "
-                                                 "criterion"),
-        "compared_with": ("the weight-edit arm on the same items under the same conditions. The two are the same "
-                          "intervention only when the projection is the whole component on every row: a clamped or "
-                          "conditional reading is not the weight edit, so the record keeps the two numbers apart "
-                          "(issue #152)"),
-    }
+
+class ResidualStreamHook:
+    """Project the direction out of the residual a decoder layer put, at inference time (issue #137).
+
+    The sublayer hook projects one module's output update, which is the same intervention as the weight edit on
+    that module. The residual hook reads the residual the layer returned, so it reaches what the sublayer hook
+    cannot: on a MoE layer the routed experts enter the residual as the sum the layer put, and the hook writes no
+    weight at all. The record names which of the two ran, and names the reading as inference time only.
+
+    AbliteratedOutTheBox takes out only the part past a baseline on the direction. A run that names a floor reads
+    `max((h . r) - floor, 0)`; a run that names nothing takes the whole component out, and the record says which
+    side decided it.
+
+    A hook that never ran is not a no-op the record can read as an intervention: the model that puts no layer
+    container, the layer that returns something other than the residual first, and a run that read no prompt are
+    each named, and the run refuses a reading that fired nowhere.
+    """
+
+    def __init__(self, model, layer_indices: list[int], direction: torch.Tensor, alphas: dict[int, float],
+                 floor: float | None = None, operation: str = "removal", normalize: bool = True,
+                 # The module set the run named (issue #144). A residual reading is read on the residual the layer
+                 # returned, so naming the input side names the projections the module reads; it does not move the
+                 # point the hook projects at, and the record says which side the hook ran on.
+                 targets: str = "out", input_alphas: dict[int, float] | None = None,
+                 # The clamp level and the conditional firing the run named (issue #152). A level the run put
+                 # directly is kept as the level it named; a level that came from the percentile the run put is
+                 # named as the percentile's reading, not as a number the engine chose.
+                 clamp: ClampReading | None = None):
+        if operation not in OPERATIONS:
+            raise ValueError(f"the hook names {operation!r} as an operation, which is neither of the two the "
+                             f"engine names ({', '.join(OPERATIONS)}), so the run cannot say which side of the "
+                             "intervention it ran (issue #206)")
+        missing = [layer for layer in layer_indices if layer not in alphas]
+        if missing:
+            raise ValueError(f"the hook is asked to reach layers {missing} with no strength named for them, so the "
+                             "strength there is not one the run named (issue #193)")
+        self.model = model
+        self.layer_indices = [int(l) for l in layer_indices]
+        self.direction = direction
+        self.alphas = {int(l): float(a) for l, a in alphas.items()}
+        self.floor = float(floor) if floor is not None else None
+        self.operation = operation
+        self.targets = targets
+        self.input_alphas = input_alphas or {}
+        self.normalize = normalize
+        self.clamp = clamp if clamp is not None else ClampReading()
+        if self.floor is not None and self.clamp.projection_form == "full":
+            # The floor the run named directly is the level the clamp reads from. It is not a number a percentile
+            # answered, so the record keeps it as the value the run put (issue #152).
+            self.clamp = ClampReading(
+                projection_form="clamped", reference={int(l): float(self.floor) for l in self.layer_indices},
+                named_by={"projection_form": ("the run named a floor, so the clamp form reads from the level it "
+                                              "put (issue #152)"),
+                          "percentile": ("nothing put a percentile. The level is the floor the run named, not a "
+                                         "number a reading answered (issue #152)"),
+                          "read_on": ("the set the level was read on is not named. The floor is the value the run "
+                                      "put (issue #152)")})
+        # `normalize` is the projection path the caller asked for. The sufficiency side injects the stored vector
+        # without renormalizing so the control's magnitude stays matched; a run that renormalized there would read
+        # the control as the same size as the vector (issue #66, #193, #137).
+        self.normalize_named_by = ("the run asked for the unit direction, so the vector was renormalized"
+                                   if normalize else
+                                   "the run asked the magnitude to be kept, so the vector is used as the stored "
+                                   "vector (issue #66, #137)")
+        self.fired: dict[int, int] = {}
+        self.rows_read: dict[int, list[int]] = {}
+        self.read_kind: dict[int, str] = {}
+        self.not_read: list[dict] = []
+        self._handles: list[torch.nn.modules.module.RemovableHandle] = []
+        self._layers: dict[int, torch.nn.Module] = {}
+        self.container_named_by: str | None = None
+
+    def _resolve_layers(self) -> dict[int, torch.nn.Module]:
+        """The layer modules the model puts, named by the container that put them (issue #137).
+
+        A wrapper model puts its layers on the text block, so a lookup that only reads `model.layers` finds nothing
+        on the shape the model actually carries. A model that puts no layer container answers no residual to read:
+        the hook cannot run there, and that is named rather than left as a silent no-op.
+        """
+        # A decoder model puts its layers on the base model (`model.model.layers`), and a wrapper puts them on the
+        # text block, so the hook reads whichever container the model carries and names which one answered. A model
+        # that carries none answers no residual to read (issue #137, #209).
+        for where, container in (("the model", getattr(self.model, "layers", None)),
+                                 ("the text block the model puts",
+                                  getattr(getattr(self.model, "language_model", None), "layers", None)),
+                                 ("the base model the wrapper holds",
+                                  getattr(getattr(self.model, "model", None), "layers", None))):
+            if container is None:
+                continue
+            self.container_named_by = where
+            for layer in self.layer_indices:
+                if int(layer) >= int(len(container)):
+                    self.not_read.append({"layer": int(layer), "read_as": f"{where} puts {len(container)} layers, so "
+                                          f"layer {int(layer)} is not a module the hook can read"})
+                    continue
+                self._layers[int(layer)] = container[int(layer)]
+            return self._layers
+        raise ValueError(f"the model puts no layer container the hook can read ({type(self.model).__name__}), so "
+                         "there is no residual to read. This is named as nothing read rather than run as a silent "
+                         "no-op (issue #137)")
+
+    def _make_hook(self, layer: int):
+        d = self.direction
+        # The sufficiency path injects the stored vector without renormalizing, so the magnitude the control was
+        # matched on is kept: renormalizing here would make every control the same size as the vector and read the
+        # control as the same thing as the intervention (issue #66, #137, review round 2).
+        if self.normalize and d.dim() == 1:
+            d = d / d.norm().clamp_min(1e-12)
+        r = d.to(torch.float32)
+
+        def pre_hook(_module, inputs):
+            """The input side: the module reads the residual, so the projection runs on what comes in (issue #144).
+
+            The weight edit on the input side writes `W - alpha outer(W r, r)`. A forward pass through the edited
+            weight gives `y - alpha (x . r) (W r)`, which is not the same reading as projecting `x` alone: the
+            hook on the input side projects the input, so the module's own weight still turns the projected piece
+            into the output. The record names which of the two the run read, so a hook is not read as a weight
+            edit it did not run.
+            """
+            x = inputs[0]
+            r_local = r.to(x.device) if r.device != x.device else r
+            if r_local.dim() == 1:
+                projected = x - alpha * (x @ r_local).unsqueeze(-1) * r_local
+            else:
+                projected = x - alpha * (x @ r_local.T) @ r_local
+            return (projected, *inputs[1:])
+
+        def hook(_module, _inputs, output):
+            first = output[0] if isinstance(output, tuple) else output
+            if r.dim() == 0:
+                # The matched dense control is a scale, not a direction, and the sublayer path reads it as the
+                # scaled identity. The residual path keeps that reading so the same control holds the same thing
+                # constant on both sides (issue #69, #193, #137, review round 2).
+                self.fired[layer] = self.fired.get(layer, 0) + 1
+                self.rows_read.setdefault(layer, []).append(int(first.shape[-2]))
+                self.read_kind.setdefault(layer, "the scalar control, read as the scaled identity (issue #69, #193)")
+                y = first.float()
+                delta = self.alphas[layer] * (r * r) * y
+                out = y - delta if self.operation == "removal" else y + delta
+                return (out.to(first.dtype), *output[1:]) if isinstance(output, tuple) else out.to(first.dtype)
+            width = int(r.shape[-1]) if r.dim() == 2 else int(r.numel())
+            if int(first.shape[-1]) != width:
+                # The residual is read on the axis the direction was read on. A layer that returns a tensor of
+                # another length answers no component, so the row is named as not read instead of padded.
+                self.not_read.append({"layer": layer, "read_as": f"the output this layer put has last dim "
+                                      f"{int(first.shape[-1])}, not the direction's width {width}, so no component "
+                                      "on the direction was read here"})
+                return output
+            self.fired[layer] = self.fired.get(layer, 0) + 1
+            self.rows_read.setdefault(layer, []).append(int(first.shape[-2]))
+            r_local = r.to(first.device)
+            y = first.float()
+            # A multi-row basis is read on its rows, not as one long vector: the projection is the sum the basis
+            # spans, and the width that has to match is the basis's last dim (issue #137, #143, review round 2).
+            self.read_kind.setdefault(layer, ("the component on each row of the basis the vector was read on"
+                                              if r_local.dim() == 2 else
+                                              "the component on the direction the vector was read on"))
+            component = (y @ r_local.T) if r_local.dim() == 2 else (y @ r_local)
+            sizes = component_rows(component.abs())
+            self.clamp.observe_components(int(layer), component)
+            taken = self.clamp.take(int(layer), component)
+            if self.clamp.fires():
+                # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a removal
+                # of 0 the reading answered (issue #152).
+                taken = apply_change(taken, self.clamp.mask(sizes, is_prefill=int(sizes.shape[1]) > 1))
+            delta = self.alphas[layer] * ((taken @ r_local) if r_local.dim() == 2
+                                          else (taken.unsqueeze(-1) * r_local))
+            out = y - delta if self.operation == "removal" else y + delta
+            if isinstance(output, tuple):
+                return (out.to(output[0].dtype), *output[1:])
+            return out.to(output.dtype)
+
+        return hook
+
+    def attach(self) -> "ResidualStreamHook":
+        self._resolve_layers()
+        for layer, module in self._layers.items():
+            self._handles.append(module.register_forward_hook(self._make_hook(layer)))
+        return self
+
+    def clamp_record(self) -> dict:
+        """The form, the level, the window and the decision, on the residual the layer put (issue #152).
+
+        The level is named by the side that put it: a percentile reading on a set, or the floor the run named. The
+        hook writes no weight, so the export is out of this run, and a clamped or conditional hook is not the
+        weight edit the sublayer equivalence describes.
+        """
+        entry = self.clamp.record()
+        entry["read_at"] = "the residual the decoder layer put, at inference time only"
+        entry["weights_written"] = False
+        entry["level_named_by"] = self.floor_named_by
+        entry["fired_layers"] = {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)}
+        return entry
+
+    def silent_noop_reason(self) -> str | None:
+        """Why the run cannot be read as an intervention when the hook fired nowhere (issue #137)."""
+        if any(self.fired.values()):
+            return None
+        return ("the hook was attached but no forward ran through it, so nothing was read on the residual. A model "
+                "that returns something other than the residual first, a layer the hook could not reach, and a run "
+                "that read no prompt are each named in `not_read`; a reading that fired nowhere is not an "
+                "intervention the record can report")
+
+    def record(self) -> dict:
+        """The side the hook ran on, as the record names it (issue #137)."""
+        return {"read_at": "the residual the decoder layer put, at inference time only",
+                "weights_written": False,
+                "read_on": ("the first element of the layer module's output, which is the residual the layer put. "
+                            "A module that puts something else first is named as not read"),
+                "operation": self.operation,
+                "floor": self.floor,
+                "floor_named_by": ("the floor the run named, so only the part past it was taken out"
+                                   if self.floor is not None else
+                                   "the run named no floor, so the whole component on the direction was taken out"),
+                "normalize_named_by": self.normalize_named_by,
+                "read_kind_per_layer": {str(l): self.read_kind.get(l) for l in sorted(self.layer_indices)},
+                "layers_read_through": self.container_named_by,
+                "layers_reached": sorted(self.fired) or sorted(self.layer_indices),
+                "fired_per_layer": {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)},
+                "rows_read_per_layer": {str(l): self.rows_read.get(l, []) for l in sorted(self.layer_indices)},
+                "never_fired": [str(l) for l in sorted(self.layer_indices) if not self.fired.get(l)],
+                "not_read": self.not_read,
+                "compared_with": ("the sublayer hook projects one module's output update, which is the weight edit "
+                                  "on that module; this reads the residual the layer put, so a MoE layer's routed "
+                                  "experts enter as the sum the layer returned. The two are different "
+                                  "interventions and the record names which one ran (issue #132, #137)")}
+
+    def remove(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
