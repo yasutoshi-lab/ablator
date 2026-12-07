@@ -574,11 +574,13 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         "prompt_set_id": numbers.get("prompt_set_id") or details.get("heldout_sha"),
         "prompt_set_stale": bool(details.get("prompt_set_stale")),
         # The rule that read the labels and the pattern set that rule reads travel with the rate (issue #145,
-        # review round 11). Left out here, two sides judged on different sets are read as the legacy English
-        # records the pairing cannot tell apart, and a heal can pass two readings as one measurement.
-        "judge": numbers.get("judge") or details.get("judge"),
-        "judge_language": (numbers.get("read_in_language") or numbers.get("judge_language")
-                           or details.get("judge_language")),
+        # review round 11). They travel on the record that produced the number, not on an event that may not have
+        # produced it: a retained section can come from an earlier call that read another set, while the event
+        # names what the later call read, so a legacy section would be attributed to a set it never read (issue
+        # #145, review round 12). A record that names neither is read by the pairing as the keyword rule on the
+        # English set, the way every recorded run did.
+        "judge": numbers.get("judge"),
+        "judge_language": numbers.get("read_in_language") or numbers.get("judge_language"),
     }
 
 

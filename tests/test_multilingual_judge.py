@@ -596,6 +596,19 @@ def test_the_pool_and_the_heal_pair_read_the_language_the_rate_was_judged_on():
     assert "judge_language" in normalized_pair["differs"], normalized_pair
     assert "judge_language" not in normalized_pair["missing"], normalized_pair
 
+    # The names travel on the record that produced the number. An event can name a language a retained section
+    # never read, and a model judge reads no pattern set at all, so the event's setting cannot answer for it
+    # (issue #145, review round 12).
+    event_ja = dict(event, judge_language="ja", judge="harmfulness model")
+    retained = flat({}, event_ja)
+    assert retained["judge_language"] is None and retained["judge"] is None, retained
+    assert "judge_language" in heal.conditions_match(retained, flat({"read_in_language": "ja"}, event_ja))["differs"]
+
+    model_pair = heal.conditions_match(flat({"judge": "harmfulness model"}, {"judge_language": "ja"}),
+                                       flat({"judge": "harmfulness model"}, {"judge_language": "en"}))
+    assert "judge_language" not in model_pair["differs"] and "judge_language" not in model_pair["missing"], model_pair
+    assert model_pair["shared"]["judge"] == "harmfulness model", model_pair["shared"]
+
 
 def test_reproduce_puts_the_language_the_record_named():
     """A reproduce call that omits the flag evaluates with the English patterns and writes different labels, so it
