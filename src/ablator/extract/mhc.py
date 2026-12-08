@@ -795,7 +795,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                 and reading["consumer_read_as"] and reading["consumer_can_name"] is not False
                                 for reading in flat)
                        for key, flat in readings_by_block.items()}
-        put_nothing = {key: all(reading["propagated_nothing"] for reading in flat)
+        # A block whose answer the run could not put names nothing, not False: the run cannot say that it put
+        # nothing into the blocks after it (issue #200, review round 17).
+        put_nothing = {key: (None if any(reading["propagated_nothing"] is None for reading in flat)
+                             else all(reading["propagated_nothing"] for reading in flat))
                        for key, flat in readings_by_block.items()}
         # The change is put at every block at once, so a block that answers differently cannot be read as its own
         # path: the difference can have come through a block the run walked before it. A block is read as its own
