@@ -1995,7 +1995,7 @@ class StrengthSearch:
             if acquired is None:
                 shape_trials.append({"trial_number": trial_number, "point": point,
                                      "point_named_by": point_named_by, "acquisition": acquisition_record,
-                                     "chosen": None, "trials": [],
+                                     "chosen": None, "trials": [], "shape_good_part": good_part,
                                      "not_run": "the trial read no direction, so nothing was generated on it"})
                 # A point that read no direction passed no gate, so it is read on the rest of the sample.
                 observed(shape_trials[-1])

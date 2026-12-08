@@ -101,3 +101,15 @@ def test_the_seeded_order_names_no_density():
     result = Shape(sampler="binary").run_shape_search(torch.randn(16), None, n_trials=4)
     assert result["shape_space"]["density_proposed_trials"] == []
     assert result["shape_space"]["chose_by"].startswith("the seeded order drew the point")
+
+
+def test_a_shape_trial_that_read_no_direction_keeps_the_good_part_it_was_proposed_from(monkeypatch):
+    """A one-row direction gives the per-layer and interpolated acquisitions nothing to read, so those trials are
+    `not_run`; their proposal is still named (PR #520 review round 2)."""
+    from ablator.edit.acquire import ACQUISITIONS
+
+    result = Shape(sampler="tpe").run_shape_search(torch.randn(16), None, n_trials=8, acquisitions=ACQUISITIONS)
+    unread = [t for t in result["shape_trials"] if t.get("not_run")]
+    assert unread, "the draw has to hold a trial that read no direction"
+    assert all("shape_good_part" in t for t in result["shape_trials"])
+
