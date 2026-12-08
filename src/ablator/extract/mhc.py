@@ -1058,8 +1058,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # can answer differently at the same path after a module's mode is changed, so the top-level flag
             # alone does not name the behaviour the equivalence was read at (issue #200, review round 21).
             "norm_mode_read_at": ("training" if entry["norm"].training else "eval"),
-            "path_modes_read_at": [(name, ("training" if module.training else "eval"))
-                                   for name, module in entry.get("path_modules", [])],
+            # The mode each module on the path was in at the forward the run read is kept with the module, so the
+            # record names the path it read and not the path this call runs (issue #200, review round 21, review
+            # round 23).
+            "path_modes_read_at": [(name, mode_read) for name, module, mode_read in entry["path_modules"]],
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
