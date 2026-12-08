@@ -639,8 +639,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 "batches_read": len(named),
                 "positions_read": sum(batch["positions_read"] for batch in named),
                 "probe_forwards_read": 2 * len(named),
-                "read_at_each_batch": [{key: value for key, value in batch.items() if key != "read_at_each_position"}
-                                       for batch in named],
+                # Each batch is put as it was read, with the positions it read, so the aggregate does not hide
+                # which position decided it (issue #200, review round 10, review round 12).
+                "read_at_each_batch": [batch for batch in named],
                 "read_as": (
                     ("the change the run put on the streams reached the norm as the mean of that change at every "
                      "token position of every batch the run walked, and reached the block's answer only through the "
