@@ -1025,6 +1025,71 @@ class WidthOnlyBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class QuietPathBlock(nn.Module):
+    """A block whose row the run cannot read as the mean, but whose answer the two sides put the same: the row is
+    not written back into its streams, so nothing reaches the blocks after it (issue #200, review round 17)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = torch.tanh(self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2) * 0.0
+
+
+class NoAnswerBlock(nn.Module):
+    """A block whose row the run can read, but whose answer puts no token position, so the probe cannot compare the
+    block's answer at all (issue #200, review round 17)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return self.input_layernorm(row)
+
+
+def test_a_block_the_run_could_not_read_still_decides_the_blocks_after_it(tiny_model_and_tokenizer):
+    """A block the probe could not read as the mean puts its answer into the input of the blocks after it, so a
+    later reading that passes is not read as that later block's own path. A block whose answer the two sides put
+    the same put nothing, so the later reading is read as the later block's own (issue #200, review round 17)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[0] = QuietPathBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    first = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    second = read["mixing_named_by"][1]["path_read_at_the_probe"]
+    assert first["read_as_linear"] is False, first
+    assert first["propagated_nothing"] is True, first
+    assert second["established_for_this_block_only"] is True, second
+    assert second["decided_by_earlier_block"] == ["0"], second
+    assert second["read_by_earlier_blocks_that_put_nothing"] == ["0"], second
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5}, record=read)
+    assert [entry["block"] for entry in got["written"]] == ["model.layers.1.input_layernorm"], got
+
+    other = TinyMHCModel(layers=2)
+    other.model.layers[0] = NoAnswerBlock(2, 4)
+    read = mhc.collect_block_inputs(other, tokenizer, _sets(), batch_size=2)
+    first = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    second = read["mixing_named_by"][1]["path_read_at_the_probe"]
+    # The answer at this block puts no token position, so the probe names nothing there instead of failing on the
+    # empty comparison, and the block after it is not read as its own path.
+    assert first["answer_rounding_named"] is None, first
+    assert first["propagated_nothing"] is None, first
+    assert "could not be read at some position" in first["read_as"], first
+    assert second["established_for_this_block_only"] is False, second
+    assert second["decided_by_earlier_block"] == ["0"], second
+    assert mhc.apply_block_input_edit(other, _row(4), {0: 0.5, 1: 0.5}, record=read)["written"] == [], read
+
+
 def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny_model_and_tokenizer):
     """A block whose equivalence the record can name but whose module the edit cannot write is not read as the
     intervention the edit made, so the aggregate names nothing (issue #200, review round 8)."""

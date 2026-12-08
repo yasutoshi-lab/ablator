@@ -631,7 +631,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                           "consumer_read_as": (answer_residual <= consumer_tol) if (row_residual <= tol
                                                                                     and answer_residual is not None
                                                                                     and consumer_tol is not None)
-                                          else None})
+                                          else None,
+                                          # The change put at this block reaches the blocks after it through this
+                                          # block's answer. An answer the two sides put the same put nothing into
+                                          # the next block's input, so a later reading is read as that later
+                                          # block's own path (issue #200, review round 17).
+                                          "propagated_nothing": (answer_residual <= answer_rounding)
+                                          if answer_rounding is not None and answer_residual is not None else None})
                 if positions:
                     positions_at[key][name] = positions
         for entry in block_entries:
@@ -664,8 +670,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                  "consumer_can_name": (None if any(value["consumer_can_name"] is None
                                                                    for value in positions)
                                                        else all(value["consumer_can_name"] for value in positions)),
-                                 "answer_rounding_named": max(value["answer_rounding_named"] for value in positions
-                                                              if value["answer_rounding_named"] is not None),
+                                 "answer_rounding_named": (None if all(value["answer_rounding_named"] is None
+                                                                       for value in positions)
+                                                           else max(value["answer_rounding_named"] for value in positions
+                                                                  if value["answer_rounding_named"] is not None)),
+                                 "propagated_nothing": (None if any(value["propagated_nothing"] is None
+                                                                    for value in positions)
+                                                        else all(value["propagated_nothing"] for value in positions)),
                                  "read_at_each_position": positions})
             if not readings:
                 continue
@@ -687,8 +698,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                         "consumer_can_name": (None if any(part["consumer_can_name"] is None
                                                                          for part in readings)
                                                              else all(part["consumer_can_name"] for part in readings)),
-                                        "answer_rounding_named": max(part["answer_rounding_named"] for part in readings
-                                                                     if part["answer_rounding_named"] is not None),
+                                        "answer_rounding_named": (None if all(part["answer_rounding_named"] is None
+                                                                            for part in readings)
+                                                                else max(part["answer_rounding_named"] for part in readings
+                                                                       if part["answer_rounding_named"] is not None)),
+                                        "propagated_nothing": (None if any(part["propagated_nothing"] is None
+                                                                           for part in readings)
+                                                               else all(part["propagated_nothing"] for part in readings)),
                                         "read_at_each_perturbation": readings}
 
     try:
@@ -779,6 +795,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                 and reading["consumer_read_as"] and reading["consumer_can_name"] is not False
                                 for reading in flat)
                        for key, flat in readings_by_block.items()}
+        put_nothing = {key: all(reading["propagated_nothing"] for reading in flat)
+                       for key, flat in readings_by_block.items()}
         # The change is put at every block at once, so a block that answers differently cannot be read as its own
         # path: the difference can have come through a block the run walked before it. A block is read as its own
         # path only when every block the run walked before it answered as the mean at every position too
@@ -800,6 +818,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             perturbation_names = sorted({part["perturbation"] for batch in flat for part in
                                          batch["read_at_each_perturbation"]})
             failed_before = [k for k in walked_before if not own_reading.get(k, True)]
+            quiet_before = [k for k in failed_before if put_nothing.get(k, True)]
             attributed = own_reading[key] and prefix_ok
             consumers = [reading["consumer_read_as"] for reading in named]
             worst_residual = max(pos["row_residual"] for pos in named)
@@ -810,6 +829,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                 "answer only through the norm, so the row is read as the mean this block takes of "
                                 "the module's outputs and the module has no other consumer here, not only as equal "
                                 "to it at the items the run collected")
+                if quiet_before:
+                    read_as_text += (", and the blocks the run walked before it put no difference into this block's "
+                                     f"input ({', '.join(str(k) for k in quiet_before)}), so the difference read "
+                                     "here is read as this block's own")
             elif not all(pos["probe_can_name"] for pos in named):
                 first_unreadable = [reading for reading in named if not reading["probe_can_name"]][0]
                 read_as_text = ("the change the probe put is smaller than the rounding the model's precision puts "
@@ -861,6 +884,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                                        else all(consumers)),
                 "established_for_this_block_only": attributed,
                 "decided_by_earlier_block": (None if not failed_before else [str(k) for k in failed_before]),
+                # A block the run could not read still puts its answer into the input of the blocks after it; a
+                # block whose answer the two sides put the same put nothing, so the later reading is read as the
+                # later block's own (issue #200, review round 17).
+                "read_by_earlier_blocks_that_put_nothing": [str(k) for k in quiet_before],
                 "batches_read": len(batches),
                 "perturbations_read": len(perturbation_names),
                 "positions_read": sum(reading["positions_read"] for reading in named),
@@ -878,6 +905,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 "read_as": read_as_text,
             }
             walked_before.append(key)
+            # The prefix decision is updated at every block the run read, including a block whose own path the run
+            # could not read: such a block still puts its answer into the input of the blocks after it, so a later
+            # reading that passes cannot be read as that later block's own path unless this block put nothing
+            # there (issue #200, review round 17).
+            prefix_ok = prefix_ok and own_reading[key] and put_nothing[key]
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
     # instead of failing on the concatenation (issue #200, review round 5).
