@@ -721,3 +721,33 @@ def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path)
     info2 = export_by_shard(base, tmp_path / "sharded-quiet", direction, {}, {}, "none", "llama",
                             stages=quiet, edit_targets="out+qkv")
     assert info2["streamed"]
+
+
+def test_the_shard_path_writes_no_strength_on_a_layer_the_record_named_as_excluded(tmp_path):
+    """A layer the record names as excluded was not read by the run, so the shard path leaves it as the base holds
+    it, the way the merged export does, and still writes the layers the run did read (issue #468). A three-layer
+    Llama saved in BF16 on the CPU; the default kernel puts 0, 0.8 and 0.2 on the layers."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from ablator.cli import main
+
+    torch.manual_seed(0)
+    base = tmp_path / "base"
+    LlamaForCausalLM(LlamaConfig(vocab_size=300, hidden_size=4, intermediate_size=6, num_hidden_layers=3,
+                                 num_attention_heads=2, num_key_value_heads=2,
+                                 max_position_embeddings=64)).to(torch.bfloat16).save_pretrained(base)
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base), config="export", seed=0)
+    manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"},
+                        edit={"arm": "test-arm", "alpha_attn": 1.0, "alpha_mlp": 1.0, "kernel": {},
+                              "norm_mode": "none", "rank": 1,
+                              "layers_excluded": {"excluded": [1], "named_by": "the flag the caller named"}})
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    save_file({"direction": torch.tensor([1.0, 2.0, 3.0, 4.0])}, run_dir / "direction" / "direction.safetensors")
+
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 0
+    before, after = load_file(base / "model.safetensors"), load_file(run_dir / "artifacts" / "model.safetensors")
+    for side in ("self_attn.o_proj", "mlp.down_proj"):
+        assert torch.equal(before[f"model.layers.1.{side}.weight"], after[f"model.layers.1.{side}.weight"]), side
+        assert not torch.equal(before[f"model.layers.2.{side}.weight"], after[f"model.layers.2.{side}.weight"]), side
