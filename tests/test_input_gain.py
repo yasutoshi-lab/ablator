@@ -58,6 +58,22 @@ def gemma3():
     return tiny(Gemma3Config, Gemma3ForCausalLM)
 
 
+def gemma1():
+    from transformers import GemmaConfig, GemmaForCausalLM
+
+    return tiny(GemmaConfig, GemmaForCausalLM)
+
+
+def gemma3():
+    from transformers import Gemma3ForCausalLM, Gemma3TextConfig
+
+    torch.manual_seed(0)
+    cfg = Gemma3TextConfig(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                           num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=32,
+                           rms_norm_eps=1e-6, pad_token_id=0)
+    return Gemma3ForCausalLM(cfg).eval()
+
+
 def olmo2():
     from transformers import Olmo2Config, Olmo2ForCausalLM
 
@@ -65,21 +81,26 @@ def olmo2():
 
 
 def test_the_path_is_classified_per_family():
-    """Qwen2 reads through an RMSNorm, Gemma3 through the same form with a `1 + weight` gain, and OLMo2 with no
-    norm between the residual and the attention. The classification names which evidence decided each (issue #508)."""
+    """Qwen2 reads through an RMSNorm, Gemma1 through the same form with a `1 + weight` gain, and Gemma3 and OLMo2
+    put their norm after the sublayer, so the attention reads the residual directly. The classification names which
+    evidence decided each (issue #508, issue #243, issue #380)."""
     name = "model.layers.0.self_attn.q_proj"
 
     q = classify_input_paths(qwen(), [name], 8)[name]
     assert q["reading"] == "rms_gain"
     assert "the family table this code puts for qwen2" in q["read_from"]
+    assert "run on a vector of ones" in q["gain_read_from"]
     assert q["path_read_as"] and "the module's input is the tensor the norm" in q["path_read_as"]
 
-    g = classify_input_paths(gemma3(), [name], 8)[name]
+    model = gemma1()
+    g = classify_input_paths(model, [name], 8)[name]
     assert g["reading"] == "rms_gain"
     # Gemma's norm applies one plus its weight, so the gain the run reads is not the stored weight.
-    stored = gemma3().get_submodule("model.layers.0.input_layernorm").weight
-    applied = g["gain"]
-    assert torch.allclose(applied / ((1.0 + 1e-6) ** 0.5), 1.0 + stored.to(torch.float32), atol=1e-5)
+    stored = model.get_submodule("model.layers.0.input_layernorm").weight.to(torch.float32)
+    assert torch.allclose(g["gain"] / ((1.0 + 1e-6) ** 0.5), 1.0 + stored, atol=1e-5)
+
+    g3 = classify_input_paths(gemma3(), [name], 8)[name]
+    assert g3["reading"] == "residual_direct" and "names no norm before the attention" in g3["read_from"]
 
     o = classify_input_paths(olmo2(), [name], 8)[name]
     assert o["reading"] == "residual_direct"
@@ -141,8 +162,9 @@ def test_the_gain_projection_empties_the_component_the_norm_reads():
     assert 0.35 < old_share < 0.55, old_share
 
     # A basis of more than one row is read orthonormally in the residual space, so the same form holds (issue #508).
-    rows = unit(torch.randn(2, hidden, dtype=torch.float32))
-    assert rows.shape[0] == 2
+    basis = torch.randn(2, hidden, dtype=torch.float32)
+    rows = basis / basis.norm(dim=-1, keepdim=True)
+    assert torch.allclose(rows @ rows.T, torch.eye(2), atol=1e-6), "the basis is not orthonormal"
     multi = project_in_columns(W, rows, 1.0, gain)
     for j in range(rows.shape[0]):
         row = rows[j]
@@ -166,9 +188,9 @@ def test_the_edit_the_hook_and_the_pair_run_the_same_reading():
     assert torch.allclose((W + pair["lora_B"] @ pair["lora_A"]).to(torch.float32),
                           edited.to(torch.float32), atol=1e-6)
     # The pair names the reading that decided the gain, and a pair on a module the residual reaches names nothing.
-    assert pair["per_row"][0]["gain_read_by"] == "the classification the record put for this module (issue #508)"
+    assert pair["strength_per_row"][0]["gain_read_by"] == "the classification the record put for this module (issue #508)"
     plain = lora_pair(W, [{"label": "row 0", "rows": r, "alpha": alpha}], None, "none", side="in")
-    assert "no gain" in plain["per_row"][0]["gain_read_by"]
+    assert "no gain" in plain["strength_per_row"][0]["gain_read_by"]
 
     # The hook runs the projection on the input the module was handed, which is the norm's answer.
     from torch import nn
