@@ -204,8 +204,9 @@ def test_the_weights_a_block_reads_from_its_own_path_are_named_as_that_path(tiny
     other = TinyMHCModel(layers=1, weight_path=True)
     with torch.no_grad():
         path = other.model.layers[0].input_mix_weight_down.weight
-        r = row.to(path.dtype)
-        path.copy_(path - alpha * torch.outer(r, path.T @ r))
+        # A change to the path that decided the weights moves the row, so the projection at this position is not
+        # the edit on that path (issue #200).
+        path.mul_(2.0)
     assert not torch.allclose(hooked, _row_at_the_norm(other.model.layers[0], other, torch.tensor([[1, 2]]))), hooked
 
 
