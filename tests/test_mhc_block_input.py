@@ -1687,18 +1687,19 @@ def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_token
     model = TinyMHCModel(layers=1)
     model.model.layers[0] = block
     model.train()
-    start = {name: value.clone() for name, value in block.named_buffers()}
+    start = [(module, name, value.clone()) for module, name, value in block.named_buffers()]
 
     torch.manual_seed(4)
-    for name, value in start.items():
-        getattr(block, name).copy_(value)
+    for module, name, value in start:
+        module._buffers[name] = value
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
-    after_collection = {name: value.clone() for name, value in block.named_buffers()}
-    for name, value in start.items():
-        getattr(block, name).copy_(value)
+    after_collection = {id(module) + name: value.clone() for module, name, value in block.named_buffers()}
+    for module, name, value in start:
+        module._buffers[name] = value
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    kept = {name: value for name, value in block.named_buffers()}
-    assert all(torch.allclose(kept[name], after_collection[name]) for name in kept), (kept, after_collection)
+    kept = {id(module) + name: value for module, name, value in block.named_buffers()}
+    assert len(kept) == len(after_collection) and all(torch.allclose(kept[key], after_collection[key])
+                                                       for key in kept), (kept, after_collection)
     # The probe read its own draws from the state the collection left, so the record names the state it put back.
     assert "the same buffers the collection left" in read["probe_named_by"], read["probe_named_by"]
 
