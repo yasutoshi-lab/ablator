@@ -2352,6 +2352,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   # run that searched and chose nothing is not read as a run that measured zero on
                                   # every point (issue #140).
                                   shape_space=result.get("shape_space"),
+                                  # The acquisitions the search left out are part of the space it searched, so a
+                                  # search that chose nothing names them too (issue #477, PR #523 review round 1).
+                                  acquisitions_left_out=result.get("acquisitions_left_out"),
                                   m_tests_read_on=result.get("m_tests_read_on"),
                                   shape_trials=result.get("shape_trials"),
                                   layers_excluded=excluded_layers(num_layers, excluded),
