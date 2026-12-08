@@ -436,7 +436,17 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
                                 f"the module {name}, so the module does not read the norm's answer as the projection "
                                 "reads it and the edit is refused (issue #508)")
         elif matched is None:
-            entry["read_as"] = f"{base}, and the path between them was not read ({path_read}) (issue #508)"
+            # A check the run asked for but could not run leaves the path unread, so `auto` does not put the gain on
+            # the formula: the edit runs the formula issue #144 wrote only when the run named no check, which is the
+            # explicit opt-out (issue #508, review round 4).
+            if mode == "auto":
+                entry["reading"] = "unreadable"
+                entry["applied"] = False
+                entry["read_as"] = (f"{base}, and the check the run asked for could not read the path "
+                                    f"({path_read}), so the gain is not put on the formula and the edit is refused "
+                                    "(issue #508, review round 4)")
+            else:
+                entry["read_as"] = f"{base}, and the path between them was not read ({path_read}) (issue #508)"
         else:
             entry["read_as"] = f"{base}, and {path_read} (issue #508)"
         if mode == "ignore":

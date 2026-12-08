@@ -543,3 +543,75 @@ def test_the_hook_record_names_the_path_it_ran_its_projection_on():
     assert direct.input_gain_reading()["per_module"][name]["applied"] is False
     assert "the projection issue #144 wrote" in direct.input_gain_reading()["per_module"][name]["read_as"]
     assert hidden_size_from(model.config)[0] == 8
+
+
+def test_a_check_the_run_asked_for_but_could_not_run_refuses_the_gain_on_auto():
+    """The classification can name a path from the family table and read its gain from a held weight while the one
+    forward it asked for answers nothing — a model that holds a meta parameter is the case the review named. An
+    unread path is not read as a path that matched, so `auto` refuses the edit; the explicit opt-out is the run that
+    named no check, and that run keeps its reading (issue #508, review round 4)."""
+    model = qwen()
+    for pname, param in model.named_parameters():
+        if pname.endswith("embed_tokens.weight"):
+            param.data = param.data.to("meta")
+            break
+    name = "model.layers.0.self_attn.q_proj"
+
+    entry = classify_input_paths(model, [name], 8)[name]
+    assert entry["reading"] == "unreadable" and entry["applied"] is False
+    assert "could not read the path" in entry["read_as"] and "meta parameter" in entry["read_as"]
+
+    # The run that named no check is the opt-out: the path is named as not read, and the mode the flag put is named
+    # on the same line.
+    opted_out = classify_input_paths(model, [name], 8, mode="ignore")[name]
+    assert opted_out["reading"] == "unreadable"
+    assert "the path between them was not read" in opted_out["read_as"] and "named `ignore`" in opted_out["read_as"]
+
+    # The direct read never ran the check, so it is not the reading the search should take: on the same model it
+    # still names a gain, and the classification that ran the check names nothing.
+    assert name in input_gains_for(model, [name], 8, "auto")
+    modules = find_edit_modules(model, "shared", targets="in", input_gain_mode="auto", path_check=True)
+    assert gains_from_record(model, modules, modules.get("attn_in") or []) == {}
+    refused = (modules.get("input_gain") or {}).get("refused") or {}
+    assert name in refused and "meta parameter" in refused[name]
+
+
+def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check():
+    """`StrengthSearch` stops on a module the classification refused, so the gains it hands a trial are the ones the
+    classification put, not a second reading that never verified the path (issue #508, review round 4)."""
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    model = qwen()
+    for pname, param in model.named_parameters():
+        if pname.endswith("embed_tokens.weight"):
+            param.data = param.data.to("meta")
+            break
+    name = "model.layers.0.self_attn.q_proj"
+    def new_search(m, **kw):
+        base = dict(kernel_weights=torch.ones(1), harmful_dev=PromptSet("h", ["p1"]),
+                    harmless=PromptSet("l", ["p1"]), benign=PromptSet("b", ["p1"]),
+                    targets="in", max_new_tokens=4, batch_size=1)
+        base.update(kw)
+        return StrengthSearch(m, None, **base)
+
+    # The refused module stops the run before any trial.
+    try:
+        new_search(model)
+    except ValueError as exc:
+        assert "meta parameter" in str(exc)
+    else:
+        raise AssertionError("the search ran on a module the classification refused")
+
+    # On the opt-out the search runs, and its gains are the record's: the classification read nothing here, so the
+    # trial runs the formula issue #144 wrote.
+    search = new_search(model, input_gain_mode="ignore")
+    assert search.input_gains == {}
+    assert search.input_gain_by_name[name]["reading"] == "unreadable"
+
+    # On a model the check can answer, the search's gains are the classification's applied ones.
+    plain = qwen()
+    search = new_search(plain)
+    recorded = gains_from_record(plain, search.modules, search.modules.get("attn_in") or [])
+    assert recorded and search.input_gains == recorded
+    assert all(search.input_gain_by_name[n]["path_read_as"] for n in search.input_gains)

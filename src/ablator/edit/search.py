@@ -84,7 +84,7 @@ from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_input_side, resolve_gammas,
                       refuse_input_gain_modules, hidden_size_from, _layer_index,
                       _hook_owner, _plain_weights_map)
-from .input_gain import INPUT_GAIN_RULE, input_gains_for
+from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
 
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
@@ -324,9 +324,10 @@ class StrengthSearch:
         # A module the classification refused stops the run before any trial, so a strength the search would pick is
         # not recorded on a module the edit cannot read (issue #508).
         refuse_input_gain_modules(self.modules)
-        width, _ = hidden_size_from(getattr(model, "config", None))
-        self.input_gains = (input_gains_for(model, self.modules.get("attn_in") or [], int(width),
-                                            input_gain_mode) if width is not None else {})
+        # The gains are taken from the classification `find_edit_modules` just read, including the path check it ran,
+        # so a trial does not run the formula on a second reading that never verified the path (issue #508, review
+        # round 4).
+        self.input_gains = gains_from_record(model, self.modules, self.modules.get("attn_in") or [])
         self.input_gain_by_name = (self.modules.get("input_gain") or {}).get("per_module") or {}
         self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
