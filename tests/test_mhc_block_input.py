@@ -41,7 +41,9 @@ class TinyMHCBlock(nn.Module):
         super().__init__()
         self.streams, self.hidden = streams, hidden
         self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
-        self.input_mix_weight_down = nn.Linear(streams * hidden, streams * hidden, bias=False) if weight_path else None
+        # The path puts the weight for each stream, so its output is the stream count, not the row width.
+        self.input_mix_weight_down = (nn.Linear(streams * hidden, streams, bias=False)
+                                  if weight_path else None)
         self.stream_norm = nn.LayerNorm(hidden) if stream_norm else None
         self.input_layernorm = nn.LayerNorm(hidden)
         self.o_proj = nn.Linear(hidden, hidden, bias=False)
