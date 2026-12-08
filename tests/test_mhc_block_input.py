@@ -934,9 +934,9 @@ def test_the_probe_scales_the_change_at_the_rounding_the_precision_puts(tiny_mod
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["probe_can_name"] is True, probe
     # At every position the change is larger than five times the rounding measured there, which is what the
-    # comparison needs (0.2 x signal >= rounding). At the fixed 0.1 the run put before this fix, the same row put a
-    # change under the rounding (rounding 0.2993207573890686, signal 0.124 for the smallest perturbation on this
-    # fixture), so the path could not be read there and the block was named as undecided.
+    # comparison needs (0.2 x signal >= rounding). At the fixed 0.1 the run put before this fix, this fixture put
+    # rounding 0.8856866359710693 at the row against a change of signal 0.5188198089599609, so 0.2 x signal was
+    # 0.1037639617919922 and the comparison could not name the path: a genuine mean was left undecided.
     positions = [position for batch in probe["read_at_each_batch"] for part in batch["read_at_each_perturbation"]
                  for position in part["read_at_each_position"]]
     assert all(position["probe_can_name"] for position in positions), probe
