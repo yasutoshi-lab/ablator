@@ -1055,7 +1055,7 @@ class NoAnswerBlock(nn.Module):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
         # The answer puts no token position, so the probe has nothing to compare at this block.
-        return self.input_layernorm(row).squeeze(0)
+        return self.input_layernorm(row)[0]
 
 
 def test_a_block_the_run_could_not_read_still_decides_the_blocks_after_it(tiny_model_and_tokenizer):
