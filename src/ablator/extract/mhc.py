@@ -611,7 +611,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     eps = torch.finfo(precision).eps
                     positions = []
                     for item in range(moved_row.shape[0]):
-                        signal = float(change.reshape(int(streams), int(hidden)).mean(dim=0).norm())
+                        signal = float(changes[item].reshape(int(streams), int(hidden)).mean(dim=0).norm())
                         for pos in range(moved_row.shape[1]):
                             row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
                             rounding = max(1e-9, 8.0 * float(eps) * max(1.0, float(moved_row[item, pos].norm())))
