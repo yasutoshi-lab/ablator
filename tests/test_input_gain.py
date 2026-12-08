@@ -106,7 +106,7 @@ def test_the_path_is_classified_per_family():
     assert o["reading"] == "residual_direct"
     # A path with no norm names no gain: the numbers are put as nothing read, not as a gain of zero.
     assert o["gain_min"] is None and o["gain_max"] is None and o["condition"] is None
-    assert "no gain was read here" in o["read_as"]
+    assert "No gain was read here" in o["read_as"]
 
 
 def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name():
@@ -117,7 +117,7 @@ def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name()
     class Layer(nn.Module):
         def __init__(self):
             super().__init__()
-            self.input_layernorm = nn.RMSNorm(8)
+            self.input_layernorm = nn.RMSNorm(8, eps=1e-6)
             self.self_attn = nn.Module()
             self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
 
@@ -163,7 +163,7 @@ def test_the_gain_projection_empties_the_component_the_norm_reads():
 
     # A basis of more than one row is read orthonormally in the residual space, so the same form holds (issue #508).
     basis = torch.randn(2, hidden, dtype=torch.float32)
-    rows = basis / basis.norm(dim=-1, keepdim=True)
+    rows = torch.linalg.qr(basis.T)[0].T.contiguous()
     assert torch.allclose(rows @ rows.T, torch.eye(2), atol=1e-6), "the basis is not orthonormal"
     multi = project_in_columns(W, rows, 1.0, gain)
     for j in range(rows.shape[0]):
