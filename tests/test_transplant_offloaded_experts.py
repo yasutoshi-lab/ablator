@@ -88,3 +88,16 @@ def test_a_meta_parameter_no_hook_holds_is_named_and_not_written():
                                                  "tensors_written": {0: [0.0] * (16 * 32)}}}}
     replay = T.replay_recorded_transplant(model, {"transplant_arm": record})
     assert not replay["replayed"] and "issue #483" in replay["not_replayed"][0]["named_as"], replay
+
+
+def test_a_reading_that_writes_nothing_holds_no_entry():
+    """`write_weights=False` reads the hook's entries without rekeying the map, so a disk-offloaded model keeps its
+    experts on disk (issue #483, review round 1)."""
+    _plain, offloaded = models()
+    owner = offloaded.model.layers[0].mlp.experts
+    hook = owner._hf_hook
+    before = hook.weights_map
+    torch.manual_seed(1)
+    out = T.apply_transplant(offloaded, 0.5, "static_projection", direction=torch.randn(32), write_weights=False)
+    assert out["blended"], out
+    assert hook.weights_map is before

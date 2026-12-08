@@ -161,7 +161,7 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
                 # against it, and the intervention names it as not scored instead of padding or truncating.
                 unscored.append(int(expert))
                 continue
-            scored[int(expert)] = float(row.detach().reshape(-1) @ direction.to(row.dtype).reshape(-1))
+            scored[int(expert)] = float(row.detach().reshape(-1) @ direction.to(device=row.device, dtype=row.dtype).reshape(-1))
         safety = sorted(scored, key=lambda e: (-scored[e], e))[:count]
         capability = [e for e in sorted(scored) if e not in safety]
         return {"method": method, "safety": [int(e) for e in safety], "capability": [int(e) for e in capability],
@@ -398,9 +398,11 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             continue
         writes = puts_down_proj(name)
         if writes["written"]:
-            # An offloaded expert is read and written on the entry its hook holds, not on the meta placeholder
-            # (issue #483).
-            param = held_value(model, name, param, hold=write_weights)
+            # An offloaded expert is read on the entry its hook holds, not on the meta placeholder (issue #483). The
+            # entry is only read here: the experts the blend writes are held when they are written, so a
+            # disk-offloaded model does not keep every expert in host memory (issue #483, review round 1).
+            offloaded = param.device.type == "meta"
+            param = held_value(model, name, param, hold=False)
             if param.device.type == "meta":
                 not_read.append({"parameter": name, "read_as": NO_HELD_VALUE,
                                  "named_by": "the device the parameter and its offload hook put",
@@ -416,7 +418,8 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         path = names_in_path(name)
         if path["expert"] is not None:
             down.setdefault(path["layer"], {})[path["expert"]] = {
-                "tensor": param, "parameter": name, "expert_named_by": path["expert_named_by"],
+                "tensor": param, "parameter": name, "offloaded": offloaded, "axis": None,
+                "expert_named_by": path["expert_named_by"],
                 "layer": path["layer"], "layer_named_by": path["layer_named_by"],
                 "read_as": "the name puts this tensor as one expert's down projection"}
             continue
@@ -436,8 +439,8 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         for expert in range(int(param.shape[axis])):
             down.setdefault(path["layer"], {})[int(expert)] = {
                 "tensor": torch.moveaxis(param, axis, 0)[int(expert)], "parameter": name,
-                "axis": int(axis), "expert_named_by": f"the dim {int(axis)} matches the expert count "
-                                                       f"{count_named_by or 'nothing put'}",
+                "offloaded": offloaded, "axis": int(axis),
+                "expert_named_by": f"the dim {int(axis)} matches the expert count {count_named_by or 'nothing put'}",
                 "axis_named_by": note["named_by"],
                 "layer": path["layer"], "layer_named_by": path["layer_named_by"],
                 "read_as": "a slice of the fused parameter, the expert the shape named"}
@@ -531,7 +534,17 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             # parameter carries for that expert. Writing through the slice keeps the answer on the same tensor the
             # model measures (issue #132, #136, review round 3).
             for expert, value in held_here.items():
-                tensor = tensors[int(expert)]["tensor"]
+                read = tensors[int(expert)]
+                tensor = read["tensor"]
+                if read.get("offloaded"):
+                    # The entry the next forward reads is held now, for the experts the blend writes, and the slice
+                    # is cut from it (issue #483, review round 1).
+                    target = held_value(model, read["parameter"], model.get_parameter(read["parameter"]))
+                    if target.device.type == "meta":
+                        raise RuntimeError(f"the offload hook stopped holding {read['parameter']} between the read "
+                                           "and the write, so the blend has no tensor to land on (issue #483)")
+                    tensor = target if read.get("axis") is None else torch.moveaxis(target, int(read["axis"]), 0)[
+                        int(expert)]
                 with torch.no_grad():
                     tensor.copy_(value.to(device=tensor.device, dtype=tensor.dtype).reshape(tensor.shape))
         layers[str(layer)] = entry
