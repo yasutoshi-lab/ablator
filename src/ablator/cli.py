@@ -5654,6 +5654,11 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
             if values is None:
                 transplant_unread.append({"layer": entry.get("layer"), "expert": number, "named_as": why})
                 continue
+            # The shape of the slice the transplant wrote is kept with the values, so the shard path can put a fused
+            # parameter's slice on the checkpoint's per-expert key in the orientation that key holds (issue #515).
+            shape = (named_values.get("shape") if isinstance(named_values, dict) else None)
+            if shape is None and hasattr(values, "shape") and len(values.shape) > 1:
+                shape = [int(d) for d in values.shape]
             values = values.reshape(-1)
             # The record is read back from JSON, where an expert key is text, so both spellings are read: a number
             # the record put is not the same as a key the file serialized (issue #134, #136, review round 3).
@@ -5672,6 +5677,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
             # number, and the record names which side decided it (issue #136, review round 3).
             block = recorded_transplant.setdefault(name, {"axis": axis, "axis_named_by": phrase, "experts": {}})
             block["experts"][number] = values
+            if shape is not None:
+                block.setdefault("slice_shapes", {})[number] = [int(d) for d in shape]
     if transplant_unread:
         # A tensor the record names that this call cannot read is not a tensor it can put back, so nothing is
         # written and the event names which ones (issue #469).
