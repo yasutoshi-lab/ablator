@@ -652,6 +652,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                                                 if part["answer_residual"] is not None), default=None),
                                         "tolerance_named": min(part["tolerance_named"] for part in readings),
                                         "rounding_named": max(part["rounding_named"] for part in readings),
+                                        "signal_named": min(part["signal_named"] for part in readings),
                                         "probe_can_name": all(part["probe_can_name"] for part in readings),
                                         "transmits_the_change": all(part["transmits_the_change"] for part in readings),
                                         "consumer_read_as": (None if any(part["consumer_read_as"] is None
