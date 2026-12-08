@@ -3173,6 +3173,31 @@ class NewBufferBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class KeywordForwardNorm(nn.Module):
+    """The module's forward exposes no input name, so the run reads the tensor at the name the call put it at and
+    puts the change back at that name (issue #200, review round 46, review round 47)."""
+
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.inner = nn.LayerNorm(hidden)
+
+    def forward(self, *args, **kwargs):
+        value = kwargs.get("hidden") if kwargs else args[0]
+        return self.inner(value)
+
+
+class WrappedNormBlock(nn.Module):
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = KeywordForwardNorm(hidden)
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        return x + self.input_layernorm(hidden=row).unsqueeze(-2)
+
+
 class KeywordNormBlock(nn.Module):
     """The block hands its norm the input as a keyword, so a hook that reads only the first positional slot applies
     nothing while the record names the block as read and projected (issue #200, review round 46)."""
@@ -3653,6 +3678,25 @@ def test_the_projection_is_read_when_the_block_hands_the_norm_the_input_by_keywo
     assert read["rows_put_by"] == [(0, "model.layers.0.input_layernorm")], read["rows_put_by"]
     targets = mhc.block_input_edit_targets(model, record=read)
     assert targets["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is True, targets
+
+
+def test_the_projection_replaces_the_keyword_the_wrapped_norm_reads(tiny_model_and_tokenizer):
+    """A norm whose forward answers through `*args, **kwargs` exposes no input name, so the run reads the tensor at
+    the name the call put it at. Answering the slot as a positional one hands the module two inputs, or leaves it
+    reading the value the call put at the name, and the projection is not read as the intervention there (issue
+    #200, review round 46, review round 47)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = WrappedNormBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The input is read at the name the call put it at, and the change is put back at that name, so the hook's side
+    # and the weight edit answer the same intervention (issue #200, review round 46, review round 47).
+    assert read["rows_put_by"] == [(0, "model.layers.0.input_layernorm")], read["rows_put_by"]
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["same_intervention_as_the_hook_at_the_block_input"] is True, got
+    assert len(got["written"]) == 1 and not got["left_unwritten"], got
 
 
 def test_the_equivalence_is_not_read_when_a_python_path_attribute_changed_after_the_collection(

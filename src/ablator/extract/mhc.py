@@ -200,7 +200,8 @@ def the_input_argument(module, args, kwargs):
     A block can call its norm with the input as a keyword, so a hook that reads only the first positional slot sees
     an empty tuple and applies nothing while the record names the block as acted on. The name the module's own
     forward puts the input at is read from its signature when the run can read it, and the first tensor the keyword
-    call carries is used when it cannot. None when the call carries no input the run can read.
+    call carries is used when it cannot, at the name the call put it at. None when the call carries no input the run
+    can read.
     """
     if args:
         return args[0], None
@@ -210,9 +211,13 @@ def the_input_argument(module, args, kwargs):
         name = "input"
     value = kwargs.get(name)
     if value is None:
-        for candidate in kwargs.values():
+        # A wrapper whose forward exposes no input name answers through `*args, **kwargs`, so the run reads the
+        # tensor at the name the call put it at and puts the change back at that name: answering the slot as a
+        # positional one would hand the module two inputs, or leave it reading the unprojected value (issue #200,
+        # review round 46, review round 47).
+        for key, candidate in kwargs.items():
             if isinstance(candidate, torch.Tensor):
-                return candidate, None
+                return candidate, key
         return None, None
     return value, name
 
