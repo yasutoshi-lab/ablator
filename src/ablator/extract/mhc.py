@@ -1439,6 +1439,15 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
         if norm == 0.0:
             raise ValueError(f"the row the run handed for block {index} carries no norm, so the projection at this "
                              "position writes nothing (issue #97, issue #200, review round 10)")
+        # The width is read at this point too: a row that carries one number is broadcast over the hidden width by
+        # the projection, so the hook applies a different transformation than the direction the run named, and a
+        # row of another width fails only at a later forward. The rows are read before any hook is put on the
+        # model (issue #97, issue #200, review round 10, review round 19, review round 29).
+        if hidden is not None and int(row.shape[0]) != int(hidden):
+            raise ValueError(f"the row the run handed for block {index} puts {row.shape[0]} numbers, not the "
+                             f"{hidden} the model names as its row width, so the projection cannot be read there. "
+                             "The rows are read before any hook is put on the model, so no hook was registered "
+                             "here (issue #97, issue #200, review round 10, review round 19, review round 29)")
         unit[index] = row / norm
     handles = []
     # The index is bound to each hook, not written onto the module: a model that shares one input norm between two

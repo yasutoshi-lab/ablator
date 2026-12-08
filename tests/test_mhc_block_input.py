@@ -2381,3 +2381,42 @@ def test_a_tensor_another_module_carries_is_named_before_the_edit_writes_it(tiny
         assert "no block was written here" in str(error), error
     assert torch.equal(block.mixer.weight, before), block.mixer.weight
     assert torch.equal(block.other.weight, before), block.other.weight
+
+
+def test_the_hook_reads_a_row_of_one_number_as_no_projection_before_it_is_put(tiny_model_and_tokenizer):
+    """A row that carries one number is broadcast over the hidden width, so the hook applies a transformation the
+    direction did not name. The width is read before any hook is put on the model, so a call that cannot read a
+    row does not leave the model carrying a projection it never named (issue #97, issue #200, review round 10,
+    review round 19, review round 29)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    narrow = torch.zeros(1, dtype=torch.float64)
+    narrow[0] = 1.0
+    try:
+        mhc.block_input_hook(model, narrow, {0: 0.5, 1: 0.5}, record=read)
+        raise AssertionError("the run should read the width before it puts a hook on the model")
+    except ValueError as error:
+        assert "puts 1 numbers, not the 4" in str(error), error
+        assert "no hook was registered here" in str(error), error
+    # A row of another width is not read as a projection here either: the run says so before the first forward.
+    wide = torch.zeros(8, dtype=torch.float64)
+    wide[0] = 1.0
+    try:
+        mhc.block_input_hook(model, wide, {0: 0.5}, record=read)
+        raise AssertionError("the run should read the width before it puts a hook on the model")
+    except ValueError as error:
+        assert "puts 8 numbers, not the 4" in str(error), error
+    registered = []
+    handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
+        lambda module, args: registered.append(len(registered)))
+    model(torch.tensor([[1, 2, 3]]))
+    handle.remove()
+    assert registered == [0], registered
+    # A row at the width the model names is read as a projection, and the hook is put for it.
+    hook = mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+        assert int(hook.unit_rows[0].shape[0]) == 4, hook.unit_rows[0]
+    finally:
+        hook.remove()
