@@ -2812,7 +2812,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
         # The model measured is the one this call holds. It is the artifact only when the call saves it: without
         # --save an artifact an earlier call left in artifacts/ is not the model this KL was read on (review round 1).
-        measured_on = ("the model this call saves" if getattr(args, "save", False) else
+        measured_on = ("the model this call asked to save. Whether the artifact was written whole is named by the "
+                       "save event that follows, not by this block (issue #26, review round 2)"
+                       if getattr(args, "save", False) else
                        "the model this call edited in memory. The call saved no artifact, so an artifact an earlier "
                        "call left is not the model this KL was read on")
         gates_rechecked = {
@@ -2821,7 +2823,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
             "budget": result["kl_budget"],
             "holds_after_the_arm": kl_after <= result["kl_budget"],
             "measured_after": wrote_after,
-            "measured_on_a_saved_artifact": bool(getattr(args, "save", False)),
+            # The save runs after this record is written, so the block names the request, not its outcome
+            # (review round 2).
+            "save_requested": bool(getattr(args, "save", False)),
             "read_as": (f"the KL was measured on {measured_on}: the strength the search chose, then "
                         f"{' and '.join(wrote_after)} on top of it. The choice the search reported is not read as a "
                         "choice that holds on the combined edit unless this block says it does (issue #484)"),
