@@ -52,7 +52,7 @@ class TinyMHCBlock(nn.Module):
         flat = x.flatten(-2)
         contributions = self.mixer(flat).unflatten(-1, (self.streams, self.hidden))
         if self.stream_norm is not None:
-            contributions = self.stream_norm(flat).unflatten(-1, (self.streams, self.hidden))
+            contributions = self.stream_norm(flat.unflatten(-1, (self.streams, self.hidden)))
         if self.input_mix_weight_down is not None:
             weights = torch.sigmoid(self.input_mix_weight_down(flat)).unsqueeze(-1)
             contributions = contributions * weights
@@ -216,6 +216,17 @@ def test_a_norm_the_block_puts_on_the_streams_is_not_read_as_the_mean_of_a_modul
     assert entry["mean"]["projection_commutes_with_the_mean"] is False, entry
     assert entry["mean"]["put_by"] == "stream_norm", entry
     assert "a norm is not linear" in entry["mean"]["read_as"], entry
+
+    # The measurement: the row the norm hands the mean is not the mean of the outputs the edit writes, so the two
+    # paths answer different numbers here (issue #200).
+    same = TinyMHCModel(layers=1, stream_norm=True)
+    row, alpha = _row(4), 0.5
+    hook = mhc.block_input_hook(model, row, {0: alpha})
+    hooked = _row_at_the_norm(model.model.layers[0], model, torch.tensor([[1, 2]]))
+    hook.remove()
+    _edit_each_stream_sub_block(same.model.layers[0].mixer, row, alpha)
+    weight = _row_at_the_norm(same.model.layers[0], same, torch.tensor([[1, 2]]))
+    assert not torch.allclose(hooked, weight), (hooked, weight)
 
 
 def test_an_injection_that_names_a_learned_weight_is_read_apart():
