@@ -3676,6 +3676,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # changed a stage without changing the top-level numbers is a different intervention (issue #152,
                 # review round 9).
                 "stages": [stage for stage in (edit_cfg.get("taxonomy_stages") or [])],
+                # A record read before issue #472 ran the hook without the post-norm gains the edit applies, so on a
+                # post-norm model it holds another intervention and is not reused.
+                "post_norm_gains": "resolved as the weight edit resolves them (issue #472)",
                 "direction_sha256": (sufficiency.file_sha256(geo / "direction.safetensors")
                                      if (geo / "direction.safetensors").exists() else None)}
 
@@ -4754,7 +4757,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                             "direction holds one row, so the reading runs on the whole row. The "
                                             "rank is not read as a slice of the hidden dimension (issue #152, "
                                             "review round 2)")
-        gammas = (sufficiency.gains_for(base_model, layers) if getattr(args, "post_norm_gains", False) else None)
+        # The weight edit always applies the post-norm gains it resolves, so the hook that stands in for it does
+        # too. Eval names no flag to leave them out: a reading without them is not the edit the record names on a
+        # post-norm model (issue #472).
+        gammas = sufficiency.gains_for(base_model, layers)
 
         def generate(model, tokenizer, prompts):
             return _generate_responses(model, tokenizer, prompts, args.max_new_tokens, gen_record["used"])

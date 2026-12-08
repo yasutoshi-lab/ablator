@@ -165,6 +165,9 @@ class FakeHook:
     def attach(self):
         return self
 
+    def refuse_inexact_sides(self):
+        pass
+
     def remove(self):
         pass
 
