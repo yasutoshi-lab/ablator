@@ -1623,6 +1623,29 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                          "reaches both: a block the call did not ask for is changed by this edit, and the edit is "
                          "not read as the intervention the hook makes at either block alone, so no block was "
                          "written here (issue #200, review round 13, review round 27)")
+    # The same tensor can be carried by a module outside the blocks this mode read. Writing the block's mixer
+    # writes that module's answer too, and the hook at the row does not change it, so the run names the sharing
+    # before it writes anything (issue #200, review round 13, review round 27, review round 28).
+    carriers: dict[int, list[tuple[str, nn.Module]]] = {}
+    for path, module in model.named_modules():
+        for param_name, tensor in module.named_parameters(recurse=False):
+            if isinstance(tensor, torch.Tensor):
+                carriers.setdefault(id(tensor), []).append((f"{path or 'the model'}.{param_name}", module))
+    for entry in requested_entries:
+        mixer = entry["mixer"]
+        if mixer is None:
+            continue
+        for kind in ("weight", "bias"):
+            tensor = getattr(mixer, kind, None)
+            if not isinstance(tensor, torch.Tensor):
+                continue
+            others = [where for where, holder in carriers.get(id(tensor), []) if holder is not mixer]
+            if others:
+                raise ValueError(f"the tensor the edit writes for block {entry['index']} ({kind}) is carried by "
+                                 f"{', '.join(sorted(others))} as well, so writing it changes what that module "
+                                 "answers with, which the hook at the row does not change. The rows are read "
+                                 "before any weight, so no block was written here (issue #200, review round 13, "
+                                 "review round 27, review round 28)")
     written, left = [], []
     # Every row the run asked for is read before any weight is written: a call that raises on a later block would
     # leave the earlier blocks already mutated, so the model would carry an edit the record never named. The rows

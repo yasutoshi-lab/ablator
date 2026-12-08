@@ -2343,3 +2343,41 @@ def test_two_blocks_that_answer_with_the_same_tensor_are_named_before_any_write(
         assert "no block was written here" in str(error), error
     assert torch.equal(model.model.layers[0].mixer.weight, before[0]), model.model.layers[0].mixer.weight
     assert torch.equal(model.model.layers[1].mixer.weight, before[1]), model.model.layers[1].mixer.weight
+
+
+class TiedOutsideBlock(nn.Module):
+    """A block whose mixer answers with a weight another module carries (issue #200, review round 28)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.other = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_a_tensor_another_module_carries_is_named_before_the_edit_writes_it(tiny_model_and_tokenizer):
+    """Writing the block's mixer writes the tensor the model carries at that name. A module outside the blocks this
+    mode read can answer with the same tensor, and the hook at the row does not change what that module put, so the
+    run names the sharing before it writes (issue #200, review round 13, review round 27, review round 28)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = TiedOutsideBlock(2, 4)
+    block.other.weight = block.mixer.weight
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    before = block.mixer.weight.clone()
+    try:
+        mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+        raise AssertionError("the run should name the tensor another module carries before it writes")
+    except ValueError as error:
+        assert "is carried by" in str(error), error
+        assert "model.layers.0.other.weight" in str(error), error
+        assert "no block was written here" in str(error), error
+    assert torch.equal(block.mixer.weight, before), block.mixer.weight
+    assert torch.equal(block.other.weight, before), block.other.weight
