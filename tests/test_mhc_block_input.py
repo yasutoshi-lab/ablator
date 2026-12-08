@@ -1695,13 +1695,15 @@ def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_token
 
     start = [(module, name, value.clone()) for module, name, value in buffers_of(block)]
 
+    # The forward updates the buffer object in place, so the state is put back as a copy: the reading the test
+    # keeps must not be the object the run mutates (issue #200, review round 21).
     torch.manual_seed(4)
     for module, name, value in start:
-        module._buffers[name] = value
+        module._buffers[name] = value.clone()
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
     after_collection = {(id(module), name): value.clone() for module, name, value in buffers_of(block)}
     for module, name, value in start:
-        module._buffers[name] = value
+        module._buffers[name] = value.clone()
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     kept = {(id(module), name): value for module, name, value in buffers_of(block)}
     assert len(kept) == len(after_collection) and all(torch.allclose(kept[key], after_collection[key])
