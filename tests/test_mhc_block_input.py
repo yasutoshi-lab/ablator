@@ -939,16 +939,18 @@ def test_the_probe_names_a_block_it_cannot_read_at_low_precision(tiny_model_and_
     assert mhc.apply_block_input_edit(wide, _row(64), {0: 0.5}, record=read)["written"] == [], read
 
 
-def test_the_probe_costs_two_forwards_per_block_and_batch_it_can_read(tiny_model_and_tokenizer):
+def test_the_probe_costs_two_forwards_per_perturbation_and_block_it_can_read(tiny_model_and_tokenizer):
     """The probe reads the same change on the module side and on the row-only side, so it costs two forwards per
-    block per batch the run walked, and a run that names `probe=False` reads no path and names no equivalence
-    (issue #200, review round 6, review round 8, review round 10)."""
+    perturbation per block per batch the run walked, and a run that names `probe=False` reads no path and names no
+    equivalence (issue #200, review round 6, review round 8, review round 10, review round 13)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=3)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    # The block's answer is compared between the two sides, and the path is read at every batch the run walked:
-    # three blocks at one batch cost two forwards each (issue #200, review round 8, review round 10).
-    assert read["probe_forwards_read"] == 6, read["probe_forwards_read"]
+    # The block's answer is compared between the two sides at every perturbation the probe puts, at every batch
+    # the run walked: three blocks at one batch cost eight forwards each (issue #200, review round 8, review
+    # round 10, review round 13).
+    assert read["probe_forwards_read"] == 24, read["probe_forwards_read"]
+    assert all(entry["path_read_at_the_probe"]["perturbations_read"] == 4 for entry in read["mixing_named_by"]), read
     assert all(entry["path_read_at_the_probe"]["batches_read"] == 1 for entry in read["mixing_named_by"]), read
     assert read["probe_named_by"].startswith("the path between the module and the mean is read by putting a change"), \
         read["probe_named_by"]
@@ -1336,7 +1338,98 @@ def test_the_probe_keeps_no_input_on_the_side_the_forward_ran_on(tiny_model_and_
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     # The row is put on the CPU at the batch that read it, so nothing here carries the forward's activation.
     assert read["rows"].device.type == "cpu", read["rows"].device
-    assert read["probe_forwards_read"] == 2, read
+    assert read["probe_forwards_read"] == 8, read
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
     assert no_probe["probe_forwards_read"] == 0, no_probe
     assert all(entry["path_read_at_the_probe"] is None for entry in no_probe["mixing_named_by"]), no_probe
+
+class ReLUPathBlock(nn.Module):
+    """A threshold between the module and the mean (issue #200, review round 13). At values that stay on one side
+    it answers as the identity, so the row matches the mean at the items the run collected and at a change that
+    keeps the values positive; the path is not the mean at a change that crosses the sign."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = torch.relu(self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_a_threshold_the_probe_cannot_read_as_the_mean_is_left_undecided(tiny_model_and_tokenizer):
+    """A single additive probe can authorize an edit that is not equivalent under the change the edit makes: a path
+    that answers as the mean at the values it collected and at one positive change can behave differently at a
+    change that crosses its threshold. The probe reads the path at changes that cross the sign, so the block is
+    left undecided here (issue #200, review round 13)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = ReLUPathBlock(2, 4)
+    block.mixer.weight.data.fill_(0.3)
+    model.embed.weight.data.abs_()  # the values the run collects stay on one side of the threshold
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["observed_at_the_forward"]["all_one"] is True, entry
+    probe = entry["path_read_at_the_probe"]
+    parts = {part["perturbation"]: part for part in probe["read_at_each_batch"][0]["read_at_each_perturbation"]}
+    assert len(parts) == 4, parts
+    assert parts["all_positive"]["transmits_the_change"] is True, parts
+    assert parts["sign_flip"]["transmits_the_change"] is False, parts
+    assert parts["sign_flip"]["row_residual"] > parts["sign_flip"]["tolerance_named"], parts
+    assert probe["read_as_linear"] is False, probe
+    assert "at every position of every perturbation the probe put" in probe["read_as"], probe
+    assert "not read as a guarantee" in probe["linearity_read_as"], probe
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
+
+
+def test_the_hook_names_a_shared_input_norm_instead_of_reading_one_projection_for_two_blocks(tiny_model_and_tokenizer):
+    """The block index is bound to each hook, not written onto the module, so a model that shares one input norm
+    between two blocks cannot be read as projecting at each block: the run names the sharing instead (issue #200,
+    review round 13)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    shared = TinyMHCModel(layers=2)
+    shared.model.layers[1].input_layernorm = shared.model.layers[0].input_layernorm
+    try:
+        mhc.block_input_hook(shared, _row(4), {0: 0.5, 1: 0.5})
+    except ValueError as error:
+        assert "share one input norm module" in str(error), error
+    else:
+        raise AssertionError("the shared norm was read as one projection per block")
+    assert not hasattr(shared.model.layers[0].input_layernorm, "_mhc_block_index"), shared.model.layers[0]
+
+    plain = TinyMHCModel(layers=2)
+    row = _row(4)
+    before, after = [], []
+    handles = [block.input_layernorm.register_forward_pre_hook(lambda module, args: before.append(args[0][:, -1, :].double()))
+               for block in plain.model.layers]
+    handles += [block.input_layernorm.register_forward_hook(lambda module, args, out: after.append(args[0][:, -1, :].double()))
+                for block in plain.model.layers]
+    hook = mhc.block_input_hook(plain, row, {0: 0.5, 1: 0.5})
+    plain(torch.tensor([[1, 2]]))
+    hook.remove()
+    for handle in handles:
+        handle.remove()
+    for index in range(2):
+        component = float((before[index] * row).sum().detach())
+        assert torch.allclose(after[index], before[index] - 0.5 * component * row, atol=1e-6), (after[index], before[index])
+    assert not hasattr(plain.model.layers[0].input_layernorm, "_mhc_block_index"), plain.model.layers[0]
+
+
+def test_the_edit_names_a_shared_mixer_instead_of_writing_it_for_two_blocks(tiny_model_and_tokenizer):
+    """Writing the module that two blocks share applies the change twice, which is not the change the run read at
+    either block alone (issue #200, review round 13)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[1].mixer = model.model.layers[0].mixer
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    try:
+        mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5}, record=read)
+    except ValueError as error:
+        assert "share one mixer module" in str(error), error
+    else:
+        raise AssertionError("the shared mixer was written for both blocks")
+    assert model.model.layers[0].mixer.weight.abs().sum() > 0, model.model.layers[0].mixer.weight

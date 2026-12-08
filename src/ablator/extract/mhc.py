@@ -402,7 +402,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     outputs: dict[int, list[Any]] = {entry["index"]: [] for entry in blocks}
     observations: dict[int, list[dict[str, Any]]] = {entry["index"]: [] for entry in blocks}
     precisions: dict[int, torch.dtype] = {}
-    walked: list[list[torch.Tensor]] = []
+    walked: list[dict[str, Any]] = []
+    # The output the run read at each batch is kept for the probe, on the CPU, so the change that flips its sign
+    # can be put without holding the forward's activation (issue #200, review round 13).
+    probe_outputs: dict[int, list[torch.Tensor]] = {entry["index"]: [] for entry in blocks}
     if embedding is not None:
         captured["embedding"] = []
     handles = []
@@ -430,6 +433,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     return
                 precisions[key] = value.dtype
                 outputs[key].append(value[:, -1, :].to(torch.float32).cpu())
+                if probe:
+                    probe_outputs[key].append(value.to(torch.float32).cpu())
 
             handles.append(entry["mixer"].register_forward_hook(mixed))
     if embedding is not None:
@@ -510,7 +515,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     if probe and walked and streams and hidden:
         generator = torch.Generator().manual_seed(7)
 
-        def probe_one(block_entry, inputs, change: torch.Tensor, on_module: bool):
+        def probe_one(block_entry, inputs, changes: dict[int, torch.Tensor], on_module: bool):
             row: dict[int, torch.Tensor] = {}
             answer: dict[int, torch.Tensor] = {}
             puts: dict[int, torch.dtype] = {}
@@ -521,12 +526,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if not isinstance(value, torch.Tensor):
                     return out
                 puts[key] = value.dtype
-                d = change.to(device=value.device, dtype=value.dtype)
-                changed = value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
-                # The change is put at every token position the run walked, not only at the final token: the weight
-                # edit writes the module's output at every position, so the path is read at every position the hook
-                # would change (issue #200, review round 5, review round 12). The shape the module put is kept, so
-                # the block reads the same thing it would have read.
+                changed = value.clone()
+                for item, d in changes.items():
+                    changed[item] = changed[item] + d.to(device=changed.device, dtype=value.dtype).reshape(-1)
+                # The change is put at every token position the run walked, not only at the final token the
+                # collector read: the weight edit writes the module's output at every position, so the path is
+                # read at every position the hook would change (issue #200, review round 5, review round 12). The
+                # shape the module put is kept, so the block reads the same thing it would have read.
                 return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
 
             def keep(module, args, key=block_entry["index"]):
@@ -536,7 +542,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 # hook does; the module's own output is left as the forward put it (issue #200, review round 8).
                 row_value = args[0]
                 if not on_module:
-                    row_value = row_value + change.mean(dim=-2).to(device=row_value.device, dtype=row_value.dtype)
+                    parts = torch.stack([change.mean(dim=-2) for change in changes.values()])
+                    row_value = row_value + parts.to(device=row_value.device, dtype=row_value.dtype)
                 row[key] = row_value.to(torch.float32).cpu()
                 if not on_module:
                     return (row_value,) + tuple(args[1:])
@@ -572,99 +579,140 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                                         "probe puts cannot be read as the mean of it (issue #200, "
                                                         "review round 5)")}
                 continue
-            change = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
-            expected = change.mean(dim=-2).to(torch.float32)
-            signal = float(expected.norm())
+            base_change = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
             batches = []
             for number, inputs in enumerate(walked):
-                moved_row, moved_answer, precision = probe_one(entry, inputs, change, True)
-                probe_forwards += 1
-                row_only, answer_only, _ = probe_one(entry, inputs, change, False)
-                probe_forwards += 1
-                if moved_row is None or row_only is None:
-                    continue
-                eps = torch.finfo(precision).eps
-                # The edit writes the module's weight, so it changes the output at every token position, and the
-                # hook projects at every position it is handed: the path is read at every position the probe ran
-                # on, not only at the final token the collector read (issue #200, review round 12).
-                positions = []
-                for item in range(moved_row.shape[0]):
-                    for pos in range(moved_row.shape[1]):
-                        row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
-                        rounding = max(1e-9, 8.0 * float(eps) * max(1.0, float(moved_row[item, pos].norm())))
-                        tol = min(rounding, 0.2 * signal)
-                        answer_residual = (float((moved_answer[item, pos] - answer_only[item, pos]).norm().detach())
-                                           if moved_answer is not None and answer_only is not None else None)
-                        # The consumer is read only when the two sides hand the norm the same row at that position:
-                        # a path that does not transmit the change moves the block's answer for that reason, not
-                        # because the module reaches somewhere else (issue #200, review round 8, review round 12).
-                        positions.append({"item": item, "position": pos,
-                                          "row_residual": row_residual, "answer_residual": answer_residual,
-                                          "tolerance_named": tol, "rounding_named": rounding,
-                                          "probe_can_name": rounding <= 0.2 * signal,
-                                          "transmits_the_change": row_residual <= tol,
-                                          "consumer_read_as": (answer_residual <= tol) if (row_residual <= tol
-                                                                                          and answer_residual is not None)
-                                          else None})
-                if not positions:
+                saved = probe_outputs[entry["index"]][number]
+                # The path is read at several changes, not at one: a path can answer as the mean at the values the
+                # run collected and at one small change while behaving differently under the change the edit
+                # makes. A threshold (a ReLU between the module and the mean) passes at points where its input
+                # stays on one side, so the probe puts a mixed-sign change, a doubled change, and the change that
+                # flips the sign of the module's own output at the items the run collected (issue #200, review
+                # round 12, review round 13).
+                perturbations = {
+                    "all_positive": {item: base_change.reshape(-1).abs() for item in range(saved.shape[0])},
+                    "mixed_sign": {item: base_change.reshape(-1) for item in range(saved.shape[0])},
+                    "doubled": {item: base_change.reshape(-1) * 2.0 for item in range(saved.shape[0])},
+                    # A threshold answers as the identity at values that stay on one side, so the probe also puts
+                    # the change that flips the sign of the module's own output at the items the run collected:
+                    # a path that passes at every point the probe put is read as the mean, and one that passes
+                    # only at the values it collected is not (issue #200, review round 13).
+                    "sign_flip": {item: -2.0 * saved[item] for item in range(saved.shape[0])},
+                }
+                per_perturbation = []
+                for name, changes in perturbations.items():
+                    moved_row, moved_answer, precision = probe_one(entry, inputs, changes, True)
+                    probe_forwards += 1
+                    row_only, answer_only, _ = probe_one(entry, inputs, changes, False)
+                    probe_forwards += 1
+                    if moved_row is None or row_only is None:
+                        continue
+                    eps = torch.finfo(precision).eps
+                    positions = []
+                    for item in range(moved_row.shape[0]):
+                        signal = float(torch.stack([change.mean(dim=-2) for change in changes.values()])[item].norm())
+                        for pos in range(moved_row.shape[1]):
+                            row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
+                            rounding = max(1e-9, 8.0 * float(eps) * max(1.0, float(moved_row[item, pos].norm())))
+                            tol = min(rounding, 0.2 * signal)
+                            answer_residual = (float((moved_answer[item, pos] - answer_only[item, pos]).norm().detach())
+                                               if moved_answer is not None and answer_only is not None else None)
+                            # The consumer is read only when the two sides hand the norm the same row at that
+                            # position: a path that does not transmit the change moves the block's answer for that
+                            # reason, not because the module reaches somewhere else (issue #200, review round 8,
+                            # review round 12).
+                            positions.append({"item": item, "position": pos,
+                                              "row_residual": row_residual, "answer_residual": answer_residual,
+                                              "tolerance_named": tol, "rounding_named": rounding,
+                                              "signal_named": signal,
+                                              "probe_can_name": rounding <= 0.2 * signal,
+                                              "transmits_the_change": row_residual <= tol,
+                                              "consumer_read_as": (answer_residual <= tol) if (row_residual <= tol
+                                                                                              and answer_residual is not None)
+                                              else None})
+                    if not positions:
+                        continue
+                    per_perturbation.append({"perturbation": name,
+                                             "positions_read": len(positions),
+                                             "row_residual": max(value["row_residual"] for value in positions),
+                                             "answer_residual": max((value["answer_residual"] for value in positions
+                                                                     if value["answer_residual"] is not None), default=None),
+                                             "tolerance_named": min(value["tolerance_named"] for value in positions),
+                                             "rounding_named": max(value["rounding_named"] for value in positions),
+                                             "probe_can_name": all(value["probe_can_name"] for value in positions),
+                                             "transmits_the_change": all(value["transmits_the_change"] for value in positions),
+                                             "consumer_read_as": (None if any(value["consumer_read_as"] is None for value in positions)
+                                                                  else all(value["consumer_read_as"] for value in positions)),
+                                             "read_at_each_position": positions})
+                if not per_perturbation:
                     continue
                 batches.append({"batch": number,
-                                "positions_read": len(positions),
-                                "row_residual": max(value["row_residual"] for value in positions),
-                                "answer_residual": max((value["answer_residual"] for value in positions
-                                                        if value["answer_residual"] is not None), default=None),
-                                "tolerance_named": min(value["tolerance_named"] for value in positions),
-                                "rounding_named": max(value["rounding_named"] for value in positions),
-                                "signal_named": signal,
-                                "probe_can_name": all(value["probe_can_name"] for value in positions),
-                                "transmits_the_change": all(value["transmits_the_change"] for value in positions),
-                                "consumer_read_as": (None if any(value["consumer_read_as"] is None for value in positions)
-                                                     else all(value["consumer_read_as"] for value in positions)),
-                                "read_at_each_position": positions})
+                                "perturbations_read": len(per_perturbation),
+                                "positions_read": sum(part["positions_read"] for part in per_perturbation),
+                                "row_residual": max(part["row_residual"] for part in per_perturbation),
+                                "answer_residual": max((part["answer_residual"] for part in per_perturbation
+                                                        if part["answer_residual"] is not None), default=None),
+                                "tolerance_named": min(part["tolerance_named"] for part in per_perturbation),
+                                "rounding_named": max(part["rounding_named"] for part in per_perturbation),
+                                "probe_can_name": all(part["probe_can_name"] for part in per_perturbation),
+                                "transmits_the_change": all(part["transmits_the_change"] for part in per_perturbation),
+                                "consumer_read_as": (None if any(part["consumer_read_as"] is None for part in per_perturbation)
+                                                     else all(part["consumer_read_as"] for part in per_perturbation)),
+                                "read_at_each_perturbation": per_perturbation})
 
             named = [batch for batch in batches if batch]
             if not named:
                 continue
             read_as_linear = all(batch["probe_can_name"] and batch["transmits_the_change"] and
                                  batch["consumer_read_as"] for batch in named)
+            consumers = [batch["consumer_read_as"] for batch in named]
+            worst_residual = max(batch["row_residual"] for batch in named)
+            worst_tolerance = min(batch["tolerance_named"] for batch in named)
+            first_signal = named[0]["read_at_each_perturbation"][0]["signal_named"]
+            if read_as_linear:
+                read_as_text = ("the change the run put on the streams reached the norm as the mean of that change "
+                                "at every position of every perturbation the probe put, and reached the block's "
+                                "answer only through the norm, so the row is read as the mean this block takes of "
+                                "the module's outputs and the module has no other consumer here, not only as equal "
+                                "to it at the items the run collected")
+            elif not all(batch["probe_can_name"] for batch in named):
+                read_as_text = ("the change the probe put is smaller than the rounding the model's precision puts "
+                                f"at this width (rounding {named[0]['rounding_named']}, signal {first_signal}), so "
+                                "the run cannot read the path here and names the block as undecided")
+            elif not all(batch["transmits_the_change"] for batch in named):
+                read_as_text = ("the path did not transmit the change as the mean at every position of every "
+                                f"perturbation the probe put (worst residual {worst_residual}, tolerance "
+                                f"{worst_tolerance})")
+            elif any(batch["answer_residual"] is None for batch in named):
+                read_as_text = ("the block's answer could not be read at some position the probe ran on, so the "
+                                "consumer is not read there and the equivalence is left undecided")
+            else:
+                read_as_text = ("the change reached the block's answer by another path than the norm at some "
+                                "position of some perturbation the probe put, so the weight edit writes more than "
+                                "the row the hook changes and the block is not read as the same intervention")
             topology[entry["index"]] = {
                 "read_as_linear": read_as_linear,
-                "residual": max(batch["row_residual"] for batch in named),
+                "residual": worst_residual,
                 "answer_residual": max((batch["answer_residual"] for batch in named
                                         if batch["answer_residual"] is not None), default=None),
-                "tolerance_named": min(batch["tolerance_named"] for batch in named),
+                "tolerance_named": worst_tolerance,
                 "rounding_named": max(batch["rounding_named"] for batch in named),
-                "signal_named": named[0]["signal_named"],
                 "probe_can_name": all(batch["probe_can_name"] for batch in named),
-                "norm_is_the_only_consumer_read_as": (None if any(batch["consumer_read_as"] is None for batch in named)
-                                                       else all(batch["consumer_read_as"] for batch in named)),
+                # A position where the two sides did not hand the norm the same row names no consumer, so the
+                # aggregate names nothing there instead of reading a missing decision as False (issue #200, review
+                # round 8, review round 10, review round 12).
+                "norm_is_the_only_consumer_read_as": (None if any(value is None for value in consumers)
+                                                       else all(consumers)),
                 "batches_read": len(named),
+                "perturbations_read": sum(batch["perturbations_read"] for batch in named),
                 "positions_read": sum(batch["positions_read"] for batch in named),
-                "probe_forwards_read": 2 * len(named),
-                # Each batch is put as it was read, with the positions it read, so the aggregate does not hide
-                # which position decided it (issue #200, review round 10, review round 12).
+                "probe_forwards_read": 2 * sum(batch["perturbations_read"] for batch in named),
+                "linearity_read_as": ("the path is read as linear at the changes the probe put, at every position "
+                                      "of every batch the run walked. This is not read as a guarantee that the "
+                                      "path is linear at a change the probe did not put, so the equivalence is "
+                                      "named only at the points this run read (issue #200, review round 13)"),
                 "read_at_each_batch": [batch for batch in named],
-                "read_as": (
-                    ("the change the run put on the streams reached the norm as the mean of that change at every "
-                     "token position of every batch the run walked, and reached the block's answer only through the "
-                     "norm, so the row is read as the mean this block takes of the module's outputs and the module "
-                     "has no other consumer here, not only as equal to it at the items the run collected")
-                    if read_as_linear else
-                    (("the change the probe put is smaller than the rounding the model's precision puts at this "
-                      f"width (rounding {named[0]['rounding_named']}, change {named[0]['signal_named']}), so the "
-                      "run cannot read the path here and names the block as undecided")
-                     if not all(batch["probe_can_name"] for batch in named) else
-                    (("the path did not transmit the change as the mean at every token position of every batch the "
-                      f"run walked (worst residual {max(batch['row_residual'] for batch in named)}, tolerance "
-                      f"{min(batch['tolerance_named'] for batch in named)}"
-                      ")")
-                     if not all(batch["transmits_the_change"] for batch in named) else
-                    (("the block's answer could not be read at some position the probe ran on, so the consumer is "
-                      "not read there and the equivalence is left undecided")
-                     if any(batch["answer_residual"] is None for batch in named) else
-                    ("the change reached the block's answer by another path than the norm at some token position, "
-                     "so the weight edit writes more than the row the hook changes and the block is not read as "
-                     "the same intervention"))))),
+                "read_as": read_as_text,
             }
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
@@ -877,26 +925,37 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
                              "position writes nothing (issue #97, issue #200, review round 10)")
         unit[index] = row / norm
     handles = []
+    # The index is bound to each hook, not written onto the module: a model that shares one input norm between two
+    # blocks runs that module once, and an attribute on it names only the last block that registered (issue #200,
+    # review round 13). A shared module cannot be read as the position of one block, so the run names the sharing
+    # instead of putting one projection for two blocks.
+    shared = {}
+    for entry in blocks:
+        shared.setdefault(id(entry["norm"]), []).append(entry["index"])
+    if any(len(indexes) > 1 for indexes in shared.values()):
+        raise ValueError("two blocks share one input norm module, so the run cannot say which block the hook acted "
+                         "for at that position, and the projection is not read as the intervention at each block "
+                         "(issue #200, review round 13)")
 
-    def project(module, args):
-        if not args:
-            return
-        key = module._mhc_block_index
-        alpha = alphas.get(key)
-        if alpha is None or float(alpha) == 0.0:
-            return
-        x = args[0]
-        # The row is read as a unit vector, so the change is the component along it and not the magnitude of the
-        # vector the caller handed: both factors are read under the same unit row. The projection runs on the dtype
-        # the block hands its input in, so the row is put in that dtype here (issue #97, #204, #200, review round
-        # 1).
-        r_hat = unit[key].to(x.device).to(x.dtype)
-        component = (x * r_hat).sum(dim=-1, keepdim=True)
-        return (x - float(alpha) * component * r_hat,) + tuple(args[1:])
+    def make_project(index):
+        def project(module, args):
+            if not args:
+                return
+            alpha = alphas.get(index)
+            if alpha is None or float(alpha) == 0.0:
+                return
+            x = args[0]
+            # The row is read as a unit vector, so the change is the component along it and not the magnitude of
+            # the vector the caller handed: both factors are read under the same unit row. The projection runs on
+            # the dtype the block hands its input in, so the row is put in that dtype here (issue #97, #204, #200,
+            # review round 1).
+            r_hat = unit[index].to(x.device).to(x.dtype)
+            component = (x * r_hat).sum(dim=-1, keepdim=True)
+            return (x - float(alpha) * component * r_hat,) + tuple(args[1:])
+        return project
 
     for entry in blocks:
-        entry["norm"]._mhc_block_index = entry["index"]
-        handles.append(entry["norm"].register_forward_pre_hook(project))
+        handles.append(entry["norm"].register_forward_pre_hook(make_project(entry["index"])))
 
     class BlockInputHook:
         def __init__(self, handles, blocks, unit, embedding_row_named):
@@ -1018,6 +1077,17 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
     rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction, record)
     editable = find_edit_modules(model, moe_experts=moe_experts, targets="out", mhc_block_input=True)
     decoder_path, _ = text_decoder_layers(model)
+    # The rank-1 change is written once per block the run asked for, so a module that two blocks share is written
+    # twice: that is not the change the run read at either block alone, and the run names the sharing instead of
+    # writing it (issue #200, review round 13).
+    shared_mixers = {}
+    for entry in blocks:
+        if entry["mixer"] is not None:
+            shared_mixers.setdefault(id(entry["mixer"]), []).append(entry["index"])
+    if any(len(indexes) > 1 for indexes in shared_mixers.values()):
+        raise ValueError("two blocks share one mixer module, so writing it for each block applies the change "
+                         "twice, and the edit is not read as the intervention the hook makes at either block "
+                         "(issue #200, review round 13)")
     written, left = [], []
     # Every row the run asked for is read before any weight is written: a call that raises on a later block would
     # leave the earlier blocks already mutated, so the model would carry an edit the record never named. The rows
