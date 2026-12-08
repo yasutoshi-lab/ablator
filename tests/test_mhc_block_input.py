@@ -322,7 +322,8 @@ def test_the_shape_description_names_the_embedding_row_the_record_puts(tiny_mode
     assert blocks == 2, read["rows_read_on"]
     assert int(read["rows"].shape[0]) == blocks + 1, read["rows"]
     assert "the embedding row" in read["shape_read_as"], read["shape_read_as"]
-    assert f"{blocks + 1} rows for {blocks} blocks" in read["shape_read_as"], read["shape_read_as"]
+    assert f"{blocks + 1} rows: the embedding row and the {blocks} rows the hook reached" in read["shape_read_as"], \
+        read["shape_read_as"]
 
     # A model the run cannot name an embedding for puts no embedding row, and the description says so.
     no_embedding = TinyMHCModel(layers=1)
