@@ -1075,19 +1075,28 @@ def test_a_block_the_run_could_not_read_still_decides_the_blocks_after_it(tiny_m
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5}, record=read)
     assert [entry["block"] for entry in got["written"]] == ["model.layers.1.input_layernorm"], got
 
-    other = TinyMHCModel(layers=2)
+    # An answer the probe cannot read puts no comparison at that block, so the record names nothing there instead
+    # of failing on the empty comparison, and the block is left undecided.
+    other = TinyMHCModel(layers=1)
     other.model.layers[0] = NoAnswerBlock(2, 4)
     read = mhc.collect_block_inputs(other, tokenizer, _sets(), batch_size=2)
     first = read["mixing_named_by"][0]["path_read_at_the_probe"]
-    second = read["mixing_named_by"][1]["path_read_at_the_probe"]
-    # The answer at this block puts no token position, so the probe names nothing there instead of failing on the
-    # empty comparison, and the block after it is not read as its own path.
     assert first["answer_rounding_named"] is None, first
     assert first["propagated_nothing"] is None, first
+    assert first["norm_is_the_only_consumer_read_as"] is None, first
     assert "could not be read at some position" in first["read_as"], first
-    assert second["established_for_this_block_only"] is False, second
-    assert second["decided_by_earlier_block"] == ["0"], second
-    assert mhc.apply_block_input_edit(other, _row(4), {0: 0.5, 1: 0.5}, record=read)["written"] == [], read
+    assert mhc.apply_block_input_edit(other, _row(4), {0: 0.5}, record=read)["written"] == [], read
+
+    # A block whose answer the run could not read does not establish the reading of the blocks after it, so the
+    # later block is named as undecided even though its own numbers answer as the mean.
+    three = TinyMHCModel(layers=3)
+    three.model.layers[1] = NoAnswerBlock(2, 4)
+    read = mhc.collect_block_inputs(three, tokenizer, _sets(), batch_size=2)
+    middle = read["mixing_named_by"][1]["path_read_at_the_probe"]
+    last = read["mixing_named_by"][2]["path_read_at_the_probe"]
+    assert middle["answer_rounding_named"] is None, middle
+    assert last["established_for_this_block_only"] is False, last
+    assert last["decided_by_earlier_block"] == ["1"], last
 
 
 def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny_model_and_tokenizer):
