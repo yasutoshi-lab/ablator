@@ -456,6 +456,9 @@ class ClampReading:
         self.generated_forward = False
         self.positions_started = False
         self.finished_rows = None
+        # What could not be read belongs to the set this reading names, so an entry another set or stage put does
+        # not appear in this set's record (issue #506).
+        self.not_read = []
 
     def read_positions(self, input_ids, attention_mask, eos_ids=None) -> None:
         """Name the positions of this forward the level is read on (issue #479).
@@ -655,7 +658,8 @@ class ClampReading:
                                               "percentile, counted per hooked module call. A row under the level "
                                               "wrote nothing, so it is not read as a removal of 0 the clamp "
                                               "answered (issue #152)"),
-            "not_read": self.not_read,
+            # A copy, so a set read after this record was taken adds nothing to it (issue #506).
+            "not_read": list(self.not_read),
             "weights_written": False,
             "equivalence_breaks_at": EQUIVALENCE_BREAKS_AT + (FIRING_BREAKS_AT if self.fire_above is not None else ""),
             # What the conditional firing never changes, named so the share it reads is not set beside the weight
