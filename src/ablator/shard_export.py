@@ -513,21 +513,28 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                 # The column projection the record names, read on the path the classification put (issue #508). The
                 # path is read from the names the checkpoint holds, not from a forward this path cannot run, and a
                 # record with no rule version is written with the formula issue #144 wrote.
-                norm_name, path_read_from = input_norm_name(model_type, layer_path_of(name), set(mapping))
-                entry = classify_input_path_from_names(model_type, layer_path_of(name), norm_name, gamma,
-                                                       int(rows.shape[-1]), path_read_from)
-                if entry["reading"] in ("centered", "unreadable"):
-                    input_not_read[name] = entry["read_as"]
-                    continue
+                # The gain is read from the norm's stored weight once, here, not from a `gamma` that already passed
+                # through `norm_gain`: for the families whose gain is one plus the weight, reading it twice puts
+                # `2 + weight` on the projection and writes a tensor the whole-model edit did not (issue #243, PR
+                # #304 review round 2, issue #508 review round 2).
+                norm_name, path_read_from, state = input_norm_name(model_type, layer_path_of(name), set(mapping))
+                held_norm = retained.get(gains.get(name))
+                entry = classify_input_path_from_names(model_type, layer_path_of(name), norm_name,
+                                                       (held_norm.to(torch.bfloat16) if held_norm is not None else None),
+                                                       int(rows.shape[-1]), path_read_from, state)
                 if input_gain_mode == "ignore":
                     # The record named `ignore`, or carries no rule version, so the streamed tensor is the one the
-                    # formula issue #144 wrote: the gain the table names is read here but not put on the write, and
-                    # the record says which of the two decided it (issue #508, review round 1).
+                    # formula issue #144 wrote. That formula reads no norm, so a centered path or a norm the
+                    # checkpoint does not hold is still written here; the refusal belongs to `auto` (issue #508,
+                    # review rounds 1 and 2).
                     entry["applied"] = False
                     entry["read_as"] += (f". The mode this path read from the record is `ignore` ({'the record '
                                          'carried no rule version' if input_gain_rule != INPUT_GAIN_RULE else
                                          'the record named the mode'}), so the streamed tensor is the one the formula "
                                          "issue #144 wrote (issue #508, review round 1)")
+                elif entry["reading"] in ("centered", "unreadable"):
+                    input_not_read[name] = entry["read_as"]
+                    continue
                 new = tensor
                 for r, alpha in passes_on(name):
                     new, _, _, _ = edit_one_tensor(new, r, alpha, None, norm_mode, side="in",

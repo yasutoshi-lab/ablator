@@ -121,7 +121,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
                     # post-norm gain the output side passes, so it is not read here.
                     g = input_gain.to(compute)
                     inv = safe_gain(g)
-                    gained = W.to(compute) * g.unsqueeze(0)
+                    # The gain is put on the columns of the base this pass reads, not of the stored weight: a later
+                    # pass builds its term on the weight the previous pass left, so a pair that read the original `W`
+                    # would not reproduce the sequential merged edit (issue #149, issue #508, review round 2).
+                    gained = read_on * g.unsqueeze(0)
                     a_rows.append(row / inv)
                     b_cols.append(-alpha * (gained @ row))
                     projected = projected - alpha * torch.outer(gained @ row, row / inv)

@@ -147,9 +147,18 @@ def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name()
     assert entry["reading"] == "rms_gain"
     assert "the layer's forward, read by this code" in entry["read_from"]
     # The shard path cannot run the layer's forward, so the family it does not name is read as not decided.
-    name, read_from = input_norm_name("not_a_family_in_the_table", "model.layers.0",
-                                      {"model.layers.0.input_layernorm.weight"})
-    assert name is None and "does not name" in read_from
+    name, read_from, state = input_norm_name("not_a_family_in_the_table", "model.layers.0",
+                                             {"model.layers.0.input_layernorm.weight"})
+    assert name is None and state == "not_in_table" and "does not name" in read_from
+    # A family the table names, on a checkpoint that holds no weight under the name: the path is not read as a
+    # direct one just because the norm is missing (issue #508, review round 2).
+    name, read_from, state = input_norm_name("llama", "model.layers.0", {"model.layers.0.q_proj.weight"})
+    assert name is None and state == "missing" and "no weight under that name" in read_from
+    refused = classify_input_path_from_names("llama", "model.layers.0", None, None, 8, read_from, state)
+    assert refused["reading"] == "unreadable" and "not read as a direct one" in refused["read_as"]
+    # The family the table names as putting no norm before its attention is `direct`.
+    name, read_from, state = input_norm_name("olmo2", "model.layers.0", {"model.layers.0.q_proj.weight"})
+    assert name is None and state == "direct" and "reads the residual directly" in read_from
 
 
 def test_a_path_the_source_reading_cannot_see_is_refused_rather_than_read_as_direct():
@@ -257,6 +266,30 @@ def test_the_gain_projection_agrees_with_the_full_sum_across_the_block_split():
     assert torch.allclose(blocked, full, atol=1e-4), float((blocked - full).abs().max())
     for row in rows:
         assert float((blocked @ (gain * row)).norm() / float((W @ (gain * row)).norm())) < 1e-5
+
+
+def test_a_staged_input_pair_builds_on_the_weight_the_previous_pass_left():
+    """Two passes on the input side: the second term is read on the weight the first pass left, the way the merged
+    edit applies them in order. A pair that read the stored weight for every pass would not reproduce the recorded
+    model (issue #149, issue #508, review round 2). CPU, hidden 8, rank 1, two segments."""
+    torch.manual_seed(2)
+    hidden = 8
+    W = torch.randn(6, hidden, dtype=torch.float32)
+    gain = 0.2 + 1.8 * torch.rand(hidden, dtype=torch.float32)
+    first = unit(torch.randn(hidden, dtype=torch.float32))
+    second = unit(torch.randn(hidden, dtype=torch.float32))
+    segments = [{"label": "row 0", "rows": first, "alpha": 0.4}, {"label": "row 1", "rows": second, "alpha": 0.3}]
+
+    pair = lora_pair(W, segments, None, "none", side="in", input_gain=gain,
+                     input_gain_entry={"reading": "rms_gain"})
+    sequential = W
+    for seg in segments:
+        sequential = edit_one_tensor(sequential, seg["rows"], seg["alpha"], None, "none", side="in",
+                                    input_gain=gain)[0]
+    assert torch.allclose((W + pair["lora_B"] @ pair["lora_A"]).to(torch.float32), sequential, atol=1e-6)
+    # The second pass names the base it read as the weight the first pass left, not as the stored weight.
+    assert pair["strength_per_row"][0]["read_on"] == "the stored weight"
+    assert pair["strength_per_row"][1]["read_on"] == "the weight the previous pass left"
 
 
 def test_the_edit_the_hook_and_the_pair_run_the_same_reading():

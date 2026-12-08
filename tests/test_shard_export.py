@@ -752,6 +752,77 @@ def test_the_input_side_writes_nothing_on_the_bias_the_projection_holds(tmp_path
     assert torch.equal(wrote[bias], model.state_dict()[bias].to(torch.bfloat16)), bias
 
 
+def test_the_shard_path_reads_the_gemma_gain_once_on_the_input_side(tmp_path):
+    """Gemma's gain is one plus the stored weight. The shard path hands the classification the weight as the
+    checkpoint holds it, so the gain is read once; handing it a gain that already went through `norm_gain` would put
+    `2 + weight` on the projection and write a tensor the whole-model edit did not (issue #243, PR #304 review round
+    2, issue #508 review round 2). Tiny Gemma saved as one shard, CPU, hidden 4, seed 3."""
+    from transformers import GemmaConfig, GemmaForCausalLM
+
+    from ablator.edit.input_gain import INPUT_GAIN_RULE, input_gains_for
+
+    torch.manual_seed(3)
+    model = GemmaForCausalLM(GemmaConfig(vocab_size=300, hidden_size=4, intermediate_size=6, num_hidden_layers=1,
+                                         num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=64))
+    model.to(torch.bfloat16)
+    base = tmp_path / "base-gemma"
+    model.save_pretrained(base)
+
+    direction = torch.arange(1, 5, dtype=torch.float32)
+    attn, mlp, inp = {0: 0.0}, {0: 0.0}, {0: 0.5}
+    modules = find_edit_modules(model, "shared", "out+qkv")
+    gains = input_gains_for(model, modules["attn_in"], 4, "auto")
+    apply_edit(model, direction, attn_alphas=attn, mlp_alphas=mlp, attn_modules=modules["attn"],
+               mlp_modules=modules["mlp"], norm_mode="none", input_modules=modules["attn_in"], input_alphas=inp,
+               input_gains=gains)
+
+    info = export_by_shard(base, tmp_path / "out-gemma", direction, attn, mlp, "none", "gemma",
+                           edit_targets="out+qkv", input_alphas=inp,
+                           input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
+    assert info["streamed"], info
+    for name in sorted(modules["attn_in"]):
+        key = f"{name}.weight"
+        assert torch.allclose(load_file(tmp_path / "out-gemma" / "model.safetensors")[key].to(torch.float32),
+                              model.get_submodule(name).weight.to(torch.float32), atol=1e-4), key
+
+
+def test_the_shard_path_writes_the_ignored_mode_even_on_a_path_auto_would_refuse(tmp_path):
+    """`ignore` runs the formula issue #144 wrote, which reads no norm, so a family whose input norm subtracts the
+    mean is still written: the refusal belongs to `auto`, and a record that named `ignore` is not exported without
+    the tensors the run wrote (issue #508, review round 2). The tiny Llama fixture is read under the `falcon` family,
+    whose table form is a mean-subtracting norm."""
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
+
+    base = tmp_path / "base"
+    small_saved_model(base)
+    direction = torch.arange(1, 5, dtype=torch.float32)
+    attn, mlp = {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}
+
+    refused = export_by_shard(base, tmp_path / "falcon-auto", direction, attn, mlp, "none", "falcon",
+                              edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
+                              input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
+    assert refused["input_not_read"], refused
+    entry = refused["input_not_read"]["model.layers.0.self_attn.q_proj.weight"]
+    assert entry["reading"] == "centered" and "subtracts the mean" in entry
+
+    wrote = export_by_shard(base, tmp_path / "falcon-ignore", direction, attn, mlp, "none", "falcon",
+                            edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
+                            input_gain_block={"mode": "ignore", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
+    assert not wrote["input_not_read"] and wrote["input_gain_written"], wrote
+    entry = wrote["input_gain_written"]["model.layers.0.self_attn.q_proj.weight"]
+    assert entry["reading"] == "centered" and entry["applied"] is False
+    assert "the record named the mode" in entry["read_as"]
+    # The write is the term issue #144 wrote, read on the same function the whole-model path uses.
+    from ablator.edit.weights import project_out_columns
+
+    row = direction
+    expected = project_out_columns(load_file(base / "model.safetensors")[
+        "model.layers.0.self_attn.q_proj.weight"].to(torch.float32), row, 1.0)
+    got = load_file(tmp_path / "falcon-ignore" / "model.safetensors")[
+        "model.layers.0.self_attn.q_proj.weight"].to(torch.float32)
+    assert torch.allclose(got, expected, atol=1e-4), float((got - expected).abs().max())
+
+
 def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path):
     """The top-level value is the last stage's strength, so a run whose first stage wrote on the input side can
     read as nothing put there. The check is read on every pass the record names, not on the last one (issue #144,

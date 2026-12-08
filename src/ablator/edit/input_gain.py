@@ -502,29 +502,39 @@ def input_norm_name(model_type: str, layer: str, names: set[str]) -> tuple[str |
     """The attention input norm the family table names, read from the names the checkpoint holds (issue #508).
 
     A family the table does not name is not guessed here: the shard path holds no module, so the path is read from
-    the names the checkpoint holds or not at all.
+    the names the checkpoint holds or not at all. The state says which of these it is: `not_in_table` (the family is
+    not named), `direct` (the family names no norm before the attention), `missing` (the table names a norm but the
+    checkpoint holds no weight under that name), `held`. `missing` is not read as `direct`: a checkpoint that holds no
+    norm the family puts in front of its attention cannot be written with the gain the recorded edit read through
+    (issue #508, review round 2).
     """
     key = (model_type or "").lower()
     if key not in ATTENTION_INPUT_NORMS:
         return None, (f"the family table this code puts does not name {key}, so the shard path reads no norm name "
-                      "for the input side (issue #508)")
+                      "for the input side"), "not_in_table"
     norm_name = ATTENTION_INPUT_NORMS[key]
     if norm_name is None:
         return None, (f"the family table this code puts for {key} names no norm before the attention, so the module "
-                      "reads the residual directly (issue #508)")
+                      "reads the residual directly"), "direct"
     if f"{layer}.{norm_name}.weight" not in names:
         return None, (f"the family table names {layer}.{norm_name}, but the checkpoint holds no weight under that "
-                      "name, so the gain is read as not held (issue #508)")
-    return norm_name, f"the family table this code puts for {key} ({layer}.{norm_name})"
+                      "name, so the gain is read as not held"), "missing"
+    return norm_name, f"the family table this code puts for {key} ({layer}.{norm_name})", "held"
 
 
 def classify_input_path_from_names(model_type: str, layer: str, norm_name: str | None, weight, hidden: int,
-                                   read_from: str) -> dict:
+                                   read_from: str, state: str = "held") -> dict:
     """The classification a shard path can read from the names the checkpoint holds (issue #508).
 
     A shard path holds no module, so it cannot run the norm on a vector of ones: the gain is read from the weight the
     table names and the form from `ATTENTION_INPUT_NORM_FORMS`. A family the table does not name is named as not
-    decided, and the edit is refused with the reason.
+    decided, and the edit is refused with the reason. The `state` is the one `input_norm_name` read: `direct` is a
+    path the table named as having no norm, and `missing` is a norm the table named but the checkpoint does not hold,
+    which is refused rather than read as a direct path (issue #508, review round 2).
+
+    `weight` is the norm's stored weight as the checkpoint holds it, in the dtype the model is loaded in. The gain is
+    read from it once here, so a caller that already put it through `norm_gain` would read `1 + (1 + weight)` for the
+    families whose gain is one plus the weight (issue #243, issue #508, review round 2).
     """
     key = (model_type or "").lower()
     entry = {"reading": "unreadable", "read_from": read_from, "gain_read_from": None, "norm_name": norm_name,
@@ -532,6 +542,13 @@ def classify_input_path_from_names(model_type: str, layer: str, norm_name: str |
              "path_read_as": ("the shard path holds no module, so the path was read from the names the checkpoint "
                               "holds, not from a forward"),
              "gain": None}
+    if state == "not_in_table":
+        entry["read_as"] = f"{read_from}, so the path is named as not decided and the edit is refused"
+        return entry
+    if state == "missing":
+        entry["read_as"] = (f"{read_from}, so the gain is not read against the module and the edit is refused: the "
+                            "path is not read as a direct one just because the norm is missing")
+        return entry
     if norm_name is None:
         entry["reading"] = "residual_direct"
         entry["read_as"] = (f"{read_from}, so the module reads the residual directly and the projection runs as "
