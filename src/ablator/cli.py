@@ -2838,6 +2838,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # counted apart from the names it reached, so a run that reached nothing is not read as a run that edited a
     # dense MLP.
     experts = expert_breakdown(model, args.moe_experts)
+    # The layers the run left out of the edit, so the input-side record does not name them (issue #485, review
+    # round 2).
+    from .edit.weights import _decoder_layer_number
+
+    skipped_layers = {int(i) for i in ((getattr(search, "excluded", None) or {}).get("excluded") or [])}
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -2959,6 +2964,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "targets": result.get("targets"),
         "targets_named_by": result.get("targets_named_by"),
         "input_side_named_by": result.get("input_side_modules_named_by"),
+        # The layers whose output side the edit reached and whose input side it did not, and the projections that
+        # read the residual but were left out with the reason, so a hybrid run names its partial input side
+        # (issue #485, review round 1).
+        # A layer the run excluded was not edited on either side, so it is not named as one whose input side was
+        # left out (review round 2).
+        "layers_without_input_side": ([layer for layer
+                                       in (search.modules or {}).get("layers_without_input_side") or []
+                                       if layer not in skipped_layers]
+                                      if result.get("targets") == "out+qkv" else None),
+        "input_projections_left_out": ([e for e in (search.modules or {}).get("excluded") or []
+                                        if str(e.get("kind", "")).startswith("input_projection")
+                                        and _decoder_layer_number(e["name"]) not in skipped_layers]
+                                       if result.get("targets") == "out+qkv" else None),
         "alpha_in": result.get("alpha_in"),
         "alpha_in_named_by": (result.get("targets") == "out+qkv" and
                               "the strength the run named for the input side, kept apart from the two output sides")

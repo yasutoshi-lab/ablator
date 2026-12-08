@@ -81,7 +81,8 @@ from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .acquire import acquire
 from .kernel import excluded_layers, kernel_weights as make_kernel, shape_reading
 from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
-from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas, _layer_index,
+from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_input_side, resolve_gammas,
+                      _layer_index,
                       _hook_owner, _plain_weights_map)
 
 
@@ -303,6 +304,8 @@ class StrengthSearch:
         self.targets = targets
         self.alpha_in = alpha_in
         self.modules = find_edit_modules(model, moe_experts, targets=targets)
+        # A run that named the input side on a model that carries none stops before any trial (issue #485).
+        refuse_empty_input_side(self.modules)
         self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
         self.harmless = harmless
