@@ -356,7 +356,9 @@ class ShapeTPE:
                     point[name] = rng.choice(choices)
                     named[name] = (f"the sample held no point, so the {name} is a draw from the values the run was "
                                    "given, not a choice the density could make")
-            return {"point": point, "named_by": named, "good_part": dict(self.good_part)}
+            # No density was fitted for this point, so the record does not read it as one the density proposed
+            # (issue #474).
+            return {"point": point, "named_by": named, "good_part": dict(self.good_part), "density_read": False}
 
         good, rest = self._split()
         seeded = self.seeded_points()
@@ -425,4 +427,5 @@ class ShapeTPE:
             best_c = max(present, key=lambda c: math.log(good_counts[c]) - math.log(max(rest_counts[c], 1e-12)))
             point[name] = best_c
             named[name] = (f"the {name} the good part put most often, read against the frequencies the rest put")
-        return {"point": point, "named_by": named, "good_part": dict(self.good_part)}
+        # The density was read only when this run's sample held a feasible point to fit it on (issue #474).
+        return {"point": point, "named_by": named, "good_part": dict(self.good_part), "density_read": bool(good)}
