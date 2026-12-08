@@ -1611,7 +1611,7 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
             tensor = getattr(mixer, kind, None)
             if isinstance(tensor, torch.Tensor):
                 shared_tensors.setdefault((kind, id(tensor)), []).append(entry["index"])
-    shared = sorted({(kind, indexes) for (kind, _), indexes in shared_tensors.items() if len(indexes) > 1})
+    shared = sorted([(kind, tuple(indexes)) for (kind, _), indexes in shared_tensors.items() if len(indexes) > 1])
     if shared:
         detail = "; ".join(f"{kind} shared by blocks {', '.join(str(i) for i in indexes)}" for kind, indexes in shared)
         raise ValueError(f"two blocks answer with the same tensor ({detail}), so the change is written once and "
