@@ -225,17 +225,15 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     gammas = resolve_gammas(model, modules)
     skip = set(excluded or [])
     pairs = {}
-    # The gain the record's classification read for each input-side module (issue #508). A record that carries no
-    # rule version is rebuilt on the formula issue #144 wrote, so no gain is put on it here, and a run that named
-    # `ignore` is rebuilt on that formula as the record names it.
-    from .edit.input_gain import classify_input_paths, record_view
-    from .edit.weights import hidden_size_from
+    # The gain the record's classification read for each input-side module (issue #508). The pair runs the same
+    # reading the eval rebuild runs, so it is read from the classification the record put rather than from a second
+    # reading of the model. A record that carries no rule version, or a run that named `ignore`, puts nothing here:
+    # the pair holds the term issue #144 wrote, which is what those records name.
+    from .edit.input_gain import gains_from_record, record_view
 
     block = modules.get("input_gain") or {}
-    width, _ = hidden_size_from(getattr(model, "config", None))
-    entries = (classify_input_paths(model, modules.get("attn_in") or [], int(width),
-                                    mode=block.get("mode") or "ignore", verify=False)
-               if block and width is not None else {})
+    gains = gains_from_record(model, modules, modules.get("attn_in") or [])
+    entries = block.get("per_module") or {}
     # The input side reaches the projections that read the residual; the pair holds that projection as the
     # merged path writes it, so a run that named `out+qkv` is not exported as an output-only model (issue #144,
     # review round 2).
@@ -264,7 +262,7 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
                 refuse_not_exact(gammas, kind, layer, seg["alpha"])
             entry = entries.get(name) if side == "in" else None
             pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side,
-                                    input_gain=(entry if entry is not None and entry.get("applied") else None),
+                                    input_gain=gains.get(name) if side == "in" else None,
                                     input_gain_entry=(record_view(entry) if entry is not None else None))
     return pairs
 
