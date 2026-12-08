@@ -3270,3 +3270,116 @@ def test_a_module_that_answers_through_getattr_is_not_probed_and_is_named(tiny_m
     assert block.counter == 2, block.counter
     assert "the probe was not run at this batch" in \
         read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as"], read
+
+
+class NestedStateBlock(nn.Module):
+    """The forward moves a list inside a dict the module carries, so a shallow copy keeps references to the
+    contents and the reading moves with the probe (issue #200, review round 24, review round 42)."""
+
+    def __init__(self, streams: int, hidden: int, store: dict | None = None, inner: list | None = None):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.store = store
+        self.counts = inner
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        target = self.store.get("counts") if self.store is not None else self.counts
+        target.append(len(target))
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class PathFlagBlock(nn.Module):
+    """A Python attribute decides whether the block puts a nonlinear operation after the mixer, so the path the
+    record read is not the path the model runs when the attribute is moved after the collection (issue #200,
+    review round 25, review round 42)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.nonlinear_on = False
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        if self.nonlinear_on:
+            row = row.clamp(min=0.0)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_the_nested_contents_a_probe_moved_are_put_back_at_the_object(tiny_model_and_tokenizer):
+    """A shallow copy keeps references to the contents it reads, so an in-place change inside a container moves the
+    reading too and the put-back misses it. The run reads the contents as its own copy, so the state the collection
+    left is what the model carries after the probe (issue #200, review round 24, review round 42)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = NestedStateBlock(2, 4, {"counts": [0]})
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward put one entry at the nested list, and the probe's eight forwards put more there: the
+    # run reads its own copy, so the nested contents are put back at the object the model carries, and the model
+    # carries the state the collection left (issue #200, review round 24, review round 42).
+    assert block.store == {"counts": [0, 1]}, block.store
+    put_back = read["probe_state_put_back"]
+    assert put_back["contents_put_back_at_the_object"] == ["model.layers.0.store"], put_back
+    assert put_back["nested_contents_read_at_two_names"] == [], put_back
+
+
+def test_a_nested_object_read_at_two_names_keeps_the_probe_move_and_is_named(tiny_model_and_tokenizer):
+    """The put-back replaces the contents at the object the run read, so a module that carries the same nested
+    object under another name keeps the object the probe moved. That is named, not read as put back (issue #200,
+    review round 24, review round 42)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    inner: list = [0]
+    model = TinyMHCModel(layers=2)
+    first = NestedStateBlock(2, 4, {"counts": inner})
+    second = NestedStateBlock(2, 4, None, inner)
+    model.model.layers[0] = first
+    model.model.layers[1] = second
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The nested object is read at two names, so the put-back is made at the object and both names carry the state
+    # the collection left: the collection forward put two entries there, one at each block, and the probe's eight
+    # forwards put more at the same object (issue #200, review round 24, review round 42).
+    assert len(inner) == 3, inner
+    assert first.store == {"counts": [0, 1, 2]}, first.store
+    assert second.counts is inner, second.counts
+    put_back = read["probe_state_put_back"]
+    names = {entry["object"] for entry in put_back["nested_contents_read_at_two_names"]}
+    assert names == {"model.layers.0.store", "model.layers.1.counts"}, names
+    assert all(entry["also_read_at"] for entry in put_back["nested_contents_read_at_two_names"]), put_back
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.store",
+                                                                    "model.layers.1.counts"], put_back
+
+
+def test_the_equivalence_is_not_read_when_a_python_path_attribute_changed_after_the_collection(
+        tiny_model_and_tokenizer):
+    """The record names the modules, the modes, the parameters and the buffers it read, but a Python attribute can
+    decide which path the forward runs. A flag moved after the collection leaves the same modules and numbers and
+    a different path, so the equivalence is not read from the record there (issue #200, review round 25, review
+    round 42)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = PathFlagBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["observed_at_the_forward"]["matched"] is True, entry
+    assert entry["path_attributes_read_at"][""]["nonlinear_on"] is False, entry
+
+    block.nonlinear_on = True
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    reason = got["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "the run read the block itself's attribute nonlinear_on at False" in reason, reason
+    assert "the equivalence is not named from it here" in reason, reason
+
+    # A call that reads the same path with the attribute as the record left it is read as the same intervention
+    # (issue #200, review round 42).
+    block.nonlinear_on = False
+    same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert same["written"], same

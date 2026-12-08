@@ -88,6 +88,23 @@ def _named_part(block, names: tuple[str, ...], kind) -> tuple[str, Any] | None:
     return None
 
 
+def contents_differ(original, snapshot) -> bool:
+        # The contents are read element by element: comparing a container that holds tensors with `!=` puts a
+        # tensor the run cannot read as one answer, so the run reads each part at its own shape (issue #200, review
+        # round 42).
+        if isinstance(original, torch.Tensor):
+            return original is not snapshot and not torch.equal(original, snapshot)
+        if isinstance(original, list):
+            return len(original) != len(snapshot) or any(contents_differ(one, other)
+                                                          for one, other in zip(original, snapshot))
+        if isinstance(original, dict):
+            return len(original) != len(snapshot) or any(contents_differ(original[key], snapshot[key])
+                                                         for key in original)
+        if isinstance(original, set):
+            return original != snapshot
+        return original is not snapshot and original != snapshot
+
+
 def block_inputs(model) -> list[dict[str, Any]]:
     """One entry per decoder block that puts an input norm, in the order the blocks run (issue #200).
 
@@ -687,6 +704,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "read_as_no_state_before_the_probe": set(),
         "answered_through_getattr": set(),
         "aliases_read_at_the_same_object": {},
+        "nested_contents_read_at_two_names": {},
         "state_put_before_each_side": 0,
         "probe_skipped_at_batches": [],
     }
@@ -746,24 +764,23 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # round 24, review round 39, review round 40).
         for names in groups.values():
             original, snapshot = names[0][1], names[0][2]
-            if isinstance(original, torch.Tensor):
-                differs = not torch.equal(original, snapshot)
-            elif isinstance(original, (list, dict, set)):
-                differs = original != snapshot
-            else:
-                differs = original.__dict__ != snapshot.__dict__
+            differs = contents_differ(original, snapshot)
             if not differs:
                 continue
+            # The run's copy is put as its own objects: putting the snapshot itself would make the model carry the
+            # reading, and a later forward would move the reading instead of the model (issue #200, review round
+            # 42).
+            copies = copy.deepcopy(snapshot)
             if isinstance(original, torch.Tensor):
-                original.copy_(snapshot)
+                original.copy_(copies)
             elif isinstance(original, list):
-                original[:] = snapshot
+                original[:] = copies
             elif isinstance(original, (dict, set)):
                 original.clear()
-                original.update(snapshot)
+                original.update(copies)
             else:
                 original.__dict__.clear()
-                original.__dict__.update(snapshot.__dict__)
+                original.__dict__.update(copies.__dict__)
             for name, _, _ in names:
                 non_buffer_state["contents_put_back_at_the_object"].add(name)
             if len(names) > 1:
@@ -895,6 +912,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # The state the collection left at each module's own attributes, read before the probe runs: the random
         # state and the registered buffers are not the whole state a forward can move (issue #200, review round 39).
         attribute_state: dict[tuple[str, nn.Module], dict[str, Any]] = {}
+        nested_state: dict[int, set[str]] = {}
         for path, module in model.named_modules():
             if type(module).__getattr__ is not nn.Module.__getattr__:
                 # An attribute this module answers through `__getattr__` has no instance dict entry, so the run can
@@ -906,7 +924,21 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if key.startswith("_"):
                     continue
                 if isinstance(value, torch.Tensor) or isinstance(value, (list, dict, set)):
-                    snapshot = value.clone() if isinstance(value, torch.Tensor) else copy.copy(value)
+                    # A shallow copy keeps references to the contents, so an in-place change the probe made inside
+                    # the container moves the reading too. The run reads the contents as its own copy, and a nested
+                    # object the model carries at another name is named as not put back at that name (issue #200,
+                    # review round 24, review round 42).
+                    snapshot = value.clone() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
+                    name = f"{path}.{key}"
+                    # The name the module carries and each mutable part inside it are read at the object the run
+                    # saw, so a nested object the model carries under another name is named there too (issue #200,
+                    # review round 24, review round 42).
+                    nested_state.setdefault(id(value), set()).add(name)
+                    parts = ([value] if isinstance(value, (torch.Tensor, set)) else
+                             list(value) if isinstance(value, list) else list(value.values()))
+                    for part in parts:
+                        if isinstance(part, (torch.Tensor, list, dict, set)):
+                            nested_state.setdefault(id(part), set()).add(name)
                     named[key] = (value, snapshot, "contents")
                 elif isinstance(value, IMMUTABLE_STATE):
                     named[key] = (value, value, "binding")
@@ -919,6 +951,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 else:
                     named[key] = (value, copy.deepcopy(value), "contents")
             attribute_state[(path, module)] = named
+        for names in nested_state.values():
+            if len(names) > 1:
+                for name in names:
+                    non_buffer_state["nested_contents_read_at_two_names"].setdefault(name, set()).update(
+                        other for other in names if other != name)
         if non_buffer_state["answered_through_getattr"] or non_buffer_state["read_as_not_put_back"]:
             # State the run cannot put back — a name answered through `__getattr__`, a submodule, an object with no
             # instance dict — means the pair would run against state the collection did not leave, so the probe is
@@ -1496,6 +1533,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                     {buffer_name: (buffer, int(buffer._version) if isinstance(buffer, torch.Tensor) else None)
                                      for buffer_name, buffer in module._buffers.items()})
                                    for name, module, _ in entry["path_modules"]],
+            # A Python attribute can decide which path the forward runs, so the state the run read at the path is
+            # not only the modules, the modes, the parameters and the buffers. The values are read as copies at the
+            # point the record is put, so a change inside a container after the collection is named (issue #200,
+            # review round 25, review round 42).
+            # The mode a module carries is read by `path_modes_read_at`, so it is not read again here as Python
+            # state the forward can move (issue #200, review round 21, review round 23, review round 42).
+            "path_attributes_read_at": {name: {key: copy.deepcopy(value) for key, value in module.__dict__.items()
+                                                if not key.startswith("_") and key != "training"}
+                                        for name, module, _ in entry["path_modules"]},
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
@@ -1653,9 +1699,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         "submodule, or an object with no instance dict) is named as state the probe can leave, and "
                         "a module that answers an attribute through `__getattr__` has no instance dict entry for "
                         "the run to read. Such state is not read as put back, so the run does not probe the model: "
-                        "the batch is named as skipped instead of read against state the collection did not leave "
-                        "(issue #200, review round 21, review round 22, review round 24, review round 39, review "
-                        "round 40)."),
+                        "the batch is named as skipped instead of read against state the collection did not leave. "
+                        "A container's contents are read as the run's own copy, not as references it shares with "
+                        "the model, so a nested object the model carries at another name keeps the object the "
+                        "probe moved and is named at `nested_contents_read_at_two_names` (issue #200, review round "
+                        "21, review round 22, review round 24, review round 39, review round 40, review round 42)."),
             "state_put_before_each_side": non_buffer_state["state_put_before_each_side"],
             "bindings_put_back": sorted(non_buffer_state["bindings_put_back"]),
             "contents_put_back_at_the_object": sorted(non_buffer_state["contents_put_back_at_the_object"]),
@@ -1665,6 +1713,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             "aliases_read_at_the_same_object": sorted(
                 ({"object": name, "also_read_at": sorted(others)}
                  for name, others in non_buffer_state["aliases_read_at_the_same_object"].items()),
+                key=lambda entry: entry["object"]),
+            "nested_contents_read_at_two_names": sorted(
+                ({"object": name, "also_read_at": sorted(others)}
+                 for name, others in non_buffer_state["nested_contents_read_at_two_names"].items()),
                 key=lambda entry: entry["object"]),
             "probe_skipped_at_batches": non_buffer_state["probe_skipped_at_batches"],
             "probe_can_be_read_as_put_back": not (non_buffer_state["answered_through_getattr"]
@@ -1804,6 +1856,40 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                                             f"{current_version}, so the numbers the path was built from are not "
                                             "the numbers this run puts and the equivalence is not named from it "
                                             "here (issue #200, review round 25, review round 26)")
+        # A Python attribute can decide which path the forward runs, so the state the record read at the path is
+        # not only the modules, the modes, the parameters and the buffers: a flag the model moved after the
+        # collection can make the same path answer as a nonlinear operation, and the equivalence is not read from
+        # the record there (issue #200, review round 25, review round 42).
+        not_read = object()
+        for name, read_attributes in (entry.get("path_attributes_read_at") or {}).items():
+            now = now_modules.get(name)
+            if now is None:
+                continue
+            shown = name or "the block itself"
+            for attribute, value_read in read_attributes.items():
+                current = getattr(now, attribute, not_read)
+                if current is not_read:
+                    return None, None, (f"the run read {shown}'s attribute {attribute} at "
+                                        f"{value_read}, and this call carries nothing at that name, so the path the "
+                                        "record read is not read as the path this run puts and the equivalence is "
+                                        "not named from it here (issue #200, review round 25, review round 42)")
+                if isinstance(value_read, (torch.Tensor, list, dict, set)):
+                    # The value the run read is compared part by part: a container that holds a tensor puts an
+                    # answer the run cannot read as one value, so the reading is taken at each part's own shape
+                    # (issue #200, review round 42).
+                    same = not contents_differ(current, value_read)
+                else:
+                    same = current is value_read
+                    if not same:
+                        try:
+                            same = bool(current == value_read)
+                        except Exception:
+                            same = False
+                if not same:
+                    return None, None, (f"the run read {shown}'s attribute {attribute} at "
+                                        f"{value_read}, and this call carries {current} there, so the path the "
+                                        "record read is not read as the path this run puts and the equivalence is "
+                                        "not named from it here (issue #200, review round 25, review round 42)")
         # The record read the modes of every module on the path it walked, not only the mixer and the input norm:
         # a dropout or a normalization module between the mixer and the block's answer can behave differently at
         # another mode, so a reading taken there does not name the path this call runs (issue #200, review round
