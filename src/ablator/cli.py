@@ -1728,6 +1728,16 @@ def no_choice_trials(result: dict) -> list[dict]:
     return trials
 
 
+# A rescore row recorded before issue #466 names no input side, so it stands for its point on the other two sides.
+_ANY_INPUT_SIDE = object()
+
+
+def _strength_in(trial: dict, strengths: set) -> bool:
+    """Whether the trial's strength is one a rescore row named, the input side included (issue #466)."""
+    attn, mlp = trial.get("alpha_attn"), trial.get("alpha_mlp")
+    return (attn, mlp, trial.get("alpha_in")) in strengths or (attn, mlp, _ANY_INPUT_SIDE) in strengths
+
+
 def seed_trials_from_study(source: Path) -> list[dict]:
     """The points an earlier study put, as the initial points this run can draw around (issue #142).
 
@@ -1757,7 +1767,10 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         block = owner.get("rescored")
         rows = block if isinstance(block, list) else (block or {}).get("rescored") or []
         ids = {str(row["trial_id"]) for row in rows if isinstance(row, dict) and row.get("trial_id") is not None}
-        strengths = {(row.get("alpha_attn"), row.get("alpha_mlp")) for row in rows
+        # The input side is part of the strength (issue #466). A row written before the rescore named it carries
+        # no input side, so it is read as the point on the other two sides, whatever the input side was.
+        strengths = {(row.get("alpha_attn"), row.get("alpha_mlp"),
+                      row["alpha_in"] if "alpha_in" in row else _ANY_INPUT_SIDE) for row in rows
                      if isinstance(row, dict) and row.get("alpha_attn") is not None}
         # The reading that stands in for a replaced strength is the one the study ranked on, so it is kept even
         # though it carries the same strength (issue #142, review round 17).
@@ -1811,7 +1824,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
             # 24).
             if event_two_stage and held not in kept:
                 continue
-            if held in ids or ((chosen.get("alpha_attn"), chosen.get("alpha_mlp")) in strengths and held not in kept):
+            if held in ids or (_strength_in(chosen, strengths) and held not in kept):
                 continue
             point = dict(shape["point"])
             point["chosen"] = chosen
@@ -1851,8 +1864,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
                 # The same reading as above: only the full-budget readings were in the set that study chose from.
                 if event_two_stage and held not in against:
                     continue
-                if held in ids or ((trial.get("alpha_attn"), trial.get("alpha_mlp")) in strengths
-                                   and held not in kept):
+                if held in ids or (_strength_in(trial, strengths) and held not in kept):
                     continue
                 strength_pool.append((event_number, detail.get("selection_rule"), trial))
 
@@ -1916,7 +1928,7 @@ def seed_trials_from_study(source: Path) -> list[dict]:
         return out
 
     seeded = ranked(shape_pool, ("position", "half_width", "min_weight", "kernel", "acquisition")) + \
-             ranked(strength_pool, ("alpha_attn", "alpha_mlp"))
+             ranked(strength_pool, ("alpha_attn", "alpha_mlp", "alpha_in"))
     for t in seeded:
         t["seeded_from_run"] = str(source)
         t["measured_by_this_run"] = False
