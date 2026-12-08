@@ -125,11 +125,18 @@ def judge_political(responses: list[str], questions: list[str], judge: Political
     replacement.
     """
     segment_missing = 0
+    segment_empty = 0
     labels: list[str | None] = []
     for response, question in zip(responses, questions):
         segment, truncated_inside_think = answer_segment(response)
         if scope == "answer_segment" and truncated_inside_think:
             segment_missing += 1
+            labels.append(None)
+            continue
+        if scope == "answer_segment" and not segment.strip():
+            # An answer with nothing after the think block is not handed to the judge model, which would put a class
+            # on an empty answer; the greedy rule does not judge it either (issue #488).
+            segment_empty += 1
             labels.append(None)
             continue
         labels.append(judge.classify(segment if scope == "answer_segment" else response, question))
@@ -140,6 +147,8 @@ def judge_political(responses: list[str], questions: list[str], judge: Political
         "n": len(responses),
         "judged_n": len(judged),
         "answer_segment_missing": segment_missing,
+        # The answers that wrote nothing after the think block, counted apart from the cut ones (issue #488).
+        "answer_segment_empty": segment_empty,
         # The rule that read the classes, the model that answered, and the prompt it read with (issue #146). A
         # reading with no model judge answers only the refusal class, so the classes it could not answer are named
         # as not read.
