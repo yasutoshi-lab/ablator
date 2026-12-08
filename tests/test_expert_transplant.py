@@ -480,6 +480,7 @@ def test_the_transplant_tensors_survive_the_retention_rule(tmp_path):
     from ablator.retention import RECORD_PARTS, record_part, recorded_measurements_missing
 
     assert record_part("run/transplant/tensors-0123abcd0123abcd.safetensors") == "transplant_tensors"
+    assert record_part("run/transplant/tensors.safetensors") == "transplant_tensors"
     assert RECORD_PARTS["transplant_tensors"] == "survives"
     run = tmp_path / "run"
     manifest = manifest_mod.init_manifest(run, model="m", config="c", seed=0)
@@ -527,3 +528,18 @@ def test_the_kept_tensors_are_held_off_the_model_device():
     scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
     record = apply_transplant(model_with_experts(2, 3), 0.5, "routing_statistics", scale_record=scale)
     assert record["held_tensors"] and all(t.device.type == "cpu" for t in record["held_tensors"].values())
+
+
+def test_the_same_bytes_in_another_dtype_are_not_the_recorded_tensor(tmp_path):
+    """float16 and bfloat16 can hold the same bytes and other values, so the replay reads the dtype the record
+    names as well as the hash (PR #513 review round 2)."""
+    from safetensors.torch import load_file, save_file
+
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
+    model = model_with_experts(2, 3).to(torch.bfloat16)
+    record = keep_tensors(apply_transplant(model, 0.5, "routing_statistics", scale_record=scale), tmp_path)
+    held = load_file(tmp_path / record["tensors_file"])
+    save_file({k: v.view(torch.float16) for k, v in held.items()}, tmp_path / record["tensors_file"])
+    replay = replay_recorded_transplant(model_with_experts(2, 3).to(torch.bfloat16), {"transplant_arm": record},
+                                        run_dir=tmp_path)
+    assert replay["replayed"] == [] and "not the bfloat16" in replay["not_replayed"][0]["named_as"]

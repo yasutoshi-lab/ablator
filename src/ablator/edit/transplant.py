@@ -525,7 +525,10 @@ def keep_tensors(record: dict, run_dir: Path | None) -> dict:
     from safetensors.torch import save_file
 
     stored = {key: tensor.detach().to("cpu").contiguous() for key, tensor in held.items()}
-    named = hashlib.sha256("".join(f"{key}:{tensor_digest(stored[key])};" for key in sorted(stored)).encode())
+    # The name reads the dtype and the shape with the bytes: two tensors of the same bytes in another dtype or
+    # shape hold other values, so they are not one file (PR #513 review round 2).
+    named = hashlib.sha256("".join(f"{key}:{stored[key].dtype}:{list(stored[key].shape)}:"
+                                   f"{tensor_digest(stored[key])};" for key in sorted(stored)).encode())
     relpath = f"{TENSORS_DIR}/{TENSORS_PREFIX}{named.hexdigest()[:16]}.safetensors"
     path = Path(run_dir) / relpath
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -578,6 +581,13 @@ def recorded_tensor(values, run_dir: Path | None, tensors_file: str | None,
         return None, f"the tensor under {values['key']} could not be read ({type(exc).__name__}: {exc})"
     if values.get("sha256") and tensor_digest(tensor) != values["sha256"]:
         return None, f"the tensor under {values['key']} does not hash to the value the record names"
+    # The same bytes read in another dtype are other values, so the dtype and the shape the record names are read
+    # too (PR #513 review round 2).
+    if values.get("dtype") and str(tensor.dtype).replace("torch.", "") != values["dtype"]:
+        return None, (f"the tensor under {values['key']} is held as {str(tensor.dtype).replace('torch.', '')}, not "
+                      f"the {values['dtype']} the record names")
+    if values.get("shape") is not None and [int(d) for d in tensor.shape] != [int(d) for d in values["shape"]]:
+        return None, f"the tensor under {values['key']} is not the shape {values['shape']} the record names"
     return tensor, None
 
 

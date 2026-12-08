@@ -160,7 +160,7 @@ def record_part(relpath: str) -> str | None:
         return "heal_adapter"
     # The file the edit keeps the transplant's tensors in (`<run>/transplant/tensors-<hash>.safetensors`), read on
     # the directory right above it as the heal adapter is (issue #469).
-    if name.startswith("tensors-") and name.endswith(".safetensors") and path.parts[-2:-1] == ("transplant",):
+    if name.startswith("tensors") and name.endswith(".safetensors") and path.parts[-2:-1] == ("transplant",):
         return "transplant_tensors"
     if name.endswith(WEIGHT_SUFFIXES):
         return "weight_artifact"
