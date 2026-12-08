@@ -34,3 +34,10 @@ def test_the_refusal_names_only_the_static_reading():
     assert T.static_direction_refusal("routing_statistics", basis) is None
     assert T.static_direction_refusal("static_projection", torch.randn(32)) is None
     assert T.static_direction_refusal("static_projection", torch.randn(1, 32)) is None
+
+
+def test_a_blend_of_zero_writes_nothing_and_is_not_refused():
+    """Review round 1: a transplant at blend 0 classifies nothing, so a basis does not stop it."""
+    record = T.apply_transplant(tiny_moe(), 0.0, "static_projection", direction=torch.randn(2, 32),
+                                write_weights=False)
+    assert record["blended"] is False and "no blend" in record["read_as"]

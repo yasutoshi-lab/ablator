@@ -689,7 +689,10 @@ def cmd_routing(args: argparse.Namespace) -> int:
                           "run has to name one (issue #136)", file=sys.stderr)
                     return 1
                 t_read_direction = load_file(t_direction)["direction"]
-                refusal = transplant_arm.static_direction_refusal(t_class, t_read_direction)
+                # A blend of 0 writes nothing and classifies nothing, so only a transplant that runs is refused
+                # (issue #501, review round 1).
+                refusal = (transplant_arm.static_direction_refusal(t_class, t_read_direction)
+                           if t_blend not in (None, 0.0) else None)
                 if refusal:
                     print(f"REFUSED: {refusal}", file=sys.stderr)
                     return 1
