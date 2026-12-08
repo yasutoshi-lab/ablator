@@ -100,6 +100,9 @@ class ClampReading:
         # later call of the same forward. A row read by another module after the name was put cannot be told from
         # a generated token, so the reading names it as not read (issue #152, review round 12).
         self.batch_prompt_named_by = None
+        # Whether the forward the reading is in put a generated token: set by the module that named the prompt when
+        # it is called past the prompt, so the modules after it in that forward read the token too (issue #471).
+        self.generated_forward = False
 
         self.state: dict[int, dict[str, Any]] = {}
         self.components: dict[int, list[float]] = {}
@@ -152,6 +155,8 @@ class ClampReading:
         self.batch_opened = True
         self.batch_started = False
         self.batch_prompt_named_by = None
+        # No forward of this batch has put a generated token yet (issue #471).
+        self.generated_forward = False
         if self.mapping_named_by is None:
             self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
                                      "this set's items (issue #152, review round 7)")
@@ -215,6 +220,14 @@ class ClampReading:
                 self.batch_started = True
                 self.batch_prompt_named_by = module_key
             elif module_key == self.batch_prompt_named_by:
+                is_prompt = False
+                # The module that named the prompt runs first in every forward, so its call past the prompt opens a
+                # forward that puts a generated token, and the modules that run after it in that forward read the
+                # same token (issue #471).
+                self.generated_forward = True
+            elif self.generated_forward:
+                # A call after the module that named the prompt read a generated token in this forward, so the row
+                # is read as that token and any module whose component crosses can decide (issue #471).
                 is_prompt = False
             else:
                 is_prompt = None
@@ -371,6 +384,7 @@ class ClampReading:
         self.batch_opened = False
         self.batch_started = False
         self.batch_prompt_named_by = None
+        self.generated_forward = False
 
     def observe_components(self, layer: int, component: torch.Tensor) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
