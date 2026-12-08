@@ -1322,11 +1322,14 @@ def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_
     assert entry["observed_at_the_forward"]["all_one"] is True, entry
     probe = entry["path_read_at_the_probe"]
     assert probe["positions_read"] > 1, probe
-    positions = probe["read_at_each_batch"][0]["read_at_each_position"]
+    parts = probe["read_at_each_batch"][0]["read_at_each_perturbation"]
+    assert len(parts) == 4, parts
+    positions = parts[0]["read_at_each_position"]
     last = max(positions, key=lambda value: value["position"])
     earlier = [value for value in positions if value["position"] < last["position"]]
     assert last["transmits_the_change"] is True, positions
     assert all(not value["transmits_the_change"] for value in earlier), positions
+    assert all(not part["transmits_the_change"] for part in parts), parts
     assert probe["read_as_linear"] is False, probe
     assert "at every token position of every batch" in probe["read_as"], probe
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
