@@ -551,6 +551,12 @@ class AblationHook:
     def attach(self) -> "AblationHook":
         self._modules = self._resolve_submodules()
         side = self._side
+        if self.clamp is not None:
+            # The clamp reads which rows of a forward are still answering, so an ended row neither enters the level
+            # nor advances the firing window (issues #479, #480).
+            from .evaluate.clamp import watch_positions
+
+            self._position_handle = watch_positions(self.model, self.clamp)
 
         # A side whose post-norm correction cannot be exact is not hooked at a strength. Every module is checked
         # before the first hook is registered, so a refusal leaves no hook on the model (issue #380, PR #418 review
@@ -572,6 +578,12 @@ class AblationHook:
         for h in self._handles:
             h.remove()
         self._handles.clear()
+        handle = getattr(self, "_position_handle", None)
+        if handle is not None:
+            handle.remove()
+            self._position_handle = None
+            self.clamp.positions_watched = False
+            self.clamp.valid_positions = None
 
 
 def single_layer_ablation_generate(
