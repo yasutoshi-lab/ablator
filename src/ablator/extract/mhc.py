@@ -411,7 +411,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             if args:
                 # The row is put on the CPU at the batch that read it, not kept as a view on the card: a capture
                 # that stays where the forward ran holds the sequence-sized activation behind it for every batch
-                # the run walks through (issue #200, review round 2, issue #118).
+                # the run walks through (issue #200, review round 2, issue #118). The collector runs under
+                # `torch.no_grad()`, so the copy carries no forward graph and nothing behind it is kept for the
+                # batches the run walked (issue #200, review round 11).
                 captured[key].append(args[0][:, -1, :].to(torch.float32).cpu())
 
         handles.append(entry["norm"].register_forward_pre_hook(keep))
@@ -775,14 +777,35 @@ def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor,
                      "the row per block (issue #44, issue #200, review round 1, review round 2)")
 
 
+def _alphas_read_on(alphas: dict[int, float], blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Which block each alpha key was read as, and which keys name no block this mode read (issue #200, review
+    round 11). The key is read as the block index the record carries, the position `block_inputs` put in the
+    decoder block list; the order the collected blocks came in is another reading, and the two are the same only
+    when no block was skipped. A key that names a block the mode skipped carries no row here, so the run cannot
+    read it as an alpha it applied, and it is named as nothing rather than as a change that wrote nothing.
+    """
+    read_on = {int(key): next((entry["norm_path"] for entry in blocks if entry["index"] == int(key)), None)
+               for key in alphas}
+    return {
+        "alphas_read_on": read_on,
+        "alphas_named_no_block": [key for key, value in read_on.items() if value is None],
+        "alpha_key_read_as": ("the key is read as the block index the record carries, not as the order the "
+                              "collected blocks came in. A key that names a block this mode skipped carries no "
+                              "row, so it is named as an alpha the run did not apply (issue #200, review round 11)"),
+    }
+
+
 def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *,
                      record: dict[str, Any] | None = None):
     """The projection at the row each block's input norm reads (issue #200).
 
-    `alphas` is keyed by the block index this mode reads, in the order `block_inputs` put the blocks. The hook is
-    the intervention at this position; it is the same as the weight edit on the module that put the row only under
-    the condition `mean_reading` names, and that condition is named from the record `collect_block_inputs` put when
-    the run passes one (issue #200, review round 2).
+    `alphas` is keyed by the block index the record carries: the position in the decoder block list that
+    `block_inputs` put. The order the collected blocks came in is another reading, and the two are the same only
+    when no block was skipped; a block that puts no input norm carries no row here, so an alpha keyed on it is not
+    read as an alpha the run applied (issue #200, review round 11). The hook is the intervention at this position;
+    it is the same as the weight edit on the module that put the row only under the condition `mean_reading` names,
+    and that condition is named from the record `collect_block_inputs` put when the run passes one (issue #200,
+    review round 2, review round 11).
     """
     blocks = block_inputs(model)
     if not blocks:
@@ -853,6 +876,7 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
                                                  for entry in decided) if decided else None)),
                 "undecided_blocks": [entry["block"] for entry in undecided],
                 "embedding_row": self.embedding_row_named,
+                **_alphas_read_on(alphas, self.blocks),
                 "by_block": per_block,
             }
 
@@ -1031,6 +1055,7 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                                                   for entry in decided) if decided else None)),
         "undecided_blocks": [entry["block"] for entry in undecided],
         "unwritten_requested_blocks": [entry["block"] for entry in left],
+        **_alphas_read_on(alphas, blocks),
         "written": written,
         "left_unwritten": left,
         "embedding_row": embedding_row_named,

@@ -1217,3 +1217,43 @@ def test_the_hook_does_not_check_a_row_for_a_block_it_never_projects(tiny_model_
     assert torch.allclose(after[0], before[0] - 0.5 * component * row, atol=1e-6), (after[0], before[0])
     # Block 1 carries no active alpha, so nothing is put on its row.
     assert torch.allclose(after[1], before[1], atol=1e-6), (after[1], before[1])
+
+def test_the_collector_keeps_no_forward_graph(tiny_model_and_tokenizer):
+    """The collector runs under `torch.no_grad()`, so the rows and the outputs it copies to CPU carry no graph. A
+    capture that kept the graph would hold the activation behind it for every batch the run walked (issue #200,
+    review round 11)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    assert any(parameter.requires_grad for parameter in model.parameters()), model
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["rows"].grad_fn is None, read["rows"]
+    assert not read["rows"].requires_grad, read["rows"]
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert observed is not None, read
+
+
+def test_the_alpha_key_is_read_as_the_block_index_the_record_carries(tiny_model_and_tokenizer):
+    """A block that puts no input norm is skipped, but the entries the record carries keep the decoder position.
+    The alpha key is read as that index, not as the order the collected blocks came in, and the record names which
+    block each key was read on (issue #200, review round 11)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=3)
+    model.model.layers[0] = NoNormBlock(2, 4)
+    blocks = mhc.block_inputs(model)
+    assert [entry["index"] for entry in blocks] == [1, 2], blocks
+
+    record = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    hook = mhc.block_input_hook(model, _row(4), {1: 0.5, 0: 0.5}, record=record)
+    named = hook.record()
+    hook.remove()
+    assert named["alphas_read_on"] == {1: "model.layers.1.input_layernorm", 0: None}, named
+    assert named["alphas_named_no_block"] == [0], named
+    assert "block index the record carries" in named["alpha_key_read_as"], named
+    # The key that names the skipped block carries no row, so it is named as an alpha the run did not apply. The
+    # collected block keeps its own index, and the order it came in (position 0) is another reading.
+    assert [entry["alpha_named"] for entry in named["by_block"]] == [0.5, 0.0], named["by_block"]
+
+    got = mhc.apply_block_input_edit(model, _row(4), {2: 0.5, 0: 0.5}, record=record)
+    assert got["alphas_read_on"] == {2: "model.layers.2.input_layernorm", 0: None}, got
+    assert got["alphas_named_no_block"] == [0], got
+    assert [entry["block"] for entry in got["written"]] == ["model.layers.2.input_layernorm"], got
