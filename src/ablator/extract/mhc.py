@@ -501,8 +501,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     # answers differently, and that block is not read as the same intervention (issue #200, review round 5, review
     # round 6, review round 8). The path is read at every batch the run walked, not only the first: a path that
     # answers as the mean at one batch can behave differently at another, so an edit authorized from one batch is
-    # not read as equivalent at the rest. The run calls the model once per side per batch, and a run that names
-    # `probe=False` pays for none of it (issue #200, review round 6, review round 10).
+    # not read as equivalent at the rest, and it is read at every token position the edit reaches, not only at the
+    # final token the collector read. The run calls the model once per side per batch, and a run that names
+    # `probe=False` pays for none of it and keeps none of the batches (issue #200, review round 6, review round 10,
+    # review round 12).
     topology: dict[int, dict[str, Any] | None] = {entry["index"]: None for entry in blocks}
     probe_forwards = 0
     if probe and walked and streams and hidden:
@@ -745,9 +747,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                   "not the path this model puts (issue #200, review round 12)"),
         "probe_forwards_read": probe_forwards,
         "probe_named_by": ("the path between the module and the mean is read by putting a change on each stream's "
-                           "output and reading what reaches the norm, on one block at a time, reusing the baseline "
-                           "row the collection already read. A run that names `probe=False` reads no path and names "
-                           "no equivalence (issue #200, review round 5, review round 6)."
+                           "output and reading what reaches the norm, on one block at a time, at every token "
+                           "position of every batch the run walked; a block is read as equivalent only when the "
+                           "path answers as the mean at all of them. A run that names `probe=False` reads no path "
+                           "and names no equivalence, and keeps none of the batches the collection walked (issue "
+                           "#200, review round 5, review round 6, review round 10, review round 12)."
                            if prompt_set.prompts else "no prompt was collected, so the run put no probe"),
         "mixing_named_by": mixing_named_by,
     }
