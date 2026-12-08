@@ -816,6 +816,18 @@ class NonlinearPathBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class TupleReturning(nn.Module):
+    """A module that hands back a tuple, as the families that name a mixer sometimes put (issue #200, review
+    round 5)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.linear = nn.Linear(streams * hidden, streams * hidden, bias=False)
+
+    def forward(self, x):
+        return (self.linear(x),)
+
+
 class TupleOutputBlock(nn.Module):
     """A block whose mixer name hands back a tuple the run cannot read as the streams stacked (issue #200, review
     round 5)."""
@@ -823,17 +835,13 @@ class TupleOutputBlock(nn.Module):
     def __init__(self, streams: int, hidden: int):
         super().__init__()
         self.streams, self.hidden = streams, hidden
-        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.mixer = TupleReturning(streams, hidden)
         self.input_layernorm = nn.LayerNorm(hidden)
 
     def forward(self, x):
-        out = self.mixer(x.flatten(-2))
-        contributions = out.unflatten(-1, (self.streams, self.hidden))
+        contributions = self.mixer(x.flatten(-2))[0].unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
         return x + self.input_layernorm(row).unsqueeze(-2)
-
-    def put(self, x):
-        return (self.mixer(x.flatten(-2)),)
 
 
 def test_the_probe_reads_the_path_and_not_only_the_sampled_values(tiny_model_and_tokenizer):
@@ -878,7 +886,7 @@ def test_a_run_that_collected_no_prompt_names_no_rows(tiny_model_and_tokenizer):
     read = mhc.collect_block_inputs(model, tokenizer, PromptSet("p", []), batch_size=2)
     assert read["rows"].shape == (3, 0, 4), read["rows"].shape
     assert read["mixing_named_by"][0]["observed_at_the_forward"] is None, read
-    assert read["mixing_named_by"][0]["path_read_at_the_probe"] is None, read
+    assert read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as_linear"] is False, read
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is None
 

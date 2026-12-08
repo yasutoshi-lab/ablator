@@ -471,58 +471,81 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     # function between the module and the mean, can answer the mean at every item the run collected. The run reads
     # the path by putting a small change on each stream's output and reading what reaches the norm: a row that
     # answers as the mean of that change is read as a mean taken of the module's outputs, and a row that answers
-    # otherwise is not (issue #200, review round 5).
+    # otherwise is not. The change is put on one block at a time, because a change put on an earlier block reaches
+    # the later blocks through the norm and the sublayer, which are not the mean this mode reads (issue #200,
+    # review round 5).
     topology: dict[int, dict[str, Any] | None] = {entry["index"]: None for entry in blocks}
     if prompt_set.prompts and streams and hidden:
         generator = torch.Generator().manual_seed(7)
-        first_batch = prompt_set.prompts[:min(batch_size, len(prompt_set.prompts))]
-        perturb: dict[int, torch.Tensor] = {}
-        probe_rows: dict[int, torch.Tensor] = {}
-        probe_handles = []
+        inputs = _build_inputs(tokenizer, prompt_set.prompts[:1], device)
+
+        def read_row(block_entry, change: torch.Tensor | None) -> tuple[torch.Tensor | None, torch.dtype]:
+            seen: dict[int, torch.Tensor] = {}
+            puts: dict[int, torch.dtype] = {}
+            handles = []
+            if block_entry["mixer"] is not None:
+                def shift(module, args, out, key=block_entry["index"]):
+                    value = out[0] if isinstance(out, tuple) else out
+                    if not isinstance(value, torch.Tensor):
+                        return out
+                    puts[key] = value.dtype
+                    if change is None:
+                        return out
+                    d = change.to(value.dtype)
+                    return value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
+
+                handles.append(block_entry["mixer"].register_forward_hook(shift))
+
+            def keep(module, args, key=block_entry["index"]):
+                if args:
+                    seen[key] = args[0][:, -1, :].to(torch.float32).cpu()
+
+            handles.append(block_entry["norm"].register_forward_pre_hook(keep))
+            try:
+                model(**inputs)
+            finally:
+                for handle in handles:
+                    handle.remove()
+            return seen.get(block_entry["index"]), puts.get(block_entry["index"], torch.float32)
+
         for entry in blocks:
             if entry["mixer"] is None:
                 continue
-            perturb[entry["index"]] = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
-
-            def shift(module, args, out, key=entry["index"]):
-                value = out[0] if isinstance(out, tuple) else out
-                if not isinstance(value, torch.Tensor):
-                    return out
-                change = perturb[key].to(value.dtype)
-                return value + (change.reshape(1, 1, -1) if value.dim() == 3 else change)
-
-            probe_handles.append(entry["mixer"].register_forward_hook(shift))
-
-            def keep_probe(module, args, key=entry["index"]):
-                if args:
-                    probe_rows[key] = args[0][:, -1, :].to(torch.float32).cpu()
-
-            probe_handles.append(entry["norm"].register_forward_pre_hook(keep_probe))
-        try:
-            inputs = _build_inputs(tokenizer, first_batch, device)
-            model(**inputs)
-        finally:
-            for handle in probe_handles:
-                handle.remove()
-        for entry in blocks:
-            key = entry["index"]
-            if entry["mixer"] is None or key not in probe_rows or not per_block[key]:
+            # An output the run could not read at the items it collected is not read as the streams stacked at the
+            # probe either: the run names the block as undecided instead of putting a change it cannot interpret
+            # (issue #144, issue #200, review round 5).
+            if any(o.get("numbers_read") is None for o in observations[entry["index"]]):
+                topology[entry["index"]] = {"read_as_linear": False, "residual": None, "tolerance_named": None,
+                                            "read_as": ("the output this module put could not be read as the streams "
+                                                        "stacked at the items the run collected, so the change the "
+                                                        "probe puts cannot be read as the mean of it (issue #200, "
+                                                        "review round 5)")}
                 continue
-            base = per_block[key][0]
-            eps = torch.finfo(precisions.get(key, torch.float32)).eps
+            change = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
+            base, precision = read_row(entry, None)
+            moved, _ = read_row(entry, change)
+            if base is None or moved is None:
+                continue
+            if int(base.numel()) != int(streams) * int(hidden):
+                topology[entry["index"]] = {"read_as_linear": False, "residual": None, "tolerance_named": None,
+                                            "read_as": ("the output the run read at the norm is not the stream count "
+                                                        "times the row width, so the change it put cannot be read as "
+                                                        "the mean of it (issue #144, issue #200, review round 5)")}
+                continue
+            eps = torch.finfo(precision).eps
             tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
-            # The row the norm is handed is one row wide, so the change is read as the mean of the perturbation
-            # over the streams, not as the perturbation itself (issue #200, review round 5).
-            expected = perturb[key].mean(dim=-2).reshape(-1).to(torch.float32)
-            residual = max(float((probe_rows[key][item] - base[item] - expected).norm().detach())
-                           for item in range(base.shape[0]))
-            topology[key] = {"read_as_linear": residual <= tol, "residual": residual, "tolerance_named": tol,
-                             "read_as": ("the change the run put on the streams reached the norm as the mean of "
-                                          "that change, so the row is read as the mean this block takes of the "
-                                          "module's outputs, not only as equal to it at the items the run "
-                                          "collected" if residual <= tol else
-                                          f"the change the run put on the streams reached the norm as another "
-                                          f"reading, not the mean of it (residual {residual}, tolerance {tol})")}
+            residual = float((moved - base - change.mean(dim=-2).to(torch.float32)).norm().detach())
+            topology[entry["index"]] = {
+                "read_as_linear": residual <= tol,
+                "residual": residual,
+                "tolerance_named": tol,
+                "probe_forwards_read": 2,
+                "read_as": ("the change the run put on the streams reached the norm as the mean of that change, so "
+                            "the row is read as the mean this block takes of the module's outputs, not only as "
+                            "equal to it at the items the run collected" if residual <= tol else
+                            f"the change the run put on the streams reached the norm as another reading, not the "
+                            f"mean of it (residual {residual}, tolerance {tol})"),
+            }
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
     # instead of failing on the concatenation (issue #200, review round 5).
