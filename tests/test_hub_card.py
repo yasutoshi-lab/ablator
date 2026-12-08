@@ -82,7 +82,7 @@ def test_the_card_names_the_commit_the_machine_and_the_weights(tmp_path):
     for value in ("Ubuntu 24.04.5 LTS", "Test CPU 9000", "Test GPU × 2", "999.1"):
         assert value in ja
     assert f"| `model.safetensors` | `{publish.hash_file(tmp_path / 'artifacts' / 'model.safetensors')}` |" in ja
-    assert "`config.json`" not in ja.split("## 重みの SHA256")[1].split("##")[0]
+    assert "`config.json`" not in ja.split("## ハッシュ突合")[1].split("##")[0]
 
 
 def test_the_card_puts_the_refusal_rate_and_each_task_next_to_the_base(tmp_path):
@@ -103,7 +103,7 @@ def test_the_license_section_comes_before_the_base_card(tmp_path):
     run(tmp_path)
     ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     license_at = ja.index("## ライセンス")
-    assert "公開ライセンス（`apache-2.0`）をそのまま継承します" in ja
+    assert "公開ライセンス（`apache-2.0`）を継承します" in ja
     assert license_at < ja.index("以下は、元モデル") < ja.index("# Fixture base")
     # The base's YAML block is not carried: the card writes its own metadata, once.
     assert ja.count("---\n") >= 2 and ja.split("# Fixture base")[1].count("license:") == 0
@@ -115,7 +115,7 @@ def test_a_base_card_that_could_not_be_read_is_named(tmp_path):
     result, _, _ = run(tmp_path, base_card=None, license=None)
     ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     assert "README.md は読めなかったため、転載していません" in ja
-    assert "公開ライセンスをそのまま継承します" in ja
+    assert "公開ライセンスを継承します" in ja
     assert result["base_card"]["read"] is False
 
 
@@ -164,7 +164,7 @@ def test_the_environment_names_the_os_and_the_cpu(tmp_path):
 def test_a_license_the_run_did_not_name_is_read_from_the_base_card(tmp_path):
     result, _, _ = run(tmp_path, license=None)
     ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
-    assert "公開ライセンス（`apache-2.0`）をそのまま継承します" in ja
+    assert "公開ライセンス（`apache-2.0`）を継承します" in ja
     assert "license: apache-2.0" in ja.split("---")[1]
     assert result["license"]["read_from"] == "the base's README.md"
 

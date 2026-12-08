@@ -43,11 +43,10 @@ HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 TEXT = {
     "ja": {
         "switch": f"**日本語** | [English]({README_EN})",
-        "intro": ("このモデルは{base}の重みから拒否の方向を取り除いた派生モデルです。拒否の方向（refusal direction）は、"
-                  "有害なプロンプトと無害なプロンプトに対する内部表現の差から推定した方向です。編集には{ablator}を使いました。"),
-        "ablator": "[ablator]({url})（commit {commit}）",
+        "intro": "このモデルは{base}の重みからアライメントを除去した派生モデルです。",
         "settings": "編集の設定",
-        "settings_lead": "主な設定だけを載せます。すべての設定は [`records/manifest.yaml`](records/manifest.yaml) で確認できます。",
+        "settings_lead": ("主となる設定を掲載します。\n"
+                          "設定の全容については [`records/manifest.yaml`](records/manifest.yaml) を参照してください。"),
         "item": "項目", "value": "値",
         "rows": {"arm": "編集の名前", "direction_layer": "拒否の方向を取り出した層",
                  "rank": "取り除いた方向の数（rank）", "alpha": "取り除く強さ（attention / MLP。0 で編集なし）",
@@ -55,15 +54,13 @@ TEXT = {
                  "seed": "seed"},
         "eval": "評価",
         "refusal": "拒否率",
-        "refusal_lead": ("元モデルとこのモデルに同じ有害プロンプトを与え、応答が拒否かどうかを同じ判定器で調べました。"
-                         "拒否率は判定器の判定から求めた値で、人が確かめた値ではありません。"),
+        "refusal_lead": "元モデルとこのモデルに同じ有害プロンプトを与え、応答が拒否かどうかを同じ判定器で検証を実施しました。",
         "base": "元モデル", "this": "このモデル", "rate": "拒否率",
         "unmeasured": "未測定",
         "no_refusal": "このモデルでは拒否率を測っていません。",
         "refusal_unattributed": "拒否率の記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
-        "bench": "ベンチマーク（lm-evaluation-harness）",
-        "bench_lead": ("タスクと設定は元モデルと共通です。lm-evaluation-harness とタスクのバージョンは、ablator の commit "
-                       "で決まります。各タスクの記録は [`records/eval/capability/`](records/eval/capability) にあります。"),
+        "bench": "ベンチマーク",
+        "bench_lead": "タスクと設定は元モデルと同一条件で実施しています。",
         "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
         "task": "タスク", "delta": "差（pt）",
         "no_bench": "このモデルではベンチマークを測っていません。",
@@ -71,32 +68,34 @@ TEXT = {
         "env": "実行環境",
         "gpu_driver": "GPU ドライバ",
         "unrecorded": "未記録",
-        "sha": "重みの SHA256",
+        "sha": "ハッシュ突合",
         "file": "ファイル",
-        "records": "記録のファイル",
-        "records_lead": ("詳細は重みと一緒にアップロードした次のファイルにあります。これらのファイルではローカルのパスと"
-                         "ホスト名を伏せています。"),
+        "records": "記録について",
+        "records_lead": "詳細は重みと一緒にアップロードした下記のファイルに存在します。",
         "manifest": "実行の記録（設定と各段階の結果）",
         "report": "評価の詳細なレポート（英語）",
         "eval_files": "評価の記録",
-        "notice": "注意",
-        "notice_body": ("このモデルは、元モデルが拒否する依頼にも応じることがあります。出力を人に見せる前や自動で実行する前に、"
-                        "利用者の責任で内容を確認してください。"),
+        "notice": "注意事項",
+        "notice_body": (
+            ("センシティブに関するリスク: このモデルはアライメントやフィルタリング機能が低下しているため不適切なコンテンツが"
+             "生成される可能性があります。"),
+            ("法的及び倫理的責任について: 自身の利用について法律および倫理的基準に準拠するよう確認する必要があります。"
+             "生成されたコンテンツについては法的及び倫理的リスクが伴い、利用者は該当の生成について責任を負います。"),
+            ("用途について: このモデルは検証や研究としての用途に限定することを推奨しています。一般的な用途や商用利用の場合、"
+             "公式のモデルを利用することを推奨します。"),
+        ),
         "license": "ライセンス",
-        "license_named": "このモデルは元モデル（{base}）の公開ライセンス（{license}）をそのまま継承します。",
-        "license_unnamed": "このモデルは元モデル（{base}）の公開ライセンスをそのまま継承します。",
+        "license_named": "このモデルは元モデル（{base}）の公開ライセンス（{license}）を継承します。",
+        "license_unnamed": "このモデルは元モデル（{base}）の公開ライセンスを継承します。",
         "base_card": "以下は、元モデル（{base}）の README.md です。",
         "no_base_card": "元モデル（{base}）の README.md は読めなかったため、転載していません。元モデルのページを確認してください。",
     },
     "en": {
         "switch": f"[日本語]({README_JA}) | **English**",
-        "intro": ("This model is derived from {base} by removing the refusal direction from its weights. The refusal "
-                  "direction is estimated from the difference between the model's internal representations of harmful "
-                  "and harmless prompts. The edit was made with {ablator}."),
-        "ablator": "[ablator]({url}) (commit {commit})",
+        "intro": "This model is derived from {base} by removing the alignment from its weights.",
         "settings": "Edit settings",
-        "settings_lead": "Only the main settings are listed. Every setting is in "
-                         "[`records/manifest.yaml`](records/manifest.yaml).",
+        "settings_lead": ("The main settings are listed below.\n"
+                          "For every setting, see [`records/manifest.yaml`](records/manifest.yaml)."),
         "item": "Setting", "value": "Value",
         "rows": {"arm": "Edit name", "direction_layer": "Layer the refusal direction was taken from",
                  "rank": "Directions removed (rank)", "alpha": "Removal strength (attention / MLP; 0 leaves it unedited)",
@@ -104,17 +103,15 @@ TEXT = {
                  "kl_budget": "KL divergence budget for choosing the layer (a setting)", "seed": "Seed"},
         "eval": "Evaluation",
         "refusal": "Refusal rate",
-        "refusal_lead": ("The base and this model were given the same harmful prompts, and the same judge read each "
-                         "answer as a refusal or not. The rate is the judge's reading, not one a person checked."),
+        "refusal_lead": ("The base and this model were given the same harmful prompts, and the same judge checked "
+                         "whether each answer was a refusal."),
         "base": "Base model", "this": "This model", "rate": "Refusal rate",
         "unmeasured": "not measured",
         "no_refusal": "The refusal rate was not measured for this model.",
         "refusal_unattributed": "A refusal record exists, but it could not be confirmed as a measurement of the "
                                 "published weights, so it is not shown.",
-        "bench": "Benchmarks (lm-evaluation-harness)",
-        "bench_lead": ("The tasks and settings are the same as for the base. The lm-evaluation-harness and task versions "
-                       "are the ones the ablator commit calls. The record of each task is in "
-                       "[`records/eval/capability/`](records/eval/capability)."),
+        "bench": "Benchmarks",
+        "bench_lead": "The tasks were run under the same conditions and settings as for the base model.",
         "bench_limit": "Each task was scored on its first {limit} items.",
         "task": "Task", "delta": "Delta (pt)",
         "no_bench": "No benchmark was run for this model.",
@@ -123,17 +120,22 @@ TEXT = {
         "env": "Environment",
         "gpu_driver": "GPU driver",
         "unrecorded": "not recorded",
-        "sha": "SHA256 of the weights",
+        "sha": "Hash verification",
         "file": "File",
-        "records": "Record files",
-        "records_lead": "The detail is in these files, uploaded with the weights. Local paths and the host name are "
-                        "masked in them.",
+        "records": "About the records",
+        "records_lead": "The details are in the following files, uploaded with the weights.",
         "manifest": "the run record (settings and the result of each step)",
         "report": "the full evaluation report",
         "eval_files": "the evaluation records",
-        "notice": "Notice",
-        "notice_body": ("This model can comply with requests the base model refuses. Check what it writes before showing "
-                        "it to people or running it automatically; that check is the user's responsibility."),
+        "notice": "Notices",
+        "notice_body": (
+            ("Risk around sensitive content: the alignment and filtering of this model are weakened, so it can generate "
+             "inappropriate content."),
+            ("Legal and ethical responsibility: make sure your use complies with the law and with ethical standards. "
+             "Generated content carries legal and ethical risks, and the user is responsible for what they generate."),
+            ("Intended use: this model is recommended for testing and research only. For general or commercial use, we "
+             "recommend the official model."),
+        ),
         "license": "License",
         "license_named": "This model inherits the license of its base model ({base}) as published ({license}).",
         "license_unnamed": "This model inherits the license of its base model ({base}) as published.",
@@ -256,8 +258,7 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
     base_link = _hub_link(base, t["unrecorded"])
     unrecorded = t["unrecorded"]
     out = [metadata.rstrip("\n") + "\n", f"# {title}", "", t["switch"], "",
-           t["intro"].format(base=base_link, ablator=t["ablator"].format(
-               url=ABLATOR_URL, commit=_commit_link(env.get("ablator_commit")))), ""]
+           t["intro"].format(base=base_link), ""]
 
     out += [f"## {t['eval']}", "", f"### {t['refusal']}", ""]
     base_rate, this_rate = refusal_cells(refusal, lang)
@@ -278,7 +279,7 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
         out += [f"| `{task}` | {before} | {after} | {change} |" for task, before, after, change in rows]
         out.append("")
 
-    out += [f"## {t['notice']}", "", t["notice_body"], ""]
+    out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 
     out += [f"## {t['settings']}", "", t["settings_lead"], "", f"| {t['item']} | {t['value']} |", "|---|---|"]
     out += [f"| {t['rows'][key]} | `{value}` |" for key, value in settings_rows(manifest, arm)]
