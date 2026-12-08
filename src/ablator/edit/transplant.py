@@ -364,6 +364,25 @@ NO_HELD_VALUE = ("the parameter is a meta placeholder and no offload hook holds 
                  "tensor to read or write (issue #483)")
 
 
+def static_direction_refusal(classification: str | None, direction: torch.Tensor | None) -> str | None:
+    """Why the static reading cannot run on this direction, or None when it can (issue #501).
+
+    The static reading scores each router row against one vector. A basis of two or more rows (a rank search that
+    kept rank 2 or more, or the stored basis a staged run passes) has k times the row's length, so no row could be
+    scored and the arm would end having written nothing. How a basis should score a row (the norm of its projection,
+    or the first row's signed product) is not decided, so the combination is refused with the reason instead of
+    being read as a transplant that classified nothing.
+    """
+    if classification != "static_projection" or direction is None:
+        return None
+    rows = int(direction.shape[0]) if direction.dim() == 2 else 1
+    if direction.dim() > 2 or rows > 1:
+        return (f"the static classification scores each router row against one vector, and the direction has "
+                f"{rows} rows ({tuple(direction.shape)}), so no row could be scored; run the transplant with "
+                "routing_statistics, or on a rank-1 direction (issue #501)")
+    return None
+
+
 def apply_transplant(model, blend: float, classification: str, direction: torch.Tensor | None = None,
                      scale_record: dict | None = None, write_weights: bool = True,
                      safety_count: int | None = None, direction_source: str | None = None) -> dict:
@@ -386,6 +405,10 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         return {"blended": False, "classification": classification, "layers": {},
                 "read_as": "the run named no blend, so no tensor was written. This is not a tensor read as blended "
                            "by a change of zero"}
+
+    refusal = static_direction_refusal(classification, direction)
+    if refusal:
+        raise ValueError(refusal)
 
     count, count_named_by = expert_count_from(getattr(model, "config", None))
     down: dict[int | None, dict[int, dict]] = {}

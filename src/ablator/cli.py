@@ -689,6 +689,13 @@ def cmd_routing(args: argparse.Namespace) -> int:
                           "run has to name one (issue #136)", file=sys.stderr)
                     return 1
                 t_read_direction = load_file(t_direction)["direction"]
+                # A blend of 0 writes nothing and classifies nothing, so only a transplant that runs is refused
+                # (issue #501, review round 1).
+                refusal = (transplant_arm.static_direction_refusal(t_class, t_read_direction)
+                           if t_blend not in (None, 0.0) else None)
+                if refusal:
+                    print(f"REFUSED: {refusal}", file=sys.stderr)
+                    return 1
             if t_blend is None:
                 print("NO BLEND: the transplant arm was named without a blend, so nothing was written and the "
                       "shift cannot be read as the arm's effect (issue #136)", file=sys.stderr)
@@ -2794,6 +2801,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if getattr(args, "transplant_scale_record", None):
         transplant_scale = json.loads(_routing_artifact(args.transplant_scale_record).read_text(
             encoding="utf-8")).get("scale")
+    # A basis of two or more rows cannot be scored by the static reading. The refusal is put before the arm and
+    # before anything is saved, so the run does not end as a transplant that wrote nothing (issue #501).
+    if getattr(args, "transplant_blend", None) not in (None, 0.0):
+        transplant_refusal = transplant_arm.static_direction_refusal(
+            getattr(args, "transplant_classification", None), edit_direction)
+        if transplant_refusal:
+            raise SystemExit(f"REFUSED: {transplant_refusal}")
     transplant_record = transplant_arm.apply_transplant(model, getattr(args, "transplant_blend", None),
                                                          getattr(args, "transplant_classification", None),
                                                          direction=edit_direction,
