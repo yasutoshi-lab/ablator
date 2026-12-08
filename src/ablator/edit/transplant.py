@@ -36,10 +36,13 @@ from typing import Any
 
 import torch
 
-# The tensors a transplant wrote are kept in one file in the run dir, not in the manifest: the record names each
+# The tensors a transplant wrote are kept in a file in the run dir, not in the manifest: the record names each
 # tensor by its key, shape, dtype and content hash, so a manifest stays the size of the decision, not of the
-# weights (issue #469).
-TENSORS_FILE = "transplant/tensors.safetensors"
+# weights (issue #469). The file is named by the hash of what it holds, so an edit run again in the same run dir
+# writes a new file and leaves the one the earlier record names in place until a new record names another
+# (PR #513 review round 1).
+TENSORS_DIR = "transplant"
+TENSORS_PREFIX = "tensors-"
 
 
 def tensor_digest(tensor: torch.Tensor) -> str:
@@ -478,7 +481,9 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         # Each tensor is named by the key it is held under in the run's tensors file (issue #469).
         for expert, named in (entry.get("tensors_written") or {}).items():
             named["key"] = f"layer{layer}.expert{int(expert)}"
-            held[named["key"]] = held_here[int(expert)]
+            # The copy the run keeps is moved off the model's device as it is collected, so holding every blended
+            # tensor until the file is written does not add their size to the card (PR #513 review round 1).
+            held[named["key"]] = held_here[int(expert)].detach().to("cpu")
         wrote_any = wrote_any or bool(result["blended"])
         if write_weights and result["blended"]:
             # The tensors are put back on the parameter the intervention read: a module's own weight, or the slice the fused
@@ -519,14 +524,17 @@ def keep_tensors(record: dict, run_dir: Path | None) -> dict:
         return record
     from safetensors.torch import save_file
 
-    path = Path(run_dir) / TENSORS_FILE
+    stored = {key: tensor.detach().to("cpu").contiguous() for key, tensor in held.items()}
+    named = hashlib.sha256("".join(f"{key}:{tensor_digest(stored[key])};" for key in sorted(stored)).encode())
+    relpath = f"{TENSORS_DIR}/{TENSORS_PREFIX}{named.hexdigest()[:16]}.safetensors"
+    path = Path(run_dir) / relpath
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
-    save_file({key: tensor.detach().to("cpu").contiguous() for key, tensor in held.items()}, str(tmp))
+    save_file(stored, str(tmp))
     # The file is put in place once it is whole, so a write that failed does not leave a file the hashes half
     # match (the rule issue #400 put on the manifest).
     os.replace(tmp, path)
-    record["tensors_file"] = TENSORS_FILE
+    record["tensors_file"] = relpath
     record["tensors_file_read_as"] = ("the tensors the transplant wrote, kept under the key each record entry names; "
                                       "a reconstruction puts back a tensor only when its hash matches the record")
     return record
@@ -540,25 +548,34 @@ def recorded_tensor(values, run_dir: Path | None, tensors_file: str | None,
     a key is read from the run's tensors file and checked against the hash it names.
     """
     if isinstance(values, (list, tuple)):
-        return torch.tensor(values), None
+        # The values a list holds are Python floats, read at double precision until the caller puts them in the
+        # parameter's dtype, which is what a write from the list did before (PR #513 review round 1).
+        return torch.tensor(values, dtype=torch.float64), None
     if not isinstance(values, dict) or not values.get("key"):
         return None, "the record names no values and no key for this tensor"
     if run_dir is None or not tensors_file:
         return None, "the record names a key, but no tensors file was kept or handed to this call"
     if "file" not in opened:
         path = Path(run_dir) / tensors_file
-        if not path.exists():
-            opened["file"] = None
-        else:
+        opened["file"], opened["why"] = None, f"the tensors file {tensors_file} the record names is not in the run dir"
+        if path.exists():
             from safetensors import safe_open
 
-            opened["file"] = safe_open(str(path), framework="pt")
+            # A file that is cut short or not a safetensors file is a file this call cannot read, which the caller
+            # names as a tensor not put back rather than as an error that stops it (PR #513 review round 1).
+            try:
+                opened["file"] = safe_open(str(path), framework="pt")
+            except Exception as exc:  # noqa: BLE001 - any failure to open is a file this call cannot read
+                opened["why"] = f"the tensors file {tensors_file} could not be read ({type(exc).__name__}: {exc})"
     handle = opened["file"]
     if handle is None:
-        return None, f"the tensors file {tensors_file} the record names is not in the run dir"
+        return None, opened["why"]
     if values["key"] not in handle.keys():
         return None, f"the tensors file holds no key {values['key']}"
-    tensor = handle.get_tensor(values["key"])
+    try:
+        tensor = handle.get_tensor(values["key"])
+    except Exception as exc:  # noqa: BLE001 - a tensor the file cannot hand back is a tensor not read
+        return None, f"the tensor under {values['key']} could not be read ({type(exc).__name__}: {exc})"
     if values.get("sha256") and tensor_digest(tensor) != values["sha256"]:
         return None, f"the tensor under {values['key']} does not hash to the value the record names"
     return tensor, None

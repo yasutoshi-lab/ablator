@@ -18,7 +18,7 @@ from torch import nn
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from ablator.edit.transplant import (TENSORS_FILE, apply_transplant, classify_experts, keep_tensors, mean_of,
+from ablator.edit.transplant import (TENSORS_DIR, apply_transplant, classify_experts, keep_tensors, mean_of,
                                      names_in_path, puts_down_proj, replay_recorded_transplant, tensor_entry,
                                      transplant, transplant_search_space)
 
@@ -441,17 +441,17 @@ def test_the_record_names_each_tensor_by_hash_and_the_file_holds_the_values(tmp_
     model = model_with_experts(2, 3)
     scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
     record = keep_tensors(apply_transplant(model, 0.5, "routing_statistics", scale_record=scale), tmp_path)
-    assert "held_tensors" not in record and record["tensors_file"] == TENSORS_FILE
+    assert "held_tensors" not in record and record["tensors_file"].startswith(f"{TENSORS_DIR}/tensors-")
     named = record["layers"]["0"]["tensors_written"][0]
     assert set(named) == {"key", "shape", "dtype", "sha256"}
     # The record is the size of the decision: no list of values is left for the manifest to write.
     assert not any(isinstance(v, list) and len(v) > 3 for v in yaml.safe_load(yaml.safe_dump(named)).values())
-    held = load_file(tmp_path / TENSORS_FILE)
+    held = load_file(tmp_path / record["tensors_file"])
     wrote = model.layers[0].mlp.experts[0].down_proj.weight
     assert torch.equal(held[named["key"]].reshape(wrote.shape), wrote.detach())
 
     # A tensor whose bytes no longer hash to the record's value is not put back.
-    save_file({named["key"]: held[named["key"]] + 1.0}, tmp_path / TENSORS_FILE)
+    save_file({named["key"]: held[named["key"]] + 1.0}, tmp_path / record["tensors_file"])
     fresh = model_with_experts(2, 3)
     before = fresh.layers[0].mlp.experts[0].down_proj.weight.clone()
     changed = replay_recorded_transplant(fresh, {"transplant_arm": record}, run_dir=tmp_path)
@@ -479,10 +479,51 @@ def test_the_transplant_tensors_survive_the_retention_rule(tmp_path):
     from ablator import manifest as manifest_mod
     from ablator.retention import RECORD_PARTS, record_part, recorded_measurements_missing
 
-    assert record_part("run/transplant/tensors.safetensors") == "transplant_tensors"
+    assert record_part("run/transplant/tensors-0123abcd0123abcd.safetensors") == "transplant_tensors"
     assert RECORD_PARTS["transplant_tensors"] == "survives"
     run = tmp_path / "run"
     manifest = manifest_mod.init_manifest(run, model="m", config="c", seed=0)
-    manifest_mod.update(manifest, edit={"transplant_arm": {"blended": True, "tensors_file": TENSORS_FILE}})
+    named = f"{TENSORS_DIR}/tensors-0123abcd0123abcd.safetensors"
+    manifest_mod.update(manifest, edit={"transplant_arm": {"blended": True, "tensors_file": named}})
     manifest_mod.write(run, manifest)
-    assert f"{TENSORS_FILE} recorded by the edit" in recorded_measurements_missing(run)
+    assert f"{named} recorded by the edit" in recorded_measurements_missing(run)
+
+
+def test_an_edit_run_again_leaves_the_file_the_earlier_record_names(tmp_path):
+    """The file is named by what it holds, so a second edit in the same run dir writes another file and the one the
+    earlier record names stays readable until a new record is written (PR #513 review round 1)."""
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
+    first = keep_tensors(apply_transplant(model_with_experts(2, 3), 0.5, "routing_statistics",
+                                          scale_record=scale), tmp_path)
+    second = keep_tensors(apply_transplant(model_with_experts(2, 3), 0.25, "routing_statistics",
+                                           scale_record=scale), tmp_path)
+    assert first["tensors_file"] != second["tensors_file"]
+    fresh = model_with_experts(2, 3)
+    assert replay_recorded_transplant(fresh, {"transplant_arm": first}, run_dir=tmp_path)["not_replayed"] == []
+
+
+def test_a_tensors_file_that_cannot_be_read_is_named_and_not_raised(tmp_path):
+    """A file cut short is a file this call cannot read: the replay names the tensor as not put back instead of
+    stopping with the decoder's error (PR #513 review round 1)."""
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
+    record = keep_tensors(apply_transplant(model_with_experts(2, 3), 0.5, "routing_statistics",
+                                           scale_record=scale), tmp_path)
+    (tmp_path / record["tensors_file"]).write_bytes(b"not a safetensors file")
+    replay = replay_recorded_transplant(model_with_experts(2, 3), {"transplant_arm": record}, run_dir=tmp_path)
+    assert replay["replayed"] == [] and "could not be read" in replay["not_replayed"][0]["named_as"]
+
+
+def test_a_list_record_is_read_at_double_precision():
+    """A record written before issue #469 holds Python floats, which are read at double precision until they are put
+    in the parameter's dtype (PR #513 review round 1)."""
+    from ablator.edit.transplant import recorded_tensor
+
+    value, why = recorded_tensor([0.1, 1e-12 + 1.0], None, None, {})
+    assert why is None and value.dtype == torch.float64 and float(value[1]) == 1e-12 + 1.0
+
+
+def test_the_kept_tensors_are_held_off_the_model_device():
+    """The tensors held for the file are moved to the CPU as they are collected (PR #513 review round 1)."""
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
+    record = apply_transplant(model_with_experts(2, 3), 0.5, "routing_statistics", scale_record=scale)
+    assert record["held_tensors"] and all(t.device.type == "cpu" for t in record["held_tensors"].values())

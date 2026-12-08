@@ -780,7 +780,7 @@ def test_the_shard_path_puts_back_the_transplant_tensors_from_the_run_file(tmp_p
                                                     for i in range(2)}}
     record = transplant_arm.keep_tensors(transplant_arm.apply_transplant(model, 0.5, "routing_statistics",
                                                                          scale_record=scale), run_dir)
-    assert record["blended"] and record["tensors_file"] == transplant_arm.TENSORS_FILE
+    assert record["blended"] and record["tensors_file"].startswith("transplant/tensors-")
     manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"},
                         edit={"arm": "test-arm", "alpha_attn": 0.0, "alpha_mlp": 0.0, "kernel": {},
                               "norm_mode": "none", "rank": 1, "transplant_arm": record})
