@@ -1896,3 +1896,96 @@ def test_a_record_put_at_one_mode_does_not_authorize_a_write_at_another(tiny_mod
     got = mhc.apply_block_input_edit(other, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
     assert "read the path at training mode" in got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+
+class PathModuleModeBlock(nn.Module):
+    """A block whose path carries a module between its mixer and its answer, so the record has to name the mode
+    that module was read at, and not only the mixer's and the input norm's (issue #200, review round 21, review
+    round 23)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.stream_gate = nn.Dropout(0.5)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = self.stream_gate(contributions.mean(dim=-2))
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_the_record_names_the_mode_of_every_module_on_the_path_it_read(tiny_model_and_tokenizer):
+    """A module between the mixer and the block's answer can behave differently at another mode, so a record that
+    names only the model, the mixer and the input norm can authorize a write from a path this call no longer reads
+    the same way (issue #200, review round 21, review round 23)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = PathModuleModeBlock(2, 4)
+    model.train()
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    named = dict(entry["path_modes_read_at"])
+    assert named.get("stream_gate") == "training", entry
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
+
+    model.model.layers[0].stream_gate.eval()
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "read the block's stream_gate at training mode and this call runs it at eval mode" in \
+        got["left_unwritten"][0]["mean"]["record_named_by"], got
+    # The modes the record read are put in the record, so the reading names which modules it was taken over.
+    assert any(name == "stream_gate" for name, _ in entry["path_modes_read_at"]), entry
+
+
+class PerTokenStackedBlock(nn.Module):
+    """A block whose mixer hands each token the streams stacked as a block, not the streams as one row (issue #200,
+    review round 23)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+
+    def forward(self, x):
+        contributions = self.mixer(x).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        out = self.o_proj(self.input_layernorm(row))
+        return x + out.unsqueeze(-2)
+
+
+class StackedStreamModel(TinyMHCModel):
+    """A model that hands each block the streams as a block per token position, so the mixer's output carries the
+    token dimension the collector reads (issue #200, review round 23)."""
+
+    def forward(self, input_ids=None, attention_mask=None, **kwargs):
+        start = self.embed(input_ids)
+        x = start.unsqueeze(2) * torch.ones(1, 1, self.config.num_residual_streams, 1, dtype=start.dtype)
+        for block in self.model.layers:
+            x = block(x)
+        return x.mean(dim=-2)
+
+
+def test_the_probe_shifts_a_mixer_that_hands_each_token_a_block_of_streams(tiny_model_and_tokenizer):
+    """The change the probe puts is defined per stream. A mixer that hands each token the streams stacked as a
+    block cannot be shifted with a flat vector: the flat add raises on the shape instead of reading the path, so
+    the change is read at the shape the module hands each token and kept at every position (issue #200, review
+    round 5, review round 23)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = StackedStreamModel(layers=1)
+    model.model.layers[0] = PerTokenStackedBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer,
+                                    PromptSet("p", ["the item the run read at more than one position"]),
+                                    batch_size=2)
+    entry = read["mixing_named_by"][0]
+    probe = entry["path_read_at_the_probe"]
+    assert probe["positions_read"] > 1, probe
+    assert probe["read_as_linear"] is True, probe
+    parts = probe["read_at_each_batch"][0]["read_at_each_perturbation"]
+    assert all(part["transmits_the_change"] is True for part in parts), parts
+    # The row the norm was handed is read at the final position, and the block's answer is read at every position
+    # the change reaches, so the shape the module put is kept.
+    assert read["rows"].shape == (2, 1, 4), read["rows"].shape

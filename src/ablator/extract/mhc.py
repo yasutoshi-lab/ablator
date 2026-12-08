@@ -116,6 +116,12 @@ def block_inputs(model) -> list[dict[str, Any]]:
             "stream_weight": stream_weight[1] if stream_weight else None,
             "weight_path_name": weight_path[0] if weight_path else None,
             "weight_path": weight_path[1] if weight_path else None,
+            # The modules whose behaviour can move the probed path are named with the mode the run read them at:
+            # a dropout or a normalization module between the mixer and the block answer can behave differently at
+            # another mode, so the record cannot authorize a write from a reading taken there (issue #200, review
+            # round 21, review round 23).
+            "path_modules": [(name, module, ("training" if module.training else "eval"))
+                             for name, module in block.named_modules()],
             "stream_norm_name": stream_norm[0] if stream_norm else None,
             "stream_norm": stream_norm[1] if stream_norm else None,
             "injection_name": injection[0] if injection else None,
@@ -422,8 +428,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     probe_forwards = 0
     probing = False
     # The two sides of a comparison have to answer the same forward: a model in training mode can put a different
-    # random mask on each call, and then the two sides differ even on a path that is the mean. The probe runs with
-    # the model in eval mode and restores the mode the caller put (issue #200, review round 14).
+    # random mask on each call, and then the two sides differ even on a path that is the mean. The probe runs at
+    # the mode the caller put and puts the same random state before each side, so both sides answer the same draw
+    # (issue #200, review round 14, review round 20).
     caller_training = bool(getattr(model, "training", False))
     # The random state the caller carried is put at each side of a pair, so the two sides answer the same draw, and
     # it is put back after the pair (issue #200, review round 14, review round 20).
@@ -491,9 +498,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     #
     # The perturbation is scaled at the rounding the model's precision puts: a change that is smaller than the
     # rounding it is compared against cannot be read, so a genuine mean at a low precision would be named as
-    # undecided (issue #200, review round 7, review round 16). The pair is run in eval mode, and each module's own
-    # mode is restored after it, so a stochastic layer cannot answer the pair differently (issue #200, review
-    # round 14, review round 15).
+    # undecided (issue #200, review round 7, review round 16). The pair is run at the mode the caller put, with
+    # the same random state and the same buffers put before each side, so a stochastic layer cannot answer the
+    # pair differently and a forward that updates running statistics cannot run one side against the state the
+    # other side left (issue #200, review round 14, review round 15, review round 20, review round 21).
     block_order = [entry["index"] for entry in blocks]
     generator = torch.Generator().manual_seed(7)
     probe_pairs: dict[int, dict[int, dict[str, Any]]] = {entry["index"]: {} for entry in blocks}
@@ -524,8 +532,24 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     return out
                 puts[key] = value.dtype
                 changed = value.clone()
+                # The change is defined per stream, so it is put at the shape the module hands each token — the
+                # shape the run read as the streams stacked — and broadcast over the token positions the module
+                # handed. A flat add raised on a module that hands each token a block of streams instead of the
+                # streams as one row, so that block could not be probed at the shape it put (issue #200, review
+                # round 5, review round 23).
+                per_token = tuple(int(size) for size in (value.shape[2:] if int(value.dim()) >= 3 else value.shape[1:]))
+                numbers = 1
+                for size in per_token:
+                    numbers *= size
                 for item, d in changes.items():
-                    changed[item] = changed[item] + d.to(device=changed.device, dtype=value.dtype).reshape(-1)
+                    if numbers != int(d.numel()):
+                        probe_undecided[key] = (f"the mixer module put each token the shape {per_token}, which is "
+                                                f"not the stream count ({int(streams)}) times the row width "
+                                                f"({int(hidden)}), so the change the probe puts cannot be read at "
+                                                "that shape and the block is left undecided (issue #200, review "
+                                                "round 23)")
+                        continue
+                    changed[item] = changed[item] + d.to(device=changed.device, dtype=value.dtype).reshape(per_token)
                 # The shape the module put is kept, so the block reads the same thing it would have read
                 # (issue #200, review round 5).
                 return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
@@ -1034,6 +1058,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # can answer differently at the same path after a module's mode is changed, so the top-level flag
             # alone does not name the behaviour the equivalence was read at (issue #200, review round 21).
             "norm_mode_read_at": ("training" if entry["norm"].training else "eval"),
+            "path_modes_read_at": [(name, ("training" if module.training else "eval"))
+                                   for name, module in entry.get("path_modules", [])],
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
@@ -1196,6 +1222,13 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
             return None, None, (f"the run read the norm module at {norm_mode} mode and this call runs it at "
                                 f"{current_norm} mode, so the path the record read is not read as the path this run "
                                 "puts and the equivalence is not named from it here (issue #200, review round 21)")
+        for name, module, mode_read in block_entry.get("path_modules", []):
+            if mode_read != ("training" if module.training else "eval"):
+                return None, None, (f"the run read the block's {name or 'block itself'} at {mode_read} mode and "
+                                    f"this call runs it at {'training' if module.training else 'eval'} mode, so the "
+                                    "path the record read is not read as the path this run puts and the "
+                                    "equivalence is not named from it here (issue #200, review round 21, review "
+                                    "round 23)")
         if mixer_mode is not None and mixer_mode != current_mixer:
             return None, None, (f"the run read the mixer module at {mixer_mode} mode and this call runs it at "
                                 f"{current_mixer} mode, so the outputs the record read are not the outputs this run "
