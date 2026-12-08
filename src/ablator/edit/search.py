@@ -1924,7 +1924,14 @@ class StrengthSearch:
         # The trials the shape search plans to measure are comparisons of their own, so the corrected floor is
         # read on them, not on the count the caller named alone. The count the run decides on is recorded apart
         # from the count it actually measured (issue #140).
-        planned_m_tests = self.m_tests + n_trials * iterations
+        # Each shape runs a whole strength search, so the plan counts the trials that search can measure, not one
+        # per bisection step: the binary sampler reads the top of the range and the point it hands on as well, TPE
+        # draws its own count and never reads `iterations`, the input side adds a stage, and the grid and the second
+        # reading add their points (issue #492).
+        per_shape, per_shape_breakdown = self.trials_per_shape_bound(iterations)
+        planned_m_tests = self.m_tests + n_trials * per_shape
+        self._planned_breakdown = {"shape_trials": n_trials, "trials_per_shape_at_most": per_shape,
+                                   **per_shape_breakdown}
         self.rows_by_layer = None
         # The direction each trial read, kept apart from the record so a tensor is not written into the manifest
         # (issue #140, review round 1).
@@ -2207,6 +2214,33 @@ class StrengthSearch:
             "chose_by": chose_by,
         }
 
+    def trials_per_shape_bound(self, iterations: int) -> tuple[int, dict]:
+        """The most trials one strength search (`run`) can measure, and what each part of that count is (issue #492).
+
+        Per stage: the binary sampler reads the top of the range and at most `iterations` midpoints, TPE draws
+        `tpe_trials` points; the grid adds `multi_start` points (the binary sampler always reads it, TPE when the
+        stage saw a violation, so the bound counts it); and the point the stage hands on is read once more. The
+        input side is a third stage when the call left its strength to the search, and a fixed input side still
+        reads the final point once. The second reading at the full budget reads `rescore_top_k` more trials.
+        """
+        tpe = getattr(self, "search_sampler", None) == "tpe"
+        sampled = int(getattr(self, "tpe_trials", 0) or 0) if tpe else 1 + int(iterations)
+        grid = max(int(getattr(self, "multi_start", 0) or 0), 0)
+        per_stage = sampled + grid + 1
+        input_side = getattr(self, "targets", "out") == "out+qkv"
+        alpha_in = getattr(self, "alpha_in", None)
+        searched_stages = 3 if (input_side and alpha_in is None) else 2
+        fixed_input_reading = 1 if (input_side and alpha_in is not None) else 0
+        rescored = (int(self.rescore_top_k) if getattr(self, "rescore_top_k", None) is not None
+                    and getattr(self, "explore_budget", None) is not None and self.two_stage() else 0)
+        total = searched_stages * per_stage + fixed_input_reading + rescored
+        return total, {
+            "sampler": "tpe" if tpe else "binary",
+            "sampled_per_stage": sampled, "grid_per_stage": grid, "handed_on_per_stage": 1,
+            "stages": searched_stages, "fixed_input_side_reading": fixed_input_reading,
+            "rescored_at_full_budget": rescored,
+        }
+
     def _tests_read(self, named_m_tests: int, tests_read: int, shape_trials: list[dict],
                     planned: int | None = None) -> dict:
         """The count the corrected floor was read on (issue #140).
@@ -2220,8 +2254,11 @@ class StrengthSearch:
             "added_by_the_shape_trials": tests_read - named_m_tests,
             "m_tests_decided_on": planned,
             "decided_on_named_by": ("the count the run's gates and its selection decided on: the count the caller "
-                                    "named, plus the comparisons the shape trials were expected to measure "
-                                    "(issue #140, review round 1)"),
+                                    "named, plus the shape trials times the most trials one strength search can "
+                                    "measure, so the plan is not below what the run measured (issue #140, review "
+                                    "round 1, issue #492)"),
+            "decided_on_breakdown": (dict(getattr(self, "_planned_breakdown", None) or {}) if planned is not None
+                                     else None),
             "named_by": ("the comparisons the run made: the count the caller named, plus the trials the shape "
                          "search measured. A shape trial that read no direction generated nothing, so it added no "
                          "comparison, and a run whose trials read nothing is not corrected for trials it did not "

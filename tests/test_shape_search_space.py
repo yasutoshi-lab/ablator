@@ -379,14 +379,16 @@ def test_the_shape_search_decides_on_the_count_the_run_measured(tiny_model_and_t
     result = search.run_shape_search(direction, base, n_trials=1, iterations=2, seed=0,
                                      acquisitions=("single_layer",))
     # The gate decision and the selection have to read the count the run made, not only the count the caller named.
-    planned = 1 + 1 * 2
+    # One shape whose strength search reads, per stage, the top of the range, two midpoints and the point it hands
+    # on, over two stages (issue #492).
+    planned = 1 + 1 * (2 * (1 + 2 + 1))
     assert result["m_tests_read_on"]["m_tests_decided_on"] == planned
     assert result["shape_trials"][0]["m_tests_decided_on"] == planned
     assert search.m_tests == 1
     # The run measured two points and read the third from the trace, so the floor is read on the measurements it
     # made, not on the readings it took. The count the gates were planned for is still named as the planned one
     # (issue #194).
-    assert result["m_tests"] == planned - 1, result
+    assert result["m_tests"] == 2, result
     assert result["m_tests_read_on"]["readings_taken_from_the_trace"] == 1, result["m_tests_read_on"]
     assert "cannot be read as corrected for a comparison the run did not make" in \
         result["m_tests_read_on"]["readings_named_by"], result["m_tests_read_on"]
