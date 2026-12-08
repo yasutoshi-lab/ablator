@@ -478,7 +478,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     # mode is restored after it, so a stochastic layer cannot answer the pair differently (issue #200, review
     # round 14, review round 15).
     generator = torch.Generator().manual_seed(7)
-    probe_pairs: dict[int, dict[str, dict[str, dict[str, Any]]]] = {entry["index"]: {} for entry in blocks}
+    probe_pairs: dict[int, dict[int, dict[str, Any]]] = {entry["index"]: {} for entry in blocks}
     probe_undecided: dict[int, str | None] = {entry["index"]: None for entry in blocks}
     probe_forwards = 0
     probing = False
@@ -559,6 +559,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
         base_mean = base.mean(dim=-2).to(torch.float32)
         names = ("all_positive", "mixed_sign", "doubled", "sign_flip")
+        positions_at: dict[int, dict[str, list[dict[str, Any]]]] = {entry["index"]: {} for entry in block_entries}
         for name in names:
             changes_by_block: dict[int, dict[int, torch.Tensor]] = {}
             for entry in block_entries:
@@ -610,30 +611,53 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                           "consumer_read_as": (answer_residual <= tol) if (row_residual <= tol
                                                                                           and answer_residual is not None)
                                           else None})
+                if positions:
+                    positions_at[key][name] = positions
+        for entry in block_entries:
+            key = entry["index"]
+            readings = []
+            for name in names:
+                positions = positions_at[key].get(name)
                 if not positions:
                     continue
-                probe_pairs[key].setdefault(number, {})[name] = {
-                    "perturbation": name,
-                    "signal_named": min(value["signal_named"] for value in positions),
-                    "positions_read": len(positions),
-                    # The pair is run once per perturbation per batch and read at every block the run can
-                    # interpret, so the cost does not grow with the block count (issue #200, review round 16).
-                    "probe_forwards_read": 2,
-                    "row_residual": max(value["row_residual"] for value in positions),
-                    "answer_residual": max((value["answer_residual"] for value in positions
-                                            if value["answer_residual"] is not None), default=None),
-                    "tolerance_named": min(value["tolerance_named"] for value in positions),
-                    "rounding_named": max(value["rounding_named"] for value in positions),
-                    "probe_can_name": all(value["probe_can_name"] for value in positions),
-                    "transmits_the_change": all(value["transmits_the_change"] for value in positions),
-                    # A position where the two sides did not hand the norm the same row names no consumer, so the
-                    # perturbation names nothing there instead of reading a missing decision as False (issue #200,
-                    # review round 8, review round 12).
-                    "norm_is_the_only_consumer_read_as": (None if any(value["consumer_read_as"] is None
-                                                                      for value in positions)
-                                                          else all(value["consumer_read_as"] for value in positions)),
-                    "read_at_each_position": positions,
-                }
+                readings.append({"perturbation": name,
+                                 "signal_named": min(value["signal_named"] for value in positions),
+                                 "positions_read": len(positions),
+                                 # The pair is run once per perturbation per batch and read at every block the run
+                                 # can interpret, so the cost does not grow with the block count (issue #200, review
+                                 # round 16).
+                                 "probe_forwards_read": 2,
+                                 "row_residual": max(value["row_residual"] for value in positions),
+                                 "answer_residual": max((value["answer_residual"] for value in positions
+                                                         if value["answer_residual"] is not None), default=None),
+                                 "tolerance_named": min(value["tolerance_named"] for value in positions),
+                                 "rounding_named": max(value["rounding_named"] for value in positions),
+                                 "probe_can_name": all(value["probe_can_name"] for value in positions),
+                                 "transmits_the_change": all(value["transmits_the_change"] for value in positions),
+                                 # A position where the two sides did not hand the norm the same row names no
+                                 # consumer, so the perturbation names nothing there instead of reading a missing
+                                 # decision as False (issue #200, review round 8, review round 12).
+                                 "consumer_read_as": (None if any(value["consumer_read_as"] is None
+                                                                  for value in positions)
+                                                     else all(value["consumer_read_as"] for value in positions)),
+                                 "read_at_each_position": positions})
+            if not readings:
+                continue
+            probe_pairs[key][number] = {"batch": number,
+                                        "perturbations_read": len(readings),
+                                        "positions_read": sum(part["positions_read"] for part in readings),
+                                        "probe_forwards_read": 2 * len(readings),
+                                        "row_residual": max(part["row_residual"] for part in readings),
+                                        "answer_residual": max((part["answer_residual"] for part in readings
+                                                                if part["answer_residual"] is not None), default=None),
+                                        "tolerance_named": min(part["tolerance_named"] for part in readings),
+                                        "rounding_named": max(part["rounding_named"] for part in readings),
+                                        "probe_can_name": all(part["probe_can_name"] for part in readings),
+                                        "transmits_the_change": all(part["transmits_the_change"] for part in readings),
+                                        "consumer_read_as": (None if any(part["consumer_read_as"] is None
+                                                                        for part in readings)
+                                                            else all(part["consumer_read_as"] for part in readings)),
+                                        "read_at_each_perturbation": readings}
 
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
@@ -716,7 +740,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             key = entry["index"]
             if entry["mixer"] is None:
                 continue
-            flat = [reading for batch in probe_pairs[key].values() for reading in batch.values()]
+            flat = [probe_pairs[key][number] for number in sorted(probe_pairs[key])]
             if flat:
                 readings_by_block[key] = flat
         own_reading = {key: all(reading["probe_can_name"] and reading["transmits_the_change"]
@@ -740,7 +764,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             if not named:
                 continue
             batches = sorted(probe_pairs[key])
-            perturbation_names = sorted({name for batch in probe_pairs[key].values() for name in batch})
+            perturbation_names = sorted({part["perturbation"] for batch in flat for part in
+                                         batch["read_at_each_perturbation"]})
             failed_before = [k for k in walked_before if not own_reading.get(k, True)]
             attributed = own_reading[key] and prefix_ok
             consumers = [reading["norm_is_the_only_consumer_read_as"] for reading in named]
@@ -809,10 +834,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 # The aggregate names the worst, but which batch and which perturbation decided it is kept: the
                 # record puts the positions at every batch the run walked and every change the probe put
                 # (issue #200, review round 10, review round 12, review round 13).
-                "read_at_each_batch": [
-                    {"batch": batch, "read_at_each_perturbation": [probe_pairs[key][batch][name]
-                        for name in sorted(probe_pairs[key][batch])]}
-                    for batch in batches if probe_pairs[key][batch]],
+                "read_at_each_batch": [probe_pairs[key][batch] for batch in batches],
                 "read_as": read_as_text,
             }
             walked_before.append(key)
