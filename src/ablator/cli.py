@@ -3816,7 +3816,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                    "the hook made on the items it read, so a record that disagrees on any of them "
                                    "is not the measurement this call asked for (issue #152)")})
                     return False
-                results[name] = record
+                # A record written before issue #481 ran the same firing; the reading of what it never changes is
+                # put on the record this call returns, as on a new one (PR #526 review round 2).
+                from .evaluate.clamp import name_what_the_firing_never_changes
+
+                results[name] = name_what_the_firing_never_changes(record)
                 resumed.append(name)
                 return True
             if name == "political":
@@ -4892,7 +4896,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                               {name: prompt_set_id(items) for name, items in sets.items()},
                                               args.max_new_tokens, intervention)
             if stored.get("status") != "unmeasured" and not disagreed:
-                record = stored
+                # A record written before issue #481 ran the same firing; the reading of what it never changes is
+                # put on it here, so the reused record names it as a new one does (PR #526 review round 1).
+                from .evaluate.clamp import name_what_the_firing_never_changes
+
+                record = name_what_the_firing_never_changes(stored)
                 resumed.append("clamp")
             else:
                 skipped_for_language.append({

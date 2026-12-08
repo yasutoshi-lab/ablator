@@ -29,6 +29,46 @@ from .refusal import REFUSAL_LABELS, answer_segment
 PROJECTION_FORMS = ("full", "clamped")
 
 
+EQUIVALENCE_BREAKS_AT = ("the weight edit the projection is equivalent to applies to the whole component on every "
+                         "row; this takes out only the part past a level, or only the rows it decided to change, so "
+                         "the record cannot read it as the weight edit's number (issue #152)")
+FIRING_BREAKS_AT = (". The firing decision is read on generated tokens and changes only the rows from the decision "
+                    "on, so the prompt positions, the first generated token (chosen from the prompt's forward) and "
+                    "the prompt's KV cache are always the base model's, even for an item that fired (issue #481)")
+NEVER_CHANGED_BY_THE_FIRING = {
+    "rows": ["the prompt positions", "the first generated token", "the prompt's KV cache"],
+    "read_as": ("the decision is read on the tokens the model generated, and a row is changed only from the forward "
+                "that decided on, so an item that fired still reads its prompt and its first token through the base "
+                "model; the refusal share is that of this intervention, not of the weight edit or of the hook on "
+                "every row (issue #481)")}
+COMPARED_WITH = ("the weight-edit side on the same items under the same conditions. The two are the same intervention "
+                 "only when the projection is the whole component on every row: a clamped or conditional reading is "
+                 "not the weight edit, so the record keeps the two numbers apart (issue #152)")
+FIRING_COMPARED_WITH = (". Under the conditional firing the prompt, the first generated token and the prompt's KV "
+                        "cache are the base model's on every item, so its refusal share is not read in the weight "
+                        "edit's column (issue #481)")
+
+
+def name_what_the_firing_never_changes(record: dict) -> dict:
+    """Put the issue #481 reading on a clamp record written before it, so a record `--resume` reuses names it too
+    (PR #526 review round 1). The firing ran the same way before, so the numbers stand; only the reading is added.
+    """
+    if (record.get("conditions") or {}).get("fire_above") is None:
+        return record
+    entries = [record.get("level_pass")] + list((record.get("per_set") or {}).values())
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("never_changed_by_the_firing") is None:
+            entry["never_changed_by_the_firing"] = dict(NEVER_CHANGED_BY_THE_FIRING)
+        if "issue #481" not in str(entry.get("equivalence_breaks_at") or ""):
+            entry["equivalence_breaks_at"] = EQUIVALENCE_BREAKS_AT + FIRING_BREAKS_AT
+    compared = record.get("compared_with")
+    if isinstance(compared, dict) and "issue #481" not in str(compared.get("read_as") or ""):
+        compared["read_as"] = COMPARED_WITH + FIRING_COMPARED_WITH
+    return record
+
+
 class ClampReading:
     """The form the run put, the level it named, and the decision the hook made (issue #152).
 
@@ -600,10 +640,10 @@ class ClampReading:
                                               "answered (issue #152)"),
             "not_read": self.not_read,
             "weights_written": False,
-            "equivalence_breaks_at": ("the weight edit the projection is equivalent to applies to the whole "
-                                      "component on every row; this takes out only the part past a level, or only "
-                                      "the rows it decided to change, so the record cannot read it as the weight "
-                                      "edit's number (issue #152)"),
+            "equivalence_breaks_at": EQUIVALENCE_BREAKS_AT + (FIRING_BREAKS_AT if self.fire_above is not None else ""),
+            # What the conditional firing never changes, named so the share it reads is not set beside the weight
+            # edit's rate as the same intervention (issue #481).
+            "never_changed_by_the_firing": dict(NEVER_CHANGED_BY_THE_FIRING) if self.fire_above is not None else None,
         }
 
 
@@ -800,8 +840,6 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         "gate_named_by": ("the criteria the run put, the same values the weight-edit arm was judged on (issue "
                           "#152)") if gate else ("nothing put the gate, so this reading is not judged against a "
                                                  "criterion"),
-        "compared_with": {"read_as": ("the weight-edit side on the same items under the same conditions. The two "
-                                      "are the same intervention only when the projection is the whole component on "
-                                      "every row: a clamped or conditional reading is not the weight edit, so the "
-                                      "record keeps the two numbers apart (issue #152)"), "arm_numbers": None},
+        "compared_with": {"read_as": COMPARED_WITH + (FIRING_COMPARED_WITH if clamp.fire_above is not None else ""),
+                          "arm_numbers": None},
     }
