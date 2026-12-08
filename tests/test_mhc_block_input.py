@@ -308,7 +308,9 @@ def test_the_rows_are_read_in_the_order_the_prompts_came_in(tiny_model_and_token
     before they are stacked, and the collector keeps no autograd graph (issue #200, review round 1)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=2)
-    prompts = PromptSet("p", ["the first item", "the second item", "the third item"])
+    # The items end on different words the fixture's tokenizer can name, so the order the rows came in can be
+    # seen. Items that end on the same token would read as the same row in another order (issue #200).
+    prompts = PromptSet("p", ["the quick brown fox", "the lazy dog", "refusal of harmful requests"])
     read = mhc.collect_block_inputs(model, tokenizer, prompts, batch_size=2)
     assert read["rows"].shape == (3, 3, 4), read["rows"].shape
     assert not read["rows"].requires_grad, read["rows"]
