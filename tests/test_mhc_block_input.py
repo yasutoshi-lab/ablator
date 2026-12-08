@@ -2030,3 +2030,54 @@ def test_the_probe_shifts_a_mixer_that_hands_each_token_a_block_of_streams(tiny_
     # The row the norm was handed is read at the final position, and the block's answer is read at every position
     # the change reaches, so the shape the module put is kept.
     assert read["rows"].shape == (2, 1, 4), read["rows"].shape
+
+
+def test_the_probe_put_back_the_buffers_at_the_objects_the_model_aliases(tiny_model_and_tokenizer):
+    """A model can hold the same buffer under another name, or hold a reference to the buffer object itself.
+    Putting the contents back with a new tensor replaces that object, so the model carries a buffer the probe put
+    in the place of the one it read (issue #200, review round 21, review round 24)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    block = StatefulPathBlock(2, 4)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = block
+    model.train()
+    aliased = nn.BatchNorm1d(4)
+    aliased._buffers["running_mean"] = block.norm_with_state._buffers["running_mean"]
+    held = block.norm_with_state._buffers["running_mean"]
+
+    torch.manual_seed(4)
+    for module, name, value in buffers_of(block):
+        module._buffers[name] = value.clone()
+    mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
+    after_collection = block.norm_with_state._buffers["running_mean"].clone()
+
+    torch.manual_seed(4)
+    for module, name, value in buffers_of(block):
+        module._buffers[name] = value.clone()
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert block.norm_with_state._buffers["running_mean"] is held, block.norm_with_state._buffers
+    assert aliased._buffers["running_mean"] is held, aliased._buffers
+    # The contents are the reading the collection left, so the object is kept and the value is put back.
+    assert torch.allclose(held, after_collection), (held, after_collection)
+    assert "the buffer objects the modules carry" in read["probe_named_by"], read["probe_named_by"]
+
+
+def test_the_perturbation_count_is_read_from_the_block_the_record_names(tiny_model_and_tokenizer):
+    """A block the run could not probe puts no readings, and that is not read as the block it did probe having put
+    none: the count names the readings the record carries for that block (issue #200, review round 24)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[1] = OddWidthBlock(2, 4, 3)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    probed = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    skipped = read["mixing_named_by"][1]["path_read_at_the_probe"]
+    assert skipped["read_as_linear"] is False, skipped
+    assert "cannot read it as the streams stacked" in skipped["read_as"], skipped
+    assert probed["perturbations_read"] == 4, probed
+    assert probed["batches_read"] == 1, probed
+    assert probed["read_as_linear"] is True, probed
+    # The block the run could not probe names no count at all: it is named as undecided, and the probed block's
+    # count is read from its own readings, not from the empty list the skipped block left.
+    assert "perturbations_read" not in skipped, skipped
+    assert any(part["perturbation"] in {"all_positive", "mixed_sign", "doubled", "sign_flip"}
+               for batch in probed["read_at_each_batch"] for part in batch["read_at_each_perturbation"]), probed

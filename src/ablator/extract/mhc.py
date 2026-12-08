@@ -598,8 +598,14 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 for name, value in named.items():
                     # The buffer is put back before each side, so the two sides answer against the same state. The
                     # forward updates the buffer in place, so the side is handed a copy and not the reading itself
-                    # (issue #200, review round 21).
-                    module._buffers[name] = value.clone()
+                    # (issue #200, review round 21). The put-back is read at the object the module carries, so a
+                    # model that holds the same buffer under another name, or that carries a reference to it, keeps
+                    # that reference (issue #200, review round 24).
+                    target = module._buffers.get(name)
+                    if target is not None and target.shape == value.shape and target.dtype == value.dtype:
+                        target.copy_(value)
+                    else:
+                        module._buffers[name] = value.clone()
             torch.set_rng_state(state)
             if cuda_state is not None:
                 # The state is put for each device the host carries, so the two sides answer the same draw on the
@@ -807,9 +813,16 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                             "read_at_each_perturbation": parts}
 
         finally:
+            # The contents the collection left are put back at the objects the modules carry, so an alias or a
+            # reference the model holds to the same buffer is not replaced by the probe (issue #200, review round
+            # 21, review round 24).
             for module, named in buffer_state.items():
                 for name, value in named.items():
-                    module._buffers[name] = value.clone()
+                    target = module._buffers.get(name)
+                    if target is not None and target.shape == value.shape and target.dtype == value.dtype:
+                        target.copy_(value)
+                    else:
+                        module._buffers[name] = value.clone()
             torch.set_rng_state(probe_state)
             if probe_cuda_states is not None:
                 torch.cuda.set_rng_state_all(probe_cuda_states)
@@ -925,7 +938,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             if not named:
                 continue
             batches = sorted(probe_pairs[key])
-            perturbation_names = sorted({part["perturbation"] for batch in flat for part in
+            # The names are read from the block this entry describes: a block the run could not probe puts no
+            # readings, and that is not read as the earlier block having put none (issue #200, review round 24).
+            perturbation_names = sorted({part["perturbation"] for batch in named for part in
                                          batch["read_at_each_perturbation"]})
             failed_before = [k for k in walked_before if not own_reading.get(k, True)]
             quiet_before = [k for k in failed_before if put_nothing.get(k, True)]
@@ -1146,7 +1161,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "probe, so the batches the run walks later continue from where the collection forward "
                            "left them, also when a forward fails, so a collection that raises here does not leave "
                            "the model carrying a buffer the failed probe moved, or the caller's random sequence at "
-                           "the state the probe put; the "
+                           "the state the probe put; the contents are put back at the buffer objects the modules "
+                           "carry, so a model that holds a reference to a buffer, or the same buffer under another "
+                           "name, keeps that reference and not a copy the probe put in its place; the "
                            "equivalence is read only at that mode, so a run that uses the model in another mode "
                            "cannot read this record as the path it puts there (issue #200, review round 20). The "
                            "change is put at every block the run can interpret at once, so the pair "
