@@ -114,7 +114,9 @@ def test_the_path_is_classified_per_family():
     assert o["reading"] == "residual_direct"
     # A path with no norm names no gain: the numbers are put as nothing read, not as a gain of zero.
     assert o["gain_min"] is None and o["gain_max"] is None and o["condition"] is None
-    assert "No gain was read here" in o["read_as"]
+    # The direct reading is confirmed by the one forward: the module reads the tensor the layer was handed.
+    assert "the module's input is the same tensor the layer model.layers.0 was handed" in o["path_read_as"]
+    assert "no gain is named as applied" in o["read_as"]
 
 
 def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name():
@@ -662,3 +664,34 @@ def test_the_check_runs_the_forward_an_offload_hook_materializes_instead_of_refu
     untouched.lm_head_weight = torch.nn.Parameter(torch.empty(8, 32, device="meta"), requires_grad=False)
     entry2 = classify_input_paths(untouched, [name], 8)[name]
     assert entry2["reading"] == "rms_gain" and entry2["applied"] is True
+
+
+def test_a_direct_reading_the_forward_does_not_confirm_is_refused():
+    """A family the table does not names, on a layer that builds the tensor before the projection's call: the source
+    reading sees no norm module, and that is not read as a direct path once the forward answers a different tensor
+    on the module's input (issue #508, review round 6)."""
+    from torch import nn
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(8, 8, bias=False)
+
+        def input_norm(self, x):
+            # A function, not a module: the source reading cannot name it as the norm the path runs through.
+            return x * 2.0
+
+        def forward(self, input_ids, **kwargs):
+            x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
+                            device=input_ids.device)
+            return self.q_proj(self.input_norm(x))
+
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="not_a_family_in_the_table", hidden_size=8)
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([Layer()])
+    name = "model.layers.0.q_proj"
+    entry = classify_input_paths(model, [name], 8)[name]
+    assert entry["reading"] == "unreadable" and entry["applied"] is False
+    assert "does not read the residual directly" in entry["read_as"]
+    assert "not the tensor the layer model.layers.0 was handed" in entry["path_read_as"]
