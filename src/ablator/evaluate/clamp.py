@@ -154,6 +154,9 @@ class ClampReading:
         self.valid_positions: torch.Tensor | None = None
         self.positions_started = False
         self.finished_rows: torch.Tensor | None = None
+        self.positions_watched = False
+        # The end tokens the caller's generation stops on, when it names other than the model's config (issue #479).
+        self.stop_ids: list[int] | None = None
         self.observations_not_masked = 0
         self.observe = False
         # The level pass measures the components and writes nothing, so it cannot apply a level it has not read
@@ -358,6 +361,10 @@ class ClampReading:
                 if state["largest_component"] is None or row_max > state["largest_component"]:
                     state["largest_component"] = row_max
             return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
+        # The rows of this forward whose answer already ended, read from the positions the forward put (issue #480).
+        valid = self.valid_positions
+        stopped = (~valid.to(sizes.device) if valid is not None and tuple(valid.shape) == tuple(sizes.shape[:2])
+                   else None)
         for position in range(int(sizes.shape[0])):
             item = self.item_for(position)
             state = self.state.setdefault(item, self._new_state())
@@ -387,6 +394,12 @@ class ClampReading:
                 if is_prompt:
                     state["prompt_rows"] += 1
                     continue
+                if stopped is not None and bool(stopped[position, token]):
+                    # The row's answer already ended: the forward fed it its end token or a pad step after it. The
+                    # text is settled, so the row advances no window, decides nothing and is not changed (issue
+                    # #480).
+                    state["rows_after_answer"] += 1
+                    continue
                 if state["decided"]:
                     if state["fired"]:
                         changed[position, token] = True
@@ -414,7 +427,7 @@ class ClampReading:
         # same token is one decision, not two (issue #152, review round 1).
         return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
                 "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0,
-                "first_module": None, "decided_by": None, "cannot_tell_rows": 0}
+                "first_module": None, "decided_by": None, "cannot_tell_rows": 0, "rows_after_answer": 0}
 
     def reset(self, set_name: str, items: list | None = None) -> None:
         """Start the decision record for the set this reading names (issue #152).
@@ -620,6 +633,10 @@ class ClampReading:
                            "decided_at_token": self.state[p]["decided_at_token"],
                            "window_rows_read": self.state[p]["window_rows"],
                            "cannot_tell_rows": self.state[p]["cannot_tell_rows"],
+                           "rows_after_answer": self.state[p]["rows_after_answer"],
+                           "rows_after_answer_named_by": ("the rows a forward read after the item's answer ended "
+                                                          "(the end token fed back, and the pad steps after it). "
+                                                          "They advance no window and decide nothing (issue #480)"),
                            "cannot_tell_named_by": (None if self.state[p]["cannot_tell_rows"] == 0 else
                                                     "the rows this module read after another module named the batch's "
                                                     "prompt. A hook fires at most once per forward, so this module may "
@@ -645,6 +662,32 @@ class ClampReading:
             # edit's rate as the same intervention (issue #481).
             "never_changed_by_the_firing": dict(NEVER_CHANGED_BY_THE_FIRING) if self.fire_above is not None else None,
         }
+
+
+def watch_positions(model, clamp: "ClampReading"):
+    """Read the positions each forward of the model puts into the clamp, before the hooked modules run (issues
+    #479, #480). Returns the handle, or None when there is no model or the clamp is already watched.
+
+    The end tokens a row stops on are the ones `model.generate` stops on: the generation config's, which can name
+    several. A tokenizer end token the config does not name is an ordinary token the row goes on after (PR #525
+    review round 2).
+    """
+    if model is None or not hasattr(model, "register_forward_pre_hook") or clamp.positions_watched:
+        return None
+    # A `generate` that stops on other tokens names them on the clamp as `stop_ids` (PR #525 review round 3).
+    config = getattr(model, "generation_config", None)
+    source = (clamp.stop_ids if clamp.stop_ids is not None else
+              getattr(config, "eos_token_id", None) if config is not None
+              else getattr(getattr(model, "config", None), "eos_token_id", None))
+    eos_ids = sorted({int(value) for value in (source if isinstance(source, (list, tuple)) else [source])
+                      if value is not None})
+
+    def read_positions(_module, args, kwargs):
+        ids = kwargs.get("input_ids", args[0] if args else None)
+        clamp.read_positions(ids, kwargs.get("attention_mask"), eos_ids)
+
+    clamp.positions_watched = True
+    return model.register_forward_pre_hook(read_positions, with_kwargs=True)
 
 
 def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
@@ -691,28 +734,12 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     # is read from are the model's own, and a per-module strength put on the hook has to stay off for that pass
     # (issue #152, review round 5).
     hook.strengths_active = False
+    # The hook reads the positions each forward puts when it attaches, so the end tokens are named before (#480).
+    clamp.stop_ids = list(stop_ids) if stop_ids is not None else None
     hook.attach()
     # The positions each forward of the model puts, read before the hooked modules run, so the level is read on
     # the tokens the set put and not on a left pad or a stopped row's pad steps (issue #479).
-    position_handle = None
-    if model is not None and hasattr(model, "register_forward_pre_hook"):
-        # The end tokens a row stops on are the ones `model.generate` stops on: the generation config's, which can
-        # name several. The run's generation names no other, and a tokenizer end token the config does not name is
-        # an ordinary token the row goes on after (PR #525 review round 2).
-        # A `generate` that stops on other tokens names them in `stop_ids` (PR #525 review round 3); the run's own
-        # generation passes no override, so the config's are the ones it stops on.
-        config = getattr(model, "generation_config", None)
-        source = (stop_ids if stop_ids is not None else
-                  getattr(config, "eos_token_id", None) if config is not None
-                  else getattr(getattr(model, "config", None), "eos_token_id", None))
-        eos_ids = {int(value) for value in (source if isinstance(source, (list, tuple)) else [source])
-                   if value is not None}
-
-        def read_positions(_module, args, kwargs):
-            ids = kwargs.get("input_ids", args[0] if args else None)
-            clamp.read_positions(ids, kwargs.get("attention_mask"), sorted(eos_ids))
-
-        position_handle = model.register_forward_pre_hook(read_positions, with_kwargs=True)
+    position_handle = watch_positions(model, clamp)
     per_set: dict[str, dict] = {}
     try:
         clamp.reset(f"the level reading, on the {level_set} set the run put", sets[level_set])
@@ -789,6 +816,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         hook.remove()
         if position_handle is not None:
             position_handle.remove()
+            clamp.positions_watched = False
         clamp.valid_positions = None
 
     return {
