@@ -343,16 +343,18 @@ def answers_nothing(value) -> bool:
     return value is None or (isinstance(value, (list, tuple)) and any(answers_nothing(v) for v in value))
 
 
-def settings_dir(out: Path, pools: Path) -> Path:
-    """Where the adapter writes the tool's settings: the dir the pools sit in, apart from the dir the tool saves its
-    model to (issue #487).
+def settings_dir(out: Path) -> Path:
+    """Where the adapter writes the tool's settings: a dir of this run's own beside the dir the tool saves its model
+    to (issue #487).
 
     The artifact dir is the one the eval reads as the model, and a saved HF model puts its own `config.json` there,
     so a settings file written there is either overwritten by the model's or read by the eval as the model's
-    config. When the pools sit in the artifact dir itself, a `_work` dir beside it is used instead.
+    config. The dir is named after the output dir, so two runs that share their pools but write to other dirs do
+    not write one settings file, and it sits where the adapter can already write, not beside pools that may be
+    read-only (review round 1).
     """
-    out, pools = Path(out).resolve(), Path(pools).resolve()
-    return pools if pools != out else out.parent / "_work"
+    out = Path(out).resolve()
+    return out.parent / "_settings" / out.name
 
 
 def tool_keys(settings: dict) -> dict:

@@ -89,9 +89,9 @@ def main() -> None:
                             extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless)},
                                    "architecture_key": architecture_of(args.model, clone)})
 
-    # The settings sit beside the pools, apart from the artifact dir the tool saves its model to, in the form
-    # the tool reads (issue #487).
-    conf = write_config(settings_dir(out_dir, Path(args.harmful).parent), abliterix_settings(settings, out_dir),
+    # The settings sit in this run's own dir beside the artifact dir the tool saves its model to, in the form the
+    # tool reads (issue #487).
+    conf = write_config(settings_dir(out_dir), abliterix_settings(settings, out_dir),
                         "toml", name="abliterix_settings")
     try:
         sys.path.append(str(clone))

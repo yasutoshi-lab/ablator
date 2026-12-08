@@ -116,9 +116,9 @@ def main() -> None:
 
     # The tool runs only where its own packages are installed; a row that could not run it is named as not run
     # rather than read as a run that produced nothing.
-    # The settings sit beside the pools, apart from the artifact dir the tool saves its model to, in the form
-    # the tool reads (issue #487).
-    conf = write_config(settings_dir(out_dir, Path(args.harmful).parent), settings, "toml",
+    # The settings sit in this run's own dir beside the artifact dir the tool saves its model to, in the form the
+    # tool reads (issue #487).
+    conf = write_config(settings_dir(out_dir), settings, "toml",
                         name="heretic_settings")
     try:
         sys.path.append(str(clone))

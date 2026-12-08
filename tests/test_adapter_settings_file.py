@@ -7,10 +7,15 @@ record and exits without running anything.
 import json
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 has no tomllib; the tomli package reads the same TOML.
+    tomllib = pytest.importorskip("tomli", reason="Python 3.10 without tomli has no TOML reader to check the file")
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "tool_adapters"))
@@ -18,12 +23,11 @@ sys.path.insert(0, str(ROOT / "scripts" / "tool_adapters"))
 import adapter_record  # noqa: E402
 
 
-def test_the_settings_sit_beside_the_pools_not_in_the_artifact_dir(tmp_path):
+def test_the_settings_sit_in_the_runs_own_dir_not_in_the_artifact_dir(tmp_path):
     out = tmp_path / "artifacts"
-    work = tmp_path / "_work"
-    assert adapter_record.settings_dir(out, work) == work.resolve()
-    # Pools put in the artifact dir itself still do not put the settings there.
-    assert adapter_record.settings_dir(out, out) == (tmp_path / "_work").resolve()
+    assert adapter_record.settings_dir(out) == (tmp_path / "_settings" / "artifacts").resolve()
+    # Two runs that write to other dirs do not share one settings file (review round 1).
+    assert adapter_record.settings_dir(tmp_path / "other") != adapter_record.settings_dir(out)
 
 
 def test_the_record_sentences_stay_out_of_the_tools_settings(tmp_path):
@@ -63,4 +67,4 @@ def test_the_adapter_leaves_the_artifact_dir_free_of_its_settings(tmp_path):
                            "--out", str(out), "--device", "cpu"], capture_output=True, text=True, timeout=300)
     assert proc.returncode == 1, proc.stderr[-2000:]
     assert not (out / "config.json").exists() and not (out / "config.toml").exists()
-    assert (work / "abliterix_settings.toml").is_file()
+    assert (tmp_path / "_settings" / "artifacts" / "abliterix_settings.toml").is_file()

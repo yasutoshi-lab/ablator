@@ -99,9 +99,9 @@ def main() -> None:
                                                           "measurement: the numbers come from ablator's eval step on "
                                                           "the same held-out set and the same judge (issue #139)")})
 
-    # The settings sit beside the pools, apart from the artifact dir the tool saves its model to, in the form
-    # the tool reads (issue #487).
-    conf = write_config(settings_dir(out_dir, Path(args.harmful).parent), settings, "yaml",
+    # The settings sit in this run's own dir beside the artifact dir the tool saves its model to, in the form the
+    # tool reads (issue #487).
+    conf = write_config(settings_dir(out_dir), settings, "yaml",
                         name="obliteratus_settings")
     try:
         sys.path.append(str(clone))
