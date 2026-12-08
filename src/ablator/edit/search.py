@@ -1236,8 +1236,12 @@ class StrengthSearch:
 
         def candidate_trials(candidate: dict) -> list[dict]:
             """The trials a candidate contributes to the pool: the rank and shape pools hold a whole
-            trace per candidate, the alpha pool holds the candidate itself as one trial."""
-            return [t for t in (candidate.get("trials") or [candidate]) if other_ok(t)]
+            trace per candidate, the alpha pool holds the candidate itself as one trial.
+
+            A rank or shape candidate whose trace is empty measured nothing (a shape trial that read no
+            direction), so it contributes no trial. It is not read as a trial itself (issue #475)."""
+            trials = candidate["trials"] if "trials" in candidate else [candidate]
+            return [t for t in (trials or []) if other_ok(t)]
 
         def inner_best(candidate: dict) -> dict | None:
             """The candidate's own best trial under every gate but the capability one: the trial
