@@ -297,7 +297,8 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
             named_by = (f"the family table this code puts for {model_type}" if norm_name
                         else f"the family table this code puts for {model_type}, which names no norm before the "
                              "attention")
-        entry: dict[str, Any] = {"reading": "unreadable", "read_from": named_by, "norm_name": norm_name,
+        entry: dict[str, Any] = {"reading": "unreadable", "read_from": named_by, "gain_read_from": None,
+                                 "norm_name": norm_name,
                                  "gain_min": None, "gain_max": None, "condition": None,
                                  "applied": False, "path_read_as": None, "gain": None}
         if norm_name is None:
@@ -324,7 +325,9 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
             continue
 
         gain, gain_read_from = read_norm_gain(model, f"{layer_path}.{norm_name}", norm, hidden)
-        entry["read_from"] = gain_read_from
+        # `read_from` names the evidence that decided the path; `gain_read_from` names where the gain was read. The
+        # two are kept apart so a run cannot read a norm name as a gain reading (issue #508).
+        entry["gain_read_from"] = gain_read_from
         # The vector the classification read, kept for the paths that run the formula. The record view drops it, so
         # the numbers the manifest carries are the ones the classification named, not a tensor the record cannot put.
         entry["gain"] = gain
@@ -340,7 +343,7 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
         entry["gain_min"], entry["gain_max"] = float(gain.min()), float(gain.max())
         entry["condition"] = gain_condition(gain)[0]
         entry["reading"] = "rms_gain"
-        reason = condition_refusal(gain, entry["read_from"])
+        reason = condition_refusal(gain, entry["gain_read_from"])
         if reason:
             entry["reading"] = "unreadable"
             entry["read_as"] = reason + " (issue #508)"
@@ -359,15 +362,17 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
                 out[name] = entry
                 continue
             if matched is None:
-                entry["read_as"] = (f"the gain the norm {norm_name} answered is read, and the path between it and "
-                                    f"{name} was not read ({path_read}); the gain is applied on the reading the "
-                                    "table or the forward put (issue #508)")
+                entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
+                                    f"{entry['gain_read_from']}, and the path between them was not read "
+                                    f"({path_read}); the gain is applied on the reading the path named (issue #508)")
             else:
-                entry["read_as"] = (f"the gain the norm {norm_name} answered is read, and the path check read the "
-                                    f"module's input as the same tensor the norm answered ({path_read}) (issue #508)")
+                entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
+                                    f"{entry['gain_read_from']}, and the path check read the module's input as the "
+                                    f"same tensor the norm answered ({path_read}) (issue #508)")
         else:
-            entry["read_as"] = (f"the gain the norm {norm_name} answered is read, and the path between it and the "
-                                "module was not checked because the run named no check (issue #508)")
+            entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
+                                f"{entry['gain_read_from']}, and the path between them was not checked because the "
+                                "run named no check (issue #508)")
 
         entry["applied"] = mode == "auto"
         if mode == "ignore":
@@ -466,7 +471,7 @@ def classify_input_path_from_names(model_type: str, layer: str, norm_name: str |
     decided, and the edit is refused with the reason.
     """
     key = (model_type or "").lower()
-    entry = {"reading": "unreadable", "read_from": read_from, "norm_name": norm_name,
+    entry = {"reading": "unreadable", "read_from": read_from, "gain_read_from": None, "norm_name": norm_name,
              "gain_min": None, "gain_max": None, "condition": None, "applied": False,
              "path_read_as": ("the shard path holds no module, so the path was read from the names the checkpoint "
                               "holds, not from a forward (issue #508)"),
@@ -500,17 +505,25 @@ def classify_input_path_from_names(model_type: str, layer: str, norm_name: str |
 
     gain = norm_gain(weight, key).detach().to(torch.float32)
     entry["gain"] = gain
+    # The path evidence and the gain reading are named apart, as on the module path: the shard path reads the gain
+    # from the weight the checkpoint holds under the name the table names, and cannot run the norm on a vector of
+    # ones, so the scalar `1/sqrt(1 + eps)` the norm applies is named as not read (issue #508, issue #243). The
+    # factor cancels between `diag(g)` and `diag(1/g)`, so the weights the path writes are the ones the whole-model
+    # path writes.
+    entry["gain_read_from"] = (f"the weight the checkpoint holds under {layer}.{norm_name}, read as the gain the "
+                                "family applies, with the scalar eps factor named as not read because it cancels "
+                                "between `diag(g)` and `diag(1/g)`")
     entry["gain_min"], entry["gain_max"] = float(gain.min()), float(gain.max())
     entry["condition"] = gain_condition(gain)[0]
     entry["reading"] = "rms_gain"
-    reason = condition_refusal(gain, read_from)
+    reason = condition_refusal(gain, entry["gain_read_from"])
     if reason:
         entry["reading"] = "unreadable"
         entry["read_as"] = reason + " (issue #508)"
         return entry
     entry["applied"] = True
-    entry["read_as"] = (f"the gain was read from the weight the checkpoint holds under the name the table names, "
-                        f"and the path was not read from a forward ({entry['path_read_as']}) (issue #508)")
+    entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
+                        f"{entry['gain_read_from']}, and {entry['path_read_as']} (issue #508)")
     return entry
 
 
@@ -561,11 +574,13 @@ def project_in_columns(W: torch.Tensor, r: torch.Tensor, alpha: float,
     for start in range(0, W.shape[1], GAIN_BLOCK):
         stop = start + GAIN_BLOCK
         row_block = rows[:, start:stop]
+        W_block = W[:, start:stop].to(dtype)
         # The gain sits on the columns the module reads, so the block is scaled on that axis, not on the rows the
-        # output side sums over (issue #258, issue #508).
-        left = W[:, start:stop].to(dtype) * g[start:stop].unsqueeze(0)
+        # output side sums over (issue #258, issue #508). The base stays the weight as it is: the term taken out of
+        # it is `W diag(g) R^T R diag(1/g)`, so `alpha = 1` empties the component the norm read through the gain.
+        gained = W_block * g[start:stop].unsqueeze(0)
         right = row_block / inv[start:stop].unsqueeze(0)                     # R diag(1/g) on the same block
-        out[:, start:stop] = left - alpha * (left @ right.T) @ right
+        out[:, start:stop] = W_block - alpha * (gained @ right.T) @ right
     return out
 
 
