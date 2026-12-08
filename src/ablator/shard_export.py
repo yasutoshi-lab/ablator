@@ -201,6 +201,39 @@ def is_floating_dtype(name: str) -> bool:
     return name.startswith("F") or name == "BF16"
 
 
+def per_expert_transplant(transplant_tensors: dict[str, dict] | None,
+                          mapping: dict[str, str]) -> dict[str, dict] | None:
+    """Name a fused parameter's transplant slices by the checkpoint's per-expert keys (issue #515).
+
+    transformers 5.x holds routed experts as one fused parameter in memory (`...experts.down_proj`, the expert on
+    an axis) and writes them under one key per expert (`...experts.{E}.down_proj.weight`). The record names the
+    fused parameter, so a checkpoint that carries only the per-expert keys is read on those keys: each expert's
+    slice goes to its own key, with the shape the slice had. A fused name the checkpoint carries stays as it is, and
+    a fused name whose per-expert keys are not all in the checkpoint, or whose slice shape the record does not put,
+    stays too, so it is named as not put back.
+    """
+    if not transplant_tensors:
+        return transplant_tensors
+    read: dict[str, dict] = {}
+    for name, block in transplant_tensors.items():
+        experts = block.get("experts") or {}
+        shapes = block.get("slice_shapes") or {}
+        head, _, leaf = name.rpartition(".")
+        keys = {int(e): f"{head}.{int(e)}.{leaf}.weight" for e in experts}
+        if (name in mapping or not head or not experts or block.get("axis") is None
+                or not all(k in mapping for k in keys.values())
+                or not all(shapes.get(int(e)) or shapes.get(str(e)) for e in experts)):
+            read[name] = block
+            continue
+        for expert, values in experts.items():
+            number = int(expert)
+            read[keys[number]] = {"axis": None, "experts": {number: values},
+                                  "axis_named_by": block.get("axis_named_by"),
+                                  "fused_parameter": name,
+                                  "slice_shape": list(shapes.get(number) or shapes.get(str(number)))}
+    return read
+
+
 def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     attn_alphas: dict[int, float], mlp_alphas: dict[int, float],
                     norm_mode: str, model_type: str, moe_experts: str = "shared",
@@ -237,6 +270,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     """
     artifact, out = Path(artifact), Path(out)
     mapping, index_name, pickle_shards = shard_map(artifact)
+    transplant_tensors = per_expert_transplant(transplant_tensors, mapping)
     if pickle_shards:
         # A pickled checkpoint is read whole, so there is no shard the path can take one at a time (issue #151).
         return {"path": str(out), "streamed": False, "pickle_shards": pickle_shards,
@@ -523,11 +557,44 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     continue
                 # The caller hands the values as a tensor read from the run's tensors file, or as the list a record
                 # written before issue #469 holds (issue #469).
-                view[:] = torch.as_tensor(values).to(dtype=tensor.dtype).reshape(view.shape)
+                value = torch.as_tensor(values).to(dtype=tensor.dtype)
+                if block.get("fused_parameter"):
+                    # A slice of a fused parameter put on the checkpoint's per-expert key: the key holds the slice
+                    # as it is, or transposed. The shape decides which, and a shape neither way is not put back
+                    # (issue #515).
+                    shape = [int(d) for d in block.get("slice_shape") or []]
+                    if len(shape) == 2 and shape[0] == shape[1]:
+                        # A square slice fits the key both ways, and the shape cannot tell which one the checkpoint
+                        # holds, so it is not put back rather than written in an orientation picked for it (issue
+                        # #515, review round 1).
+                        transplant_skipped.append({"parameter": name, "expert": number,
+                                                   "fused_parameter": block["fused_parameter"],
+                                                   "named_as": f"the slice the record names is square ({shape}), so "
+                                                              "the shape cannot tell whether the key holds it as "
+                                                              "the fused parameter does or transposed"})
+                        continue
+                    if [int(d) for d in view.shape] == shape:
+                        value = value.reshape(shape)
+                        orientation = "the slice as the fused parameter holds it"
+                    elif len(shape) == 2 and [int(d) for d in view.shape] == shape[::-1]:
+                        value = value.reshape(shape).T
+                        orientation = "the slice transposed, the orientation the key holds"
+                    else:
+                        transplant_skipped.append({"parameter": name, "expert": number,
+                                                   "fused_parameter": block["fused_parameter"],
+                                                   "named_as": f"the slice the record names is {shape}, and the key "
+                                                              f"holds {list(view.shape)}, which is neither that "
+                                                              "shape nor its transpose"})
+                        continue
+                    block["orientation"] = orientation
+                view[:] = value.reshape(view.shape)
                 put.append(number)
             if put:
                 wrote.append(name)
                 transplant_written[name] = {"experts": put, "axis_named_by": block.get("axis_named_by")}
+                if block.get("fused_parameter"):
+                    transplant_written[name].update({"fused_parameter": block["fused_parameter"],
+                                                     "orientation": block.get("orientation")})
         written.append(shard)
         if wrote:
             changed[shard] = wrote
@@ -599,7 +666,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             # record's tensor is the mean mixed into the tensor as the intervention found it. A name the record put that no
             # shard carries, and an expert past the axis the record named, are named as not put back (issue #136,
             # review round 3).
-            "transplant_written": {k: {"experts": sorted(v["experts"]), "axis_named_by": v.get("axis_named_by")}
+            # A fused parameter put on the checkpoint's per-expert keys is named per key, with the fused name and
+            # the orientation the key took (issue #515).
+            "transplant_written": {k: {"experts": sorted(v["experts"]), "axis_named_by": v.get("axis_named_by"),
+                                       **({"fused_parameter": v["fused_parameter"], "orientation": v["orientation"]}
+                                          if v.get("fused_parameter") else {})}
                                    for k, v in transplant_written.items()},
             "transplant_not_put_back": sorted(name for name in (transplant_tensors or {}) if name not in mapping),
             "transplant_skipped": transplant_skipped,
