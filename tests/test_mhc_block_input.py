@@ -770,3 +770,27 @@ def test_the_match_is_read_at_the_precision_the_mixing_was_computed_in(tiny_mode
     assert observed["tolerance_named"] > 1e-6, observed
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is True
+
+
+def test_the_numbers_are_checked_at_every_item_the_run_collected():
+    """The summary is not read from the first item alone: an item that put unit numbers does not stand for an item
+    that put other numbers, so the equivalence is not named as a plain mean from one item (issue #200, review
+    round 4)."""
+    first = {"matched": True, "residual": 0.0, "tolerance_named": 1e-6, "number_tol": 1e-6,
+             "numbers_read": [1.0, 1.0], "read_as": "the first item the run collected"}
+    later = {"matched": True, "residual": 1e-5, "tolerance_named": 1e-4, "number_tol": 1e-4,
+             "numbers_read": [0.5, 0.8], "read_as": "the later item the run collected"}
+    summary = mhc._observation_summary([first, later])
+    assert summary["all_one"] is False, summary
+    assert summary["numbers_read"] == [[1.0, 1.0], [0.5, 0.8]], summary
+    assert summary["matched"] is True, summary
+    assert mhc.mean_reading({"stream_norm": None, "mixer_name": "mixer", "mixer": nn.Linear(8, 8, bias=False),
+                             "weight_path_name": None, "stream_weight_name": None}, summary, 4)[
+        "projection_commutes_with_the_mean"] is None, summary
+
+    # An item that put unit numbers and named nothing between the outputs and the mean is read as a plain mean.
+    only_first = mhc._observation_summary([first])
+    assert only_first["all_one"] is True, only_first
+    assert mhc.mean_reading({"stream_norm": None, "mixer_name": "mixer", "mixer": nn.Linear(8, 8, bias=False),
+                             "weight_path_name": None, "stream_weight_name": None}, only_first, 4)[
+        "projection_commutes_with_the_mean"] is True, only_first
