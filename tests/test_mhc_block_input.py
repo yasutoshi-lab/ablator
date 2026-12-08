@@ -62,7 +62,11 @@ class TinyMHCModel(nn.Module):
                                            for _ in range(layers)])
 
     def forward(self, input_ids=None, attention_mask=None, **kwargs):
-        x = self.embed(input_ids).unsqueeze(-2) * torch.ones(1, self.config.num_residual_streams, 1)
+        # A model that names no embedding has no row to put the streams from, so the fixture starts from zeros and
+        # the record names the row count as the blocks it read (issue #200).
+        start = (self.embed(input_ids) if self.embed is not None
+                 else torch.zeros(input_ids.shape + (self.config.hidden_size,), dtype=torch.float32))
+        x = start.unsqueeze(-2) * torch.ones(1, self.config.num_residual_streams, 1)
         for block in self.model.layers:
             x = block(x)
         return x.mean(dim=-2)
@@ -111,7 +115,7 @@ def test_the_row_read_is_the_mixing_the_model_put_not_a_mean_the_run_took(tiny_m
     assert read["rows_read_on"][1:] == [f"model.layers.{i}.input_layernorm" for i in range(3)], read["rows_read_on"]
     # A model that names no embedding has no row before the blocks, so the row count is the blocks read.
     no_embedding = TinyMHCModel(layers=1)
-    del no_embedding.embed
+    no_embedding.embed = None
     got = mhc.collect_block_inputs(no_embedding, tokenizer, _sets(), batch_size=2)
     assert got["rows"].shape == (1, 2, 4), got["rows"].shape
     assert "no embedding module the run could read" in got["embedding_row_named_by"], got["embedding_row_named_by"]
@@ -166,6 +170,11 @@ def test_the_hook_at_the_row_and_the_weight_edit_write_the_same_number(tiny_mode
 
 def test_a_block_that_weights_each_stream_is_not_read_as_the_same_intervention(tiny_model_and_tokenizer):
     model, same = TinyMHCModel(layers=1, per_stream_weight=True), TinyMHCModel(layers=1, per_stream_weight=True)
+    # The weights the two blocks put are put so they differ, because a run that reads equal weights cannot tell the
+    # weighted mean apart from the mean the projection commutes through (issue #200).
+    for holder in (model, same):
+        block = holder.model.layers[0]
+        block.stream_weights.weight.copy_(torch.tensor([[0.0], [3.0]]))
     record = mhc.block_input_edit_targets(model)
     entry = record["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is False, entry
