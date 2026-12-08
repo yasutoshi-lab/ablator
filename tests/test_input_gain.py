@@ -253,6 +253,7 @@ def test_the_path_check_runs_the_probe_on_the_device_the_model_names():
 
         def forward(self, input_ids, **kwargs):
             seen["device"] = input_ids.device
+            seen["ids_shape"] = tuple(input_ids.shape)
             x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
                             device=input_ids.device)
             return self.model.layers[0](x)
@@ -262,6 +263,9 @@ def test_the_path_check_runs_the_probe_on_the_device_the_model_names():
     stub.device = torch.device("cpu")
     entry = classify_input_paths(stub, ["model.layers.0.self_attn.q_proj"], 8)["model.layers.0.self_attn.q_proj"]
     assert seen["device"] == stub.device
+    # The check does not run a sequence as long as the hidden width: `hidden` is the width the embedding writes,
+    # not the length a causal model needs, so the probe is a short sequence (issue #508, review round 5).
+    assert seen["ids_shape"] == (1, 2), seen["ids_shape"]
     assert entry["path_read_as"].startswith(f"the one forward the check ran on {seen['device']}")
     assert entry["reading"] == "rms_gain" and "not read" not in entry["path_read_as"]
     assert input_gain_record(stub, ["model.layers.0.self_attn.q_proj"], 8)["path_check"].startswith(
@@ -628,3 +632,33 @@ def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check()
     assert recorded and set(search.input_gains) == set(recorded) and \
            all(torch.equal(search.input_gains[n], recorded[n]) for n in recorded)
     assert all(search.input_gain_by_name[n]["path_read_as"] for n in search.input_gains)
+
+
+def test_the_check_runs_the_forward_an_offload_hook_materializes_instead_of_refusing_every_meta_parameter():
+    """The check is attempted on a model that holds meta parameters, because the offload hooks materialize them for
+    the forward. Without a hook the forward cannot run and the path is named as not read, which `auto` refuses; the
+    blanket guard that refused every meta parameter before the forward is gone (issue #508, review round 5)."""
+    name = "model.layers.0.self_attn.q_proj"
+
+    # The offload case: the weight is a meta placeholder, and the hook puts the tensor the forward reads in its place.
+    model = qwen()
+    model.model.embed_tokens.weight = torch.nn.Parameter(torch.empty(32, 8, device="meta"), requires_grad=False)
+    materialized = torch.randn(32, 8)
+    model.model.embed_tokens.register_forward_pre_hook(
+        lambda mod, inputs: setattr(mod, "weight", torch.nn.Parameter(materialized)))
+    entry = classify_input_paths(model, [name], 8)[name]
+    assert entry["reading"] == "rms_gain" and entry["applied"] is True
+    assert "the module's input is the same tensor the norm" in entry["path_read_as"]
+
+    # The same placeholder with no hook: the forward is attempted, it fails, and the failure is named as the reason.
+    plain = qwen()
+    plain.model.embed_tokens.weight = torch.nn.Parameter(torch.empty(32, 8, device="meta"), requires_grad=False)
+    refused = classify_input_paths(plain, [name], 8)[name]
+    assert refused["reading"] == "unreadable" and refused["applied"] is False
+    assert "could not be run (RuntimeError), so the path is not named" in refused["read_as"]
+
+    # A meta parameter the forward never reads is not a reason to stop the check.
+    untouched = qwen()
+    untouched.lm_head_weight = torch.nn.Parameter(torch.empty(8, 32, device="meta"), requires_grad=False)
+    entry2 = classify_input_paths(untouched, [name], 8)[name]
+    assert entry2["reading"] == "rms_gain" and entry2["applied"] is True
