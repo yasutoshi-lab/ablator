@@ -1977,6 +1977,24 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if guard:
         return _refuse(args, run_dir, manifest, "edit", guard)
 
+    # A flag that only takes effect beside another one is refused before the model is loaded when the other one is
+    # missing: the run would read nothing on it while the record says it read the value the call named (issue #499).
+    if getattr(args, "alpha_in", None) is not None and (getattr(args, "edit_targets", None) or "out") != "out+qkv":
+        print(f"REFUSED: --alpha-in {args.alpha_in} names the input side's strength, but the run edits "
+              f"{getattr(args, 'edit_targets', None) or 'out'} only, so nothing would read it; add "
+              "--edit-targets out+qkv (issue #499)")
+        return 2
+    if getattr(args, "direction_index", None) is not None and getattr(args, "direction_mode", None) not in (
+            "interpolated", "single_layer"):
+        print(f"REFUSED: --direction-index {args.direction_index} is read only by --direction-mode interpolated "
+              "(a position between two rows) or single_layer (the layer whose row is read); this run names "
+              f"{getattr(args, 'direction_mode', None) or 'no mode'}, so nothing would read it (issue #499)")
+        return 2
+    if getattr(args, "direction_mode", None) == "search" and not getattr(args, "shape_trials", 0):
+        print("REFUSED: --direction-mode search puts the mode into the shape space, and the run searches no shape "
+              "(--shape-trials 0), so no mode would be searched (issue #499)")
+        return 2
+
     # The routing artifact is read after the search, so a path that holds no artifact is refused before any model
     # is loaded rather than after the search has run (issue #134, review round 21).
     if getattr(args, "router_scale_record", None) and not _routing_artifact(args.router_scale_record).is_file():
@@ -7481,8 +7499,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how the run takes the direction it edits with. `search` puts the mode into the shape "
                         "space; a named mode is fixed by the call and is not in the space (issue #140)")
     p.add_argument("--direction-index", type=float, default=None,
-                   help="the position between two rows an interpolated direction is mixed from, as a fraction "
-                        "of the layer count (issue #140)")
+                   help="with --direction-mode interpolated, the row position in the per-layer stack the "
+                        "direction is mixed at (row 0 is the embedding's, so the value is at least 1; 2.5 mixes rows "
+                        "2 and 3). With single_layer, the layer whose row is read. Not a fraction of the layer "
+                        "count, and read by no other mode (issue #140, issue #499)")
     p.add_argument("--max-new-tokens", type=int, default=48)
     add_batch_args(p)
     p.add_argument("--rank", type=positive_int, default=None,
