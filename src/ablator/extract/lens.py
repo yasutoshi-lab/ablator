@@ -292,8 +292,13 @@ def top_tokens(scores: torch.Tensor, vocab: dict[int, str], k: int = TOP_K) -> l
     slots, so the entries that sit at the boundary are taken by id instead of by which one the selection happened
     to return.
     """
-    n = len(scores)
-    slots = min(k, n)
+    # A score that is not a finite number has no place in the order: `topk` reads NaN as the largest value while
+    # `>` and `==` read it as nothing, so the list came back short or empty. Such entries are put below every finite
+    # one and the list is capped at the finite count; the caller names how many there were (issue #502).
+    finite = torch.isfinite(scores)
+    if not bool(finite.all()):
+        scores = scores.masked_fill(~finite, float("-inf"))
+    slots = min(k, int(finite.sum()))
     if slots == 0:
         return []
     picked = torch.topk(scores, slots)
@@ -370,6 +375,9 @@ def lens_side(name: str, key: str, layer: int, matrix: torch.Tensor | None, hidd
             "direction": [round(float(x), 6) for x in found["direction"]],
             "tokens": top_tokens(scores, vocab, k),
             "tokens_the_other_polarity": top_tokens(-scores, vocab, k),
+            # The entries whose score is not a finite number are left out of both lists, so a reading on a broken
+            # weight difference is named as such rather than as a vocabulary with fewer top entries (issue #502).
+            "non_finite_scores": int((~torch.isfinite(scores)).sum()),
         })
     return entry
 
