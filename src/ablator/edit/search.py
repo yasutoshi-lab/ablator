@@ -1268,13 +1268,23 @@ class StrengthSearch:
             for key in ("rank", "position"):
                 if without.get(key) is not None:
                     choice[key] = without[key]
+            # A shape candidate puts its values inside `point` since issue #140, so the shape the run would
+            # have chosen without the gate is named from there, with the trial that measured it (issue #476).
+            if isinstance(without.get("point"), dict):
+                choice["point"] = dict(without["point"])
+                choice["shape_trial_number"] = without.get("trial_number")
         out["capability_choice_without_gate"] = choice
 
         def choice_id(candidate: dict, trial: dict) -> tuple:
             """The choice as the record reports it, compared by what it says and not by the object:
             the rank and shape pools hold copies of the trace, so an identity check would report a
-            different choice whenever the counterfactual reaches the same candidate."""
-            return (candidate.get("rank"), candidate.get("position"),
+            different choice whenever the counterfactual reaches the same candidate.
+
+            A shape candidate is told apart by every value of its point (position, width, floor, kernel,
+            acquisition), so two shapes the search read at the same strengths are two choices (issue #476)."""
+            point = candidate.get("point")
+            shape = tuple(sorted((str(k), repr(v)) for k, v in point.items())) if isinstance(point, dict) else None
+            return (candidate.get("rank"), candidate.get("position"), shape,
                     trial["alpha_attn"], trial["alpha_mlp"])
 
         # The gate is binding only when it changed the choice: a run whose every candidate satisfied
