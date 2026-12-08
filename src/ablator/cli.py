@@ -1988,10 +1988,17 @@ def parse_exclude_layers(text: str | None) -> list[int] | None:
         if not part.strip():
             continue
         try:
-            layers.append(int(part.strip()))
+            layer = int(part.strip())
         except ValueError:
             raise ValueError(f"--exclude-layers part {part.strip()!r} is not a layer number; the flag takes a comma "
                              "list of layer numbers such as 1,2,3 (issue #500)") from None
+        if layer < 0:
+            # A negative number is outside every model, so it is refused before the layer count is read: a config
+            # that cannot be read before the load would otherwise leave it to be found after two loads (review
+            # round 1).
+            raise ValueError(f"--exclude-layers part {part.strip()!r} is negative; the numbers are 0-based layer "
+                             "indices and a negative one is not read from the end (issue #500)")
+        layers.append(layer)
     return layers or None
 
 
