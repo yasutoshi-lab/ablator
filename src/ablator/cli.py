@@ -5625,7 +5625,17 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
                                   fused_not_written={**omitted, **bias_missing},
                                   # The pair form carries the projections the search reached; the intervention wrote rows
                                   # on a router, and no pair holds them (issue #134, review round 13).
-                                  router_arm_written=False),
+                                  router_arm_written=False,
+                                  # A pair is a low-rank delta on the projection, so it cannot hold a tensor the
+                                  # transplant mixed toward the mean either (issue #467).
+                                  transplant_written=False),
+                              # The expert tensors the transplant blended are named as not in the adapter, the way
+                              # the router rows are (issue #467).
+                              transplant_tensors_not_in_adapter={
+                                  str(layer): sorted(int(e) for e in (entry.get("tensors_written") or {}))
+                                  for layer, entry in
+                                  ((edit_cfg.get("transplant_arm") or {}).get("layers") or {}).items()
+                                  if entry.get("blended")},
                                   # The adapter writes pairs for the modules the projection reaches. The rows the
                                   # intervention wrote are not something the adapter carries, so an export that recorded an
                                   # intervention is named as an adapter that does not hold it (issue #134, review round 8).
@@ -5754,6 +5764,26 @@ def cmd_export(args: argparse.Namespace) -> int:
             print(f"REFUSED: {replayed_arm['read_as']}; the rows it could not put back are "
                   f"{replayed_arm['not_replayed']} (issue #134, review round 14)")
             return 1
+        # The strengths cannot produce a blended tensor either, so the tensors the transplant recorded are put back
+        # the way the evaluation's reconstruction puts them back. The reproduction is read after the write: a
+        # record that blended a tensor this call did not put back is not the edit the artifact would carry
+        # (issue #467, issue #136).
+        replayed_transplant = transplant_arm.replay_recorded_transplant(model, edit_cfg)
+        blended = any(entry.get("blended") for entry in
+                      ((edit_cfg.get("transplant_arm") or {}).get("layers") or {}).values())
+        if blended and not reproduced_recorded_edit(
+                edit_cfg, provenance, stored_rows, loaded, manifest.get("events", []), path="reconstruction",
+                transplant_written=bool(replayed_transplant.get("replayed"))
+                and not replayed_transplant.get("not_replayed")):
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused",
+                                      arm=edit_cfg.get("arm") or args.arm, path=str(out),
+                                      reproduced_recorded_edit=False, transplant_arm_replayed=replayed_transplant,
+                                      **loaded,
+                                      reason="the record names a tensor the transplant wrote that this call could "
+                                             "not put back, so the reconstruction wrote no artifact")
+            print(f"REFUSED: {replayed_transplant['read_as']}; the tensors it could not put back are "
+                  f"{replayed_transplant.get('not_replayed')} (issue #467)")
+            return 1
         reproduced = bool(reproduced)
         # The export reconstructs the edit block, so the artifact's producer is the arm that block records, not
         # the label this command was given (issue #70, PR #95 review round 7). The event names the base this call
@@ -5769,7 +5799,8 @@ def cmd_export(args: argparse.Namespace) -> int:
                                applied_rows=applied_rows, compare_against=recorded, fused_not_read=not_read,
                                # The intervention the edit record names wrote rows the strengths cannot produce, so the
                                # artifact is read as the weights this call put back (issue #134, review round 6).
-                               router_arm_replayed=replayed_arm, **loaded)
+                               router_arm_replayed=replayed_arm, transplant_arm_replayed=replayed_transplant,
+                               **loaded)
         print(f"exported BF16 weights to {out}")
         if not info["ok"]:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
