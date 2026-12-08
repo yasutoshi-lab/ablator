@@ -648,7 +648,9 @@ def artifact_base(manifest: dict) -> tuple[str | None, str | None]:
     """The base the artifact was made from and the commit it was read at (PR #556 review round 2).
 
     The save or export that wrote the artifact records the model and the commit it read when it names a model,
-    the way the capability path reads them. A writer that names no model leaves the run's provenance as the base.
+    the way the capability path reads them. An export streamed shard by shard names only the directory it read,
+    so the base is not verified and none is named (PR #556 review round 3). A writer that names neither leaves the
+    run's provenance as the base.
     """
     producer = next(((e.get("details") or {}) for e in reversed(manifest.get("events", []) or [])
                      if e.get("event") in ("save", "export") and e.get("status") == "ok"
@@ -657,6 +659,8 @@ def artifact_base(manifest: dict) -> tuple[str | None, str | None]:
     if producer.get("model"):
         revision = producer.get("resolved_revision")
         return producer["model"], revision if revision != "local" else None
+    if producer.get("read_from"):
+        return None, None
     return manifest.get("model") or provenance.get("source"), provenance.get("revision")
 
 
@@ -699,7 +703,10 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     # The card names the base the artifact was made from, which a later edit or export can record apart from the
     # run's provenance (PR #556 review round 2).
     manifest = {**manifest, "model": base}
-    base_card = read_base_card(base, revision) if read_base_card else None
+    if base is None:
+        # A base the record cannot verify has no license the card can say the model inherits.
+        license = {"read_as": "the artifact names no verified base", "written_on_card": False}
+    base_card = read_base_card(base, revision) if read_base_card and base is not None else None
     named = hub_card.license_from_card(base_card)
     if not license.get("written_on_card") and named:
         # The run named no license, and the base's own card does: that is the license the derived model inherits

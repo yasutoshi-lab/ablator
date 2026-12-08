@@ -213,3 +213,24 @@ def test_redact_masks_absolute_paths_under_any_root():
     clean, _ = hub_card.redact("read /lustre/proj/x/model and /models/llama, kept: nats/token, a / b, ~/x")
     assert "/lustre" not in clean and "/models/llama" not in clean
     assert "nats/token" in clean and "a / b" in clean
+
+
+def test_a_streamed_export_names_no_base_and_no_license(tmp_path):
+    """PR #556 review round 3: an export that read a directory does not verify which model it came from."""
+    events = recorded("edit", "save", "eval", "capability")
+    events[1]["details"] = {"read_from": "/somewhere/shards"}
+    asked = []
+    m = manifest(events=events, license="mit")
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"w")
+    result = publish.upload(tmp_path, "org/derived", public=False, manifest=m, hub=hub_for(FakeApi(), False),
+                            existing=[], read_base_card=lambda base, revision: asked.append(base))
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert asked == [] and "test/fixture-base" not in ja and "`mit`" not in ja
+    assert result["base_card"]["base"] is None
+
+
+def test_redact_masks_a_path_right_under_the_root():
+    clean, _ = hub_card.redact('{"model": "/models", "w": "/weights"} 1.0 / 0.5')
+    assert "/models" not in clean and "/weights" not in clean and "1.0 / 0.5" in clean

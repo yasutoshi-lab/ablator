@@ -26,11 +26,11 @@ README_JA = "README.md"
 README_EN = "README_EN.md"
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # A path under one of these roots is a place on the machine that ran the run, not something a reader can open.
-# Any absolute path names a place on the machine that ran the run, whatever root it is under (PR #556 review round
-# 2). A path segment inside a URL (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so
-# the slash must not follow a word character, a dot, a colon, a tilde or another slash, and a path needs at least
-# two segments, so a lone `/` in prose is kept.
-LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+/[^\s\"'`<>|,;)\]}]*")
+# Any absolute path names a place on the machine that ran the run, whatever root it is under, including a
+# directory right under the root such as `/models` (PR #556 review rounds 2 and 3). A path segment inside a URL
+# (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so the slash must not follow a word
+# character, a dot, a colon, a tilde or another slash, and a name has to follow it, so a lone `/` in prose is kept.
+LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
 LOCAL_PATH_MARK = "<local path>"
 HOST_MARK = "<host>"
 LOCAL_MODEL_MARK = "<local model>"
@@ -164,12 +164,12 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
     return text, count
 
 
-def _hub_link(name: str | None) -> str:
+def _hub_link(name: str | None, unrecorded: str = "unrecorded") -> str:
     if isinstance(name, str) and HUB_ID.match(name) and not Path(name).exists():
         return f"[{name}](https://huggingface.co/{name})"
     # A base the run loaded from a local path names a place on that machine, not a model a reader can open
     # (PR #556 review round 1).
-    return f"`{LOCAL_MODEL_MARK}`" if name else "`unrecorded`"
+    return f"`{LOCAL_MODEL_MARK}`" if name else f"`{unrecorded}`"
 
 
 def _commit_link(commit: str | None) -> str:
@@ -247,7 +247,7 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
     t = TEXT[lang]
     env = manifest.get("environment") or {}
     base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
-    base_link = _hub_link(base)
+    base_link = _hub_link(base, t["unrecorded"])
     unrecorded = t["unrecorded"]
     out = [metadata.rstrip("\n") + "\n", f"# {title}", "", t["switch"], "",
            t["intro"].format(base=base_link, ablator=t["ablator"].format(
