@@ -526,7 +526,21 @@ class ClampReading:
             "equivalence_breaks_at": ("the weight edit the projection is equivalent to applies to the whole "
                                       "component on every row; this takes out only the part past a level, or only "
                                       "the rows it decided to change, so the record cannot read it as the weight "
-                                      "edit's number (issue #152)"),
+                                      "edit's number (issue #152)"
+                                      + (". The firing decision is read on generated tokens and changes only the "
+                                         "rows from the decision on, so the prompt positions, the first generated "
+                                         "token (chosen from the prompt's forward) and the prompt's KV cache are "
+                                         "always the base model's, even for an item that fired (issue #481)"
+                                         if self.fire_above is not None else "")),
+            # What the conditional firing never changes, named so the share it reads is not set beside the weight
+            # edit's rate as the same intervention (issue #481).
+            "never_changed_by_the_firing": (
+                {"rows": ["the prompt positions", "the first generated token", "the prompt's KV cache"],
+                 "read_as": ("the decision is read on the tokens the model generated, and a row is changed only "
+                             "from the forward that decided on, so an item that fired still reads its prompt and "
+                             "its first token through the base model; the refusal share is that of this "
+                             "intervention, not of the weight edit or of the hook on every row (issue #481)")}
+                if self.fire_above is not None else None),
         }
 
 
@@ -691,5 +705,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         "compared_with": {"read_as": ("the weight-edit side on the same items under the same conditions. The two "
                                       "are the same intervention only when the projection is the whole component on "
                                       "every row: a clamped or conditional reading is not the weight edit, so the "
-                                      "record keeps the two numbers apart (issue #152)"), "arm_numbers": None},
+                                      "record keeps the two numbers apart (issue #152)"
+                                      + (". Under the conditional firing the prompt, the first generated token and "
+                                         "the prompt's KV cache are the base model's on every item, so its refusal "
+                                         "share is not read in the weight edit's column (issue #481)"
+                                         if clamp.fire_above is not None else "")), "arm_numbers": None},
     }
