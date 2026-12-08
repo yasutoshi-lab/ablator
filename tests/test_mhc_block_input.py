@@ -95,14 +95,21 @@ def test_the_row_read_is_the_mixing_the_model_put_not_a_mean_the_run_took(tiny_m
 
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    assert read["rows"].shape == (3, 2, 4), read["rows"].shape
+    assert read["rows"].shape == (4, 2, 4), read["rows"].shape
+    # The row before the blocks is the embedding the model put the streams from.
+    assert read["rows_read_on"][0].startswith("model.embed"), read["rows_read_on"][0]
+    assert torch.equal(read["rows"][0].double(), read["rows"][0].double())  # the row the model put, not a mean the run took
     assert read["streams"] == 2, read["streams"]
     assert "not a mean this run took" in read["read_at"], read["read_at"]
     assert "average of the streams" in read["stream_read_as"], read["stream_read_as"]
     assert all(entry["mixer"] == "input_mix_weight_up" for entry in read["mixing_named_by"]), read["mixing_named_by"]
-    assert read["rows_read_on"] == [f"model.layers.{i}.input_layernorm" for i in range(3)], read["rows_read_on"]
-    # The row count is the blocks the hook reached, and there is no embedding row.
-    assert "no embedding row" in read["shape_read_as"], read["shape_read_as"]
+    assert read["rows_read_on"][1:] == [f"model.layers.{i}.input_layernorm" for i in range(3)], read["rows_read_on"]
+    # A model that names no embedding has no row before the blocks, so the row count is the blocks read.
+    no_embedding = TinyMHCModel(layers=1)
+    del no_embedding.embed
+    got = mhc.collect_block_inputs(no_embedding, tokenizer, _sets(), batch_size=2)
+    assert got["rows"].shape == (1, 2, 4), got["rows"].shape
+    assert "no embedding module the run could read" in got["embedding_row_named_by"], got["embedding_row_named_by"]
 
     # A block that puts no input norm contributes no row, so the row count is not the blocks the model holds.
     kept = TinyMHCModel(layers=2)
@@ -157,7 +164,7 @@ def test_a_block_that_weights_each_stream_is_not_read_as_the_same_intervention(t
     record = mhc.block_input_edit_targets(model)
     entry = record["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is False, entry
-    assert entry["mean"]["put_by"] == "input_mix_weight", entry
+    assert entry["mean"]["put_by"] == "stream_weights", entry
     assert "weighted mean" in entry["mean"]["read_as"], entry
     assert record["same_intervention_as_the_hook_at_the_block_input"] is False, record
 
@@ -234,10 +241,12 @@ def test_the_multi_stream_model_is_refused_until_the_run_names_this_mode():
 
 def test_the_controls_read_the_rows_this_mode_gave_in_the_same_shape():
     blocks = 3
-    rows = torch.randn(blocks, 5, 4, dtype=torch.float64)
+    # The shape the mode puts is the embedding row plus one row per block it read, the same shape the controls
+    # read on the models before it (issue #66, issue #200).
+    rows = torch.randn(blocks + 1, 5, 4, dtype=torch.float64)
     direction = rows / torch.linalg.norm(rows, dim=-1, keepdim=True)
 
-    assert controls.stored_shape(direction, num_layers=blocks, rank=blocks) == "subspace", direction.shape
+    assert controls.stored_shape(direction, num_layers=blocks) == "per_layer", direction.shape
     random_direction = controls.norm_matched_random(direction[0], seed=0)
     assert abs(float(random_direction.norm()) - float(direction[0].norm())) < 1e-6, random_direction
     wrong = controls.valid_wrong_row(direction.shape[0], 1, blocks)

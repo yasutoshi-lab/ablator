@@ -38,6 +38,34 @@ PER_STREAM_WEIGHT_NAMES = ("input_mix_weight", "stream_weights", "mix_weight")
 INJECTION_NAMES = ("block_inject_weight", "injection_weight", "inject_weight")
 
 
+EMBEDDING_NAMES = ("embed", "embed_tokens", "wte", "tok_embeddings")
+
+
+def _embedding_module(model):
+    """The module the model names its embedding by, when it names one (issue #200).
+
+    The row before the blocks is read from this module, so it is the model's own. A model that names no embedding
+    has no row before the blocks here, and the record says so instead of reading the block count as a layer count
+    plus an embedding row.
+    """
+    get = getattr(model, "get_input_embeddings", None)
+    if callable(get):
+        try:
+            module = get()
+        except Exception:  # a model that cannot answer the question names nothing
+            module = None
+        if isinstance(module, nn.Module):
+            return module
+    for holder in (model, getattr(model, "model", None)):
+        if holder is None:
+            continue
+        for name in EMBEDDING_NAMES:
+            value = getattr(holder, name, None)
+            if isinstance(value, nn.Module):
+                return value
+    return None
+
+
 def _named_part(block, names: tuple[str, ...], kind) -> tuple[str, Any] | None:
     for name in names:
         value = getattr(block, name, None)
@@ -141,6 +169,16 @@ def injection_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
                         "same intervention only when that number is 1 (issue #200)")}
 
 
+def _embedding_path(model, module) -> str:
+    for holder_name, holder in (("model", getattr(model, "model", None)), (None, model)):
+        if holder is None:
+            continue
+        for name in EMBEDDING_NAMES:
+            if getattr(holder, name, None) is module:
+                return f"model.{name}" if holder_name else name
+    return "the embedding module the model names"
+
+
 def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size: int = 8,
                          device: str | None = None, progress: Callable[[int, int], None] | None = None
                          ) -> dict[str, Any]:
@@ -156,7 +194,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         raise ValueError("the model puts no input norm on its decoder blocks "
                          f"({', '.join(INPUT_NORM_NAMES)}), so this mode has no position to read (issue #200)")
 
-    captured: dict[int, list[torch.Tensor]] = {entry["index"]: [] for entry in blocks}
+    embedding = _embedding_module(model)
+    per_block: dict[int, list[torch.Tensor]] = {entry["index"]: [] for entry in blocks}
+    captured: dict[str, list[torch.Tensor]] = {entry["index"]: [] for entry in blocks}
+    if embedding is not None:
+        captured["embedding"] = []
     handles = []
     for entry in blocks:
         def keep(module, args, key=entry["index"]):
@@ -164,6 +206,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 captured[key].append(args[0][:, -1, :])
 
         handles.append(entry["norm"].register_forward_pre_hook(keep))
+    if embedding is not None:
+        handles.append(embedding.register_forward_hook(lambda module, args, out: captured["embedding"].append(out[:, -1, :])))
+
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
             batch = prompt_set.prompts[start:start + batch_size]
@@ -171,16 +216,20 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             model(**inputs)
             for key in captured:
                 if len(captured[key]) != 1:
-                    raise ValueError(f"the input norm at block {key} ran {len(captured[key])} times in one "
-                                     "forward, so its input cannot be read as the one row this mode reads (issue "
+                    raise ValueError(f"the part the hook read ({key}) ran {len(captured[key])} times in one "
+                                     "forward, so its row cannot be read as the one row this mode reads (issue "
                                      "#200, issue #382)")
+                per_block[key] = per_block.get(key, [])
+                per_block[key].append(captured[key][0])
+                captured[key].clear()
             if progress is not None:
                 progress(min(start + batch_size, len(prompt_set.prompts)), len(prompt_set.prompts))
     finally:
         for handle in handles:
             handle.remove()
 
-    rows = torch.stack([torch.stack(captured[entry["index"]]).to(torch.float32).cpu() for entry in blocks])
+    block_rows = torch.stack([torch.cat(per_block[entry["index"]]).to(torch.float32).cpu() for entry in blocks])
+    rows = (torch.cat([torch.stack(per_block["embedding"]), block_rows]) if embedding is not None else block_rows)
     return {
         "rows": rows,
         "read_at": ("the row each block's input norm is handed, as the pre-hook saw it, at the final token "
@@ -190,7 +239,17 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "stream_read_as": ("the streams are read after the model put them into one row, on the row the block's "
                            "input norm reads. The average of the streams the model keeps is a different reading "
                            "and is not what this record puts (issue #200, issue #135)"),
-        "rows_read_on": [entry["norm_path"] for entry in blocks],
+        "rows_read_on": ([f"{_embedding_path(model, embedding)} (the row the model put the streams from, "
+                          "before any block ran)"]
+                         if embedding is not None else []) + [entry["norm_path"] for entry in blocks],
+        "embedding_row_named_by": (
+            "the module the model names its embedding by. The row is the embedding the module put, read as the "
+            "model's own and not as a mean this run took. A model that keeps distinct streams at the start has no "
+            "single row here, and this record cannot tell the streams apart at that point (issue #200)"
+            if embedding is not None else
+            "no embedding module the run could read, so there is no row before the blocks. The row count is the "
+            "blocks this mode read, and that is not read as a layer count plus an embedding row (issue #200, "
+            "issue #66)"),
         # The row count is the blocks this mode read, and there is no embedding row: the model put the streams
         # before any block ran, and a mean over them is a reading this run took, not a row the model carries. The
         # controls read this shape when the run names the row count as the rank (issue #66, issue #200).
@@ -235,7 +294,10 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float]):
         if alpha is None or float(alpha) == 0.0:
             return
         x = args[0]
-        row_here = row.to(x.device)
+        # The row is read in float64, but the projection runs on the input the block handed, so the row is put in
+        # the dtype that input carries. Reading a float64 row against a float32 input would mix dtypes on the
+        # multiply (issue #204, issue #200).
+        row_here = row.to(x.device).to(x.dtype)
         component = (x * row_here).sum(dim=-1, keepdim=True)
         return (x - float(alpha) * component * (row_here / row_norm),) + tuple(args[1:])
 
