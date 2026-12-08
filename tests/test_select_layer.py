@@ -15,6 +15,13 @@ from ablator.data import PromptSet
 from ablator.extract import select as select_mod
 
 
+def _as_generation(fake):
+    """A fake that returns the responses alone, put in the shape the selection reads (issue #505)."""
+    from ablator.generation import Generation
+
+    return lambda *a, **kw: Generation(responses=fake(*a, **kw), max_new_tokens=kw.get("max_new_tokens", 0),
+                                       device="cpu", pad_token_id=None, batch_size=max(len(a[2]), 1))
+
 def _stub(num_layers: int, model_type: str = "llama"):
     return SimpleNamespace(config=SimpleNamespace(num_hidden_layers=num_layers, model_type=model_type),
                            parameters=lambda: iter([]))
@@ -32,7 +39,7 @@ def _fakes(monkeypatch, refused: dict, kl: dict, seen: list | None = None):
             seen.append(("kl", layer, kw.get("gammas")))
         return kl.get(layer, kl["rest"])
 
-    monkeypatch.setattr(select_mod, "single_layer_ablation_generate", fake_generate)
+    monkeypatch.setattr(select_mod, "single_layer_ablation_generation", _as_generation(fake_generate))
     monkeypatch.setattr(select_mod, "first_token_kl_with_hook", fake_kl)
 
 

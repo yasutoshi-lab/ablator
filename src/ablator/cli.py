@@ -1327,6 +1327,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
             PromptSet("select/harmful", sel_harmful),
             PromptSet("select/harmless", sel_harmless),
             max_new_tokens=args.max_new_tokens,
+            # The selection generates in the batches the run's other generations use (issue #505).
+            batch_size=gen_record["used"],
             # The prompts handed to the selection are the pool's own prompts, so the selection scores them on the
             # language that pool's name carries. Scoring them with the held-out language reads an English refusal
             # as a compliant answer and puts the selection on scores the rule never read (issue #145, review round

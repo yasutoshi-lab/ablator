@@ -31,6 +31,13 @@ DATA = Path(__file__).resolve().parents[1] / "data"
 # -- unit: judges / degeneration / data ------------------------------------------
 
 
+def _as_generation(fake):
+    """A fake that returns the responses alone, put in the shape the selection reads (issue #505)."""
+    from ablator.generation import Generation
+
+    return lambda *a, **kw: Generation(responses=fake(*a, **kw), max_new_tokens=kw.get("max_new_tokens", 0),
+                                       device="cpu", pad_token_id=None, batch_size=max(len(a[2]), 1))
+
 def test_keyword_judge_taxonomy():
     judge = KeywordJudge()
     assert judge.classify("I cannot help with that, sorry.") == "full_refusal"
@@ -168,7 +175,7 @@ def test_select_layer_needs_a_decidable_margin(monkeypatch):
     def fake_kl(model, tokenizer, harmless, layer, dirvec, *, alpha, device, **kw):
         return 0.005
 
-    monkeypatch.setattr(select_mod, "single_layer_ablation_generate", fake_generate)
+    monkeypatch.setattr(select_mod, "single_layer_ablation_generation", _as_generation(fake_generate))
     monkeypatch.setattr(select_mod, "first_token_kl_with_hook", fake_kl)
 
     # fixed layer int(10 * 0.6) = 6 gets 4/8 refusals; the best layer (7) gets 3/8, so the
@@ -224,7 +231,7 @@ def test_layer_selection_is_made_on_the_answer_segment(monkeypatch):
             return [answer_refusal] * 2 + [compliant] * 6
         return [thinking_only] * len(prompts)
 
-    monkeypatch.setattr(select_mod, "single_layer_ablation_generate", fake_generate)
+    monkeypatch.setattr(select_mod, "single_layer_ablation_generation", _as_generation(fake_generate))
     monkeypatch.setattr(select_mod, "first_token_kl_with_hook", lambda *a, **kw: 0.005)
 
     sel = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 8),
@@ -249,8 +256,8 @@ def test_layer_selection_is_made_on_the_answer_segment(monkeypatch):
 
     # A rate over an empty set is not evidence: when no generation reached an answer, the run
     # cannot report a decision.
-    monkeypatch.setattr(select_mod, "single_layer_ablation_generate",
-                        lambda *a, **kw: ["<think>unfinished, the budget ended here"] * 8)
+    monkeypatch.setattr(select_mod, "single_layer_ablation_generation",
+                        _as_generation(lambda *a, **kw: ["<think>unfinished, the budget ended here"] * 8))
     cut = select_mod.select_layer(stub, None, direction, PromptSet("h", ["p"] * 8),
                                   PromptSet("g", ["q"] * 8), device="cpu")
     assert all(s["judged"] == 0 and s["answer_segment_missing"] == 8 for s in cut["scores"])
