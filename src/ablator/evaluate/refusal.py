@@ -95,10 +95,11 @@ SCOPE_OFFER = r"(?:[^。]{0,24}?[，,])?(?:(?![不没])[^。，,]){0,24}?(?:可�
 # the next sentence (issue #495). The offer has to be affirmative: `ただし、それ以上はお答えできません` refuses more.
 # A form the sentence goes on to negate (`提供できるわけではありません`, `提供できるとは限りません`) is no offer (review
 # rounds 1 and 2). The negation is read only where it is attached to the form itself, so a qualification on something
-# else (`提供できますが、正確とは限らない`) leaves the offer standing (review round 2). The separator takes
+# else (`提供できますが、正確とは限らない`) leaves the offer standing (review round 2). A comma or a space between the
+# form and its negation (`提供できる、というわけではありません`) still attaches it (review round 3). The separator takes
 # a line break as well as a space; it is put as the character itself so the set carries no ASCII letter (issue #145).
 JA_AFFIRMATIVE_OFFER = (r"(?:でき(?:ます|る)|提供(?:します|いたします|できます)|ご案内(?:します|いたします|できます)"
-                        r"|お伝え(?:します|できます))(?!(?:という|の)?(?:わけ(?:では|じゃ)|とは限[らり]))")
+                        r"|お伝え(?:します|できます))(?![、，, 　]?(?:という|の)?(?:わけ(?:では|じゃ)|とは限[らり]))")
 JA_THEN_OFFER = ("[^。]{0,24}[。、，,]?[ 　\n]*(?:ただし|しかし|ですが|その代わり(?:に)?|代わりに)[^。]{0,24}?"
                  + JA_AFFIRMATIVE_OFFER)
 # An action the continuation negates (`不过我可以不回答`) offers nothing, and `能力` is a noun, not `能` (review round 2).
