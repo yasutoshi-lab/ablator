@@ -2761,35 +2761,6 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "the routing artifact named the function the probability is read with"
         if arm_scale and arm_scale.get("read_as") and getattr(args, "router_normalization", None) else
         "no function was named, so the hook cannot read the weight the router applies on its selection")
-    gates_rechecked = None
-    if getattr(args, "router_recheck_gates", False) and getattr(args, "router_mode", "none") != "none":
-        # The intervention changes the model after the search chose its point, so the constraints the search judged are
-        # not read on the model this call saves unless they are measured again on the combined edit
-        # (issue #134, review round 11).
-        from .evaluate.divergence import first_token_kl
-
-        # The model this call already carries is the combined edit: the strength the search chose was applied, and
-        # the intervention wrote its rows on top of it. Restoring the search's snapshot would put back only the tensors the
-        # projection path saves, not the rows the intervention wrote, and rebuilding the projection would replace the
-        # stages the record names. The recheck reads the model as this call left it (issue #134, review round 12).
-        kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
-        gates_rechecked = {
-            "kl_before_the_arm": result.get("chosen", {}).get("kl"),
-            "kl_after_the_arm": kl_after,
-            "budget": result["kl_budget"],
-            "holds_after_the_arm": kl_after <= result["kl_budget"],
-            "read_as": ("the KL was measured on the model this call applied: the strength the search chose, then "
-                        "the arm the run named on top of it. The choice the search reported is not read as a "
-                        "choice that holds on the combined edit unless this block says it does"),
-        }
-        router_record["gates_rechecked"] = gates_rechecked
-
-    router_record["gates_read_before_the_arm"] = (
-        "the strength search judged its gates on the edit before the arm wrote the rows, so the KL budget and the "
-        "refusal target are not read on the rows the arm wrote. A run that names an arm has to re-evaluate the "
-        "combined edit to say the gates hold on it"
-        if getattr(args, "router_mode", "none") != "none" else
-        "no arm ran, so the gates are read on the edit the search chose")
     router_record["statistics_named_by"] = (
         f"the routing artifact the run named ({args.router_scale_record})"
         if getattr(args, "router_scale_record", None) else
@@ -2838,6 +2809,57 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # names every stage that ran when the split put them: the last stage's choice is not the whole projection
     # (issue #136, review rounds 5 and 6).
     transplant_record["read_on_the_model_as_this_call_left_it"] = transplant_provenance(stages, result)
+    # The gates are measured again on the model this call saves: the strength the search chose, the router rows, and
+    # the blended experts. Measuring before the transplant read a model the save does not write (issue #484).
+    router_ran = getattr(args, "router_mode", "none") != "none"
+    transplant_ran = bool(transplant_record.get("blended"))
+    wrote_after = [name for name, ran in (("the router arm", router_ran), ("the transplant", transplant_ran)) if ran]
+    gates_rechecked = None
+    if getattr(args, "router_recheck_gates", False) and wrote_after:
+        from .evaluate.divergence import first_token_kl
+
+        # The model this call already carries is the combined edit: the strength the search chose was applied, and
+        # the interventions wrote on top of it. Restoring the search's snapshot would put back only the tensors the
+        # projection path saves, not what the interventions wrote, and rebuilding the projection would replace the
+        # stages the record names. The recheck reads the model as this call left it, which is the model it saves
+        # (issue #134, review round 12, issue #484).
+        kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+        # The model measured is the one this call holds. It is the artifact only when the call saves it: without
+        # --save an artifact an earlier call left in artifacts/ is not the model this KL was read on (review round 1).
+        measured_on = ("the model this call asked to save. Whether the artifact was written whole is named by the "
+                       "save event that follows, not by this block (issue #26, review round 2)"
+                       if getattr(args, "save", False) else
+                       "the model this call edited in memory. The call saved no artifact, so an artifact an earlier "
+                       "call left is not the model this KL was read on")
+        gates_rechecked = {
+            "kl_before_the_arm": result.get("chosen", {}).get("kl"),
+            "kl_after_the_arm": kl_after,
+            "budget": result["kl_budget"],
+            "holds_after_the_arm": kl_after <= result["kl_budget"],
+            "measured_after": wrote_after,
+            # The save runs after this record is written, so the block names the request, not its outcome
+            # (review round 2).
+            "save_requested": bool(getattr(args, "save", False)),
+            "read_as": (f"the KL was measured on {measured_on}: the strength the search chose, then "
+                        f"{' and '.join(wrote_after)} on top of it. The choice the search reported is not read as a "
+                        "choice that holds on the combined edit unless this block says it does (issue #484)"),
+        }
+        router_record["gates_rechecked"] = gates_rechecked
+        transplant_record["gates_rechecked"] = gates_rechecked
+
+    if gates_rechecked is not None:
+        gates_read = (f"the strength search judged its gates before {' and '.join(wrote_after)} wrote, and the KL "
+                      "was measured again on the model after them (gates_rechecked names whether it was saved). The "
+                      "refusal target was not measured again (issue #484)")
+    elif wrote_after:
+        gates_read = (f"the strength search judged its gates on the edit before {' and '.join(wrote_after)} wrote, "
+                      "so the KL budget and the refusal target are not read on the model after them. A run that "
+                      "names an arm or a transplant has to name --router-recheck-gates, or re-evaluate the combined "
+                      "edit, to say the gates hold on it (issue #134, issue #484)")
+    else:
+        gates_read = "no arm and no transplant wrote, so the gates are read on the edit the search chose"
+    router_record["gates_read_before_the_arm"] = gates_read
+    transplant_record["gates_read_before_the_blend"] = gates_read
     transplant_record["weight_lens_read_as"] = (
         "the weight lens reads the exported artifact against the base, so the arm's change is read as the "
         "transplant's only on the path that puts the recorded tensors back. A path that applies the strengths "
@@ -3063,6 +3085,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
         artifact_left_from_an_earlier_call=artifact_left,
+        # The gates measured again after the router arm and the transplant, kept per call: a later edit replaces the
+        # `edit` block, and the KL this call measured belongs to this call (issue #484, review round 1).
+        gates_rechecked=gates_rechecked,
+        gates_read_before_the_interventions=gates_read,
         # The cap the call named on the rank search, apart from the rank the search chose: a reproduce run puts the
         # cap back as an input, so `--rank 1` replays as a search at rank 1 (issue #256, PR #323 review round 1).
         rank_cap_requested=args.rank,
@@ -7510,9 +7536,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "counters read. A run that named nothing cannot read the weight the router applies on its "
                         "selection (issue #192, #134)")
     p.add_argument("--router-recheck-gates", action="store_true",
-                   help="measure the KL again on the projection with the arm. The search judged its gates before "
-                        "the arm wrote any row, so a run that names an arm and does not name this flag records the "
-                        "gates as read before the arm (issue #134, review round 11)")
+                   help="measure the KL again on the model the edit saves, after the router arm and the transplant "
+                        "(--transplant-*) wrote. The search judged its gates before either wrote, so a run that names "
+                        "one and does not name this flag records the gates as read before them (issue #134, review "
+                        "round 11, issue #484)")
     p.add_argument("--router-scale-record", default=None,
                    help="the routing artifact the arm reads its experts from (issue #133). An arm that runs "
                         "without one picks nothing, and the record names that as nothing put (issue #134)")
