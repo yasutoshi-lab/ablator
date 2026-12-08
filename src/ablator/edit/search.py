@@ -2094,6 +2094,8 @@ class StrengthSearch:
         tests_read = self.m_tests + sum(len(t["trials"]) for t in shape_trials)
         if not candidates:
             self._restore()
+            # No point was chosen, so no rows are the chosen point's (issue #503).
+            self.rows_by_layer = None
             return {
                 "alpha_attn": None, "alpha_mlp": None, "kernel": None, "shape_trials": shape_trials,
             "alpha_in": None, "targets": getattr(self, "targets", "out"),
@@ -2124,6 +2126,9 @@ class StrengthSearch:
                                          max(len(pool), planned_m_tests))
         best = decision["picked"]
         self._restore()
+        # The searcher's rows are the winner's, not the last trial's: a caller that reads `rows_by_layer` after the
+        # search reads the rows the chosen point was measured on (issue #503).
+        self.rows_by_layer = dict(best.get("rows_by_layer") or {}) or None
         return {
             "alpha_attn": best["alpha_attn"],
             "alpha_mlp": best["alpha_mlp"],

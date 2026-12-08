@@ -1963,6 +1963,20 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     return seeded
 
 
+def final_rows_by_layer(result: dict, searcher_rows: dict | None) -> dict | None:
+    """The rows each layer of the final edit is projected against (issue #503).
+
+    A shape search names the winner's own rows: a winner that read one row per layer names them, and a winner that
+    read one row or a span names none. The searcher's `rows_by_layer` is whatever the last shape trial put, so after
+    a shape search it is not read: a `per_layer` trial that ran last would put a row per layer on a winner that
+    holds one row, and the edit would read no row on any layer. A run with no shape search reads the searcher's own
+    rows, which the fixed acquisition put.
+    """
+    if "rows_by_layer_of_winner" in result or "shape_trials" in result:
+        return dict(result.get("rows_by_layer_of_winner") or {}) or None
+    return searcher_rows
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -2649,7 +2663,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             result["alpha_attn"], result["alpha_mlp"], kernel,
             final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result),
             excluded=search.excluded["excluded"],
-            rows_by_layer=result.get("rows_by_layer_of_winner") or search.rows_by_layer,
+            rows_by_layer=final_rows_by_layer(result, search.rows_by_layer),
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
