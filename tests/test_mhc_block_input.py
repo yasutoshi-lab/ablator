@@ -2245,7 +2245,10 @@ class NothingBufferOnPathBlock(nn.Module):
     def forward(self, x):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
-        return x + self.input_layernorm(self.stream_stat(row)).unsqueeze(-2)
+        # The state module is run at the row as the block hands it, so the input is read at the shape the module
+        # takes (issue #200, review round 27).
+        row = self.stream_stat(row.reshape(row.shape[0], self.hidden)).reshape(row.shape)
+        return x + self.input_layernorm(row).unsqueeze(-2)
 
 
 class TiedWeightBlock(nn.Module):

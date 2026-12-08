@@ -319,6 +319,7 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
             "put_by": block_entry["mixer_name"],
             "weights_read_from": path,
             "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
             "read_at_the_forward": observed["read_as"],
             "read_as": ("the row matched the mean of this module's outputs at the forwards the run read, but the "
                         f"module named as the mixer is a {type(block_entry['mixer']).__name__}, and the run cannot "
