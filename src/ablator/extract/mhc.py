@@ -511,7 +511,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             base = per_block[key][0]
             eps = torch.finfo(precisions.get(key, torch.float32)).eps
             tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
-            expected = perturb[key].mean(dim=1).reshape(1, -1).to(torch.float32)
+            # The row the norm is handed is one row wide, so the change is read as the mean of the perturbation
+            # over the streams, not as the perturbation itself (issue #200, review round 5).
+            expected = perturb[key].mean(dim=-2).reshape(-1).to(torch.float32)
             residual = max(float((probe_rows[key][item] - base[item] - expected).norm().detach())
                            for item in range(base.shape[0]))
             topology[key] = {"read_as_linear": residual <= tol, "residual": residual, "tolerance_named": tol,
