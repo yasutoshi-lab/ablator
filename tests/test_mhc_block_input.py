@@ -2044,16 +2044,17 @@ def test_the_probe_put_back_the_buffers_at_the_objects_the_model_aliases(tiny_mo
     aliased = nn.BatchNorm1d(4)
     aliased._buffers["running_mean"] = block.norm_with_state._buffers["running_mean"]
     held = block.norm_with_state._buffers["running_mean"]
+    start = {(module, name): value.clone() for module, name, value in buffers_of(block)}
 
-    torch.manual_seed(4)
-    for module, name, value in buffers_of(block):
-        module._buffers[name] = value.clone()
+    # The state is put back in place here so the test reads the object the model carries, not a clone this file
+    # assigned before the run (issue #200, review round 24).
+    for (module, name), value in start.items():
+        module._buffers[name].copy_(value)
     mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
     after_collection = block.norm_with_state._buffers["running_mean"].clone()
 
-    torch.manual_seed(4)
-    for module, name, value in buffers_of(block):
-        module._buffers[name] = value.clone()
+    for (module, name), value in start.items():
+        module._buffers[name].copy_(value)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     assert block.norm_with_state._buffers["running_mean"] is held, block.norm_with_state._buffers
     assert aliased._buffers["running_mean"] is held, aliased._buffers
@@ -2072,7 +2073,7 @@ def test_the_perturbation_count_is_read_from_the_block_the_record_names(tiny_mod
     probed = read["mixing_named_by"][0]["path_read_at_the_probe"]
     skipped = read["mixing_named_by"][1]["path_read_at_the_probe"]
     assert skipped["read_as_linear"] is False, skipped
-    assert "cannot read it as the streams stacked" in skipped["read_as"], skipped
+    assert "could not be read as the streams stacked at the items the run collected" in skipped["read_as"], skipped
     assert probed["perturbations_read"] == 4, probed
     assert probed["batches_read"] == 1, probed
     assert probed["read_as_linear"] is True, probed
