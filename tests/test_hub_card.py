@@ -470,3 +470,14 @@ def test_the_table_lists_the_tasks_the_run_asked_for_without_subtasks():
                              "gsm8k_cot": {"before": 0.5, "after": 0.48, "delta_pp": -2.0},
                              "mmlu": {"before": 0.6, "after": 0.59, "delta_pp": -1.0}}}
     assert [row[0] for row in hub_card.bench_rows(capability)] == ["mmlu", "gsm8k_cot"]
+
+
+def test_windows_paths_are_masked():
+    """PR #556 review round 17: a run made on Windows records drive-letter and UNC paths."""
+    for path in (r"C:\Users\alice\models\base", "C:\\\\Users\\\\alice\\\\models", "D:/data/base",
+                 r"\\server\share\models", "\\\\\\\\server\\\\share\\\\models"):
+        text, count = hub_card.redact(f'{{"path": "{path}"}}')
+        assert "alice" not in text and "server" not in text and "data/base" not in text, (path, text)
+        assert count == 1
+    kept, count = hub_card.redact("ratio 3:1 at https://example.org/a and time 12:30")
+    assert count == 0 and kept == "ratio 3:1 at https://example.org/a and time 12:30"

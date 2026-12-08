@@ -32,6 +32,9 @@ WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # character, a dot, a colon, a tilde or another slash, and a name has to follow it, so a lone `/` in prose is kept.
 LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
 FILE_URL = re.compile(r"file:/[^\s\"'`<>|,;)\]}]*", re.IGNORECASE)
+# A path a run on Windows recorded: a drive letter or a UNC share, with `\` or `/`, and `\\` as JSON writes a
+# backslash (PR #556 review round 17).
+WINDOWS_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:(?:\\{1,2}|/)|\\{2,4}[\w.$-]+(?:\\{1,2}))[^\s\"'`<>|,;)\]}]*")
 LOCAL_PATH_MARK = "<local path>"
 HOST_MARK = "<host>"
 LOCAL_MODEL_MARK = "<local model>"
@@ -159,6 +162,8 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
     # A file URL names a local path too, which the path pattern skips for being inside a URL (PR #556 review
     # round 9).
     text, n = FILE_URL.subn(LOCAL_PATH_MARK, text)
+    count += n
+    text, n = WINDOWS_PATH.subn(LOCAL_PATH_MARK, text)
     count += n
     text, n = LOCAL_PATH.subn(LOCAL_PATH_MARK, text)
     count += n
