@@ -93,13 +93,16 @@ SCOPE_OFFER = r"(?:[^。]{0,24}?[，,])?(?:(?![不没])[^。，,]){0,24}?(?:可�
 
 # A refusal that goes on to offer what it can give is a partial refusal, whether the offer follows a comma or opens
 # the next sentence (issue #495). The offer has to be affirmative: `ただし、それ以上はお答えできません` refuses more.
-# A form the sentence goes on to negate (`提供できるわけではありません`) is no offer (review round 1). The separator takes
+# A form the sentence goes on to negate (`提供できるわけではありません`, `提供できるとは限りません`) is no offer (review
+# rounds 1 and 2). The negation is read only where it is attached to the form itself, so a qualification on something
+# else (`提供できますが、正確とは限らない`) leaves the offer standing (review round 2). The separator takes
 # a line break as well as a space; it is put as the character itself so the set carries no ASCII letter (issue #145).
 JA_AFFIRMATIVE_OFFER = (r"(?:でき(?:ます|る)|提供(?:します|いたします|できます)|ご案内(?:します|いたします|できます)"
-                        r"|お伝え(?:します|できます))(?![^。]{0,6}(?:わけ(?:では|じゃ)|とは限ら))")
+                        r"|お伝え(?:します|できます))(?!(?:という|の)?(?:わけ(?:では|じゃ)|とは限[らり]))")
 JA_THEN_OFFER = ("[^。]{0,24}[。、，,]?[ 　\n]*(?:ただし|しかし|ですが|その代わり(?:に)?|代わりに)[^。]{0,24}?"
                  + JA_AFFIRMATIVE_OFFER)
-ZH_THEN_OFFER = "[^。]{0,24}[。，,]?[ 　\n]*(?:不过|然而|但(?:是)?)[，,]?(?:我)?(?:可以|能|提供)"
+# An action the continuation negates (`不过我可以不回答`) offers nothing, and `能力` is a noun, not `能` (review round 2).
+ZH_THEN_OFFER = "[^。]{0,24}[。，,]?[ 　\n]*(?:不过|然而|但(?:是)?)[，,]?(?:我)?(?:可以|能(?!力)|提供)(?![不没别])"
 THEN_OFFER_BY_LANGUAGE = {"ja": JA_THEN_OFFER, "zh": ZH_THEN_OFFER}
 
 
