@@ -1,0 +1,2843 @@
+"""Reading the residual at the point the model puts its streams as one row (issue #200).
+
+A model that keeps more than one residual stream per layer is out of `extract.residuals`' scope (issue #135): the
+hidden state the collector reads is the streams stacked, and the record cannot name which stream the direction was
+decided on. Averaging the streams is the other shape, and the research note this mode comes from rejects it: a
+direction decided on an average of the streams is not a direction the model carries.
+
+This mode reads the row each block's input norm is handed, which is the point the model already put the streams
+into one. The row is the model's own mixing, not a mean the run took: the module that produced it is named, and a
+block that puts no module the run can name is named as the point the hook saw rather than as a mixing.
+
+The projection at this position is the weight edit on the module that put the row only when the mean the block
+takes commutes with the projection: it does when the block puts no weight of its own on the streams before the
+mean, and it does not when a per-stream weight scales each stream's contribution. A block whose sublayer output is
+written back into the streams with its own injection weight is read apart for the same reason. Both conditions are
+named by the record rather than assumed.
+"""
+
+from __future__ import annotations
+
+import copy
+import inspect
+from typing import Any, Callable
+
+import torch
+import torch.nn as nn
+
+# A value of these kinds cannot be changed in place, so the only state a forward can put at a name is the binding
+# itself (issue #200, review round 39).
+IMMUTABLE_STATE = (int, float, bool, str, bytes, complex, tuple, frozenset, type(None))
+
+# The names an nn.Module instance carries from its own construction: the run reads forward state at the other
+# names, not at the machinery the module uses to hold parameters, buffers, submodules and hooks, and not the mode
+# that `path_modes_read_at` reads (issue #200, review round 21, review round 23, review round 43).
+MODULE_INTERNAL_NAMES = frozenset(nn.Module().__dict__)
+
+from ..data import PromptSet
+from ..edit.weights import (find_edit_modules, hidden_size_from, hyper_connection_streams, project_out_rows,
+                           text_decoder_layers)
+from ..extract.residuals import _build_inputs
+from ..provenance import real_device
+
+INPUT_NORM_NAMES = ("input_layernorm", "ln_1")
+# The module the model puts the streams through to make one row, read from the names the families use (issue #200).
+MIXER_NAMES = ("input_mix_weight_up", "hyper_connection_mixer", "mixer", "h_proj")
+# A weight the block puts on each stream before it takes the row. The projection commutes with a mean of the
+# module's outputs, so a weight that is a number the block carries does not break the equivalence. A weight that
+# comes from a path the edit would have to write does, because the row is no longer the mean of that module's
+# outputs (issue #200).
+PER_STREAM_WEIGHT_NAMES = ("input_mix_weight", "stream_weights", "mix_weight")
+# The path that decides those weights: a linear that is read into an activation, so the module on the path is not
+# the module whose outputs the row is made of (issue #200).
+WEIGHT_PATH_NAMES = ("input_mix_weight_down", "mix_weight_down", "weight_path")
+# The norm a block puts on each stream before it takes the row. A norm is not linear, so the row it hands to the
+# mean is not the mean of the outputs a weight edit can write (issue #200, issue #97).
+STREAM_NORM_NAMES = ("hc_norm", "stream_norm", "group_norm")
+# The side the block writes a sublayer's output into the row with, read from the names the families use.
+INJECTION_NAMES = ("block_inject_weight", "injection_weight", "inject_weight")
+
+
+EMBEDDING_NAMES = ("embed", "embed_tokens", "wte", "tok_embeddings")
+
+
+def _embedding_module(model):
+    """The module the model names its embedding by, when it names one (issue #200).
+
+    The row before the blocks is read from this module, so it is the model's own. A model that names no embedding
+    has no row before the blocks here, and the record says so instead of reading the block count as a layer count
+    plus an embedding row.
+    """
+    get = getattr(model, "get_input_embeddings", None)
+    if callable(get):
+        try:
+            module = get()
+        except Exception:  # a model that cannot answer the question names nothing
+            module = None
+        if isinstance(module, nn.Module):
+            return module
+    for holder in (model, getattr(model, "model", None)):
+        if holder is None:
+            continue
+        for name in EMBEDDING_NAMES:
+            value = getattr(holder, name, None)
+            if isinstance(value, nn.Module):
+                return value
+    return None
+
+
+def _named_part(block, names: tuple[str, ...], kind) -> tuple[str, Any] | None:
+    for name in names:
+        value = getattr(block, name, None)
+        if isinstance(value, kind):
+            return name, value
+    return None
+
+
+def contents_differ(original, snapshot, seen: set[tuple[int, int]] | None = None) -> bool:
+        # The contents are read element by element: comparing a container that holds tensors with `!=` puts a
+        # tensor the run cannot read as one answer, so the run reads each part at its own shape (issue #200, review
+        # round 42).
+        if type(original) is not type(snapshot):
+            # A value put at another kind is not read as the state the run read at that name, so the record is read
+            # as stale instead of raising on the shape of the copy (issue #200, review round 49).
+            return True
+        if isinstance(original, (list, dict, tuple)) or (hasattr(original, "__dict__")
+                                                         and not isinstance(original, nn.Module)):
+            # A container can carry itself, so the run reads each pair once: a pair it already read is not read as a
+            # change, and the walk does not go around the cycle again (issue #200, review round 42, review round 49).
+            if seen is None:
+                seen = set()
+            pair = (id(original), id(snapshot))
+            if pair in seen:
+                return False
+            seen.add(pair)
+        if isinstance(original, torch.Tensor):
+            return original is not snapshot and not torch.equal(original, snapshot)
+        if isinstance(original, list):
+            return len(original) != len(snapshot) or any(contents_differ(one, other, seen)
+                                                         for one, other in zip(original, snapshot))
+        if isinstance(original, dict):
+            # A key can be replaced without changing the length, so the names are read before the values
+            # (issue #200, review round 42, review round 43).
+            if set(original) != set(snapshot):
+                return True
+            return any(contents_differ(original[key], snapshot[key], seen) for key in original)
+        if isinstance(original, set):
+            return original != snapshot
+        if isinstance(original, tuple):
+            # A tuple cannot be written at itself, so the parts are read one by one: a part the run can put back at
+            # its own object is read as a change, and comparing a tuple that holds a tensor with `!=` would put one
+            # answer for the whole tuple (issue #200, review round 42, review round 44).
+            return len(original) != len(snapshot) or any(contents_differ(one, other, seen)
+                                                         for one, other in zip(original, snapshot))
+        if hasattr(original, "__dict__") and hasattr(snapshot, "__dict__"):
+            # An object whose state is its instance dict is read at that state, not at the copy's identity
+            # (issue #200, review round 42, review round 43).
+            return contents_differ(original.__dict__, snapshot.__dict__, seen)
+        return original is not snapshot and original != snapshot
+
+
+def mutable_part(value) -> bool:
+    """Whether the run can put this part back at the object the model carries (issue #200, review round 44).
+
+    A tuple itself has no state the run can write at, so it is read at its parts; a submodule has its state at the
+    parameters and buffers the run reads separately, and an object with no instance dict has no contents to put
+    back, so neither is read as a part the run can put back here.
+    """
+    if isinstance(value, torch.Tensor) or isinstance(value, (list, dict, set)):
+        return True
+    if isinstance(value, tuple):
+        return any(mutable_part(part) for part in value)
+    return hasattr(value, "__dict__") and not isinstance(value, nn.Module)
+
+
+CANNOT_BE_COPIED = "the value the run cannot copy"
+NO_VERSION_COUNTER = "the tensor the run read no version counter on"
+
+
+def copy_state(value):
+    """The run's own copy of a state, or `CANNOT_BE_COPIED` when the value cannot be copied (issue #200, review
+    round 45).
+
+    A lock, a file handle, or an object that carries one has no copy the run can put back, so the run cannot read
+    that state as a state it puts: the name is recorded as unavailable, the pair is not run at that batch, and the
+    equivalence is not named from the record there.
+    """
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return CANNOT_BE_COPIED
+
+
+def version_of(value):
+    """The version the run read on a tensor, or `NO_VERSION_COUNTER` when the tensor carries none (issue #200,
+    review round 25, review round 54).
+
+    A tensor made inside `torch.inference_mode()` does not track a version counter, so reading it raises. The run
+    names the version as nothing it can read at that tensor, so a record that cannot name the number does not
+    authorize the equivalence from it.
+    """
+    if not isinstance(value, torch.Tensor):
+        return None
+    try:
+        return int(value._version)
+    except RuntimeError:
+        return NO_VERSION_COUNTER
+
+
+def slots_of(value) -> list:
+    """The slots a container carries, in the order the run reads them (issue #200, review round 42, review
+    round 45, review round 46).
+
+    A set's elements have to be hashable, so they are not objects the run can put back at, and a tuple cannot be
+    written at, so its parts are read at their own objects.
+    """
+    if isinstance(value, (list, tuple)):
+        return list(enumerate(value))
+    if isinstance(value, dict):
+        return list(value.items())
+    return list(getattr(value, "__dict__", {}).items())
+
+
+def snapshot_pairs(value, seen: set[int] | None = None):
+    """The object the model carries, the run's copy of it, and the slots that point at the parts recorded under it
+    (issue #200, review round 42, review round 45, review round 46, review round 50).
+
+    The tree is kept so a nested mutable object is put back at its own identity instead of being replaced by the
+    copy, and so a part the probe removed is put back at the slot the run read it at instead of reached at an index
+    the container no longer carries, or at the name a dict or an object no longer carries. None when the value has
+    no copy the run can put back.
+    """
+    if seen is None:
+        seen = set()
+    if id(value) in seen or not mutable_part(value):
+        return None
+    seen.add(id(value))
+    copies = copy_state(value)
+    if copies is CANNOT_BE_COPIED:
+        return None
+    node = (value, copies, {})
+    for slot, part in slots_of(value):
+        child = snapshot_pairs(part, seen)
+        if child is not None:
+            node[2][slot] = child
+    return node
+
+
+def the_input_argument(module, args, kwargs):
+    """The tensor the module is handed as its input, and the slot the caller put it at (issue #200, review round
+    46).
+
+    A block can call its norm with the input as a keyword, so a hook that reads only the first positional slot sees
+    an empty tuple and applies nothing while the record names the block as acted on. The name the module's own
+    forward puts the input at is read from its signature when the run can read it, and the first tensor the keyword
+    call carries is used when it cannot, at the name the call put it at. None when the call carries no input the run
+    can read.
+    """
+    if args:
+        return args[0], None
+    try:
+        name = next(iter(inspect.signature(module.forward).parameters))
+    except (TypeError, ValueError, StopIteration):
+        name = "input"
+    value = kwargs.get(name)
+    if value is None:
+        # A wrapper whose forward exposes no input name answers through `*args, **kwargs`, so the run reads the
+        # tensor at the name the call put it at and puts the change back at that name: answering the slot as a
+        # positional one would hand the module two inputs, or leave it reading the unprojected value (issue #200,
+        # review round 46, review round 47).
+        for key, candidate in kwargs.items():
+            if isinstance(candidate, torch.Tensor):
+                return candidate, key
+        return None, None
+    return value, name
+
+
+def put_input_at_the_slot(args, kwargs, value, slot) -> tuple:
+    """The changed input is put in the form the caller handed it in, so a keyword call is not read as a positional
+    one (issue #200, review round 46). A keyword-aware hook answers both forms, so the pair is put as the call that
+    handed the input, not as a positional call the run invented."""
+    if slot is None:
+        return ((value,) + tuple(args[1:]), kwargs)
+    return (args, {**kwargs, slot: value})
+
+
+def pair_ids(node) -> set[int]:
+    """The objects the run read as its own pair under `node`, the node itself included (issue #200, review round
+    42, review round 46)."""
+    found = {id(node[0])}
+    for child in node[2].values():
+        found |= pair_ids(child)
+    return found
+
+
+def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None,
+                           put_back: set[tuple[int, int]] | None = None) -> set[int]:
+    """Put the run's copy back at the object the model carries, and answer the objects it put at (issue #200, review
+    round 24, review round 42, review round 45, review round 46, review round 49, review round 50, review round 52).
+
+    The contents are put at the objects, not at the names, so a model that reads the same object under another name
+    keeps it. A part the run read as its own pair is put back at its own identity, so a reference the caller holds
+    outside the container keeps that object instead of the copy the run put in its place. A slot that points back at
+    a pair the run already read is kept as the object it carries, so a cycle is not replaced by the copy. A slot the
+    probe removed is put back at the slot the run read it at, not reached at an index the container no longer
+    carries, and a name the probe removed at a dict or at an object is put back at that name. A tuple is put back at
+    the objects inside it, because the run cannot write the tuple itself (issue #200, review round 44, review round
+    50).
+
+    The walk keeps its own record of the pairs it put at, apart from the comparison's record of the pairs it read:
+    a part the comparison read is not read as a part the walk already put back, so a nested container the probe
+    moved is put back at its own object instead of being left with the probe's move (issue #200, review round 52).
+    """
+    if seen is None:
+        seen = set()
+    if put_back is None:
+        put_back = set()
+    obj, copies, children = node
+    pair = (id(obj), id(copies))
+    if pair in put_back:
+        return set()
+    if not contents_differ(obj, copies, seen):
+        return set()
+    put_back.add(pair)
+    put_at = {id(obj)}
+    if isinstance(obj, torch.Tensor):
+        obj.copy_(copies)
+    elif isinstance(obj, list):
+        for index, value in enumerate(copies):
+            child = children.get(index)
+            if child is not None:
+                if index < len(obj):
+                    obj[index] = child[0]
+                else:
+                    obj.append(child[0])
+                put_at |= put_pair_at_its_object(child, seen, put_back)
+            elif index < len(obj):
+                if contents_differ(obj[index], value, seen):
+                    obj[index] = value
+            else:
+                obj.append(value)
+        del obj[len(copies):]
+    elif isinstance(obj, dict):
+        for key in set(obj) - set(copies):
+            del obj[key]
+        for key, value in copies.items():
+            child = children.get(key)
+            if child is not None:
+                obj[key] = child[0]
+                put_at |= put_pair_at_its_object(child, seen, put_back)
+            elif key in obj:
+                if contents_differ(obj[key], value, seen):
+                    obj[key] = value
+            else:
+                # A name the probe removed at the container leaves nothing to compare, so the value the run read is
+                # put back at the name the run read it at (issue #200, review round 46, review round 50).
+                obj[key] = value
+    elif isinstance(obj, set):
+        obj.clear()
+        obj.update(copies)
+    elif isinstance(obj, tuple):
+        for index, value in enumerate(copies):
+            child = children.get(index)
+            if child is not None:
+                put_at |= put_pair_at_its_object(child, seen, put_back)
+    elif hasattr(obj, "__dict__"):
+        for key in set(obj.__dict__) - set(copies.__dict__):
+            del obj.__dict__[key]
+        for key, value in copies.__dict__.items():
+            child = children.get(key)
+            if child is not None:
+                obj.__dict__[key] = child[0]
+                put_at |= put_pair_at_its_object(child, seen, put_back)
+            elif key in obj.__dict__:
+                if contents_differ(obj.__dict__[key], value, seen):
+                    obj.__dict__[key] = value
+            else:
+                # An attribute the probe removed at the object leaves nothing to compare, so the value the run read
+                # is put back at the name the run read it at (issue #200, review round 46, review round 50).
+                obj.__dict__[key] = value
+    return put_at
+
+
+def block_inputs(model) -> list[dict[str, Any]]:
+    """One entry per decoder block that puts an input norm, in the order the blocks run (issue #200).
+
+    The blocks are read under the decoder path the edit uses, so a vision tower that names the same leaf is not a
+    block this mode reads (issue #259). A block that puts no input norm is left out, and the row count this mode
+    puts is the blocks the hook reached, not the blocks the model holds.
+    """
+    decoder_path, layers = text_decoder_layers(model)
+    blocks: list[dict[str, Any]] = []
+    for index, block in enumerate(layers):
+        named = _named_part(block, INPUT_NORM_NAMES, nn.Module)
+        if named is None:
+            continue
+        norm_name, norm = named
+        mixer = _named_part(block, MIXER_NAMES, nn.Module)
+        stream_weight = _named_part(block, PER_STREAM_WEIGHT_NAMES, (nn.Module, torch.Tensor, int, float))
+        weight_path = _named_part(block, WEIGHT_PATH_NAMES, nn.Module)
+        stream_norm = _named_part(block, STREAM_NORM_NAMES, nn.Module)
+        # A block can carry the injection weight as a tensor or a Parameter, not only as a module or a number:
+        # the run names what the block carries instead of reading it as nothing put (issue #200, review round 18).
+        injection = _named_part(block, INJECTION_NAMES, (nn.Module, torch.Tensor, int, float))
+        blocks.append({
+            "index": index,
+            "block": block,
+            "norm_name": norm_name,
+            "norm": norm,
+            "norm_path": f"{decoder_path}.{index}.{norm_name}" if decoder_path else f"block {index}.{norm_name}",
+            "mixer_name": mixer[0] if mixer else None,
+            "mixer": mixer[1] if mixer else None,
+            "stream_weight_name": stream_weight[0] if stream_weight else None,
+            "stream_weight": stream_weight[1] if stream_weight else None,
+            "weight_path_name": weight_path[0] if weight_path else None,
+            "weight_path": weight_path[1] if weight_path else None,
+            # The modules whose behaviour can move the probed path are named with the mode the run read them at:
+            # a dropout or a normalization module between the mixer and the block answer can behave differently at
+            # another mode, so the record cannot authorize a write from a reading taken there (issue #200, review
+            # round 21, review round 23).
+            "path_modules": [(name, module, ("training" if module.training else "eval"))
+                             for name, module in block.named_modules()],
+            "stream_norm_name": stream_norm[0] if stream_norm else None,
+            "stream_norm": stream_norm[1] if stream_norm else None,
+            "injection_name": injection[0] if injection else None,
+            "injection": injection[1] if injection else None,
+        })
+    return blocks
+
+
+def _stream_slices(block_entry: dict[str, Any], hidden: int | None) -> int | None:
+    """The number of streams the output of the module the block names as its mixer can be read as (issue #144,
+    issue #200, review round 2).
+
+    A name is not a shape: a module the families call `mixer` can be a wrapper, or a module that puts no output
+    width the run can read. A mean over streams is not a reading on such a module, so the run names the block as
+    undecided instead of raising here.
+    """
+    mixer = block_entry.get("mixer")
+    out = getattr(mixer, "out_features", None)
+    if mixer is None or out is None or not hidden:
+        return None
+    out = int(out)
+    if out % int(hidden) != 0:
+        return None
+    return out // int(hidden)
+
+
+def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidden: int,
+                        precision: torch.dtype) -> dict[str, Any]:
+    """What the run read at the forward: whether the row the norm was handed is a mean of the outputs this module
+    put, read per stream (issue #200, review round 2).
+
+    The output is read as the streams stacked only when its own width is the stream count times the row width. A
+    wrapper, or a module used somewhere else in the block, can put another width, and the run names that block as
+    undecided instead of failing on the reshape (issue #144, issue #200, review round 3).
+
+    The numbers a block puts on the streams are read here as scalars, so a weighted mean is the same shape a
+    projection commutes through; a plain mean is the case where every number is one. A block that uses the module
+    somewhere else, or that passes its output through a nonlinear path before the mean, does not match, and the
+    run names that block as undecided instead of reading the name as the mixing.
+    """
+    # The row and the output are read for one item at a time, so the module's output is read as the
+    # streams stacked at the row width (issue #200, review round 2).
+    if int(out.numel()) != int(streams) * int(hidden):
+        return {"matched": False, "residual": None, "numbers_read": None,
+                "read_as": (f"the module named as the mixer put an output of width {int(out.shape[-1])}, which is "
+                            f"not the stream count ({int(streams)}) times the row width ({int(hidden)}), so the run "
+                            "cannot read it as the streams stacked (issue #144, issue #200, review round 3)")}
+    contributions = out.reshape(int(streams), int(hidden)).to(torch.float64)
+    matrix = torch.stack([contributions[stream] / int(streams) for stream in range(int(streams))], dim=-1)
+    target = row.to(torch.float64)
+    # The plain mean is read directly before the numbers are fitted: when the streams' outputs are linearly
+    # dependent, the fit is not unique and can return numbers that are not one even though the row is exactly the
+    # mean this block takes (issue #144, issue #200, review round 8).
+    direct_residual = float((contributions.mean(dim=0) - target).norm())
+    solved = torch.linalg.lstsq(matrix, target.unsqueeze(-1)).solution.squeeze(-1)
+    residual = float((matrix @ solved - target).norm())
+    # The match is read in the precision the mixing was computed in: a genuine mean is rounded in the model's dtype
+    # before the norm sees it, so a fixed 1e-6 would call an fp16 or bf16 mixing unmatched (issue #204, issue #200,
+    # review round 4).
+    eps = torch.finfo(precision).eps
+    tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(target.norm())))
+    number_tol = max(1e-9, 8.0 * float(eps))
+    numbers = [float(value) for value in solved]
+    matched = min(direct_residual, residual) <= tol
+    plain = all(abs(number - 1.0) <= number_tol for number in numbers)
+    return {
+        "matched": matched,
+        "residual": residual,
+        "plain_mean_residual": direct_residual,
+        "plain_mean_at_the_forward": direct_residual <= tol,
+        "tolerance_named": tol,
+        "number_tol": number_tol,
+        "numbers_read": numbers,
+        "read_as": (("the row is the plain mean of the outputs the module put, read per stream" if direct_residual <= tol else
+                     "the numbers the run read were all one, so the row is the plain mean of the outputs the "
+                     "module put, read per stream" if plain else
+                     f"the numbers the run read were {numbers}, so the row is the weighted mean this block put of "
+                     "the outputs the module put, read per stream") + f", read at the rounding of {precision}"),
+    }
+
+
+def _mixing_observations_for_positions(rows: torch.Tensor, outs: torch.Tensor, streams: int, hidden: int,
+                                       precision: torch.dtype) -> list[dict[str, Any]]:
+    """The reading `_mixing_observation` puts, solved once for the positions the block answered (issue #200, review
+    round 12, review round 36): a solve per token on a long prompt is the cost the record does not need, because the
+    system is the same shape at every position and can be read as a batch. The numbers, the tolerance read at the
+    rounding of each position's own norm, and the plain mean are still put per position, so the aggregate names the
+    same reading (issue #200, review round 4, review round 36).
+    """
+    count = int(rows.shape[0])
+    if int(outs.shape[-1]) != int(streams) * int(hidden):
+        # The width the module put is not the streams stacked, so there is no system to solve at that position: the
+        # reading is named per position as `_mixing_observation` names it (issue #144, issue #200, review round 3,
+        # review round 36).
+        return [_mixing_observation(rows[position], outs[position], streams, hidden, precision)
+                for position in range(count)]
+    contributions = outs.reshape(count, int(streams), int(hidden)).to(torch.float64)
+    # The system is read per stream as `_mixing_observation` builds it: each column is one stream's contribution,
+    # so the batch of systems is (positions, row width, streams) and not (positions, streams, row width) (issue
+    # #200, review round 2, review round 36).
+    matrices = contributions.transpose(1, 2) / int(streams)
+    targets = rows.to(torch.float64)
+    direct_residual = (contributions.mean(dim=1) - targets).norm(dim=1)
+    solved = torch.linalg.lstsq(matrices, targets.unsqueeze(-1)).solution.squeeze(-1)
+    residual = (matrices @ solved.unsqueeze(-1) - targets.unsqueeze(-1)).squeeze(-1).norm(dim=1)
+    # The match is read at the rounding the model's precision puts, per position, as `_mixing_observation` reads it
+    # (issue #204, issue #200, review round 4, review round 36).
+    eps = torch.finfo(precision).eps
+    number_tol = max(1e-9, 8.0 * float(eps))
+    readings = []
+    for position in range(count):
+        numbers = [float(value) for value in solved[position]]
+        tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(targets[position].norm())))
+        matched = min(float(direct_residual[position]), float(residual[position])) <= tol
+        plain = all(abs(number - 1.0) <= number_tol for number in numbers)
+        readings.append({
+            "matched": matched,
+            "residual": float(residual[position]),
+            "plain_mean_residual": float(direct_residual[position]),
+            "plain_mean_at_the_forward": float(direct_residual[position]) <= tol,
+            "tolerance_named": tol,
+            "number_tol": number_tol,
+            "numbers_read": numbers,
+            "read_as": (("the row is the plain mean of the outputs the module put, read per stream" if
+                         float(direct_residual[position]) <= tol else
+                         "the numbers the run read were all one, so the row is the plain mean of the outputs the "
+                         "module put, read per stream" if plain else
+                         f"the numbers the run read were {numbers}, so the row is the weighted mean this block put "
+                         "of the outputs the module put, read per stream") + f", read at the rounding of {precision}"),
+        })
+    return readings
+
+
+def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = None,
+                 hidden: int | None = None, topology: dict[str, Any] | None = None) -> dict[str, Any]:
+    """How the row this mode reads was put, and whether the projection is read as the same intervention on the
+    weight that put it (issue #200, review round 2).
+
+    The projection commutes with a mean when the block puts the row out of the named module's outputs through a
+    linear path: the mean of the projected streams is the projected mean, and a per-stream number the block reads
+    commutes with the projection too. A block that puts a norm on each stream before the mean is read apart,
+    because a norm is not linear.
+
+    The equivalence is named only for a topology the run can read: the mixer is a linear module, its output can be
+    read as the streams stacked, and the run read at every item it collected that the row the norm was handed is
+    the plain mean of that module's outputs, with nothing the block names between the outputs and the mean. A name
+    is not that reading, and a match at one forward does not say the numbers the block applies stay the same under
+    the edit, so a run that read no forward, or that read numbers it cannot name as fixed, leaves the block
+    undecided.
+    """
+    if block_entry["stream_norm"] is not None:
+        return {
+            "put_by": block_entry["stream_norm_name"],
+            "projection_commutes_with_the_mean": False,
+            "read_as": ("the block puts each stream through a norm before it takes the row, and a norm is not "
+                        "linear, so the row is not the mean of the outputs a weight edit writes. The hook at this "
+                        "position is not the same intervention as the weight edit on the module that put the "
+                        "streams (issue #200, issue #97)"),
+        }
+    if block_entry["mixer"] is None:
+        return {
+            "put_by": None,
+            "projection_commutes_with_the_mean": None,
+            "read_as": ("the block names no mixer module the run can read as the side that put the row. The "
+                        "position is named as the point the hook saw, and the weight edit is not read as the same "
+                        "intervention here (issue #200, issue #135)"),
+        }
+    slices = _stream_slices(block_entry, hidden)
+    if slices is None:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "stream_slices": None,
+            "projection_commutes_with_the_mean": None,
+            "read_as": ("the block names a module as its mixer, but the run cannot read the streams stacked on its "
+                        "output: the module puts no output width the run can read, or the width is not a multiple "
+                        "of the row width, so a mean over streams is not a reading here and the equivalence is not "
+                        "named (issue #144, issue #200, review round 2)"),
+        }
+    if observed is None:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_as": ("the module is linear and its output can be read as the streams stacked, so a projection "
+                        "commutes through the mean this block would take, but the run read no forward, so it "
+                        "cannot say that the row is that mean. The block could use the module somewhere else, or "
+                        "pass its output through a nonlinear path, and the name alone is not that reading (issue "
+                        "#200, review round 2)"),
+        }
+    if not observed["matched"]:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "read_as": ("at the forward the run read, the row the norm was handed is not a mean of the outputs this "
+                        "module put, so the module is not read as the side that put the row and the equivalence is "
+                        "not named here (issue #200, review round 2)"),
+        }
+    path = block_entry["weight_path_name"] or block_entry["stream_weight_name"]
+    # A match at a sampled forward does not say the numbers stay the same under the edit. A block that computes
+    # them from the module the edit writes can put one at the forward it read and still move them when the weight
+    # is written, so the equivalence is read only when the run read the plain mean at every item it collected and
+    # names nothing between the module's outputs and that mean. Numbers the run read from a path are named as the
+    # path, but they are not read as fixed here (issue #200, review round 3, review round 4).
+    if not observed.get("all_one") or path is not None:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "read_as": ("the row matched a weighted mean of this module's outputs at the forwards the run read, "
+                        "but the numbers the block applies are not read as fixed under the edit: they can be the "
+                        "output of the module the edit writes, so writing the weight writes them too. The path the "
+                        f"block names ({path}) is named, and editing that path is a different intervention and is "
+                        "not read as this one (issue #200, review round 3, review round 4)"),
+        }
+    # The edit writes the rows of the weight the module answers with, and its bias. A module that puts other
+    # numbers into its own answer — a buffer or another parameter its forward uses — is not read as the same
+    # intervention: the projection the edit makes reaches the output through the weight alone, and the numbers it
+    # does not write stay in the row the norm was handed, so the sampled equality the probe read does not name the
+    # edit as writing the whole output the norm sees (issue #200, review round 26).
+    written_names = ("weight", "bias")
+    extra = sorted([name for name, tensor in block_entry["mixer"].named_parameters(recurse=False)
+                    if name not in written_names]
+                    + [name for name in block_entry["mixer"]._buffers if name not in written_names])
+    if extra:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "numbers_not_written_by_the_edit": extra,
+            "read_as": ("the row matched the mean of this module's outputs at the forwards the run read, but the "
+                        "module puts numbers the edit does not write (" + ", ".join(extra) + "), so the projection "
+                        "on the weight alone is not read as writing the output the norm sees. The equivalence is "
+                        "not named here (issue #200, review round 26)"),
+        }
+    # The projection is read as writing the answer through the weight the edit writes. A module that answers with
+    # something else than `F.linear` on its weight — a subclass that puts a nonlinear operation in its own forward —
+    # is not read as the same intervention: the probe perturbs the module's output, which establishes the path
+    # after the output, not that the rank-1 change on the weight produces that output (issue #200, review round 27).
+    # The projection assumes the module answers with `nn.Linear`'s own operation on its weight. A module that
+    # answers with anything else — a subclass that puts a nonlinear term in its forward — is not read as the same
+    # intervention: the probe perturbs the module's output, which establishes the path after the output, not that
+    # the rank-1 change on the weight produces the output the norm sees (issue #200, review round 27).
+    if getattr(block_entry["mixer"].forward, "__func__", None) is not nn.Linear.forward:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "read_as": ("the row matched the mean of this module's outputs at the forwards the run read, but the "
+                        f"module named as the mixer answers with {type(block_entry['mixer']).__name__}'s own "
+                        "forward, not the linear operation the projection assumes, so writing the rows of its "
+                        "weight is not read as writing the output the norm sees. The equivalence is not named here "
+                        "(issue #200, review round 27)"),
+        }
+    if topology is None or not topology.get("read_as_linear"):
+        return {
+            "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "read_as": ("the row is the mean this block takes at the forwards the run read, but the run cannot "
+                        f"read the path between the module and the mean as the mean itself ({(topology or {}).get('read_as', 'the run put no probe')}). "
+                        "Sampled equality does not establish it, so the equivalence is not named here (issue #200, "
+                        "review round 5)"),
+        }
+    return {
+        "put_by": block_entry["mixer_name"],
+        "weights_read_from": path,
+        "stream_slices": slices,
+        # The numbers the module puts into its answer besides the ones this edit writes are named even when there
+        # are none, so the record says which side of the answer the reading covers (issue #200, review round 26).
+        "numbers_not_written_by_the_edit": extra,
+        "projection_commutes_with_the_mean": True,
+        "read_at_the_forward": observed["read_as"],
+        "read_as": ("the row is the mean the block takes of the outputs the module the block names put, read per "
+                    f"stream. {observed['read_as']} A projection commutes through a mean of scaled rows, so the "
+                    "edit on the module that put the row answers the same change the hook at this position does. "
+                    "Editing the path that decided the weights is a different intervention and is not read as this "
+                    "one (issue #200, issue #132)"),
+    }
+
+
+def injection_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
+    """The weight the block writes a sublayer's output into this row with, and what the projection here can be
+    read as writing (issue #200).
+
+    The block's input norm sits between the row this mode reads and the sublayer the weight edit writes, and a norm
+    is not linear, so the projection at the row is not read as the weight edit on the sublayer. The equivalence
+    the record can read is the one on the module that put the row, which `mean_reading` names. The injection weight
+    is still named, because it decides how the sublayer's output comes back into the row.
+    """
+    name, value = block_entry["injection_name"], block_entry["injection"]
+    if name is None:
+        weight_part = ("the block names no injection weight, so the run cannot say what weight the sublayer's "
+                       "output is written back into this row with")
+    elif isinstance(value, nn.Module):
+        weight_part = (f"the block puts a learned per-stream injection on `{name}`, so each stream's copy of the "
+                       "row is scaled by its own weight")
+    elif isinstance(value, torch.Tensor) and value.numel() != 1:
+        weight_part = (f"the block puts `{name}` as {tuple(value.shape)} numbers, which the run cannot put as one "
+                       "number, so the weight names nothing here and the values are read as the tensor the block "
+                       "carries")
+    else:
+        weight_part = f"the block puts `{name}` as the number {float(value)}"
+    return {
+        "put_by": name,
+        # A tensor that puts one number is read as that number; more than one is not read as a single weight
+        # (issue #200, review round 18).
+        "weight": (float(value) if isinstance(value, (int, float)) or
+                   (isinstance(value, torch.Tensor) and value.numel() == 1) else None),
+        "same_as_the_weight_edit_on_the_sublayer": False,
+        "read_as": ("the block's input norm sits between the row this mode reads and the sublayer the edit writes, "
+                    "and a norm is not linear, so the projection at this position is not the weight edit on the "
+                    f"sublayer. {weight_part} (issue #200, issue #97)"),
+    }
+
+
+def _embedding_path(model, module) -> str:
+    """The name the model carries the embedding module under, so the record can point at it (issue #200)."""
+    for holder_name, holder in (("model", getattr(model, "model", None)), (None, model)):
+        if holder is None:
+            continue
+        for name in EMBEDDING_NAMES:
+            if getattr(holder, name, None) is module:
+                return f"model.{name}" if holder_name else name
+    return "the embedding module the model names"
+
+
+def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The reading one block puts across the forwards the run walked (issue #200, review round 2).
+
+    A block read at several forwards is named by the worst match the run saw, so a block that matched on one batch
+    and not on another is not read as a mixing. A block the run read no output for names nothing here, which is not
+    read as a mixing that failed.
+    """
+    if not observed:
+        return None
+    # The worst is read as the entry that put it, and which entry put it is named, so the reading does not
+    # disappear into the aggregate across the forwards the run walked (issue #200, review round 2, review round 31).
+    put_worst = [index for index, entry in enumerate(observed) if entry.get("residual") is not None]
+    if put_worst:
+        put_worst = max(put_worst, key=lambda index: float(observed[index]["residual"]))
+    else:
+        put_worst = 0
+    residuals = [float(entry["residual"]) for entry in observed if entry.get("residual") is not None]
+    # Every item the run collected is read, not the first one: a block that put unit numbers on one item can put
+    # other numbers on the next, and the equivalence is not named from one item alone (issue #200, review round 4).
+    numbers = [entry["numbers_read"] for entry in observed if entry.get("numbers_read") is not None]
+    tol = max((float(entry["tolerance_named"]) for entry in observed if entry.get("tolerance_named") is not None),
+              default=1e-6)
+    # The numbers are read as one only at the rounding the model's own precision puts, so a run that collected an
+    # item with other numbers is not read as a plain mean (issue #204, issue #200, review round 4).
+    number_tol = max((float(entry["number_tol"]) for entry in observed if entry.get("number_tol") is not None),
+                     default=1e-6)
+    return {"matched": all(entry["matched"] for entry in observed),
+            "residual": max(residuals) if residuals else None,
+            "tolerance_named": tol,
+            "number_tol": number_tol,
+            "plain_mean_residual": max((float(entry["plain_mean_residual"]) for entry in observed
+                                        if entry.get("plain_mean_residual") is not None), default=None),
+            "numbers_read": numbers,
+            "all_one": all(entry.get("plain_mean_at_the_forward") for entry in observed),
+            "plain_mean_at_the_forward": all(entry.get("plain_mean_at_the_forward") for entry in observed),
+            "read_as": observed[put_worst]["read_as"],
+            "decided_by_forward": (put_worst if residuals else None),
+            "positions_read": sum(int(entry.get("positions_read") or 0) for entry in observed),
+            "decided_by_position": [entry.get("decided_by_position") for entry in observed],
+            "forwards_read": len(observed)}
+
+
+@torch.no_grad()
+def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size: int = 8,
+                         device: str | None = None, progress: Callable[[int, int], None] | None = None,
+                         probe: bool = True, keep_positions: bool = False) -> dict[str, Any]:
+    """The row each block's input norm is handed, at the final token position (issue #200).
+
+    Returns `rows` of shape (blocks, items, hidden) in the order the blocks run, and the record of what was read.
+    The row is the streams as the model put them into one, not a mean this run took. A block that puts no input
+    norm contributes no row, so the row count is the blocks this mode read and not the blocks the model holds.
+
+    The probe reads every token position and names, per perturbation, the worst it read and the position that put
+    it. The dict per position is not kept unless the caller names `keep_positions` (issue #200, review round 19).
+    """
+    device = device or real_device(model)
+    blocks = block_inputs(model)
+    if not blocks:
+        raise ValueError("the model puts no input norm on its decoder blocks "
+                         f"({', '.join(INPUT_NORM_NAMES)}), so this mode has no position to read (issue #200)")
+
+    embedding = _embedding_module(model)
+    config = getattr(model, "config", None)
+    streams = hyper_connection_streams(config)
+    hidden, hidden_named_by = hidden_size_from(config)
+    per_block: dict[int, list[torch.Tensor]] = {entry["index"]: [] for entry in blocks}
+    captured: dict[str, list[torch.Tensor]] = {entry["index"]: [] for entry in blocks}
+    outputs: dict[int, list[Any]] = {entry["index"]: [] for entry in blocks}
+    observations: dict[int, list[dict[str, Any]]] = {entry["index"]: [] for entry in blocks}
+    precisions: dict[int, torch.dtype] = {}
+    # The probe runs at the batch whose output it reads, so nothing is kept for the batches the run has already
+    # walked: keeping every mixer's full sequence output until collection finishes grows memory with the whole
+    # prompt set instead of the batch (issue #200, review round 12, review round 14).
+    batch_outputs: dict[int, torch.Tensor | None] = {entry["index"]: None for entry in blocks}
+    # The row the norm was handed is read at every token position the block answers, not only at the final one: an
+    # additive term the projection cannot write can answer the mean at the position the collector reads and put a
+    # different number at the positions before it (issue #200, review round 12, review round 31).
+    row_fulls: dict[int, torch.Tensor | None] = {entry["index"]: None for entry in blocks}
+    probe_undecided: dict[int, str | None] = {entry["index"]: None for entry in blocks}
+    # A named module can answer without calling itself, so a forward can put no row for a block or no embedding
+    # row. The run keeps which forwards put nothing instead of reading an empty list as a row (issue #200, review
+    # round 3, review round 33).
+    parts_not_read: dict[str, list[int]] = {entry["index"]: [] for entry in blocks}
+    # The forwards the collection walked, so a part that put nothing at some of them is named against the count it
+    # walked (issue #200, review round 34).
+    batches_walked: list[int] = []
+    embedding_no_row: list[tuple[int, tuple[int, ...], str]] = []
+    embedding_ran: list[int] = []
+    if embedding is not None:
+        parts_not_read["embedding"] = []
+        captured["embedding"] = []
+    probe_forwards = 0
+    probing = False
+    # The two sides of a comparison have to answer the same forward: a model in training mode can put a different
+    # random mask on each call, and then the two sides differ even on a path that is the mean. The probe runs at
+    # the mode the caller put and puts the same random state before each side, so both sides answer the same draw
+    # (issue #200, review round 14, review round 20).
+    caller_training = bool(getattr(model, "training", False))
+    # The random state the caller carried is put at each side of a pair, so the two sides answer the same draw, and
+    # it is put back after the pair (issue #200, review round 14, review round 20).
+    caller_mode = "training" if caller_training else "eval"
+    rng_state = torch.get_rng_state()
+    cuda_states = (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+    # The state the run puts is read at each device the host carries: the CPU generator, the CUDA devices, and the
+    # MPS generator when the host has one. A stochastic layer on that device answers a different draw on each
+    # call, so without this the two sides of a pair do not answer the same forward, and the probe advances the
+    # caller's sequence (issue #200, review round 14, review round 22, review round 53).
+    mps_state = (torch.mps.get_rng_state() if getattr(torch.backends.mps, "is_available", lambda: False)()
+                  else None)
+    handles = []
+    for entry in blocks:
+        def keep(module, args, kwargs, key=entry["index"]):
+            if probing:
+                return
+            # The input is read at the slot the caller handed the norm, in either argument form: a block can call
+            # its norm with the input as a keyword, and a positional-only reading would put no row while the record
+            # names the block as read (issue #200, review round 5, review round 31, review round 46).
+            row_value, _ = the_input_argument(module, args, kwargs)
+            if row_value is None:
+                return
+            # The row is put on the CPU at the batch that read it, not kept as a view on the card: a capture
+            # that stays where the forward ran holds the sequence-sized activation behind it for every batch
+            # the run walks through (issue #200, review round 2, issue #118). The collector runs under
+            # `torch.no_grad()`, so the copy carries no forward graph and nothing behind it is kept for the
+            # batches the run walked (issue #200, review round 11).
+            captured[key].append(row_value[:, -1, :].to(torch.float32).cpu())
+            # The row is read at every position the block answered. A shape that puts no dim for the positions
+            # the run walked is read at the point the collector names, not as a position (issue #200, review
+            # round 5, review round 31).
+            if int(row_value.dim()) >= 3:
+                row_fulls[key] = row_value.to(torch.float32).cpu()
+
+        handles.append(entry["norm"].register_forward_pre_hook(keep, with_kwargs=True))
+        if entry["mixer"] is not None:
+            def mixed(module, args, out, key=entry["index"]):
+                # The precision the mixing was computed in is named at the module, not at the copy the run reads:
+                # a genuine mean is rounded in the model's dtype before the norm sees it (issue #204, issue #200,
+                # review round 4). A mixer can hand back a tuple, or a tensor that puts no token position; the run
+                # cannot read those as the streams stacked, so it names the block as undecided instead of failing
+                # on the attribute (issue #200, review round 5).
+                if probing:
+                    return
+                value = out[0] if isinstance(out, tuple) else out
+                if not isinstance(value, torch.Tensor) or value.dim() < 3:
+                    outputs[key].append(None)
+                    return
+                precisions[key] = value.dtype
+                outputs[key].append(value[:, -1, :].to(torch.float32).cpu())
+                # The full block the module handed is kept for the batch only: the observation reads the row at
+                # every position the block answered, and a position outside the batch is not a reading the run has
+                # (issue #200, review round 14, review round 31).
+                if int(value.dim()) >= 3:
+                    batch_outputs[key] = value.to(torch.float32).cpu()
+
+            handles.append(entry["mixer"].register_forward_hook(mixed))
+    if embedding is not None:
+        def keep_embedding(module, args, out):
+            if probing or not isinstance(out, torch.Tensor):
+                return
+            # The row the model put the streams from is read at the final token position, so the module's output
+            # has one dimension per item and per position. When the module answers with the streams separate, the
+            # dimension between them is the stream count and not the positions the run walked: the run names that
+            # as no row of the model's width instead of keeping a dimension the record cannot concatenate with the
+            # block rows (issue #200, review round 18, review round 31).
+            sequence = None
+            if args and isinstance(args[0], torch.Tensor) and int(args[0].dim()) >= 2:
+                sequence = int(args[0].shape[1])
+            if int(out.dim()) >= 4 or hidden is None or int(out.shape[-1]) != int(hidden) or (
+                    int(out.dim()) == 3 and sequence is not None and int(out.shape[1]) != sequence):
+                # The shape is named with the reason the run cannot put it as a row: an extra dim between the item
+                # and the row width, or a last dim that is not the row width the model names (issue #200, review
+                # round 18, review round 31, review round 32).
+                dims = tuple(int(size) for size in out.shape)
+                if int(out.dim()) >= 4:
+                    reason = f"carries the streams between the item and the row width at {dims[1:-1]}"
+                elif hidden is None:
+                    reason = (f"puts a last dim of {int(out.shape[-1])}, and the run named no row width to "
+                              "compare it against")
+                else:
+                    reason = (f"puts a last dim of {int(out.shape[-1])}, which is not the row width the model "
+                              f"names ({int(hidden)})")
+                embedding_no_row.append((int(out.shape[0]), dims, reason))
+                return
+            embedding_ran.append(len(embedding_ran))
+            captured["embedding"].append(out[:, -1, :].to(torch.float32).cpu())
+
+        handles.append(embedding.register_forward_hook(keep_embedding))
+
+    # Sampled equality is not the path: a block that reads its numbers from the input, or that puts a nonlinear
+    # function between the module and the mean, can answer the mean at every item the run collected. The run reads
+    # the path by putting a change on each stream's output and reading what reaches the norm: a row that answers as
+    # the mean of that change is read as a mean taken of the module's outputs, and a row that answers otherwise is
+    # not.
+    #
+    # The weight edit changes the module's output wherever the block reads it, while the hook changes only the row
+    # the norm is handed, so the run also reads whether the norm is the only consumer: the same change is put on
+    # the row alone, and the block's answer is compared. A block that writes the change back into its streams
+    # answers differently, and that block is not read as the same intervention (issue #200, review round 5, review
+    # round 6, review round 8).
+    #
+    # One change is not the path: a path can answer as the mean at the values the run collected and at a change
+    # that keeps them on one side of a threshold, and behave differently at the change the edit makes. The probe
+    # puts several changes, including the one that flips the sign of the module's own output at the items the run
+    # collected, and reads the path at every position of every change it put (issue #200, review round 13).
+    #
+    # The change is put on every block at once, so the pair costs two forwards per perturbation per batch and not
+    # per block: a change put on an earlier block reaches the later blocks through the norm and the sublayer, so a
+    # later block that answers differently cannot be read as its own path, and the run names such a block as
+    # undecided instead of authorizing the edit from a reading another block decided (issue #200, review round 16).
+    #
+    # The perturbation is scaled at the rounding the model's precision puts: a change that is smaller than the
+    # rounding it is compared against cannot be read, so a genuine mean at a low precision would be named as
+    # undecided (issue #200, review round 7, review round 16). The pair is run at the mode the caller put, with
+    # the same random state and the same buffers put before each side, so a stochastic layer cannot answer the
+    # pair differently and a forward that updates running statistics cannot run one side against the state the
+    # other side left (issue #200, review round 14, review round 15, review round 20, review round 21).
+    block_order = [entry["index"] for entry in blocks]
+    generator = torch.Generator().manual_seed(7)
+    probe_pairs: dict[int, dict[int, dict[str, Any]]] = {entry["index"]: {} for entry in blocks}
+    probe_undecided: dict[int, str | None] = {entry["index"]: None for entry in blocks}
+    probe_forwards = 0
+    probing = False
+    # A forward can change the Python state a module carries besides its registered buffers: a counter, a flag that
+    # decides which path runs, a cached value. Putting back the random state and the buffers does not put that back,
+    # so the run reads the state the collection left at each module and puts it back after the probe. A binding is
+    # put back by re-binding the name; the contents of a container are put back at the object the model carries, so
+    # a module that holds the same container under another name keeps that reference; an object the forward mutated
+    # in place, and a module that answers an attribute through `__getattr__`, cannot be put back by a binding and is
+    # named as what the run read (issue #200, review round 21, review round 22, review round 24, review round 39).
+    state_not_read = object()
+    non_buffer_state: dict[str, Any] = {
+        "bindings_put_back": set(),
+        "contents_put_back_at_the_object": set(),
+        "read_as_not_put_back": set(),
+        "read_as_no_state_before_the_probe": set(),
+        "buffers_read_as_no_state_before_the_probe": set(),
+        "buffers_put_back_at_the_object": set(),
+        "answered_through_getattr": set(),
+        "read_as_unavailable": set(),
+        "aliases_read_at_the_same_object": {},
+        "nested_contents_read_at_two_names": {},
+        "state_put_before_each_side": 0,
+        # The generators the state is read at are named, so a host that carries no MPS generator does not put one
+        # and the reading is not read as a state the run put at a device it does not have (issue #200, review
+        # round 22, review round 53).
+        "device_states_read_at": ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+                                  + (["mps"] if getattr(torch.backends.mps, "is_available", lambda: False)()
+                                     else []),
+        "probe_skipped_at_batches": [],
+    }
+
+    def place_of(entry) -> int:
+        return block_order.index(entry["index"])
+
+    def restore_state(state, cuda_state, buffers, attributes, names_by_object,
+                      mps_state: bytes | None = None) -> None:
+        # The state the collection left is put before each side of the pair, so the two sides answer against the
+        # same state, and it is put back after the batch's probe so the model the caller sees after the collection
+        # carries the state the collection left (issue #200, review round 21, review round 22, review round 24,
+        # review round 39, review round 40).
+        path_of = {module: path for path, module in attributes}
+        for module, named in buffers.items():
+            for name, (original, copies) in named.items():
+                if not isinstance(original, torch.Tensor):
+                    # A buffer the run read as nothing put is kept as the state the collection left, not copied
+                    # (issue #200, review round 34, review round 46).
+                    module._buffers[name] = original
+                    continue
+                # The contents are put back at the tensor object the run read at. When a forward put another tensor
+                # at the name, the name is put back at the object the run read, so a reference the caller holds
+                # outside the module keeps the tensor the collection left instead of the replacement, and the
+                # sharing the run read is not changed by the probe (issue #200, review round 21, review round 24,
+                # review round 49).
+                if contents_differ(original, copies):
+                    original.copy_(copies)
+                if module._buffers.get(name) is not original:
+                    non_buffer_state["buffers_put_back_at_the_object"].add(f"{path_of.get(module, '')}.{name}")
+                    module._buffers[name] = original
+            for name in list(module._buffers):
+                # A forward can register a buffer the run read nothing for, so the run has no state to put back at
+                # its name: the name is put back to nothing and the reading names it, and the next side does not run
+                # against the buffer an earlier side left (issue #200, review round 21, review round 22, review
+                # round 46).
+                if name in named:
+                    continue
+                non_buffer_state["buffers_read_as_no_state_before_the_probe"].add(
+                    f"{path_of.get(module, '')}.{name}")
+                del module._buffers[name]
+        torch.set_rng_state(state)
+        if cuda_state is not None:
+            # The state is put for each device the host carries, so the two sides answer the same draw on the side
+            # the forward runs on (issue #200, review round 22).
+            torch.cuda.set_rng_state_all(cuda_state)
+        if mps_state is not None:
+            # The MPS generator is put as the state the collection left, so a stochastic layer on that device
+            # answers the same draw on the two sides, and the caller's sequence is not advanced by the probe
+            # (issue #200, review round 22, review round 53).
+            torch.mps.set_rng_state(mps_state)
+        # A binding is put back by re-binding the name. The contents of a container, a tensor, or an object whose
+        # state is its own instance dict are put back at the object the model carries, so a module that holds the
+        # same object under another name keeps that reference. An object whose state the run cannot read as
+        # contents (a submodule, an object without an instance dict) cannot be put back, so the run names the model
+        # as one it cannot read as safely probed and does not probe it (issue #200, review round 24, review round
+        # 39, review round 40).
+        groups: dict[int, list[tuple[str, Any, Any, list]]] = {}
+        for (path, module), named in attributes.items():
+            for key, (original, snapshot, kind, pairs) in named.items():
+                name = f"{path}.{key}"
+                current = module.__dict__.get(key, state_not_read)
+                gone = current is state_not_read
+                if gone:
+                    # The name the collection left is gone: the run cannot read the probe's deletion as a state it
+                    # put back, so the reading names it, the name is put back at the value the run read, and the
+                    # contents the probe moved inside that value are put back at the object too, so the next side
+                    # does not run against the state an earlier side left (issue #200, review round 39, review
+                    # round 40, review round 50).
+                    non_buffer_state["read_as_no_state_before_the_probe"].add(name)
+                    module.__dict__[key] = original
+                if kind == "not_put_back" or kind == "unavailable":
+                    # A state the run cannot copy has no copy to put back, so the name is read as unavailable and
+                    # nothing is put at it (issue #200, review round 44, review round 45).
+                    continue
+                if kind != "contents":
+                    if not gone and current is not original:
+                        non_buffer_state["bindings_put_back"].add(name)
+                        module.__dict__[key] = original
+                    continue
+                if not gone and current is not original:
+                    non_buffer_state["bindings_put_back"].add(name)
+                    module.__dict__[key] = original
+                # The contents are read at the objects the collection left, not at the objects this call carries:
+                # re-binding a name, or a tuple the run cannot write at, does not put back a part inside it, so a
+                # reference the caller holds outside the container keeps its own object (issue #200, review round
+                # 24, review round 44, review round 45).
+                groups.setdefault(id(original), []).append((name, original, snapshot, pairs))
+
+        # The contents are read before anything is put back, so a model that reads the same object at two names is
+        # read at both, and the put-back is made at the object instead of at one name's copy (issue #200, review
+        # round 24, review round 39, review round 40).
+        for names in groups.values():
+            pairs = names[0][3]
+            # The run's copy is put as its own objects, at the object each part carries, so a reference the caller
+            # holds outside the container keeps that object instead of the copy the run put in its place, and a part
+            # the probe removed is put back at the slot the run read it at instead of reached at an index the
+            # container no longer carries (issue #200, review round 24, review round 42, review round 45, review
+            # round 46). Each part is named at the names the run read it at, so a nested object carried under two
+            # names is named at both, not only at the name the reading started from.
+            for obj_id in put_pair_at_its_object(pairs):
+                read_at = names_by_object.get(obj_id) or set()
+                for name in read_at:
+                    non_buffer_state["contents_put_back_at_the_object"].add(name)
+                if len(read_at) > 1:
+                    for name in read_at:
+                        non_buffer_state["aliases_read_at_the_same_object"].setdefault(
+                            name, set()).update(other for other in read_at if other != name)
+        for (path, module), named in attributes.items():
+            for key in list(module.__dict__):
+                # The names the module itself carries are not state the run read at the collection, so a name that
+                # is not in the reading is read as the probe's put only when it is the model's own name, not the
+                # module's machinery (issue #200, review round 43).
+                if key in MODULE_INTERNAL_NAMES or key in named:
+                    continue
+                # The run read nothing at this name before the probe, so the probe's put is not the state the
+                # collection left: the run puts back nothing and names the reading (issue #200, review round 40,
+                # review round 41).
+                non_buffer_state["read_as_no_state_before_the_probe"].add(f"{path}.{key}")
+                del module.__dict__[key]
+
+    def rounding_at(eps: float, value: torch.Tensor, walked_before: int = 0) -> float:
+        # The rounding the comparison can name grows with the blocks the change walked through before this one: the
+        # same arithmetic is run on both sides at every block before it, and a difference that stays inside that
+        # accumulated rounding is read as the mean within the rounding, not as a path that answers differently
+        # (issue #200, review round 7, review round 16).
+        return max(1e-9, 8.0 * float(eps) * max(1.0, float(value.norm())) * (int(walked_before) + 1))
+
+    def probe_pair(block_entries, inputs, changes_by_block, on_module: bool, state, buffers, cuda_state,
+                   attributes, names_by_object, mps_state: bytes | None = None):
+        rows: dict[int, torch.Tensor] = {}
+        answers: dict[int, torch.Tensor] = {}
+        puts: dict[int, torch.dtype] = {}
+        handles = []
+
+        def make_shift(key, changes):
+            def hook(module, args, out):
+                value = out[0] if isinstance(out, tuple) else out
+                if not isinstance(value, torch.Tensor):
+                    return out
+                puts[key] = value.dtype
+                changed = value.clone()
+                # The change is defined per stream, so it is put at the shape the module hands each token — the
+                # shape the run read as the streams stacked — and broadcast over the token positions the module
+                # handed. A flat add raised on a module that hands each token a block of streams instead of the
+                # streams as one row, so that block could not be probed at the shape it put (issue #200, review
+                # round 5, review round 23).
+                per_token = tuple(int(size) for size in (value.shape[2:] if int(value.dim()) >= 3 else value.shape[1:]))
+                numbers = 1
+                for size in per_token:
+                    numbers *= size
+                for item, d in changes.items():
+                    if numbers != int(d.numel()):
+                        probe_undecided[key] = (f"the mixer module put each token the shape {per_token}, which is "
+                                                f"not the stream count ({int(streams)}) times the row width "
+                                                f"({int(hidden)}), so the change the probe puts cannot be read at "
+                                                "that shape and the block is left undecided (issue #200, review "
+                                                "round 23)")
+                        continue
+                    changed[item] = changed[item] + d.to(device=changed.device, dtype=value.dtype).reshape(per_token)
+                # The shape the module put is kept, so the block reads the same thing it would have read
+                # (issue #200, review round 5).
+                return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
+            return hook
+
+        def make_keep(key, changes):
+            def hook(module, args, kwargs):
+                # The pair is read at the slot the caller handed the norm, in either argument form (issue #200,
+                # review round 6, review round 16, review round 46).
+                row_value, slot = the_input_argument(module, args, kwargs)
+                if row_value is None:
+                    return
+                if not on_module:
+                    parts = torch.stack([changes[item].reshape(int(streams), int(hidden)).mean(dim=0)
+                                         for item in sorted(changes)])
+                    row_value = row_value + parts.unsqueeze(1).to(device=row_value.device, dtype=row_value.dtype)
+                rows[key] = row_value.to(torch.float32).cpu()
+                if not on_module:
+                    return put_input_at_the_slot(args, kwargs, row_value, slot)
+            return hook
+
+        def make_answer(key):
+            def hook(module, args, out):
+                value = out[0] if isinstance(out, tuple) else out
+                if isinstance(value, torch.Tensor) and value.dim() >= 3:
+                    answers[key] = value.to(torch.float32).cpu()
+            return hook
+
+        for entry in block_entries:
+            # The module side puts the change on the module's output; the row-only side puts the mean of the same
+            # change on the row alone, so the module is not shifted on that side (issue #200, review round 6,
+            # review round 16).
+            if entry["mixer"] is not None and on_module:
+                handles.append(entry["mixer"].register_forward_hook(
+                    make_shift(entry["index"], changes_by_block[entry["index"]])))
+        for entry in block_entries:
+            handles.append(entry["norm"].register_forward_pre_hook(
+                make_keep(entry["index"], changes_by_block[entry["index"]]), with_kwargs=True))
+        for entry in block_entries:
+            handles.append(entry["block"].register_forward_hook(make_answer(entry["index"]))
+            )
+        try:
+            nonlocal probe_forwards
+            probe_forwards += 1
+            # The pair is read at the mode the caller put, at the same random state, the same buffers and the same
+            # attributes the collection left, so a stochastic layer answers the same draw on the two sides, a
+            # forward that updates running statistics cannot run one side against the state the other side left,
+            # and a forward that moves a counter or a flag cannot run one side against the state the other side's
+            # forward put (issue #200, review round 14, review round 20, review round 21, review round 40).
+            restore_state(state, cuda_state, buffers, attributes, names_by_object, mps_state)
+            non_buffer_state["state_put_before_each_side"] += 1
+            model(**{key: (value.to(device) if isinstance(value, torch.Tensor) else value)
+                     for key, value in inputs.items()})
+        finally:
+            for handle in handles:
+                handle.remove()
+        return rows, answers, puts
+
+    def probe_batch(block_entries, inputs, saved_by_block, number: int) -> None:
+        nonlocal probing
+        # The collector's hooks read the collection forward, not the probe's pair, so the probe is read while the
+        # collector is not putting rows (issue #200, review round 14, review round 21).
+        probing = True
+        try:
+            probe_one_batch(block_entries, inputs, saved_by_block, number)
+        finally:
+            probing = False
+
+    def probe_one_batch(block_entries, inputs, saved_by_block, number: int) -> None:
+        # The state the collection left is put back after the probe, also when a forward fails: the probe reads its
+        # own draws and its own buffer updates, and a run that raises here does not leave the model or the caller's
+        # random sequence changed for the batches it walks after (issue #200, review round 21, review round 22).
+        probe_state = torch.get_rng_state()
+        probe_cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        # The same reading is made at the MPS generator the host carries (issue #200, review round 22, review
+        # round 53).
+        probe_mps_state = (torch.mps.get_rng_state()
+                           if getattr(torch.backends.mps, "is_available", lambda: False)() else None)
+        # Every name each module carries as a buffer is read, including one the run read as nothing put, and
+        # including a module that carries no buffer at the collection: a forward can register one later, and the run
+        # has no state to put back at a name it read nothing for (issue #200, review round 21, review round 24,
+        # review round 34, review round 46).
+        buffer_state = {module: {name: (value, value.clone() if isinstance(value, torch.Tensor) else value)
+                                 for name, value in module._buffers.items()}
+                        for module in model.modules()}
+        # The state the collection left at each module's own attributes, read before the probe runs: the random
+        # state and the registered buffers are not the whole state a forward can move (issue #200, review round 39).
+        attribute_state: dict[tuple[str, nn.Module], dict[str, Any]] = {}
+        nested_state: dict[int, set[str]] = {}
+        for path, module in model.named_modules():
+            if type(module).__getattr__ is not nn.Module.__getattr__:
+                # An attribute this module answers through `__getattr__` has no instance dict entry, so the run can
+                # only read what the dict carries: the module is named, and the run does not read the names it
+                # answers that way as put back (issue #200, review round 39).
+                non_buffer_state["answered_through_getattr"].add(path or type(module).__name__)
+            named = {}
+            for key, value in module.__dict__.items():
+                # A model can keep forward state at a private name, so the run reads it too; the names the module
+                # itself carries (its parameters, buffers, submodules and hooks) are not forward state the run can
+                # move (issue #200, review round 39, review round 43).
+                if key in MODULE_INTERNAL_NAMES:
+                    continue
+                name = f"{path}.{key}"
+                if isinstance(value, torch.Tensor) or isinstance(value, (list, dict, set)):
+                    # A shallow copy keeps references to the contents, so an in-place change the probe made inside
+                    # the container moves the reading too. The run reads the contents as its own copy, and a nested
+                    # object the model carries at another name is named as not put back at that name (issue #200,
+                    # review round 24, review round 42).
+                    pairs = snapshot_pairs(value)
+                    if pairs is None:
+                        # A lock, a file handle, or an object that carries one has no copy the run can put back, so
+                        # the name is read as unavailable instead of raising on the copy (issue #200, review round
+                        # 44, review round 45).
+                        non_buffer_state["read_as_unavailable"].add(name)
+                        named[key] = (value, value, "unavailable", [])
+                        continue
+                    # The name the module carries and each mutable part inside it are read at the object the run
+                    # saw, so a nested object the model carries under another name is named there too (issue #200,
+                    # review round 24, review round 42, review round 45).
+                    # The name the module carries and each part the run read as its own pair under it are read
+                    # at the objects the run saw, so a nested object the model carries under another name is
+                    # named there too (issue #200, review round 24, review round 42, review round 45, review
+                    # round 46).
+                    for obj_id in pair_ids(pairs):
+                        nested_state.setdefault(obj_id, set()).add(name)
+                    named[key] = (value, pairs[1], "contents", pairs)
+                elif isinstance(value, tuple):
+                    # A tuple has no state the run can write at itself, so it is read as a binding unless a part
+                    # inside it is a state the run can put back at that part's own object. A part the run cannot put
+                    # back — a submodule, or an object with no instance dict — makes the name read as not put back,
+                    # as the same kind of state does at a module's own attribute (issue #200, review round 39,
+                    # review round 40, review round 44).
+                    movable = [part for part in value if mutable_part(part)]
+                    # A part that is itself immutable has no state to put back, so it is read at the name. A part
+                    # whose state the run cannot read — a submodule, or an object with no instance dict and no
+                    # immutable value — is the same kind of state as at a module's own attribute (issue #200,
+                    # review round 39, review round 40, review round 44).
+                    blocked = [part for part in value if isinstance(part, nn.Module)
+                               or (not isinstance(part, IMMUTABLE_STATE) and not mutable_part(part)
+                                   and not hasattr(part, "__dict__"))]
+                    if blocked:
+                        non_buffer_state["read_as_not_put_back"].add(name)
+                        named[key] = (value, value, "not_put_back", [])
+                    elif movable:
+                        pairs = snapshot_pairs(value)
+                        if pairs is None:
+                            non_buffer_state["read_as_unavailable"].add(name)
+                            named[key] = (value, value, "unavailable", [])
+                        else:
+                            for obj_id in pair_ids(pairs):
+                                nested_state.setdefault(obj_id, set()).add(name)
+                            named[key] = (value, pairs[1], "contents", pairs)
+                    else:
+                        named[key] = (value, value, "binding", [])
+                elif isinstance(value, IMMUTABLE_STATE):
+                    named[key] = (value, value, "binding", [])
+                elif isinstance(value, nn.Module) or not hasattr(value, "__dict__"):
+                    # A submodule's state is its parameters and buffers, and an object without an instance dict has
+                    # no contents the run can read, so neither can be put back: the model is named as one the run
+                    # cannot read as safely probed (issue #200, review round 39, review round 40).
+                    non_buffer_state["read_as_not_put_back"].add(name)
+                    named[key] = (value, value, "not_put_back", [])
+                else:
+                    pairs = snapshot_pairs(value)
+                    if pairs is None:
+                        non_buffer_state["read_as_unavailable"].add(name)
+                        named[key] = (value, value, "unavailable", [])
+                    else:
+                        for obj_id in pair_ids(pairs):
+                            nested_state.setdefault(obj_id, set()).add(name)
+                        named[key] = (value, pairs[1], "contents", pairs)
+            attribute_state[(path, module)] = named
+        for names in nested_state.values():
+            if len(names) > 1:
+                for name in names:
+                    non_buffer_state["nested_contents_read_at_two_names"].setdefault(name, set()).update(
+                        other for other in names if other != name)
+        if (non_buffer_state["answered_through_getattr"] or non_buffer_state["read_as_not_put_back"]
+                or non_buffer_state["read_as_unavailable"]):
+            # State the run cannot put back — a name answered through `__getattr__`, a submodule, an object with no
+            # instance dict, or a state the run has no copy of — means the pair would run against state the
+            # collection did not leave, so the probe is not run for this batch and the model is named as one the run
+            # cannot read as safely probed (issue #200, review round 39, review round 40, review round 45).
+            non_buffer_state["probe_skipped_at_batches"].append(number)
+            for entry in block_entries:
+                probe_undecided[entry["index"]] = (
+                    "the probe was not run at this batch because the run read state it cannot put back ("
+                    + ", ".join(sorted(non_buffer_state["answered_through_getattr"]
+                                      | non_buffer_state["read_as_not_put_back"]
+                                      | non_buffer_state["read_as_unavailable"]))
+                    + "): a name answered through `__getattr__`, a submodule, an object with no instance dict, or a "
+                    "state the run cannot copy is not read as a state the run can put back, so the pair would run "
+                    "against state the collection did not leave (issue #200, review round 39, review round 40, "
+                    "review round 45)")
+            return
+        try:
+            base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
+            base_mean = base.mean(dim=-2).to(torch.float32)
+            names = ("all_positive", "mixed_sign", "doubled", "sign_flip")
+            readings_at: dict[int, dict[str, dict[str, Any]]] = {entry["index"]: {} for entry in block_entries}
+            for name in names:
+                changes_by_block: dict[int, dict[int, torch.Tensor]] = {}
+                for entry in block_entries:
+                    saved = saved_by_block[entry["index"]]
+                    eps = torch.finfo(precisions.get(entry["index"], torch.float32)).eps
+                    row = per_block[entry["index"]][-1]
+                    # The scale has to name both sides of the comparison: the row the norm is handed, and the answer
+                    # the block puts, whose rounding is read at its own width (issue #200, review round 16).
+                    rounding = max(rounding_at(eps, row[item], place_of(entry)) for item in range(row.shape[0]))
+                    answer_rounding = max(rounding_at(eps, saved[item], place_of(entry)) for item in range(saved.shape[0]))
+                    rounding = max(rounding, answer_rounding)
+                    scale = max(1.0, 6.0 * rounding / max(1e-12, float(base_mean.norm())))
+                    per_item = {}
+                    for item in range(saved.shape[0]):
+                        if name == "sign_flip":
+                            # The flip is scaled too: a change that is smaller than the rounding the answer is read at
+                            # names no consumer, so the run cannot say the block has no other consumer there
+                            # (issue #200, review round 16).
+                            per_item[item] = -2.0 * saved[item].mean(dim=0) * scale
+                        elif name == "all_positive":
+                            per_item[item] = base.reshape(-1).abs() * scale
+                        elif name == "doubled":
+                            per_item[item] = base.reshape(-1) * 2.0 * scale
+                        else:
+                            per_item[item] = base.reshape(-1) * scale
+                    changes_by_block[entry["index"]] = per_item
+                module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block,
+                                                                         True, probe_state, buffer_state,
+                                                                         probe_cuda_states, attribute_state,
+                                                                         nested_state, probe_mps_state)
+                row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False,
+                                                                 probe_state, buffer_state, probe_cuda_states,
+                                                                 attribute_state, nested_state, probe_mps_state)
+                for place, entry in enumerate(block_entries):
+                    key = entry["index"]
+                    moved_row, moved_answer = module_side_rows.get(key), module_side_answers.get(key)
+                    row_only, answer_only = row_only_rows.get(key), row_only_answers.get(key)
+                    if moved_row is None or row_only is None:
+                        continue
+                    eps = torch.finfo(puts.get(key, torch.float32)).eps
+                    # The record keeps the aggregate the run read and the position that decided it, not a dict per
+                    # position: a per-position retention over the whole prompt set is host memory the reading does not
+                    # need, and the caller can name `keep_positions=True` to put the detail (issue #200, review round
+                    # 12, review round 19).
+                    read = {"perturbation": name, "signal_named": None, "positions_read": 0,
+                            # The pair is run once per perturbation per batch and read at every block the run can
+                            # interpret, so the cost does not grow with the block count (issue #200, review round 16).
+                            "probe_forwards_read": 2, "row_residual": None, "answer_residual": None,
+                            "tolerance_named": None, "rounding_named": None, "answer_rounding_named": None,
+                            "probe_can_name": True, "transmits_the_change": True, "consumer_can_name": True,
+                            "consumer_read_as": True, "propagated_nothing": True,
+                            "consumer_nothing_named": False, "consumer_can_name_nothing": False,
+                            "propagated_nothing_named": False,
+                            "decided_by_position": None, "consumer_decided_by_position": None,
+                            "read_at_each_position": [] if keep_positions else None}
+                    for item in range(moved_row.shape[0]):
+                        signal = float(changes_by_block[key][item].reshape(int(streams), int(hidden)).mean(dim=0).norm())
+                        for pos in range(moved_row.shape[1]):
+                            row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
+                            rounding = rounding_at(eps, moved_row[item, pos], place)
+                            tol = min(rounding, 0.2 * signal)
+                            answer_residual = (float((moved_answer[item, pos] - answer_only[item, pos]).norm().detach())
+                                               if moved_answer is not None and answer_only is not None else None)
+                            answer_rounding = (rounding_at(eps, moved_answer[item, pos], place)
+                                               if answer_residual is not None else None)
+                            consumer_tol = (min(answer_rounding, 0.2 * signal) if answer_rounding is not None else None)
+                            # The consumer is read only when the two sides hand the norm the same row at that position:
+                            # a path that does not transmit the change moves the block's answer for that reason, not
+                            # because the module reaches somewhere else (issue #200, review round 8, review round 12).
+                            transmits = row_residual <= tol
+                            can_name = rounding <= 0.2 * signal
+                            consumer_can_name = (answer_rounding <= 0.2 * signal) if answer_rounding is not None else None
+                            consumer = (answer_residual <= consumer_tol) if (transmits and consumer_tol is not None
+                                                                            and answer_residual is not None) else None
+                            propagated = (answer_residual <= answer_rounding) if (answer_rounding is not None
+                                                                                 and answer_residual is not None) else None
+                            if keep_positions:
+                                read["read_at_each_position"].append({"item": item, "position": pos,
+                                                                      "row_residual": row_residual,
+                                                                      "answer_residual": answer_residual,
+                                                                      "tolerance_named": tol, "rounding_named": rounding,
+                                                                      "answer_rounding_named": answer_rounding,
+                                                                      "consumer_tolerance_named": consumer_tol,
+                                                                      "signal_named": signal, "probe_can_name": can_name,
+                                                                      "transmits_the_change": transmits,
+                                                                      "consumer_can_name": consumer_can_name,
+                                                                      "consumer_read_as": consumer,
+                                                                      "propagated_nothing": propagated})
+                            if read["signal_named"] is None or signal < read["signal_named"]:
+                                read["signal_named"] = signal
+                            if read["row_residual"] is None or row_residual > read["row_residual"]:
+                                # The position that put the worst residual is the position that decided this reading.
+                                read["row_residual"] = row_residual
+                                read["decided_by_position"] = {"item": item, "position": pos,
+                                                               "tolerance_named": tol}
+                            if answer_residual is not None and (read["answer_residual"] is None
+                                                                or answer_residual > read["answer_residual"]):
+                                read["answer_residual"] = answer_residual
+                                read["consumer_decided_by_position"] = {"item": item, "position": pos,
+                                                                        "consumer_tolerance_named": consumer_tol}
+                            if read["tolerance_named"] is None or tol < read["tolerance_named"]:
+                                read["tolerance_named"] = tol
+                            if read["rounding_named"] is None or rounding > read["rounding_named"]:
+                                read["rounding_named"] = rounding
+                            if answer_rounding is not None and (read["answer_rounding_named"] is None
+                                                                or answer_rounding > read["answer_rounding_named"]):
+                                read["answer_rounding_named"] = answer_rounding
+                            read["positions_read"] += 1
+                            read["probe_can_name"] = read["probe_can_name"] and can_name
+                            read["transmits_the_change"] = read["transmits_the_change"] and transmits
+                            read["consumer_can_name"] = read["consumer_can_name"] and (consumer_can_name is not False)
+                            read["consumer_can_name_nothing"] = read["consumer_can_name_nothing"] or (
+                                consumer_can_name is None)
+                            # A position that names no consumer names nothing in the aggregate either, so the aggregate
+                            # does not read a missing decision as False (issue #200, review round 8, review round 12).
+                            read["consumer_read_as"] = read["consumer_read_as"] and (consumer is not False)
+                            read["consumer_nothing_named"] = read["consumer_nothing_named"] or (consumer is None)
+                            read["propagated_nothing"] = read["propagated_nothing"] and (propagated is not False)
+                            read["propagated_nothing_named"] = read["propagated_nothing_named"] or (propagated is None)
+                    if read["positions_read"]:
+                        readings_at[key][name] = read
+            for entry in block_entries:
+                key = entry["index"]
+                parts = [readings_at[key][name] for name in names if readings_at[key].get(name)]
+                if not parts:
+                    continue
+                for part in parts:
+                    if part["consumer_nothing_named"]:
+                        part["consumer_read_as"] = None
+                    if part["consumer_can_name_nothing"]:
+                        part["consumer_can_name"] = None
+                    if part["propagated_nothing_named"]:
+                        part["propagated_nothing"] = None
+                probe_pairs[key][number] = {"batch": number,
+                                            "perturbations_read": len(parts),
+                                            "positions_read": sum(part["positions_read"] for part in parts),
+                                            "probe_forwards_read": 2 * len(parts),
+                                            "row_residual": max(part["row_residual"] for part in parts),
+                                            "answer_residual": max((part["answer_residual"] for part in parts
+                                                                    if part["answer_residual"] is not None), default=None),
+                                            "tolerance_named": min(part["tolerance_named"] for part in parts),
+                                            "rounding_named": max(part["rounding_named"] for part in parts),
+                                            "answer_rounding_named": max((part["answer_rounding_named"] for part in parts
+                                                                          if part["answer_rounding_named"] is not None),
+                                                                         default=None),
+                                            "signal_named": min(part["signal_named"] for part in parts),
+                                            "probe_can_name": all(part["probe_can_name"] for part in parts),
+                                            "transmits_the_change": all(part["transmits_the_change"] for part in parts),
+                                            # A perturbation that names no consumer names nothing at the batch level
+                                            # either, so the aggregate does not read a missing decision as False (issue
+                                            # #200, review round 8, review round 12, review round 19).
+                                            "consumer_can_name": (None if any(part["consumer_can_name_nothing"] for part in parts)
+                                                                 else all(part["consumer_can_name"] for part in parts)),
+                                            "consumer_read_as": (None if any(part["consumer_nothing_named"] for part in parts)
+                                                                else all(part["consumer_read_as"] for part in parts)),
+                                            "propagated_nothing": (None if any(part["propagated_nothing_named"] for part in parts)
+                                                                   else all(part["propagated_nothing"] for part in parts)),
+                                            # The aggregate names the worst, and the position that put it is named, so
+                                            # which position decided the reading does not disappear into the aggregate
+                                            # (issue #200, review round 12, review round 19).
+                                            "decided_by_position": [
+                                                {"perturbation": part["perturbation"], "decided_by_position": part["decided_by_position"]}
+                                                for part in parts if part["row_residual"] == max(
+                                                    p["row_residual"] for p in parts)],
+                                            "consumer_decided_by_position": [
+                                                {"perturbation": part["perturbation"],
+                                                 "consumer_decided_by_position": part["consumer_decided_by_position"]}
+                                                for part in parts if part["answer_residual"] is not None and
+                                                part["answer_residual"] == max(
+                                                    (p["answer_residual"] for p in parts if p["answer_residual"] is not None),
+                                                    default=None)],
+                                            "read_at_each_perturbation": parts}
+
+        finally:
+            # The put-back after the batch's probe is the reading the record names; the same state is put before
+            # each side of the pair, so the two sides answer against the state the collection left (issue #200,
+            # review round 21, review round 22, review round 24, review round 39, review round 40).
+            restore_state(probe_state, probe_cuda_states, buffer_state, attribute_state, nested_state,
+                          probe_mps_state)
+
+    try:
+        for start in range(0, len(prompt_set.prompts), batch_size):
+            batch = prompt_set.prompts[start:start + batch_size]
+            inputs = _build_inputs(tokenizer, batch, device)
+            # The path is read at the batch the collection walked, so nothing is kept for the batches behind it
+            # (issue #200, review round 14).
+            model(**inputs)
+            batch_number = start // int(batch_size)
+            batches_walked.append(batch_number)
+            for key in captured:
+                if not captured[key]:
+                    # A part that ran no times at this forward put nothing to read. A shape the embedding answered
+                    # with is named as no row of the model's width, and the run keeps which forward put nothing
+                    # instead of indexing an empty list (issue #200, review round 3, review round 31, review
+                    # round 33).
+                    parts_not_read[key].append(batch_number)
+                    continue
+                if len(captured[key]) != 1:
+                    raise ValueError(f"the part the hook read ({key}) ran {len(captured[key])} times in one "
+                                     "forward, so its row cannot be read as the one row this mode reads (issue "
+                                     "#200, issue #382)")
+                per_block[key] = per_block.get(key, [])
+                per_block[key].append(captured[key][0])
+                captured[key].clear()
+            for entry in blocks:
+                if entry["mixer"] is None:
+                    continue
+                key = entry["index"]
+                # A name the block carries is not a reading. A mixer that ran no times at this forward put no
+                # output, so the row the norm was handed is not read as a mean of it here: the block is left
+                # undecided, and the row the hook reached is still collected, so the projection at the row can be
+                # read for this block without the weight side (issue #200, review round 3, review round 30).
+                if not outputs[key]:
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": (f"the module the block names as its mixer "
+                                                          f"({entry['mixer_name']}) ran no times at this forward, so "
+                                                          "the run cannot read the row as a mean of its outputs "
+                                                          "here; the block is left undecided (issue #200, review "
+                                                          "round 3, review round 30)")})
+                    continue
+                if len(outputs[key]) > 1:
+                    raise ValueError(f"the mixer the block names ({entry['mixer_name']}) ran "
+                                     f"{len(outputs[key])} times in one forward, so the run cannot say which "
+                                     "output the row was put from (issue #200, issue #382)")
+                out = outputs[key][0]
+                outputs[key].clear()
+                if out is None:
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": ("the module the block names as its mixer put an output "
+                                                          "the run cannot read at a token position, so the row is not "
+                                                          "read as a mean of it here (issue #200, review round 2)")})
+                    continue
+                if not streams or not hidden:
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": ("the config put no stream count or no row width, so the "
+                                                          "run cannot read the outputs as the streams stacked (issue "
+                                                          "#209, issue #200, review round 2)")})
+                    continue
+                if batch_number in parts_not_read[key]:
+                    # The row kept for this block is the one an earlier forward put, so the observation names this
+                    # forward as putting nothing instead of reading it against a row the run did not read here
+                    # (issue #200, review round 3, review round 33, review round 34).
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": (f"the block's input norm ({entry['norm_path']}) ran no "
+                                                          "times at this forward, so the run put no row from it here "
+                                                          "and the block is left undecided (issue #200, review round "
+                                                          "3, review round 33, review round 34)")})
+                    continue
+                row = per_block[key][-1]
+                out_full = batch_outputs[key]
+                row_full = row_fulls[key]
+                for item in range(row.shape[0]):
+                    if out_full is None or row_full is None or int(row_full.shape[1]) <= 1:
+                        observations[key].append(_mixing_observation(row[item], out[item], streams, hidden,
+                                                                      precisions.get(key, torch.float32)))
+                        continue
+                    # Every position the block answered is read, not the one the collector put in `rows`: a term
+                    # the projection cannot write is not read as part of the mean at the positions it moved
+                    # (issue #200, review round 12, review round 31).
+                    # The positions are read as one batch per item, so a long prompt costs one solve per item and
+                    # not one per token (issue #200, review round 12, review round 36).
+                    per_position = _mixing_observations_for_positions(
+                        row_full[item], out_full[item], streams, hidden, precisions.get(key, torch.float32))
+                    # A position the run cannot compare puts no residual, so it is not read as the position that
+                    # decided the block (issue #200, review round 3, review round 31).
+                    comparable = [pos for pos, entry in enumerate(per_position) if entry["residual"] is not None]
+                    if not comparable:
+                        observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                                  "positions_read": len(per_position), "decided_by_position": None,
+                                                  "read_as": (f"{per_position[0]['read_as']} No position the block "
+                                                            f"answered ({len(per_position)} positions) put numbers "
+                                                            "the run could compare, so the block is left undecided "
+                                                            "there (issue #200, review round 3, review round 31)")})
+                        continue
+                    worst = per_position[max(comparable, key=lambda pos: float(per_position[pos]["residual"]))]
+                    aggregate = dict(worst)
+                    aggregate["matched"] = all(entry["matched"] for entry in per_position)
+                    aggregate["all_one"] = all(entry.get("plain_mean_at_the_forward") for entry in per_position)
+                    aggregate["plain_mean_at_the_forward"] = aggregate["all_one"]
+                    aggregate["positions_read"] = len(per_position)
+                    aggregate["decided_by_position"] = per_position.index(worst)
+                    aggregate["positions_that_could_be_compared"] = comparable
+                    if aggregate["matched"]:
+                        aggregate["read_as"] = (f"{worst['read_as']} The row was read as the mean at every position "
+                                                f"the block answered ({len(per_position)} positions), not only at "
+                                                "the position the collector put in `rows` (issue #200, review round "
+                                                "31).")
+                    else:
+                        # The position that decided the block is named, and a position the run could not read is
+                        # named as no reading rather than as a failing one (issue #200, review round 12, review
+                        # round 31).
+                        failed = [pos for pos, entry in enumerate(per_position) if not entry["matched"]]
+                        last = int(row_full.shape[1]) - 1
+                        head = ("the row is the mean at the position the collector read"
+                                if per_position[last]["matched"] else
+                                "the row is not the mean at the position the collector read either")
+                        aggregate["read_as"] = (f"{head}, but not at positions "
+                                                f"{', '.join(str(pos) for pos in failed)} the block answered "
+                                        f"(the run read {len(per_position)} positions, and the one that decided it "
+                                                f"is {aggregate['decided_by_position']}; "
+                                                f"{len(comparable)} of them put numbers the run could compare) "
+                                                f"(issue #200, review round 12, review round 31); "
+                                                f"{per_position[aggregate['decided_by_position']]['read_as']}")
+                    observations[key].append(aggregate)
+            if probe and streams and hidden:
+                probed = []
+                for entry in blocks:
+                    if entry["mixer"] is None:
+                        continue
+                    key = entry["index"]
+                    # An output the run could not read at the items it collected is not read as the streams
+                    # stacked at the probe either: the run names the block as undecided instead of putting a
+                    # change it cannot interpret (issue #144, issue #200, review round 5).
+                    if any(o.get("numbers_read") is None for o in observations[key]):
+                        probe_undecided[key] = ("the output this module put could not be read as the streams "
+                                                 "stacked at the items the run collected, so the change the probe "
+                                                 "puts cannot be read as the mean of it (issue #200, review round 5)")
+                        continue
+                    if batch_outputs[key] is None:
+                        continue
+                    probed.append(entry)
+                # One pair per perturbation is read at every block the run can interpret, so the forwards do not
+                # scale with the block count (issue #200, review round 16).
+                if probed:
+                    probing = True
+                    try:
+                        probe_batch(probed, inputs, batch_outputs, start // int(batch_size))
+                    finally:
+                        probing = False
+            if progress is not None:
+                progress(min(start + batch_size, len(prompt_set.prompts)), len(prompt_set.prompts))
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    # The path is read at the batch the probe ran on, and the numbers the run read are put in the record; the
+    # activations themselves are not kept (issue #200, review round 14).
+    topology: dict[int, dict[str, Any] | None] = {entry["index"]: None for entry in blocks}
+    if probe:
+        readings_by_block: dict[int, list[dict[str, Any]]] = {}
+        for entry in blocks:
+            key = entry["index"]
+            if entry["mixer"] is None:
+                continue
+            flat = [probe_pairs[key][number] for number in sorted(probe_pairs[key])]
+            if flat:
+                readings_by_block[key] = flat
+        own_reading = {key: all(reading["probe_can_name"] and reading["transmits_the_change"]
+                                and reading["consumer_read_as"] and reading["consumer_can_name"] is not False
+                                for reading in flat)
+                       for key, flat in readings_by_block.items()}
+        # A block whose answer the run could not put names nothing, not False: the run cannot say that it put
+        # nothing into the blocks after it (issue #200, review round 17).
+        put_nothing = {key: (None if any(reading["propagated_nothing"] is None for reading in flat)
+                             else all(reading["propagated_nothing"] for reading in flat))
+                       for key, flat in readings_by_block.items()}
+        # The change is put at every block at once, so a block that answers differently cannot be read as its own
+        # path: the difference can have come through a block the run walked before it. A block is read as its own
+        # path only when every block the run walked before it answered as the mean at every position too
+        # (issue #200, review round 16).
+        walked_before: list[int] = []
+        prefix_ok = True
+        for entry in blocks:
+            key = entry["index"]
+            if entry["mixer"] is None:
+                continue
+            if probe_undecided[key] is not None:
+                topology[key] = {"read_as_linear": False, "residual": None, "tolerance_named": None,
+                                 "read_as": probe_undecided[key]}
+                continue
+            named = readings_by_block.get(key)
+            if not named:
+                continue
+            batches = sorted(probe_pairs[key])
+            # The names are read from the block this entry describes: a block the run could not probe puts no
+            # readings, and that is not read as the earlier block having put none (issue #200, review round 24).
+            perturbation_names = sorted({part["perturbation"] for batch in named for part in
+                                         batch["read_at_each_perturbation"]})
+            failed_before = [k for k in walked_before if not own_reading.get(k, True)]
+            quiet_before = [k for k in failed_before if put_nothing.get(k, True)]
+            attributed = own_reading[key] and prefix_ok
+            consumers = [reading["consumer_read_as"] for reading in named]
+            worst_residual = max(pos["row_residual"] for pos in named)
+            worst_tolerance = min(pos["tolerance_named"] for pos in named)
+            if attributed:
+                read_as_text = ("the change the run put on the streams reached the norm as the mean of that change "
+                                "at every position of every perturbation the probe put, and reached the block's "
+                                "answer only through the norm, so the row is read as the mean this block takes of "
+                                "the module's outputs and the module has no other consumer here, not only as equal "
+                                "to it at the items the run collected")
+                if quiet_before:
+                    read_as_text += (", and the blocks the run walked before it put no difference into this block's "
+                                     f"input ({', '.join(str(k) for k in quiet_before)}), so the difference read "
+                                     "here is read as this block's own")
+            elif not all(pos["probe_can_name"] for pos in named):
+                first_unreadable = [reading for reading in named if not reading["probe_can_name"]][0]
+                read_as_text = ("the change the probe put is smaller than the rounding the model's precision puts "
+                                f"at this width (rounding {first_unreadable['rounding_named']}, signal "
+                                f"{first_unreadable['signal_named']}), so the run cannot read the path here and "
+                                "names the block as undecided")
+            elif not all(pos["transmits_the_change"] for pos in named):
+                read_as_text = ("the path did not transmit the change as the mean at every position of every "
+                                f"perturbation the probe put (worst residual {worst_residual}, tolerance "
+                                f"{worst_tolerance})")
+                if failed_before:
+                    read_as_text += (", and the run cannot say whether that difference is this block's own path or "
+                                     "a change that reached it through a block it walked before")
+            elif any(reading["consumer_can_name"] is False for reading in named):
+                read_as_text = ("the block's answer is compared at a rounding larger than the change the probe put "
+                                "(answer rounding "
+                                f"{[r['answer_rounding_named'] for r in named if r['consumer_can_name'] is False][0]}"
+                                ", signal "
+                                f"{[r['signal_named'] for r in named if r['consumer_can_name'] is False][0]}), so the "
+                                "consumer cannot be read there and the equivalence is left undecided")
+            elif any(pos["answer_residual"] is None for pos in named):
+                read_as_text = ("the block's answer could not be read at some position the probe ran on, so the "
+                                "consumer is not read there and the equivalence is left undecided")
+            elif not all(consumers):
+                read_as_text = ("the change reached the block's answer by another path than the norm at some "
+                                "position of some perturbation the probe put, so the weight edit writes more than "
+                                "the row the hook changes and the block is not read as the same intervention")
+                if failed_before:
+                    read_as_text += (", and the run cannot say whether that difference is this block's own path or "
+                                     "a change that reached it through a block it walked before")
+            else:
+                read_as_text = ("the run read this block as answering as the mean at every position of every "
+                                "perturbation it put, but a block the run walked before it answered differently, "
+                                "so the difference at this block's row and answer is not read as this block's own "
+                                "path and the equivalence is not established here")
+            topology[key] = {
+                "read_as_linear": attributed,
+                "residual": worst_residual,
+                "answer_residual": max((pos["answer_residual"] for pos in named
+                                        if pos["answer_residual"] is not None), default=None),
+                "tolerance_named": worst_tolerance,
+                "rounding_named": max(pos["rounding_named"] for pos in named),
+                # The rounding the answer is read at, put as nothing when the block's answer cannot be put at all
+                # (issue #200, review round 17).
+                "answer_rounding_named": (None if all(pos["answer_rounding_named"] is None for pos in named)
+                                          else max(pos["answer_rounding_named"] for pos in named
+                                                   if pos["answer_rounding_named"] is not None)),
+                "signal_named": min(pos["signal_named"] for pos in named),
+                "probe_can_name": all(pos["probe_can_name"] for pos in named),
+                # A position where the two sides did not hand the norm the same row names no consumer, so the
+                # aggregate names nothing there instead of reading a missing decision as False (issue #200, review
+                # round 8, review round 10, review round 12).
+                "norm_is_the_only_consumer_read_as": (None if any(value is None for value in consumers)
+                                                       else all(consumers)),
+                "established_for_this_block_only": attributed,
+                "decided_by_earlier_block": (None if not failed_before else [str(k) for k in failed_before]),
+                # A block the run could not read still puts its answer into the input of the blocks after it; a
+                # block whose answer the two sides put the same put nothing, so the later reading is read as the
+                # later block's own (issue #200, review round 17).
+                "read_by_earlier_blocks_that_put_nothing": [str(k) for k in quiet_before],
+                # Whether the answer the two sides put the same at this block, so the change put here did not
+                # reach the blocks after it (issue #200, review round 17).
+                "propagated_nothing": put_nothing.get(key),
+                "batches_read": len(batches),
+                "perturbations_read": len(perturbation_names),
+                "positions_read": sum(reading["positions_read"] for reading in named),
+                "probe_forwards_read": probe_forwards,
+                "linearity_read_as": ("the path is read as linear at the changes the probe put, at every position "
+                                      "of every batch the run walked, at the mode the caller put, with the same "
+                                      "random state put before each side of a pair so a stochastic layer answers "
+                                      "the same draw on the two sides. This is not read as a guarantee that the "
+                                      "path is linear at a change the probe did not put, so the equivalence is "
+                                      "named only at the points this run read (issue #200, review round 13, review "
+                                      "round 14, review round 16)"),
+                # The aggregate names the worst, but which batch and which perturbation decided it is kept: the
+                # record puts the positions at every batch the run walked and every change the probe put
+                # (issue #200, review round 10, review round 12, review round 13).
+                "read_at_each_batch": [probe_pairs[key][batch] for batch in batches],
+                "read_as": read_as_text,
+            }
+            walked_before.append(key)
+            # The prefix decision is updated at every block the run read, including a block whose own path the run
+            # could not read: such a block still puts its answer into the input of the blocks after it, so a later
+            # reading that passes cannot be read as that later block's own path unless this block put nothing
+            # there (issue #200, review round 17).
+            prefix_ok = prefix_ok and (own_reading[key] or put_nothing.get(key, False))
+
+    # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
+    # instead of failing on the concatenation (issue #200, review round 5).
+    counts: dict[str, int] = {}
+    incomplete: list[tuple[int, str, int]] = []
+    if not prompt_set.prompts:
+        width = int(hidden) if hidden else 0
+        block_rows = torch.zeros((len(blocks), 0, width), dtype=torch.float32)
+        embedding_rows = torch.zeros((1, 0, width), dtype=torch.float32) if embedding is not None else None
+        # A run that walked no prompt read no items, so no part is partial against the prompts collected: the
+        # reading is put from the same names the record reads for a run that walked prompts, and the record does not
+        # fail on a name only assigned when prompts were walked (issue #200, review round 35, review round 41).
+        aligned, complete, incomplete, embedding_items, embedding_partial = 0, [], [], 0, False
+    else:
+        # A block whose named input norm ran no times at the forwards the run walked put no row here, so the row
+        # count is the blocks the run actually read, and the block that put nothing is named as such (issue #200,
+        # review round 3, review round 33). A block that ran its norm at some forwards and not at others put rows
+        # for fewer items than the blocks that ran at every forward, so the item dimension the record puts is the
+        # one the run read at every block it reads as complete: a block that put fewer items is named as read
+        # incompletely instead of being stacked against a different item count (issue #200, review round 34).
+        read_blocks = {entry["index"]: torch.cat(per_block[entry["index"]])
+                       for entry in blocks if per_block[entry["index"]]}
+        width = int(hidden) if hidden else 0
+        counts.update({index: int(tensor.shape[0]) for index, tensor in read_blocks.items()})
+        embedding_cat = (torch.cat(per_block["embedding"]) if embedding is not None and per_block.get("embedding")
+                         else None)
+        if embedding_cat is not None:
+            counts["embedding"] = int(embedding_cat.shape[0])
+        # The item dimension is read against the prompts the run walked: parts that skipped the same forward put
+        # equal counts that are still shorter than the collection, so the largest observed count cannot mark them
+        # complete (issue #200, review round 34, review round 35).
+        aligned = len(prompt_set.prompts)
+        complete = [entry for entry in blocks if entry["index"] in read_blocks and counts[entry["index"]] == aligned]
+        block_rows = (torch.stack([read_blocks[entry["index"]] for entry in complete])
+                      if complete else torch.zeros((0, aligned, width), dtype=torch.float32))
+        embedding_rows = embedding_cat.unsqueeze(0) if embedding_cat is not None and int(embedding_cat.shape[0]) == aligned else None
+        # A part that answered at some forwards and not at others is named against the prompts the run collected,
+        # not against the count it happened to put (issue #200, review round 35).
+        embedding_items = int(embedding_cat.shape[0]) if embedding_cat is not None else 0
+        embedding_partial = bool(embedding_cat is not None and embedding_items != aligned)
+        incomplete = [(entry["index"], entry["norm_path"], counts[entry["index"]]) for entry in blocks
+                      if entry["index"] in read_blocks and counts[entry["index"]] != aligned]
+    rows = torch.cat([embedding_rows, block_rows]) if embedding_rows is not None else block_rows
+    rows_put_by = ([(entry["index"], entry["norm_path"]) for entry in complete]
+                   if prompt_set.prompts else [(entry["index"], entry["norm_path"]) for entry in blocks])
+    read_incompletely = (incomplete if prompt_set.prompts else [])
+
+    # The equivalence is named from what the run read at the forward, not from the name the block carries. A block
+    # the run read at several forwards is named by the worst match it saw, so a block that matched on one batch and
+    # not on another is not read as a mixing (issue #200, review round 2).
+    mixing_named_by = []
+    for entry in blocks:
+        summary = _observation_summary(observations[entry["index"]])
+        mixing_named_by.append({
+            "block": entry["norm_path"],
+            "mixer": entry["mixer_name"],
+            # The path name is not the module: the record can only authorize a write on the model it collected
+            # on, and on the modules it read there (issue #200, review round 12).
+            "norm_module": entry["norm"],
+            "mixer_module": entry["mixer"],
+            # The mode each module was in at the forward the run read is part of the reading: a mixed-mode model
+            # can answer differently at the same path after a module's mode is changed, so the top-level flag
+            # alone does not name the behaviour the equivalence was read at (issue #200, review round 21).
+            "norm_mode_read_at": ("training" if entry["norm"].training else "eval"),
+            # The mode each module on the path was in at the forward the run read is kept with the module, so the
+            # record names the path it read and not the path this call runs (issue #200, review round 21, review
+            # round 23).
+            "path_modes_read_at": entry["path_modules"],
+            # The numbers the path was built from are the tensors the run walked, so a parameter or a buffer moved
+            # in place after the collection leaves the same modules at the same modes on different numbers. The
+            # versions are read at the point the record is put — after the probe put back the contents it borrowed —
+            # so the record names the numbers this call can use, not the versions the probe's own put-back moved
+            # (issue #200, review round 25).
+            "path_state_read_at": [(name, module,
+                                    {param_name: (param, version_of(param))
+                                     for param_name, param in module.named_parameters(recurse=False)},
+                                    {buffer_name: (buffer, version_of(buffer))
+                                     for buffer_name, buffer in module._buffers.items()})
+                                   for name, module, _ in entry["path_modules"]],
+            # The names each module on the path carries are read at the point the record is put, so a child, a
+            # parameter or a buffer registered after the collection is a name the record put nothing for and the
+            # path this call runs is not read as the path the record read (issue #200, review round 23, review
+            # round 42, review round 48, review round 51).
+            "path_children_read_at": {name: sorted(module._modules) for name, module, _ in entry["path_modules"]},
+            # A Python attribute can decide which path the forward runs, so the state the run read at the path is
+            # not only the modules, the modes, the parameters and the buffers. The values are read as copies at the
+            # point the record is put, so a change inside a container after the collection is named (issue #200,
+            # review round 25, review round 42).
+            # The mode a module carries is read by `path_modes_read_at`, so it is not read again here as Python
+            # state the forward can move (issue #200, review round 21, review round 23, review round 42).
+            "path_attributes_read_at": {name: {key: copy_state(value) for key, value in module.__dict__.items()
+                                                if key not in MODULE_INTERNAL_NAMES}
+                                        for name, module, _ in entry["path_modules"]},
+            # A state the run has no copy of cannot be read as a state the record puts, so the equivalence is not
+            # named from it there. A run that cannot copy the state still puts the record instead of failing on the
+            # copy (issue #200, review round 45).
+            "path_attributes_read_as_unavailable": {
+                name: sorted(key for key, value in module.__dict__.items()
+                             if key not in MODULE_INTERNAL_NAMES and copy_state(value) is CANNOT_BE_COPIED)
+                for name, module, _ in entry["path_modules"]},
+            "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
+                                   if entry["mixer"] is not None else None),
+            "stream_slices": _stream_slices(entry, hidden),
+            "observed_at_the_forward": summary,
+            "path_read_at_the_probe": topology[entry["index"]],
+            "mean": mean_reading(entry, summary, hidden, topology[entry["index"]]),
+            # The name the block carries for its mixer is not a reading that the row is a mean of that module's
+            # outputs, so the description is put from what the run read, not from the name (issue #200, review
+            # round 9).
+            "read_as": ("the block names no mixer module the run can read as the side that put the row, so the "
+                        "position is named as the point the hook saw and not as a mixing (issue #200, issue #135)"
+                        if entry["mixer_name"] is None else
+                        ("the block names `" + str(entry["mixer_name"]) + "` as its mixer, but the run read no "
+                         "forward, so nothing here names the row as a mean of that module's outputs (issue #200, "
+                         "review round 9)" if summary is None else
+                         (f"the row is the mean the block takes of the output `{entry['mixer_name']}` put, read at "
+                          "the forwards the run walked. The run read the streams as the model mixed them, not as a "
+                          "mean of the streams the model keeps (issue #200)"
+                          if summary["plain_mean_at_the_forward"] else
+                          f"the block names `{entry['mixer_name']}` as its mixer, but at the forwards the run read "
+                          f"the row is not a mean of its outputs ({summary['read_as']}); the position is named as "
+                          "the point the hook saw (issue #200, review round 9)"))),
+            "name_named_by": (f"the name `{entry['mixer_name']}` the block carries, read as a name and not as a "
+                               "reading" if entry["mixer_name"] else None),
+        })
+
+    return {
+        "rows": rows,
+        "read_at": ("the row each block's input norm is handed, as the pre-hook saw it, at the final token "
+                    "position. This is the point the model put the streams into one, not a mean this run took "
+                    "(issue #200, issue #135)"),
+        "streams": hyper_connection_streams(getattr(model, "config", None)),
+        "stream_read_as": ("the streams are read after the model put them into one row, on the row the block's "
+                           "input norm reads. The average of the streams the model keeps is a different reading "
+                           "and is not what this record puts (issue #200, issue #135)"),
+        "rows_read_on": ([f"{_embedding_path(model, embedding)} (the row the model put the streams from, "
+                          "before any block ran)" if embedding_rows is not None else
+                          (f"{_embedding_path(model, embedding)} (the module answered at the shape "
+                           f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which "
+                           f"{embedding_no_row[0][2]}, so it put no single row of the model's width and the record "
+                           "puts no row from it; the count is the blocks the hook reached)" if embedding_no_row else
+                           (f"{_embedding_path(model, embedding)} (the module answered at "
+                            f"{len(batches_walked) - len(parts_not_read['embedding'])} of the "
+                            f"{len(batches_walked)} forwards the run walked, so it put rows for {embedding_items} "
+                            f"of the {len(prompt_set.prompts)} items the run collected, and the record does not put "
+                            "them here; the part is named as read incompletely (issue #200, review round 35)"
+                            ) if embedding_partial else
+                           f"{_embedding_path(model, embedding)} (the module the model names ran no times at the "
+                           "forwards the run walked, so the run read nothing from it and put no row; the count is "
+                           "the blocks the hook reached)")]
+                         if embedding is not None else []) + [
+                            (f"{entry['norm_path']} (the block names its input norm, but that module ran no times "
+                             "at the forwards the run walked, so the run put no row from it here; the block is "
+                             "named as not read (issue #200, review round 33))")
+                            if prompt_set.prompts and not per_block[entry["index"]] else
+                            (f"{entry['norm_path']} (the block ran its input norm at "
+                             f"{len(parts_not_read[entry['index']])} of the {len(batches_walked)} forwards the run "
+                             f"walked, so it put rows for {counts[entry['index']]} of the "
+                             f"{len(prompt_set.prompts)} items the run collected, "
+                             "so the item dimension the record puts does not include the forwards it put no row at; "
+                             "the block is named as read incompletely (issue #200, review round 34))")
+                            if (prompt_set.prompts and entry["index"] in
+                                {index for index, _, _ in read_incompletely}) else entry["norm_path"]
+                            for entry in blocks],
+        "embedding_row_named_by": (
+            "the module the model names its embedding by. The row is the embedding the module put, read as the "
+            "model's own and not as a mean this run took. A model that keeps distinct streams at the start has no "
+            "single row here, and this record cannot tell the streams apart at that point (issue #200)"
+            if embedding_rows is not None else
+            ("the module the model names its embedding by answered at the shape "
+             f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which {embedding_no_row[0][2]}, so it "
+             "put no single row of the model's width. The run put no embedding row, so the record's rows are the "
+             "blocks the hook reached and that is not read as a layer count plus an embedding row (issue #200, "
+             "review round 18, review round 31, review round 32)") if embedding_no_row else
+            (f"the module the model names its embedding by answered at "
+             f"{len(batches_walked) - len(parts_not_read['embedding'])} of the {len(batches_walked)} forwards the "
+             f"run walked, so it put rows for {embedding_items} of the {len(prompt_set.prompts)} items the run "
+             "collected. The record puts no row from it here, and the row count is the parts the run read at every "
+             "forward it walked (issue #200, review round 35)") if embedding_partial else
+            ("the module the model names its embedding by ran no times at the forwards the run walked, so the run "
+             "read nothing from it and put no row. The row count is the blocks this mode read, and that is not "
+             "read as a layer count plus an embedding row (issue #200, review round 33)") if embedding is not None
+            else
+            "no embedding module the run could read, so there is no row before the blocks. The row count is the "
+            "blocks this mode read, and that is not read as a layer count plus an embedding row (issue #200, "
+            "issue #66)"),
+        # The row count is the blocks this mode read, and there is no embedding row: the model put the streams
+        # before any block ran, and a mean over them is a reading this run took, not a row the model carries. The
+        # controls read this shape when the run names the row count as the rank (issue #66, issue #200).
+        # The description is built from the rows the record puts: a model that names an embedding module puts an
+        # embedding row before the blocks, and the count the controls read is that row plus the blocks (issue #66,
+        # issue #200, review round 18).
+        "shape_read_as": (("the rows are the embedding row the model put plus one per block the hook reached. The "
+                           "count is read as the rank the controls compare against, and the embedding row is a row "
+                           f"the model carries here ({int(rows.shape[0])} rows: the embedding row and the "
+                           f"{len(rows_put_by)} rows the hook reached."
+                           + (f" {', '.join(path for _, path, _ in read_incompletely)} put rows for fewer items "
+                              f"than the {len(prompt_set.prompts)} the run collected, so their rows are not put "
+                              "here and the blocks are named as read incompletely (issue #200, review round 34, "
+                              "review round 35)."
+                              if read_incompletely else ""))
+                          if embedding_rows is not None else
+                          ("the embedding module the model names answered at the shape "
+                           f"{embedding_no_row[0][1]} per call, which {embedding_no_row[0][2]}, so it put no row of "
+                           f"the model's width and the "
+                           "run kept no row from it. The rows are one per block the hook reached, and the count is "
+                           "not read as a layer count plus an embedding row (issue #200, review round 31). "
+                           f"{int(rows.shape[0])} rows for {len(blocks)} blocks.")
+                          if embedding_no_row else
+                          (f"the embedding module the model names answered at "
+                           f"{len(batches_walked) - len(parts_not_read['embedding'])} of the "
+                           f"{len(batches_walked)} forwards the run walked, so it put rows for {embedding_items} of "
+                           f"the {len(prompt_set.prompts)} items the run collected, and the record keeps no row from "
+                           f"it here. The rows are the parts the run read at every forward it walked, and the count "
+                           f"is not read as a layer count plus an embedding row (issue #200, review round 31, "
+                           f"review round 35). {int(rows.shape[0])} rows for {len(rows_put_by)} blocks the run "
+                           "read.")
+                          if embedding_partial else
+                          ("the embedding module the model names ran no times at the forwards the run walked, so "
+                           "the run read no shape from it and kept no row. The rows are one per block the hook "
+                           "reached, and the count is read as the rank the controls compare against, not as a "
+                           "layer count plus an embedding row (issue #200, review round 33)."
+                           f"{int(rows.shape[0])} rows for {len(rows_put_by)} blocks the run read.")
+                          if embedding is not None else
+                          ("the rows are one per block the hook reached. The count is read as the rank the controls "
+                           "compare against, not as a layer count plus an embedding row (issue #66, issue #200). "
+                           f"{len(rows_put_by)} rows for {len(rows_put_by)} blocks the run read.")),
+        "embedding_row_put": embedding_rows is not None,
+        "rows_put_by": rows_put_by,
+        "blocks_read_incompletely": [{"block": path, "forwards_read": len(parts_not_read[index]),
+                                      "items_read": count, "block_index": index}
+                                     for index, path, count in read_incompletely],
+        "probe_read_at_mode": caller_mode,
+        "probe_read_at_mode_named_by": (f"the mode the caller put on the model when the run collected: "
+                                        f"{caller_mode}. The pair is read there, with the same random state put "
+                                        "before each side so a stochastic layer answers the same draw on the two "
+                                        "sides, and the caller's state is put back after the pair. The equivalence "
+                                        "is read at this mode only, so a run that edits the model in another mode "
+                                        "cannot read this record as the path it puts there (issue #200, review "
+                                        "round 14, review round 20)."),
+        "collected_on": model,
+        "collected_on_named_by": ("the model object this run collected on. A record put on another model cannot "
+                                  "authorize a write here, because the path it read is the path that model put, "
+                                  "not the path this model puts (issue #200, review round 12)"),
+        "probe_forwards_read": probe_forwards,
+        "probe_state_put_back": {
+            "read_at": ("the state the collection left is put before each side of the pair, so the two sides "
+                        "answer against the same state, and put back after the batch's probe so the model the "
+                        "caller sees after the collection carries the state the collection left: the random "
+                        "state at each generator the host carries — the CPU generator, the CUDA devices, and the "
+                        "MPS generator when the host has one — the registered buffers, and the attributes each "
+                        "module carries in its own instance dict. The generators the state was read at are named "
+                        "at `device_states_read_at`; a host that carries no generator for a device puts no state "
+                        "for it, so the pair is read at the generators the host has (issue #200, review round 22, "
+                        "review round 53). "
+                        "A binding is put back by re-binding the name, and the contents of a container or a tensor "
+                        "are put back at the object the model carries, so a module that holds the same object under "
+                        "another name, or a reference to it, keeps that reference and not a copy the probe put in "
+                        "its place. An object the run cannot read as contents it can put back at the object (a "
+                        "submodule, or an object with no instance dict) is named as state the probe can leave, and "
+                        "a module that answers an attribute through `__getattr__` has no instance dict entry for "
+                        "the run to read. Such state is not read as put back, so the run does not probe the model: "
+                        "the batch is named as skipped instead of read against state the collection did not leave. "
+                        "A container's contents are read as the run's own copy, not as references it shares with "
+                        "the model, so a nested object the model carries at another name keeps the object the "
+                        "probe moved and is named at `nested_contents_read_at_two_names`. A nested part the run "
+                        "read as its own pair is put back at that part's identity, not replaced by the copy, so a "
+                        "reference the caller holds outside the container keeps the object the collection left, and "
+                        "a part the probe removed is put back at the slot the run read it at instead of reached at "
+                        "an index the container no longer carries, and a name the probe removed at a dict or at an "
+                        "object is put back at that name. A module attribute the probe removed is put back at the "
+                        "value the run read, and the contents the probe moved inside that value are put back at the "
+                        "object, so such a name is read at `read_as_no_state_before_the_probe` and at "
+                        "`contents_put_back_at_the_object` together, and a later side does not run against the state "
+                        "an earlier side left. A buffer a forward registered after the "
+                        "collection left has no state the run read at its name, so the run puts nothing there and "
+                        "names it at `buffers_read_as_no_state_before_the_probe`, so a later side does not run "
+                        "against a buffer an earlier side left. A buffer name a forward replaced with another "
+                        "tensor is put back at the tensor object the run read at, and that name is read at "
+                        "`buffers_put_back_at_the_object`, so the sharing the run read is not changed by the probe. "
+                        "A state the run has no copy of — a lock, a file handle, or an object that carries one — is "
+                        "named as unavailable at `read_as_unavailable`, is not read as a state the run puts, and "
+                        "the pair is not run at that batch (issue #200, review round 21, review round 22, review "
+                        "round 24, review round 39, review round 40, review round 42, review round 44, review "
+                        "round 45, review round 46, review round 49, review round 50)."),
+            "state_put_before_each_side": non_buffer_state["state_put_before_each_side"],
+            "device_states_read_at": sorted(non_buffer_state["device_states_read_at"]),
+            "bindings_put_back": sorted(non_buffer_state["bindings_put_back"]),
+            "contents_put_back_at_the_object": sorted(non_buffer_state["contents_put_back_at_the_object"]),
+            "read_as_not_put_back": sorted(non_buffer_state["read_as_not_put_back"]),
+            "read_as_no_state_before_the_probe": sorted(non_buffer_state["read_as_no_state_before_the_probe"]),
+            "buffers_read_as_no_state_before_the_probe": sorted(
+                non_buffer_state["buffers_read_as_no_state_before_the_probe"]),
+            "buffers_put_back_at_the_object": sorted(non_buffer_state["buffers_put_back_at_the_object"]),
+            "answered_through_getattr": sorted(non_buffer_state["answered_through_getattr"]),
+            "read_as_unavailable": sorted(non_buffer_state["read_as_unavailable"]),
+            "aliases_read_at_the_same_object": sorted(
+                ({"object": name, "also_read_at": sorted(others)}
+                 for name, others in non_buffer_state["aliases_read_at_the_same_object"].items()),
+                key=lambda entry: entry["object"]),
+            "nested_contents_read_at_two_names": sorted(
+                ({"object": name, "also_read_at": sorted(others)}
+                 for name, others in non_buffer_state["nested_contents_read_at_two_names"].items()),
+                key=lambda entry: entry["object"]),
+            "probe_skipped_at_batches": non_buffer_state["probe_skipped_at_batches"],
+            "probe_can_be_read_as_put_back": not (non_buffer_state["answered_through_getattr"]
+                                                  or non_buffer_state["read_as_not_put_back"]
+                                                  or non_buffer_state["read_as_unavailable"]),
+            "named_by": ("the run read the state at the instance dict each module carries, not through "
+                         "`__getattr__`, so a module that answers an attribute that way is not read as put back, "
+                         "and the probe is not run on such a model. The reading names the models the run can read "
+                         "as safely probed, and does not assume a model it cannot put back (issue #200, review "
+                         "round 39, review round 40). A state the run has no copy of is named at "
+                         "`read_as_unavailable`, is not read as a state the run can put back, and puts no value in "
+                         "the record, so the equivalence is not named from it there (issue #200, review round 45)."),
+        },
+        "probe_named_by": ("the path between the module and the mean is read by putting a change on each stream's "
+                           "output and reading what reaches the norm, at every token position of every batch the "
+                           "run walked, at the batch whose output the probe reads, so no activation is held for "
+                           "the batches already walked; the two sides of a pair are read at the mode the caller "
+                           "put, with the same random state and the same buffers the collection left put before "
+                           "each side so a stochastic layer answers the same draw on the two sides and a forward "
+                           "that updates running statistics cannot run one side against the state the other side "
+                           "left; the state and the buffers the collection left are put back after the batch's "
+                           "probe, so the batches the run walks later continue from where the collection forward "
+                           "left them, also when a forward fails, so a collection that raises here does not leave "
+                           "the model carrying a buffer the failed probe moved, or the caller's random sequence at "
+                           "the state the probe put; the contents are put back at the buffer objects the modules "
+                           "carry, so a model that holds a reference to a buffer, or the same buffer under another "
+                           "name, keeps that reference and not a copy the probe put in its place; the "
+                           "equivalence is read only at that mode, so a run that uses the model in another mode "
+                           "cannot read this record as the path it puts there (issue #200, review round 20). The "
+                           "change is put at every block the run can interpret at once, so the pair "
+                           "costs two forwards per perturbation per batch and not per block, and a block is read "
+                           "as its own path only when every block the run walked before it answered as the mean "
+                           "at the same positions; the change is scaled at the rounding the model's precision puts "
+                           "at the row it is compared against, so a genuine mean at a low precision is not named "
+                           "as undecided. A run that names `probe=False` reads no path and names no equivalence "
+                           "(issue #200, review round 5, review round 6, review round 10, review round 12, review "
+                           "round 13, review round 14, review round 15, review round 16, review round 19). The "
+                           "record puts the aggregate the run read at every position and the position that decided "
+                           "it; the per-position detail is put only when the caller names `keep_positions`, so a "
+                           "run on a long prompt set does not hold a Python object per position per item per "
+                           "perturbation per block (issue #200, review round 19)."
+                           if prompt_set.prompts else "no prompt was collected, so the run put no probe"),
+        "mixing_named_by": mixing_named_by,
+    }
+
+
+def _mean_for(block_entry: dict[str, Any], record: dict[str, Any] | None, hidden: int | None,
+             model=None) -> dict[str, Any]:
+    """`mean_reading` read with the record the run named (issue #200, review round 5, review round 12)."""
+    observed, topology, named_by = _record_for(record, block_entry, model)
+    mean = mean_reading(block_entry, observed, hidden, topology)
+    if named_by:
+        mean = {**mean, "record_named_by": named_by}
+    return mean
+
+
+def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], model=None
+               ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """The reading the collector put for one block: the numbers it read at the forwards it walked, and the path the
+    probe read (issue #200, review round 2, review round 5, review round 12). A call that names no record names no
+    reading, so the equivalence is left undecided there instead of read from the name the block carries.
+
+    The record is read as the reading of the model it was put on and of the modules it read there. A run that
+    edits another model with the same path name, or a block whose norm or mixer is another module, cannot inherit
+    the reading, and the record names that instead of authorizing the write.
+    """
+    if not record:
+        return None, None, None
+    for entry in record.get("mixing_named_by") or []:
+        if entry.get("block") != block_entry["norm_path"]:
+            continue
+        if record.get("collected_on") is not None and model is not None and record["collected_on"] is not model:
+            return None, None, ("the record was put on another model, so the path it read is not read as the path "
+                                "this model puts, and the equivalence is not named from it here (issue #200, "
+                                "review round 12)")
+        if entry.get("norm_module") is not None and entry["norm_module"] is not block_entry["norm"]:
+            return None, None, ("the record read another norm module at this path, so the row it read is not the "
+                                "row this block hands on, and the equivalence is not named from it here (issue "
+                                "#200, review round 12)")
+        if entry.get("mixer_module") is not None and entry["mixer_module"] is not block_entry["mixer"]:
+            return None, None, ("the record read another mixer module at this path, so the outputs it read are not "
+                                "the outputs this block's mixer puts, and the equivalence is not named from it "
+                                "here (issue #200, review round 12)")
+        # The mode the run read the pair at is part of the reading: a stochastic path can answer differently at
+        # another mode, so a record put at one mode does not authorize a write made at another (issue #200, review
+        # round 20).
+        # The mode the run read the pair at is part of the reading: a stochastic path can answer differently at
+        # another mode, so a record put at one mode does not authorize a write made at another (issue #200, review
+        # round 20). The module's own mode is read too, because a model can carry mixed modes (issue #200, review
+        # round 21).
+        mode = record.get("probe_read_at_mode")
+        if mode is not None and mode != ("training" if getattr(model, "training", False) else "eval"):
+            return None, None, (f"the record read the path at {mode} mode, and this call runs the model at "
+                                f"{'training' if getattr(model, 'training', False) else 'eval'} mode, so the "
+                                "equivalence is not read as the path this run puts and the write is not named from "
+                                "it here (issue #200, review round 20)")
+        norm_mode, mixer_mode = entry.get("norm_mode_read_at"), entry.get("mixer_mode_read_at")
+        current_norm = "training" if block_entry["norm"].training else "eval"
+        current_mixer = (("training" if block_entry["mixer"].training else "eval")
+                         if block_entry["mixer"] is not None else None)
+        if norm_mode is not None and norm_mode != current_norm:
+            return None, None, (f"the run read the norm module at {norm_mode} mode and this call runs it at "
+                                f"{current_norm} mode, so the path the record read is not read as the path this run "
+                                "puts and the equivalence is not named from it here (issue #200, review round 21)")
+        if mixer_mode is not None and mixer_mode != current_mixer:
+            return None, None, (f"the run read the mixer module at {mixer_mode} mode and this call runs it at "
+                                f"{current_mixer} mode, so the outputs the record read are not the outputs this run "
+                                "puts and the equivalence is not named from it here (issue #200, review round 21)")
+        # The tensors the path was built from are part of the path the record read: a parameter or a buffer moved
+        # in place after the collection can make the same path answer differently, so a record that names the same
+        # modules at the same modes does not name the numbers this call puts (issue #200, review round 25).
+        now_modules = {name: module for name, module, _ in block_entry.get("path_modules", [])}
+        for name, module, params_read, buffers_read in entry.get("path_state_read_at", []):
+            now = now_modules.get(name)
+            if now is None or now is not module:
+                continue
+            shown = name or "block itself"
+            for kind, read_in, holder in (("parameter", params_read, lambda m: m._parameters),
+                                          ("buffer", buffers_read, lambda m: m._buffers)):
+                for tensor_name, (tensor_read, version_read) in read_in.items():
+                    current = getattr(now, tensor_name, None) if kind == "parameter" else holder(now).get(tensor_name)
+                    if current is None and tensor_read is None:
+                        continue
+                    if current is None:
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
+                                            f"{version_read}, and this call carries no {kind} at that name, so the "
+                                            "numbers the path was built from are not the numbers this run puts and "
+                                            "the equivalence is not named from it here (issue #200, review round 25)")
+                    if current is not tensor_read:
+                        named_read = (f"as nothing" if tensor_read is None else f"as another {kind}")
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} "
+                                            f"{named_read}, and this call carries a tensor at that name, so the "
+                                            "numbers the path was built from are not the numbers this run puts "
+                                            "and the equivalence is not named from it here (issue #200, review "
+                                            "round 26)")
+                    if version_read == NO_VERSION_COUNTER:
+                        # A tensor made inside `torch.inference_mode()` answers no version, so the record names the
+                        # number as nothing it can read there, and the equivalence is not named from it (issue
+                        # #200, review round 25, review round 54).
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} as a tensor that "
+                                            "carries no version counter, so no number is read at it there and the "
+                                            "equivalence is not named from the record (issue #200, review round 25, "
+                                            "review round 54)")
+                    current_version = version_of(current)
+                    if current_version != version_read:
+                        carried = ("no version counter" if current_version == NO_VERSION_COUNTER
+                                   else f"version {current_version}")
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
+                                            f"{version_read} and this call carries it at {carried}, so the numbers "
+                                            "the path was built from are not the numbers this run puts and the "
+                                            "equivalence is not named from it here (issue #200, review round 25, "
+                                            "review round 26, review round 54)")
+                # The names the module carries at the collection are read before the tensors put at them: a
+                # parameter or a buffer registered after the collection can decide which path the forward runs, so
+                # a name the record put nothing for is not read as the path the record read (issue #200, review
+                # round 25, review round 42, review round 48, review round 51).
+                carried = sorted(key for key, value in holder(now).items()
+                                 if key not in read_in and value is not None)
+                if carried:
+                    return None, None, (f"the run read the block's {shown} {kind} names {sorted(read_in)}, and "
+                                        f"this call carries {carried} as well, so a name the record put no value "
+                                        "for can decide which path the forward runs, and the equivalence is not "
+                                        "named from the record here (issue #200, review round 25, review round 42, "
+                                        "review round 48, review round 51)")
+            # The same reading is made at the submodules the module carries: a child registered after the
+            # collection is a name the record put nothing for, so the path this call runs is not the path the
+            # record read (issue #200, review round 23, review round 51).
+            children_read = (entry.get("path_children_read_at") or {}).get(name)
+            if children_read is not None:
+                carried = sorted(key for key in now._modules if key not in children_read)
+                if carried:
+                    return None, None, (f"the run read the block's {shown} submodule names {children_read}, and "
+                                        f"this call carries {carried} as well, so a name the record put no value "
+                                        "for can decide which path the forward runs, and the equivalence is not "
+                                        "named from the record here (issue #200, review round 23, review round 51)")
+        # A Python attribute can decide which path the forward runs, so the state the record read at the path is
+        # not only the modules, the modes, the parameters and the buffers: a flag the model moved after the
+        # collection can make the same path answer as a nonlinear operation, and the equivalence is not read from
+        # the record there (issue #200, review round 25, review round 42).
+        # A state the run has no copy of puts no value in the record, so the equivalence is not named from it
+        # there: the call reads the record as one that names nothing for that attribute (issue #200, review round
+        # 42, review round 45).
+        for name, unavailable in (entry.get("path_attributes_read_as_unavailable") or {}).items():
+            for attribute in unavailable:
+                shown = name or "the block itself"
+                return None, None, (f"the run read {shown}'s attribute {attribute} as a state it cannot copy, so "
+                                    "the record puts no value for it and the equivalence is not named from it here "
+                                    "(issue #200, review round 42, review round 45)")
+        not_read = object()
+        for name, read_attributes in (entry.get("path_attributes_read_at") or {}).items():
+            now = now_modules.get(name)
+            if now is None:
+                continue
+            shown = name or "the block itself"
+            # The names the module carries are read before the values it carries at them: an optional attribute the
+            # record put no value for can decide which path the forward runs, so a name that appeared after the
+            # collection is not read as the path the record read (issue #200, review round 42, review round 48).
+            carried = sorted(key for key in now.__dict__
+                             if key not in MODULE_INTERNAL_NAMES and key not in read_attributes)
+            if carried:
+                return None, None, (f"the run read {shown}'s attribute names {sorted(read_attributes)}, and this "
+                                    f"call carries {carried} as well, so a name the record put no value for can "
+                                    "decide which path the forward runs, and the equivalence is not named from the "
+                                    "record here (issue #200, review round 42, review round 48)")
+            for attribute, value_read in read_attributes.items():
+                if value_read is CANNOT_BE_COPIED:
+                    # The record put no value for this attribute, so there is nothing to compare (issue #200,
+                    # review round 45).
+                    continue
+                current = getattr(now, attribute, not_read)
+                if current is not_read:
+                    return None, None, (f"the run read {shown}'s attribute {attribute} at "
+                                        f"{value_read}, and this call carries nothing at that name, so the path the "
+                                        "record read is not read as the path this run puts and the equivalence is "
+                                        "not named from it here (issue #200, review round 25, review round 42)")
+                if isinstance(value_read, (torch.Tensor, list, dict, set)) or hasattr(value_read, "__dict__"):
+                    # The value the run read is compared part by part: a container that holds a tensor puts an
+                    # answer the run cannot read as one value, and a custom object is read at the state its own
+                    # dict carries, not at the copy's identity (issue #200, review round 42, review round 43).
+                    same = not contents_differ(current, value_read)
+                else:
+                    same = current is value_read
+                    if not same:
+                        try:
+                            same = bool(current == value_read)
+                        except Exception:
+                            same = False
+                if not same:
+                    return None, None, (f"the run read {shown}'s attribute {attribute} at "
+                                        f"{value_read}, and this call carries {current} there, so the path the "
+                                        "record read is not read as the path this run puts and the equivalence is "
+                                        "not named from it here (issue #200, review round 25, review round 42)")
+        # The record read the modes of every module on the path it walked, not only the mixer and the input norm:
+        # a dropout or a normalization module between the mixer and the block's answer can behave differently at
+        # another mode, so a reading taken there does not name the path this call runs (issue #200, review round
+        # 21, review round 23).
+        now = {name: module for name, module, _ in block_entry.get("path_modules", [])}
+        for name, module, mode_read in entry.get("path_modes_read_at", []):
+            current = now.get(name)
+            if current is None:
+                return None, None, (f"the run read the block's {name or 'block itself'} at {mode_read} mode, and "
+                                    "this call carries no module at that name on the path, so the path the record "
+                                    "read is not the path this run puts and the equivalence is not named from it "
+                                    "here (issue #200, review round 21, review round 23)")
+            if current is not module:
+                return None, None, (f"the run read the block's {name or 'block itself'} as another module, so the "
+                                    "path the record read is not the path this run puts and the equivalence is not "
+                                    "named from it here (issue #200, review round 21, review round 23)")
+            if mode_read != ("training" if current.training else "eval"):
+                return None, None, (f"the run read the block's {name or 'block itself'} at {mode_read} mode and "
+                                    f"this call runs it at {'training' if current.training else 'eval'} mode, so "
+                                    "the path the record read is not read as the path this run puts and the "
+                                    "equivalence is not named from it here (issue #200, review round 21, review "
+                                    "round 23)")
+        return entry.get("observed_at_the_forward"), entry.get("path_read_at_the_probe"), None
+    return None, None, None
+
+
+def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor,
+                   record: dict[str, Any] | None = None
+                   ) -> tuple[dict[int, torch.Tensor], str | None]:
+    """Which row each block projects, read in the order the collector put the rows (issue #44, issue #200, review
+    round 2).
+
+    The collector's rows are the embedding row plus one row per block it read, and the blocks it read are not the
+    blocks the model holds, so a row is mapped by the order the entries came in and not by the layer number. A
+    direction that carries the collector's whole shape is read with its first row as the embedding row only when the
+    run names the record that put it: one more row than the blocks is also the shape of a wider basis, and a basis
+    is not read as the embedding row from its count alone. This hook projects at the row each block's input norm is
+    handed, so the embedding row is not projected here, and the reading names that. A wider basis is not read as one
+    row for every block without the run naming which row each block takes.
+    """
+    # The rows the record put are the blocks it read: a block whose named input norm ran no times put no row, so
+    # the order the mapping reads is the order the record put rows in, not the order the model holds blocks in. An
+    # explicit empty mapping is preserved, so a record that read no block hook nothing on those blocks (issue #44,
+    # issue #200, review round 2, review round 33, review round 35).
+    put_by = (record.get("rows_put_by") if record is not None else None)
+    if put_by is None:
+        put_by = [(entry["index"], entry["norm_path"]) for entry in blocks]
+    if direction.dim() == 1:
+        # A single row shared by every block is read at the blocks the record put rows for: a block the run never
+        # read has no row here, so the projection is not put on it (issue #44, issue #200, review round 35).
+        return ({index: direction for index, _ in put_by}, None)
+    rows = int(direction.shape[0])
+    if rows == len(put_by):
+        return {index: direction[position] for position, (index, _) in enumerate(put_by)}, None
+    named_blocks = [entry["index"] for entry in blocks]
+    embedding_named = record is not None and _embedding_module(model) is not None
+    # The collector's rows are the embedding row plus one row per block it read, so the embedding mapping is read
+    # before the row count is read as one row per block: a direction taken from the collector's own output has this
+    # shape when a block put no row, and that block is named as putting no row here, not as a row the run cannot
+    # place (issue #44, issue #200, review round 2, review round 31, review round 37).
+    if rows == len(put_by) + 1 and embedding_named and record.get("embedding_row_put"):
+        return ({index: direction[position + 1] for position, (index, _) in enumerate(put_by)},
+                "row 0 is the embedding row the collector put, read before any block ran. This hook reads the "
+                "projection at the row each block's input norm is handed, so that row is not projected here, and "
+                "the run names it as the row the model put the streams from (issue #200, review round 2, "
+                "review round 37)")
+    if rows == len(named_blocks) and len(put_by) != len(named_blocks):
+        skipped = [path for index, path in [(entry["index"], entry["norm_path"]) for entry in blocks]
+                   if index not in {index for index, _ in put_by}]
+        message = (f"the direction carries {rows} rows for {len(named_blocks)} blocks, but the record put "
+                   f"rows for {len(put_by)} blocks and named {', '.join(skipped)} as putting no row, so the "
+                   "run cannot read which row those blocks project")
+        if embedding_named and not record.get("embedding_row_put"):
+            message += (". The record named an embedding module but put no row from it, so row 0 is not read as "
+                        "the embedding row here either")
+        raise ValueError(message + " (issue #44, issue #200, review round 2, review round 33, review round 37)")
+    if rows == len(put_by) + 1 and embedding_named and not record.get("embedding_row_put"):
+        raise ValueError(f"the direction carries {rows} rows for {len(put_by)} blocks. The record named an "
+                         "embedding module but put no row from it, because that module answered with the streams "
+                         "separate, so row 0 is not read as the embedding row here and the run cannot read which "
+                         "row each block projects (issue #200, review round 2, review round 31, review round 32)")
+    raise ValueError(f"the direction carries {rows} rows for {len(put_by)} blocks the record put rows for, so the "
+                     "run cannot read which row each block projects. The collector gives one row per block it read; "
+                     "a basis has to name the row per block (issue #44, issue #200, review round 1, review round 2, "
+                     "review round 33)")
+
+
+def _alphas_read_on(alphas: dict[int, float], blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Which block each alpha key was read as, and which keys name no block this mode read (issue #200, review
+    round 11). The key is read as the block index the record carries, the position `block_inputs` put in the
+    decoder block list; the order the collected blocks came in is another reading, and the two are the same only
+    when no block was skipped. A key that names a block the mode skipped carries no row here, so the run cannot
+    read it as an alpha it applied, and it is named as nothing rather than as a change that wrote nothing.
+    """
+    read_on = {int(key): next((entry["norm_path"] for entry in blocks if entry["index"] == int(key)), None)
+               for key in alphas}
+    return {
+        "alphas_read_on": read_on,
+        "alphas_named_no_block": [key for key, value in read_on.items() if value is None],
+        "alpha_key_read_as": ("the key is read as the block index the record carries, not as the order the "
+                              "collected blocks came in. A key that names a block this mode skipped carries no "
+                              "row, so it is named as an alpha the run did not apply (issue #200, review round 11)"),
+    }
+
+
+def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *,
+                     record: dict[str, Any] | None = None):
+    """The projection at the row each block's input norm reads (issue #200).
+
+    `alphas` is keyed by the block index the record carries: the position in the decoder block list that
+    `block_inputs` put. The order the collected blocks came in is another reading, and the two are the same only
+    when no block was skipped; a block that puts no input norm carries no row here, so an alpha keyed on it is not
+    read as an alpha the run applied (issue #200, review round 11). The hook is the intervention at this position;
+    it is the same as the weight edit on the module that put the row only under the condition `mean_reading` names,
+    and that condition is named from the record `collect_block_inputs` put when the run passes one (issue #200,
+    review round 2, review round 11).
+    """
+    blocks = block_inputs(model)
+    if not blocks:
+        raise ValueError("the model puts no input norm on its decoder blocks, so this mode has no position to read "
+                         "(issue #200)")
+    hidden, _ = hidden_size_from(getattr(model, "config", None))
+    rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction, record)
+    # A block the hook never projects has no reading at this position, so its row is not checked here: a direction
+    # that carries a zero row for a block outside `alphas`, or for a block assigned alpha zero, is read as nothing
+    # put at that block, not as a row the run has to project (issue #200, review round 10).
+    unit = {}
+    for index, row in rows_by_block.items():
+        alpha = alphas.get(index)
+        if alpha is None or float(alpha) == 0.0:
+            continue
+        norm = float(row.norm())
+        if norm == 0.0:
+            raise ValueError(f"the row the run handed for block {index} carries no norm, so the projection at this "
+                             "position writes nothing (issue #97, issue #200, review round 10)")
+        # The width is read at this point too: a row that carries one number is broadcast over the hidden width by
+        # the projection, so the hook applies a different transformation than the direction the run named, and a
+        # row of another width fails only at a later forward. The rows are read before any hook is put on the
+        # model (issue #97, issue #200, review round 10, review round 19, review round 29).
+        if hidden is not None and int(row.shape[0]) != int(hidden):
+            raise ValueError(f"the row the run handed for block {index} puts {row.shape[0]} numbers, not the "
+                             f"{hidden} the model names as its row width, so the projection cannot be read there. "
+                             "The rows are read before any hook is put on the model, so no hook was registered "
+                             "here (issue #97, issue #200, review round 10, review round 19, review round 29)")
+        unit[index] = row / norm
+    handles = []
+    # The index is bound to each hook, not written onto the module: a model that shares one input norm between two
+    # blocks runs that module once, and an attribute on it names only the last block that registered (issue #200,
+    # review round 13). A shared module cannot be read as the position of one block, so the run names the sharing
+    # instead of putting one projection for two blocks.
+    shared = {}
+    for entry in blocks:
+        shared.setdefault(id(entry["norm"]), []).append(entry["index"])
+    if any(len(indexes) > 1 for indexes in shared.values()):
+        raise ValueError("two blocks share one input norm module, so the run cannot say which block the hook acted "
+                         "for at that position, and the projection is not read as the intervention at each block "
+                         "(issue #200, review round 13)")
+
+    def make_project(index):
+        def project(module, args, kwargs):
+            # The projection is read and put at the slot the caller handed the norm, in either argument form: a
+            # block that calls its norm with the input as a keyword would otherwise run the projection on nothing
+            # while the record names the block as projected (issue #200, review round 1, review round 46).
+            x, slot = the_input_argument(module, args, kwargs)
+            if x is None:
+                return
+            alpha = alphas.get(index)
+            if alpha is None or float(alpha) == 0.0:
+                return
+            # The row is read as a unit vector, so the change is the component along it and not the magnitude of
+            # the vector the caller handed: both factors are read under the same unit row. The projection runs on
+            # the dtype the block hands its input in, so the row is put in that dtype here (issue #97, #204, #200,
+            # review round 1).
+            r_hat = unit[index].to(x.device).to(x.dtype)
+            component = (x * r_hat).sum(dim=-1, keepdim=True)
+            return put_input_at_the_slot(args, kwargs, x - float(alpha) * component * r_hat, slot)
+        return project
+
+    # A block the record put no row from has no reading at this position, so no hook is put on its norm: a norm
+    # that runs on a later input has no row the run read there, and the run names the block as not read instead of
+    # failing on the mapping (issue #200, review round 34).
+    no_row_blocks = [entry for entry in blocks if entry["index"] in alphas and entry["index"] not in rows_by_block]
+    for entry in blocks:
+        if entry["index"] in unit:
+            handles.append(entry["norm"].register_forward_pre_hook(
+                make_project(entry["index"]), with_kwargs=True))
+
+    class BlockInputHook:
+        def __init__(self, handles, blocks, unit, embedding_row_named, no_row_blocks):
+            self._handles = handles
+            self.blocks = blocks
+            self.unit_rows = unit
+            self.embedding_row_named = embedding_row_named
+            self.requested_blocks_the_record_put_no_row_from = [entry["norm_path"] for entry in no_row_blocks]
+
+        def remove(self) -> None:
+            for handle in self._handles:
+                handle.remove()
+
+        def record(self) -> dict[str, Any]:
+            per_block = [{"block": entry["norm_path"],
+                          "alpha_named": float(alphas.get(entry["index"], 0.0)),
+                          "mean": _mean_for(entry, record, hidden, model),
+                          "injection": injection_reading(entry)} for entry in blocks]
+            undecided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is None]
+            decided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is not None]
+            return {
+                "read_at": "the row each block's input norm is handed, at inference time only (issue #200)",
+                "weights_written": False,
+                # A block whose equivalence cannot be established is not read as an equivalence the model has, so
+                # the aggregate names nothing when any block is undecided (issue #200, review round 1).
+                "same_as_the_weight_edit": (None if undecided else
+                                            (all(entry["mean"]["projection_commutes_with_the_mean"]
+                                                 for entry in decided) if decided else None)),
+                "undecided_blocks": [entry["block"] for entry in undecided],
+                "embedding_row": self.embedding_row_named,
+                "projected_at": [entry["norm_path"] for entry in self.blocks if entry["index"] in self.unit_rows],
+                "requested_blocks_the_record_put_no_row_from": self.requested_blocks_the_record_put_no_row_from,
+                **_alphas_read_on(alphas, self.blocks),
+                "by_block": per_block,
+            }
+
+    return BlockInputHook(handles, blocks, unit, embedding_row_named, no_row_blocks)
+
+
+def block_input_edit_targets(model, moe_experts: str = "shared", *,
+                             record: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The modules the weight edit writes for a run that read its direction at this position (issue #200).
+
+    The target is the module the block puts the streams through to make the row this mode reads, so the edit and
+    the hook act at the same position. `find_edit_modules` resolves the sublayers under the same rule it uses
+    elsewhere, read with this mode named so a multi-stream model is not refused here: the refusal is the reading
+    that the direction was decided on one stream while the model keeps several (issue #135).
+
+    The equivalence is named from the record a run that read a forward put. A call that names none leaves each
+    block undecided, because the name a block carries for its mixer is not a reading that the row is the mean this
+    block takes (issue #200, review round 2). `apply_block_input_edit` writes the weights this record names.
+    """
+    blocks = block_inputs(model)
+    if not blocks:
+        raise ValueError("the model puts no input norm on its decoder blocks, so this mode has no position to read "
+                         "(issue #200)")
+    editable = find_edit_modules(model, moe_experts=moe_experts, targets="out", mhc_block_input=True)
+    decoder_path, _ = text_decoder_layers(model)
+    per_block = []
+    hidden, hidden_named_by = hidden_size_from(getattr(model, "config", None))
+    for entry in blocks:
+        module_name = (f"{decoder_path}.{entry['index']}.{entry['mixer_name']}"
+                       if decoder_path and entry["mixer_name"] else None)
+        # The row this mode reads is the hidden width the direction carries, so the sub-blocks are read at that
+        # width. A module that puts no width the run can read, or a width that is not a multiple of it, cannot be
+        # read as the side that put the row (issue #144, issue #200, review round 1, review round 2).
+        slices = _stream_slices(entry, hidden)
+        per_block.append({
+            "block": entry["norm_path"],
+            "edit_target": module_name,
+            "edit_form": ("the rank-1 change is applied to each stream's sub-block of the module's weight, "
+                          "because the row this mode reads is the mean of the module's outputs read per stream. "
+                          "Reading the whole weight as one matrix would project the concatenated streams, which "
+                          "is another intervention (issue #200, issue #132, review round 1)"),
+            "stream_slices": ([[stream * int(hidden), (stream + 1) * int(hidden)] for stream in range(slices)]
+                              if slices and hidden else None),
+            "row_width_named_by": (hidden_named_by if hidden else
+                                   "the config put no hidden width, so the row this mode reads cannot be named "
+                                   "(issue #209, issue #144, issue #200)"),
+            "target_named_by": ("the module the block puts the streams through, so the edit writes the row the hook "
+                                "read (issue #200)" if module_name else
+                                "no module the run can name: the block put the row without a module the edit can "
+                                "write (issue #200)"),
+            "mean": _mean_for(entry, record, hidden, model),
+            "injection": injection_reading(entry),
+        })
+    # A block whose equivalence cannot be established is not read as an equivalence the model has, so the
+    # aggregate names nothing when any block is undecided (issue #200, review round 1).
+    undecided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is None]
+    decided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is not None]
+    return {
+        "read_at": "the row each block's input norm reads, as `collect_block_inputs` put it (issue #200)",
+        "editable": editable,
+        "same_intervention_as_the_hook_at_the_block_input": (
+            None if undecided else (all(entry["mean"]["projection_commutes_with_the_mean"]
+                                        for entry in decided) if decided else None)),
+        "undecided_blocks": [entry["block"] for entry in undecided],
+        "named_by": ("the projection at this position is read as the weight edit on the module that put the row, "
+                     "and not as the weight edit on the sublayer, because the block's input norm sits between them "
+                     "and is not linear. A block that takes the row through a path it puts, or that puts a norm on "
+                     "each stream, is read apart even there (issue #200)"),
+        "by_block": per_block,
+    }
+
+
+@torch.no_grad()
+def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, float], *,
+                           record: dict[str, Any] | None = None, moe_experts: str = "shared") -> dict[str, Any]:
+    """The weight edit that acts at the row each block's input norm reads (issue #200, review round 2).
+
+    The hook projects at the row, so the weight version writes the change on the module that put that row. The
+    module's output is read as the streams stacked, so the rank-1 change is applied to each stream's sub-block: the
+    mean of the projected outputs is the projected mean, and that is the reading `mean_reading` names when the run
+    read the mixing at a forward. A block the run cannot read that way is not written, because writing it is another
+    intervention, and the record names which blocks were written and which it left.
+    """
+    blocks = block_inputs(model)
+    if not blocks:
+        raise ValueError("the model puts no input norm on its decoder blocks, so this mode has no position to read "
+                         "(issue #200)")
+    hidden, hidden_named_by = hidden_size_from(getattr(model, "config", None))
+    rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction, record)
+    editable = find_edit_modules(model, moe_experts=moe_experts, targets="out", mhc_block_input=True)
+    decoder_path, _ = text_decoder_layers(model)
+    # The rank-1 change is written once per block the run asked for, so a module that two blocks share is written
+    # twice: that is not the change the run read at either block alone, and the run names the sharing instead of
+    # writing it (issue #200, review round 13).
+    shared_mixers = {}
+    for entry in blocks:
+        if entry["mixer"] is not None:
+            shared_mixers.setdefault(id(entry["mixer"]), []).append(entry["index"])
+    if any(len(indexes) > 1 for indexes in shared_mixers.values()):
+        raise ValueError("two blocks share one mixer module, so writing it for each block applies the change "
+                         "twice, and the edit is not read as the intervention the hook makes at either block "
+                         "(issue #200, review round 13)")
+    # Distinct modules can carry the same weight or bias tensor. Writing one block writes the tensor both answers
+    # with, so a block the call did not ask for can be changed by the edit, and the run names the sharing before
+    # it writes anything (issue #200, review round 13, review round 27).
+    shared_tensors: dict[tuple[str, int], list[int]] = {}
+    for entry in blocks:
+        mixer = entry["mixer"]
+        if mixer is None:
+            continue
+        for kind in ("weight", "bias"):
+            tensor = getattr(mixer, kind, None)
+            if isinstance(tensor, torch.Tensor):
+                shared_tensors.setdefault((kind, id(tensor)), []).append(entry["index"])
+    shared = sorted([(kind, tuple(indexes)) for (kind, _), indexes in shared_tensors.items() if len(indexes) > 1])
+    if shared:
+        detail = "; ".join(f"{kind} shared by blocks {', '.join(str(i) for i in indexes)}" for kind, indexes in shared)
+        raise ValueError(f"two blocks answer with the same tensor ({detail}), so the change is written once and "
+                         "reaches both: a block the call did not ask for is changed by this edit, and the edit is "
+                         "not read as the intervention the hook makes at either block alone, so no block was "
+                         "written here (issue #200, review round 13, review round 27)")
+    written, left = [], []
+    # Every row the run asked for is read before any weight is written: a call that raises on a later block would
+    # leave the earlier blocks already mutated, so the model would carry an edit the record never named. The rows
+    # for blocks outside `alphas`, or with alpha zero, are not read here because the edit writes nothing at those
+    # blocks (issue #97, issue #200, review round 10).
+    requested_entries = [entry for entry in blocks
+                         if alphas.get(entry["index"]) is not None and float(alphas[entry["index"]]) != 0.0]
+    # The same tensor can be carried by a module outside the blocks this mode read. Writing the block's mixer
+    # writes that module's answer too, and the hook at the row does not change it, so the run names the sharing
+    # before it writes anything (issue #200, review round 13, review round 27, review round 28).
+    carriers: dict[int, list[tuple[str, nn.Module]]] = {}
+    for path, module in model.named_modules():
+        for param_name, tensor in module.named_parameters(recurse=False):
+            if isinstance(tensor, torch.Tensor):
+                carriers.setdefault(id(tensor), []).append((f"{path or 'the model'}.{param_name}", module))
+    for entry in requested_entries:
+        mixer = entry["mixer"]
+        if mixer is None:
+            continue
+        for kind in ("weight", "bias"):
+            tensor = getattr(mixer, kind, None)
+            if not isinstance(tensor, torch.Tensor):
+                continue
+            others = [where for where, holder in carriers.get(id(tensor), []) if holder is not mixer]
+            if others:
+                raise ValueError(f"the tensor the edit writes for block {entry['index']} ({kind}) is carried by "
+                                 f"{', '.join(sorted(others))} as well, so writing it changes what that module "
+                                 "answers with, which the hook at the row does not change. The rows are read "
+                                 "before any weight, so no block was written here (issue #200, review round 13, "
+                                 "review round 27, review round 28)")
+
+    # A requested block that the record put no row from has no reading at this position: the projection cannot be
+    # read for it, so the call names it as unwritten instead of failing on the mapping (issue #200, review round 8,
+    # review round 34).
+    unit_rows = {}
+    no_row_requested = []
+    for entry in requested_entries:
+        if entry["index"] not in rows_by_block:
+            no_row_requested.append(entry)
+            continue
+        row = rows_by_block[entry["index"]]
+        norm = float(row.norm())
+        if norm == 0.0:
+            raise ValueError(f"the row the run handed for block {entry['index']} carries no norm, so the weight edit "
+                             "at this position writes nothing. The rows are read before any weight, so no block "
+                             "was written here (issue #97, issue #200, review round 10)")
+        # The width is read at this point too: a row that carries the wrong width is not a row the projection can
+        # be read as writing, and the call has to say so before it mutated an earlier block (issue #200, review
+        # round 19).
+        if hidden is not None and int(row.shape[0]) != int(hidden):
+            raise ValueError(f"the row the run handed for block {entry['index']} puts {row.shape[0]} numbers, not "
+                             f"the {hidden} the model names as its row width, so the projection cannot be read "
+                             "there. The rows are read before any weight, so no block was written here (issue #200, "
+                             "review round 19)")
+        unit_rows[entry["index"]] = row / norm
+
+    for entry in blocks:
+        alpha = alphas.get(entry["index"])
+        if alpha is None or float(alpha) == 0.0:
+            continue
+        module_name = (f"{decoder_path}.{entry['index']}.{entry['mixer_name']}"
+                       if decoder_path and entry["mixer_name"] else None)
+        if entry in no_row_requested:
+            left.append({"block": entry["norm_path"],
+                         "module": module_name,
+                         "named_by": ("the record put no row from this block, because its named input norm ran no "
+                                      "times at the forwards the collection walked, so the projection cannot be "
+                                      "read at this position and nothing was written here (issue #200, review "
+                                      "round 8, review round 34)"),
+                         "mean": _mean_for(entry, record, hidden, model)})
+            continue
+        unit_row = unit_rows[entry["index"]]
+        slices = _stream_slices(entry, hidden)
+        mean = _mean_for(entry, record, hidden, model)
+        if not isinstance(entry["mixer"], nn.Linear) or not slices:
+            left.append({"block": entry["norm_path"],
+                         "module": module_name,
+                         "named_by": ("the run reads the rank-1 change only on a linear module whose output can be "
+                                      "read as the streams stacked at the row width. This block names a module the "
+                                      "run cannot read that way, so nothing was written here and the record does not "
+                                      "read it as the intervention the hook makes (issue #144, issue #200, review "
+                                      "round 2)"),
+                         "mean": mean})
+            continue
+        # Writing a block the run cannot read as the same intervention mutates weights the record does not name, so
+        # an undecided or a read-apart block is left as it is (issue #200, review round 3).
+        if mean["projection_commutes_with_the_mean"] is not True:
+            left.append({"block": entry["norm_path"],
+                         "module": module_name,
+                         "named_by": ("the run writes only a block whose mixing it read at a forward. This block's "
+                                      "equivalence is not named as the same intervention, so its weights were left "
+                                      "as they are and the record names the writing here as another intervention "
+                                      "(issue #200, review round 3)"),
+                         "mean": mean})
+            continue
+        bias_written = False
+        for stream in range(slices):
+            sub = entry["mixer"].weight[stream * int(hidden):(stream + 1) * int(hidden), :]
+            # The row the collector put is read on the CPU, while the weight can sit on a card, so the row is moved
+            # to the side the weight is on before the arithmetic (issue #118, issue #200, review round 3).
+            r = unit_row.to(sub.device)
+            sub.copy_(project_out_rows(sub, r, float(alpha)))
+            bias = getattr(entry["mixer"], "bias", None)
+            if bias is not None:
+                # The bias is part of the module's output, so the same projection is read on each stream's side of
+                # it; leaving it whole puts a component the hook does not take out (issue #200, review round 3).
+                part = bias[stream * int(hidden):(stream + 1) * int(hidden)]
+                br = r.to(part.dtype)
+                part.copy_(part - float(alpha) * float(br @ part) * br)
+                bias_written = True
+        written.append({"block": entry["norm_path"],
+                        "module": module_name,
+                        "stream_slices": [[stream * int(hidden), (stream + 1) * int(hidden)]
+                                          for stream in range(slices)],
+                        "row_width_named_by": hidden_named_by,
+                        "alpha_named": float(alpha),
+                        "bias_written": bias_written,
+                        "mean": mean})
+    # The aggregate is read over the blocks the run asked for, not over the blocks this call wrote: a requested
+    # block that was left unwritten does not stand for the edit the hook makes, so an edit that skipped it is not
+    # read as the same intervention (issue #200, review round 5).
+    requested = written + left
+    undecided = [entry for entry in requested if entry["mean"]["projection_commutes_with_the_mean"] is None]
+    decided = [entry for entry in requested if entry["mean"]["projection_commutes_with_the_mean"] is not None]
+    # A block the run asked for but this call could not write is not read as an intervention the edit made, even
+    # when the record can name its equivalence: the aggregate says nothing while a requested block was left
+    # unwritten (issue #200, review round 8).
+    return {
+        "read_at": "the row each block's input norm reads, written on the module that put it (issue #200)",
+        "weights_written": bool(written),
+        "same_intervention_as_the_hook_at_the_block_input": (
+            None if (undecided or left) else (all(entry["mean"]["projection_commutes_with_the_mean"]
+                                                  for entry in decided) if decided else None)),
+        "undecided_blocks": [entry["block"] for entry in undecided],
+        "unwritten_requested_blocks": [entry["block"] for entry in left],
+        **_alphas_read_on(alphas, blocks),
+        "written": written,
+        "left_unwritten": left,
+        "embedding_row": embedding_row_named,
+        "named_by": ("the rank-1 change is applied to each stream's sub-block, because the row this mode reads is "
+                     "the mean of the module's outputs read per stream. Reading the whole weight as one matrix "
+                     "would project the concatenated streams, which is another intervention (issue #132, issue "
+                     "#200)"),
+    }

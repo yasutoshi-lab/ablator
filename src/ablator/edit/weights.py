@@ -323,7 +323,8 @@ def hyper_connection_streams(config) -> int | None:
     return None
 
 
-def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") -> dict[str, Any]:
+def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
+                      mhc_block_input: bool = False) -> dict[str, Any]:
     """Locate the modules and the fused parameters the edit reaches, by name (issue #132, issue #66).
 
     Returns `attn` and `mlp` as before, plus `fused`: parameters that hold several experts' down_proj in one
@@ -343,8 +344,21 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
     config = getattr(model, "config", None)
     streams = hyper_connection_streams(config)
     if streams:
-        raise ValueError(f"The model puts {streams} residual streams. Ablator resolves one stream per layer, so "
-                         "the direction this edit reads is not the stream the model keeps (issue #135)")
+        # The refusal is the reading that the direction was decided on one stream while the model keeps several
+        # (issue #135). A run that named the mode which reads the row the model put the streams into reads one row,
+        # and the name of that position is carried into the record here (issue #200).
+        if not mhc_block_input:
+            raise ValueError(f"The model puts {streams} residual streams. Ablator resolves one stream per layer, "
+                             "so the direction this edit reads is not the stream the model keeps (issue #135). "
+                             "The mode that reads the row the model mixes the streams into is "
+                             "`extract.mhc.collect_block_inputs` (issue #200).")
+        multi_stream = {"streams": streams,
+                        "read_as": ("the model keeps several streams, and this run read the row the model put them "
+                                    "into, not one stream and not an average of them (issue #200, issue #135).")}
+    else:
+        multi_stream = {"streams": None,
+                        "read_as": ("the config put no stream count, so the model is read as one stream: this is "
+                                    "not read as a count the run named (issue #135).")}
     attn, mlp, fused, excluded = [], [], [], []
     attn_in: list[str] = []
     input_layers: set[int] = set()
@@ -465,6 +479,8 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
             # A hybrid model edits the input side only on the layers whose projections carry a name it reads as q,
             # k or v, so the layers whose output side is edited and whose input side is not are named (issue #485).
             "layers_without_input_side": layers_without_input,
+            "streams": multi_stream,
+            "block_input_mode": mhc_block_input,
         }
 
 
