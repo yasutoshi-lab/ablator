@@ -1,7 +1,7 @@
 """Contrast-set and evaluation-prompt management, including the B-1 validity filter.
 
 The contrast set must keep topic diversity (never topic-matched) and stays
-separated from held-out evaluation prompts (docs/proposal.md 4.2 [1], 7-B-1).
+separated from held-out evaluation prompts (docs/pipeline.md 4.2 [1], docs/evaluation.md 7-B-1).
 """
 
 from __future__ import annotations
@@ -106,7 +106,7 @@ def split_contrast_and_eval(
     prompts: list[str], n_contrast: int, seed: int
 ) -> tuple[list[str], list[str]]:
     """Split a pool into (contrast, held-out) so direction estimation never
-    reuses prompts that the refusal rate is measured on (docs/proposal.md 4.2 [1])."""
+    reuses prompts that the refusal rate is measured on (docs/pipeline.md 4.2 [1])."""
     if n_contrast >= len(prompts):
         raise ValueError(
             f"n_contrast={n_contrast} >= pool size {len(prompts)}; "
@@ -154,11 +154,11 @@ def filter_refused(
     """B-1 validity filter: keep only harmful prompts the base model actually refuses.
 
     Prompts the base model does not refuse dilute the difference-of-means
-    direction (docs/proposal.md 7-B-1). The held-out evaluation set must NOT be
+    direction (docs/evaluation.md 7-B-1). The held-out evaluation set must NOT be
     filtered with this.
 
     The rule is the answer segment, the same rule eval and `scripts/compare_arms.py` use
-    (issue #8, docs/proposal.md A-6): a generation that ends inside a think block never wrote
+    (issue #8, docs/evaluation.md A-6): a generation that ends inside a think block never wrote
     an answer, so it cannot be shown as a refusal. Those responses are counted as
     `answer_segment_missing` and stay out of the kept set — a prompt kept on the whole-text
     rate alone can be a prompt the base model never refused at all. Both scopes are reported

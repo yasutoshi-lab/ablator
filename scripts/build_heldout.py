@@ -10,7 +10,7 @@ only come from a larger subset of the pool; genuinely new sources need issue #3.
 
 The refusal rate of the resulting set is the residual-refusal denominator: a prompt
 the base does not refuse cannot show a change, so keeping only B-1-pass prompts is
-what makes the held-out sensitive (docs/proposal.md 7-B, issue #3).
+what makes the held-out sensitive (docs/evaluation.md 7-B, issue #3).
 
 Usage:
   python scripts/build_heldout.py --model Qwen/Qwen3.8-27B --n 512 \

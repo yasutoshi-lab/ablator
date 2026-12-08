@@ -7,7 +7,7 @@ models when it measured the mapping instead. What is under test is that an answe
 named as an answer, kept out of the rate, and kept out of the agreement.
 
 No weights are read: every answer here is a fake the test built, so the suite stays inside the five-minute rule
-(docs/proposal.md 7-C-1, issues #94 and #128).
+(docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations

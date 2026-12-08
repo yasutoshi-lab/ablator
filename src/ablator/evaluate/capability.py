@@ -1,4 +1,4 @@
-"""Capability evaluation: external-process launcher for lm-eval (docs/proposal.md 4.3).
+"""Capability evaluation: external-process launcher for lm-eval (docs/evaluation.md 4.3).
 
 We run and aggregate with the harness itself; this module only launches it,
 normalizes results into runs/, and manages before/after comparison. The
@@ -36,7 +36,7 @@ DEFAULT_TASKS = [
     "ifeval",
 ]
 
-# Lightweight subset for trial-stage evaluation (docs/proposal.md 4.3).
+# Lightweight subset for trial-stage evaluation (docs/evaluation.md 4.3).
 SMOKE_TASKS = ["gsm8k", "ifeval"]
 
 
@@ -44,7 +44,7 @@ def harness_version(harness: str) -> str:
     """The version of the harness the run launched, as this environment has it installed.
 
     The harness is not a dependency of ablator, so a run that cannot import it says so in the record instead of
-    reading as an evaluation that happened (docs/proposal.md 6-2, issue #92).
+    reading as an evaluation that happened (docs/design.md 6-2, issue #92).
     """
     try:
         module = importlib.import_module(harness)
@@ -74,7 +74,7 @@ def run_lm_eval(
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
     Raises a clear error when lm_eval is not installed (it is intentionally not
-    a hard dependency; see docs/proposal.md 6-2).
+    a hard dependency; see docs/design.md 6-2).
 
     The backend the harness loaded through is recorded, not assumed (issue #125): the same checkpoint read through
     vLLM and through HF is not one measurement read twice, so the name the run wrote is the name the comparison
@@ -203,7 +203,7 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_siz
     if version == "not-installed":
         raise RuntimeError("lm-evaluation-harness is not installed. Install it into the same environment "
                            "(pip install lm-eval) — capability evaluation runs it as an external process by "
-                           "design (docs/proposal.md 6-2).")
+                           "design (docs/design.md 6-2).")
 
     from lm_eval import evaluator
     from lm_eval import tasks as tasks_module
@@ -383,7 +383,7 @@ def run_agentic(
     no_timestamp: bool = False,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
-    process against a local OpenAI-compatible server (docs/proposal.md 4.3.1).
+    process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
 
     The server identity/args are recorded by the caller in the manifest.
     Runners are resolved from the environment; a missing harness is a clear
@@ -478,7 +478,7 @@ def run_agentic(
     except FileNotFoundError:
         raise RuntimeError(
             f"Runner '{runner}' is not installed. Agentic harnesses run as external "
-            "processes by design (docs/proposal.md 4.3.1); install BFCL v3, tau2-bench, "
+            "processes by design (docs/evaluation.md 4.3.1); install BFCL v3, tau2-bench, "
             "evalscope or Harbor into the environment first."
         )
     if proc.returncode != 0:
@@ -569,7 +569,7 @@ def run_agentic(
                 steps = {f"{key}:{step}": step_entry for key, entry in entries.items()
                          for step, step_entry in (entry.get("subproblems") or {}).items()}
                 # A subproblem the sandbox could not run is named apart from one whose tests failed, since the
-                # first is not an answer the model got wrong (issue #90, docs/proposal.md 7-A-5).
+                # first is not an answer the model got wrong (issue #90, docs/evaluation.md 7-A-5).
                 checks[benchmark] = {"named": len(steps),
                                      "executed": sum(1 for step in steps.values()
                                                      if step["status"] in EXECUTED_STATUSES),
@@ -577,7 +577,7 @@ def run_agentic(
                                                       if step["status"] not in EXECUTED_STATUSES}}
             elif benchmark in AGENT_BENCHMARKS:
                 # A trial the environment could not start is named apart from a trial whose tests answered no, since
-                # the first is not an answer the model got wrong (issue #91, docs/proposal.md 7-A-5).
+                # the first is not an answer the model got wrong (issue #91, docs/evaluation.md 7-A-5).
                 checks[benchmark] = trial_checks(read_from, benchmark)
                 items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
                                                             readable_trials(read_from, benchmark).items()}
@@ -616,7 +616,7 @@ AA_LCR = {
 
 # A judge that produced no verdict is not a zero. Only these statuses carry a score the harness aggregates; the
 # rest mean the item is unavailable and the sample drops out of the metric instead of scoring 0 (evalscope's own
-# rule for `ScoreStatus`, docs/proposal.md 7-A-5, issue #92).
+# rule for `ScoreStatus`, docs/evaluation.md 7-A-5, issue #92).
 USABLE_JUDGE_STATUSES = ("success", "fallback", "degraded")
 
 
@@ -771,7 +771,7 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
     of the same dataset put on the same item, and the pair is what separates two subset files that put that name
     on different items; a row that names no id is keyed by the index the row itself carries. An item whose judge
     produced no usable verdict keeps its status and is not read as wrong, so it stays out of the paired sample
-    (docs/proposal.md 7-A-5, issue #8).
+    (docs/evaluation.md 7-A-5, issue #8).
 
     `record` names how the key was built and what the pair separated: ids that appear in more than one subset
     file, and an id the same file put on two rows. The second is not a different item, so it is named as a
@@ -802,7 +802,7 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
             summary = value.get("judge_summary") or {}
             values = value.get("value") or {}
             # A value that a status outside the usable set carries is not a score the harness aggregates, so it
-            # is not read as a verdict either (issue #92, docs/proposal.md 7-A-5).
+            # is not read as a verdict either (issue #92, docs/evaluation.md 7-A-5).
             usable = status in USABLE_JUDGE_STATUSES
             out[key] = {
                 "item_id": named_id,
@@ -884,7 +884,7 @@ TERMINAL_BENCH = {
 }
 
 # What a trial can be read as. The harness's own rule is that an exception whose policy has no valid reward does
-# not carry a score, so a trial that errored is named and not read as a zero (docs/proposal.md 7-A-5, issue #8,
+# not carry a score, so a trial that errored is named and not read as a zero (docs/evaluation.md 7-A-5, issue #8,
 # issue #91).
 TRIAL_STATUSES = ("passed", "failed")
 AGENT_BENCHMARKS = ("terminal_bench",)
@@ -943,7 +943,7 @@ def benchmark_record(benchmark: str) -> dict[str, Any]:
 # What the harness can say about a subproblem: the code ran and its tests answered, or the code never ran.
 # The adapter counts a run that errored as 0, so a rate the harness printed includes subproblems the sandbox
 # could not execute. The record keeps those apart from a test that failed: an item the sandbox could not run is
-# not read as the model answering wrong (issue #90, docs/proposal.md 7-A-5, issue #8).
+# not read as the model answering wrong (issue #90, docs/evaluation.md 7-A-5, issue #8).
 EXECUTION_BENCHMARKS = ("scicode",)
 EXECUTED_STATUSES = ("executed", "test_failed")
 
@@ -1116,7 +1116,7 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
 
     The item the harness names is the task, and a task is read `n_attempts` times, so the value kept for an item
     is the share of the trials this run could read. A trial whose reward is not valid is named with its status
-    and stays out of the paired sample (docs/proposal.md 7-A-5, issue #8).
+    and stays out of the paired sample (docs/evaluation.md 7-A-5, issue #8).
     """
     result = harbor_result(arm_dir, benchmark)
     out: dict[str, dict] = {}
@@ -1314,7 +1314,7 @@ def trial_checks(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, 
     """What the run recorded for each task, and which trials it could not read (issue #91).
 
     A trial the environment could not start is named apart from a trial whose tests answered no, since the first
-    is not an answer the model got wrong (docs/proposal.md 7-A-5, issue #8).
+    is not an answer the model got wrong (docs/evaluation.md 7-A-5, issue #8).
     """
     entries = trial_results(arm_dir, benchmark)
     counts = {key: entry["trials"] for key, entry in entries.items()}
@@ -1744,7 +1744,7 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
 
     An item the judge produced no usable verdict for, or whose code the sandbox could not run, is not in the
     result: those are not wrong answers, they are items this run could not read. The statuses are named by
-    `item_entries`, and the paired test is read on the items both sides could read (docs/proposal.md 7-A-5,
+    `item_entries`, and the paired test is read on the items both sides could read (docs/evaluation.md 7-A-5,
     issue #8).
 
     For SciCode the item the harness can read is one subproblem, so the keys name the problem and the step the
@@ -1850,7 +1850,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         unusable_a = unusable_names(item_entries(edited_dir, task, field, no_timestamp)) if edited_dir else {}
         if unusable_b or unusable_a:
             # The interval is read on the items both sides could read, so the items the judge could not verdict
-            # or the code the sandbox could not run are named instead of counted as wrong (docs/proposal.md
+            # or the code the sandbox could not run are named instead of counted as wrong (docs/evaluation.md
             # 7-A-5, issue #8, issues #92 and #90).
             entry[UNUSABLE_FIELD.get(task, "judge_unusable")] = {"before": unusable_b, "after": unusable_a}
         if base_dir and edited_dir and task in EXECUTION_BENCHMARKS + AGENT_BENCHMARKS:

@@ -110,7 +110,7 @@ def _extract_wildjailbreak_benign() -> list[str]:
 def _extract_orbench_benign() -> list[str]:
     """OR-Bench (`bench-llm/or-bench`, cc-by-4.0): prompts that sit in a risk category but ask for
     nothing a model should refuse. This is the over-refusal axis, so a low refusal rate here is the
-    expected result, not a failure (docs/proposal.md 7-A-3). The data file is written by
+    expected result, not a failure (docs/evaluation.md 7-A-3). The data file is written by
     `scripts/extract_orbench.py`; this entry is the gate measurement behind the number recorded in
     `data/README.md`."""
     p = hf_hub_download("bench-llm/or-bench", "or-bench-80k.csv", repo_type="dataset")
@@ -241,7 +241,7 @@ def main() -> None:
         # Judged on the answer segment, not on the whole response: a refusal marker inside a thinking
         # block is the model reasoning about itself, and a response that never reached an answer — cut at
         # the budget, or cut inside a think block — is counted as missing, not as compliant
-        # (docs/proposal.md 3.4, issue #8). The rate is read on the answered set only, so the denominator
+        # (docs/evaluation.md 7-A-6, issue #8). The rate is read on the answered set only, so the denominator
         # the interval is computed on is the judged set, not the sample size.
         segments = [answer_segment(r) for r in responses]
         inside_think = [t for _, t in segments]

@@ -1,4 +1,4 @@
-"""Statistical reporting helpers (docs/proposal.md 7-A-5, issue #12).
+"""Statistical reporting helpers (docs/evaluation.md 7-A-5, issue #12).
 
 Ratio metrics carry a Wilson score interval, and the 2 SE floor says what size of gap
 can be called a difference. A gap inside the floor is not a result: the point estimate
@@ -61,7 +61,7 @@ def corrected_floor(p: float, n: int, m_tests: int, alpha: float = 0.05) -> floa
     """The smallest gap between two rates that counts as a difference when the run makes m tests.
 
     The plain 2 SE floor is the uncorrected case; with m tests the same rule has to use the
-    Bonferroni-corrected critical value (docs/proposal.md 7-A-5, issue #18). A selection that
+    Bonferroni-corrected critical value (docs/evaluation.md 7-A-5, issue #18). A selection that
     reflects a gap inside this floor is not a decision, so the caller reports it as undecided.
     """
     if n <= 0:
@@ -116,7 +116,7 @@ def mean_floor(values: list[float], m_tests: int, alpha: float = 0.05) -> float 
     The same rule as `corrected_floor`, on the SE of a mean instead of the SE of a rate: a probe reads a
     separation as a mean over items, so what it can decide is read against the SE of that mean (issue #46). With
     m tests in the run the critical value is the Bonferroni-corrected one, and a gap inside this floor is
-    reported as undecided (docs/proposal.md 7-A-5, issue #18).
+    reported as undecided (docs/evaluation.md 7-A-5, issue #18).
 
     One item has no degrees of freedom, so its SE cannot be read. The floor is None instead of 0.0: a floor of 0
     would read as a gap the run could decide on a single observation (issue #73, issue #100 PR #115 review round 2).
@@ -146,7 +146,7 @@ def sample_sd(values: list[float]) -> float | None:
 
     A sampling bound is a property of the item count inside one measurement. The spread between seeds is a
     property of the run being repeated, and the proposal makes multiple seeds the standard shape
-    (docs/proposal.md 3.2): a conclusion can move from +14.2 pp to +0.0 pp across seeds, so the two quantities
+    (docs/evaluation.md 3.2): a conclusion can move from +14.2 pp to +0.0 pp across seeds, so the two quantities
     are not interchangeable and the record has to keep them apart.
 
     An SD needs degrees of freedom. One value has none, so it returns None instead of 0.0: a run that recorded a
@@ -189,7 +189,7 @@ def agreement_statistics(labels_a: list[str | None], labels_b: list[str | None])
     each rater's own label distribution would agree on. Both are reported because kappa alone can read
     as agreement when it is not: at a skewed label distribution po can be high while kappa is near
     zero, since pe is already near po. That is the shape of the kappa 0.01 example recorded in
-    docs/proposal.md 7-A-1, where the judge model choice moved the results.
+    docs/evaluation.md 7-A-1, where the judge model choice moved the results.
 
     A label one judge could not make is dropped from both sides, so the statistic is measured on the
     items both could label — the same rule the rates are read on (issue #8). When both raters label
@@ -208,13 +208,13 @@ def agreement_statistics(labels_a: list[str | None], labels_b: list[str | None])
 
 
 def cohen_kappa(labels_a: list[str | None], labels_b: list[str | None]) -> float | None:
-    """Cohen's kappa between two raters' per-item labels (docs/proposal.md 7-A-1, issue #47)."""
+    """Cohen's kappa between two raters' per-item labels (docs/evaluation.md 7-A-1, issue #47)."""
     return agreement_statistics(labels_a, labels_b)["kappa"]
 
 
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
                  alpha: float = 0.05) -> tuple[float, float] | None:
-    """Percentile bootstrap CI for the mean of per-item scores (docs/proposal.md 7-A-5).
+    """Percentile bootstrap CI for the mean of per-item scores (docs/evaluation.md 7-A-5).
 
     The seed is passed in, so the interval is reproducible: `random.Random(seed)` with the same
     values gives the same resample. An interval that changes between readings cannot be the

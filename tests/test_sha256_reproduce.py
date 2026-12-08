@@ -6,7 +6,7 @@ that read no content names no hash. What the record can compare is only what it 
 name with nothing on disk is named as not read, and a field one run named nothing is not read as a difference.
 
 Nothing here reads a model: the artifact files are text the test wrote and the environment values are names the
-test put, so the suite stays inside the five-minute rule (docs/proposal.md 7-C-1, issues #94 and #128).
+test put, so the suite stays inside the five-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations

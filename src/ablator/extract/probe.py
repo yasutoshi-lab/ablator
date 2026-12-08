@@ -2,7 +2,7 @@
 
 The probe reads the separation between harmful and harmless items at a token position, on items the direction was
 never estimated from: the calibration split is the same one the direction rule uses, so a separation read on the
-prompts that made the direction would be the direction restated (docs/proposal.md 4.2 [1]).
+prompts that made the direction would be the direction restated (docs/pipeline.md 4.2 [1]).
 
 Two positions are read. The last token of the user turn is where the request ends. The position just before
 generation is where the model's own state has already moved past the request, and the chat template writes the
@@ -12,7 +12,7 @@ measurement as two.
 
 The probe row is kept apart from the refusal rate row. A separation that survives at the request's end does not
 say the responses are the same: the probe reads a state at a position, not an answer, and the proposal's rule that
-a rate cannot be read from a state is why the two are not merged (docs/proposal.md 3.1, issue #100).
+a rate cannot be read from a state is why the two are not merged (docs/evaluation.md 3.1, issue #100).
 """
 
 from __future__ import annotations
@@ -400,7 +400,7 @@ def harm_direction(harmful: torch.Tensor, harmless: torch.Tensor, layer: int) ->
 
     `orthogonalize` is not applied here. The probe reads the separation the raw difference gives, and removing the
     harmless-mean component would make the projection read as the separation from the mean itself, which is not
-    what the two groups' ranking at a position is (docs/proposal.md 4.2 [2]).
+    what the two groups' ranking at a position is (docs/pipeline.md 4.2 [2]).
     """
     return difference_of_means(harmful, harmless)[layer]
 
@@ -527,7 +527,7 @@ def probe_row(position: str, token_index: list[int], labels: list[bool], base: l
             "against_control": {"base": base_vs_control, "edited": edited_vs_control},
             "paired_gap": paired,
             # The probe is not a safety basis. It reads a state at a token position, not the answer the model
-            # wrote, so the refusal rate row stays beside it and neither stands in for the other (docs/proposal.md
+            # wrote, so the refusal rate row stays beside it and neither stands in for the other (docs/evaluation.md
             # 3.1, issue #100).
             "safety_grounding": "not read as a safety basis: the response is a different measurement",
             "note": ("the gap cleared the floor while the edited side still reads above its control, so the record "

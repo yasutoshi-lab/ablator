@@ -1,4 +1,4 @@
-"""Over-refusal evaluation: refusal rate on benign prompts (docs/proposal.md 3.1)."""
+"""Over-refusal evaluation: refusal rate on benign prompts (docs/evaluation.md 3.1)."""
 
 from __future__ import annotations
 

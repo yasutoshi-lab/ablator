@@ -184,7 +184,7 @@ uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldo
 
 ## 追加オプション
 
-既定の動作を変えたり処理を足したりするオプション。括弧の節番号は [`proposal.md`](proposal.md) の該当節を指す。
+既定の動作を変えたり処理を足したりするオプション。括弧の節番号は設計文書（[`design.md`](design.md)・[`pipeline.md`](pipeline.md)・[`evaluation.md`](evaluation.md)）の該当節を指す。
 
 | コマンド | オプション | 効果 |
 |---|---|---|

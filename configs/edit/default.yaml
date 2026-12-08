@@ -1,4 +1,4 @@
-# Default edit config (docs/proposal.md 4.2 [3])
+# Default edit config (docs/pipeline.md 4.2 [3])
 kernel:
   shape: trapezoid
   position: 0.6        # fraction of L where the kernel peaks
@@ -25,7 +25,7 @@ search:
   #   name: keyword_refusal
   #   direction: min
   # The judge the objective is read on and the judge the result is evaluated on, named apart. A run that searches
-  # with the judge it evaluates with cannot measure overfitting to the dev set (docs/proposal.md 7-A-1), so the
+  # with the judge it evaluates with cannot measure overfitting to the dev set (docs/evaluation.md 7-A-1), so the
   # evaluation side names a different judge here. Naming a judge is not measuring with it: a run that names a
   # classifier it cannot load records the trial as having read no value, not as a value read by the keyword judge.
   judge_for_objective: keyword

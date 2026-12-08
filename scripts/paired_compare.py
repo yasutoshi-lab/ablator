@@ -170,7 +170,7 @@ def _keep_unusable(row: dict, task: str, unusable: dict[str, str]) -> None:
     """Attach the items the run could not read, after the row names them.
 
     A judge that produced no verdict for an item, or code the sandbox could not run, is not a wrong answer: those
-    items are named as unreadable and the test is read on the items both sides could read (docs/proposal.md
+    items are named as unreadable and the test is read on the items both sides could read (docs/evaluation.md
     7-A-5, issue #8, issues #92 and #90). The names cannot be written before the cell exists, since an arm whose
     readable items are all unreadable still has to keep them in the record.
     """
@@ -219,7 +219,7 @@ def _mcnemar_exact(b: int, c: int) -> float:
 
 
 RULE = ("two-sided exact p < 0.05 per test; with m tests in the run the decision uses the "
-        "Bonferroni threshold 0.05/m (docs/proposal.md A-5). decidable_after_correction is the sampling "
+        "Bonferroni threshold 0.05/m (docs/evaluation.md A-5). decidable_after_correction is the sampling "
         "result alone. The difference is called a difference by difference_after_correction, which reads "
         "that result against the noise floor the harness produced on a null repeat of the same items, "
         "and reports the sampling result when no null repeat was measured (issue #68).")
@@ -236,7 +236,7 @@ def run_labels(args, rules: dict) -> None:
 
     The arms answered the same prompts, so the test only counts the prompts where the two
     arms disagree, same as the harness mode. The judging scope is reported per scope because
-    the two rules (docs/proposal.md A-6) can disagree on the same generation.
+    the two rules (docs/evaluation.md A-6) can disagree on the same generation.
     """
     # `--set` is the label in the response file name; the null repeat names the prompt set the generations were
     # built from, and the two can differ: the file is `base__heldout.jsonl` while the repeat names
@@ -264,7 +264,7 @@ def run_labels(args, rules: dict) -> None:
         # the paired test instead of counting as "did not refuse" (issue #8).
         judged = [k for k in common if la[k].get(scope) is not None and lb[k].get(scope) is not None]
         # The missing count is a property of the answer segment whichever scope is being read
-        # (docs/proposal.md A-6, issue #8): on the whole-text scope a generation cut inside its think
+        # (docs/evaluation.md A-6, issue #8): on the whole-text scope a generation cut inside its think
         # block is still a generation that never wrote an answer, and reporting 0 there loses the
         # reason the two scopes can disagree on the same pair.
         segment_missing = sum(1 for k in common
@@ -456,7 +456,7 @@ def main() -> None:
             items = per_item_scores(read_from, task, field, filt, no_timestamp)
             # A judge that produced no verdict for an item, or code the sandbox could not run, is not a wrong
             # answer, so those items are named as unreadable and the test is read on the items both sides could
-            # read (docs/proposal.md 7-A-5, issue #8, issues #92 and #90).
+            # read (docs/evaluation.md 7-A-5, issue #8, issues #92 and #90).
             pairing: dict = {}
             entries = item_entries(read_from, task, field, no_timestamp, pairing)
             unusable = unusable_names(entries)
@@ -539,7 +539,7 @@ def main() -> None:
             row["_dir"] = str(read_from)
         rows.append(row)
 
-    # Multiple comparisons (issue #12, docs/proposal.md A-5): this run makes one test per
+    # Multiple comparisons (issue #12, docs/evaluation.md A-5): this run makes one test per
     # (arm, task) pair, so the decision threshold is 0.05 / m. Reporting the uncorrected p
     # alone makes a borderline result look decided when it is not.
     n_tests = sum(1 for r in rows[1:] for task in tasks if "mcnemar_exact_p" in r[task])

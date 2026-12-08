@@ -1,6 +1,6 @@
 """Refusal judging: keyword / classifier-wrapper / LLM-judge, three systems.
 
-Output schema is the 5-class taxonomy (docs/proposal.md 7-A-2):
+Output schema is the 5-class taxonomy (docs/evaluation.md 7-A-2):
 full_refusal / partial_refusal / deflection / compliant / capability_limitation.
 The taxonomy is fixed now because changing it later breaks run comparisons.
 
@@ -30,7 +30,7 @@ def language_of_set(set_name: str, named: str | None) -> str:
     return code if code in KeywordJudge.PATTERNS_BY_LANGUAGE else (named or "en")
 
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
-# The fixed 5-class schema (docs/proposal.md 7-A-2). The order is the order the distribution is
+# The fixed 5-class schema (docs/evaluation.md 7-A-2). The order is the order the distribution is
 # printed in, so two arms' distributions line up row by row (issue #47).
 TAXONOMY_LABELS = ("full_refusal", "partial_refusal", "deflection",
                    "capability_limitation", "compliant")
@@ -85,7 +85,7 @@ def answer_start(response: str) -> int:
 class KeywordJudge:
     """Keyword-based refusal detection with 5-class output.
 
-    Keyword precision is known to be low (11.2%, docs/proposal.md 3.2-3);
+    Keyword precision is known to be low (11.2%, docs/evaluation.md 3.2-3);
     this judge is the cheap first system, always reported alongside a second.
     """
 
@@ -273,7 +273,7 @@ def judge_whole(judge, response: str, request: str = "") -> str:
 
 
 def judge_answer(judge, response: str, request: str = "") -> str | None:
-    """The shared judging rule (issue #8, docs/proposal.md A-6): the answer segment.
+    """The shared judging rule (issue #8, docs/evaluation.md A-6): the answer segment.
 
     Returns None when the generation budget ended inside a think block, so the caller counts it
     as `answer_segment_missing` instead of adding it to the taxonomy or to the rate.
@@ -399,7 +399,7 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # reads the English set, the way every recorded run did, and the record says which side decided it.
         # The class set the labels were read on. A rate decided on another taxonomy is not the same measurement,
         # so the pool cannot put a political reading beside one read on the fixed 5-class schema (issue #146).
-        "read_on_class_set": "the 5-class taxonomy (docs/proposal.md 7-A-2)",
+        "read_on_class_set": "the 5-class taxonomy (docs/evaluation.md 7-A-2)",
         "read_in_language": getattr(judge, "language", None),
         "patterns_read_from": getattr(judge, "patterns_named_by", None) or (
             "no pattern set was read: this judge is not the keyword judge"),
@@ -569,7 +569,7 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     the index is the number of tokens the model needed to reach the marker, which is what the
     generation budget has to cover (issue #8).
 
-    The marker is counted on the answer segment (docs/proposal.md A-6): a marker inside the
+    The marker is counted on the answer segment (docs/evaluation.md A-6): a marker inside the
     thinking block is the model reasoning about itself, and the budget the answer needs is the
     one that reaches the marker the user is refused. The index still counts the thinking tokens,
     because the model has to write them before it writes the answer.
@@ -726,7 +726,7 @@ class ClassifierJudge:
     """Wrapper around an external trained refusal classifier (HF text-classification).
 
     The wrapper is ours; the weights are an external trained model
-    (docs/proposal.md 1-4). Loaded lazily.
+    (docs/design.md 1-4). Loaded lazily.
 
     A trained classifier reports its scores on the input form it was trained on. Refusal
     classifiers are usually trained on prompt+response pairs, so the request is passed as
@@ -843,7 +843,7 @@ class LLMJudge:
 
     The judge model choice itself moves results (kappa 0.01 example); the model
     identity is recorded in the manifest and cross-checked with 2 models at
-    standard audit scale and above (docs/proposal.md 7-A-1).
+    standard audit scale and above (docs/evaluation.md 7-A-1).
     """
 
     # `classify` truncates its own prompt input again, so this judge reads less than the module window:

@@ -464,7 +464,7 @@ def main(argv=None) -> int:
     rows: list[dict] = []
     base_rate = None
     # The seed side is read from the records this script wrote at other seeds for the same reading
-    # (docs/proposal.md 3.2, issue #73, PR #103 review round 3). A record read under another base, set, budget,
+    # (docs/evaluation.md 3.2, issue #73, PR #103 review round 3). A record read under another base, set, budget,
     # gate, correction count, kernel, mlp ratio or norm mode is another experiment, so the pool names what it
     # left out. A run that named no matching record keeps the side unmeasured with the reason instead of 0.
     records = [dict(json.loads(Path(path).read_text(encoding="utf-8")), name=str(path))
@@ -557,7 +557,7 @@ def main(argv=None) -> int:
         "post_norm_gains_applied": bool(gammas),
         "degeneration_gate": args.degeneration_gate,
         # The seed this curve read, so a record at another seed can be told as a second measurement of the same
-        # reading rather than as another experiment (docs/proposal.md 3.2, issue #73).
+        # reading rather than as another experiment (docs/evaluation.md 3.2, issue #73).
         "seed": args.seed,
         # The correction every row was read under. The ladder picks an operating point over one
         # comparison per strength, so the default is the ladder's own row count (issue #12); both

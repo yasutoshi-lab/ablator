@@ -1,6 +1,6 @@
 """Run lm-eval on each arm against the same base model, tasks and limit.
 
-The harness itself does the scoring (docs/proposal.md 4.3); this script only runs it
+The harness itself does the scoring (docs/evaluation.md 4.3); this script only runs it
 once per arm under identical conditions and reports the deltas against the base.
 
 Usage:

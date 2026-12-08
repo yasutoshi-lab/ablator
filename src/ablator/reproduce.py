@@ -16,7 +16,7 @@ from typing import Any
 
 from .artifacts import expected_artifact, failed_write_after_record, hash_comparison
 
-# The steps the pipeline names (docs/proposal.md 4.1). [6] writes a card from a record, so a reproduce run does not
+# The steps the pipeline names (docs/pipeline.md 4.1). [6] writes a card from a record, so a reproduce run does not
 # re-run it.
 PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 

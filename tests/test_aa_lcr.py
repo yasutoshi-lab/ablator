@@ -203,7 +203,7 @@ def test_a_judge_that_produced_no_verdict_is_not_read_as_wrong(tmp_path):
     _run_record(out, [_row(0, "success", 1.0), _row(1, "parse_error", 1.0), _row(2, "success", 0.0)])
     items = capability.judge_items(out, BENCHMARK)
     assert items["default::1"]["status"] == "parse_error" and items["default::1"]["correct"] is None
-    # The denominator the interval is read on is the items the judge could verdict (docs/proposal.md 7-A-5).
+    # The denominator the interval is read on is the items the judge could verdict (docs/evaluation.md 7-A-5).
     assert capability.per_item_scores(out, BENCHMARK, *capability.HARNESS_FIELDS[BENCHMARK]) == {"default::0": True,
                                                                                                 "default::2": False}
     assert len(items) == 3

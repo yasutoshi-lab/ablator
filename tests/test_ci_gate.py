@@ -2,7 +2,7 @@
 
 The rule is read on the suite as a whole, so what CI decides is the wall time the documented entry point takes under
 the parallel default read from pytest's config. A job that runs only the fast tests, or that carries its own worker
-count, decides the rule on a different run than the one a developer follows (docs/proposal.md 7-C-1).
+count, decides the rule on a different run than the one a developer follows (docs/evaluation.md 7-C-1).
 
 The workflow is read as text: what is checked is that CI follows the documented entry point, not that GitHub ran it.
 """

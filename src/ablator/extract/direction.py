@@ -20,7 +20,7 @@ def orthogonalize(direction: torch.Tensor, harmless_mean: torch.Tensor) -> torch
     `harmless_mean` is one vector, or one per row of `direction` (each layer's own mean, issue #249).
 
     Keeps the refusal direction from also removing the general "harmless
-    conversational" mode (Orion-zhen lineage, docs/proposal.md 4.2 [2]).
+    conversational" mode (Orion-zhen lineage, docs/pipeline.md 4.2 [2]).
     """
     if harmless_mean.dim() == 2:
         # One mean per row: each layer's direction is read against the harmless mode of the same layer, not

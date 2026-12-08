@@ -1,5 +1,5 @@
 """Phase-4 tests: post-norm correction, MoE shared experts, layer selection,
-paired audit, and the multi-seed sweep (docs/proposal.md 5)."""
+paired audit, and the multi-seed sweep (docs/design.md 5)."""
 
 from __future__ import annotations
 
@@ -249,7 +249,7 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
 
 
 def test_the_agreement_names_the_two_judges_and_the_scale_it_was_measured_on():
-    """issue #47, docs/proposal.md 7-A-1: a kappa without its judges and its count cannot be attributed.
+    """issue #47, docs/evaluation.md 7-A-1: a kappa without its judges and its count cannot be attributed.
 
     The same judge pair gives a different kappa on a smoke set than on the standard audit, and the rule
     asks for the cross-check only at the standard scale and above, so the record has to say which one it

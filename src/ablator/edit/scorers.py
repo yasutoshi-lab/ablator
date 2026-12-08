@@ -7,7 +7,7 @@ choice, and a run cannot be read as having optimized a measure it did not use.
 
 The judge that measured the objective is not the judge that measured the reported rate. A run that searches with
 the same judge it evaluates with cannot measure overfitting to the dev set, so the config puts a different judge
-on the evaluation side (docs/proposal.md 7-A-1, issue #141). A name the config put is not a measurement: the
+on the evaluation side (docs/evaluation.md 7-A-1, issue #141). A name the config put is not a measurement: the
 record says which judge read a trial's value, and a judge that read nothing is named as not read.
 
 A multi-measure search records the front as the trials that no other trial dominates. The front is not the

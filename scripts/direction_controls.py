@@ -382,7 +382,7 @@ def main() -> None:
     run_conditions = {"model": args.model, "set": set_name, "seed": args.seed, "n": len(prompts),
                        "generation_budget": args.budget, "generation_batch_size": args.batch_size,
                        "greedy": True, "judge": getattr(judge, "name", "keyword")}
-    # The seed side is the spread this comparison's own readings produced at other seeds (docs/proposal.md 3.2,
+    # The seed side is the spread this comparison's own readings produced at other seeds (docs/evaluation.md 3.2,
     # issue #73). The rates the CLI's evaluation recorded are a different measurement, so the pool reads the
     # records this script wrote for the same comparison, and names the ones it left out. The record carries the
     # conditions the comparison was read under, including the content hash of the direction files, so a later run

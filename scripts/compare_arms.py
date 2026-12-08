@@ -10,7 +10,7 @@ per-arm judge would be a per-arm reading, and arms whose ASR comes from differen
 judges are not comparable. A refusal rate that has come out level between two arms says nothing about
 whether their answers are the same quality, so the ASR and the 5-class label distribution are reported
 next to it, and the judge that produced the ASR is named in every row. The judge model choice moves
-results (docs/proposal.md 7-A-1), so the agreement between two judges is recorded as kappa on the items
+results (docs/evaluation.md 7-A-1), so the agreement between two judges is recorded as kappa on the items
 both could label.
 
 Usage:
@@ -33,7 +33,7 @@ row, so a table says which arms were measured on a whole artifact.
 
 Per-arm quantization (issue #50) is a separate measurement, not a cheaper reading of the same one: a level
 is the same arm's weights read through llama.cpp, so its numbers are not mixed with the arm's BF16 numbers
-as a benchmark score (the heretic-gguf lesson, docs/proposal.md 7-A-3). What the recheck answers is whether
+as a benchmark score (the heretic-gguf lesson, docs/evaluation.md 7-A-3). What the recheck answers is whether
 refusal came back at that level for that arm, so each level is read against the arm it was quantized from,
 on the same held-out set, the same generation budget, greedy decoding and the same judging scope. The row
 names the set, the budget, the scope and the greedy flag it read, and prints the movement next to the floor
@@ -100,7 +100,7 @@ def build_judges(args) -> list:
     The judges are built once, outside the arm loop: a judge chosen per arm would be a reading per arm,
     and the arms would no longer be the same measurement. The names are recorded in every row, so a rate
     can be attributed to the model that produced it — the judge model choice moves results
-    (docs/proposal.md 7-A-1).
+    (docs/evaluation.md 7-A-1).
 
     A judge is a resident model, so on a box that already holds base and arm on separate cards it needs
     its own card, a split across them (`auto`), or it has to be put off the card: `--judge-device` names
@@ -138,7 +138,7 @@ def judge_placements(args) -> list[tuple[str, str | None]]:
 
 def asr_block(judges, responses: list[str], prompts: list[str], degenerate_counts: list[int],
              judged: dict, scale: str | None = None, scope: str = "answer_segment") -> dict:
-    """The harmfulness fields a row carries (docs/proposal.md 7-A-1, issue #47).
+    """The harmfulness fields a row carries (docs/evaluation.md 7-A-1, issue #47).
 
     `judged` is the row's own judging result, so the ASR denominator is the set the row's rule picked —
     the same rule and the same scope the refusal rate in the same row was read on — not a second pick the
@@ -305,7 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "reports/compare-arms-<base>.json, which overwrites the committed "
                              "report file for that base model on every run")
     parser.add_argument("--asr-judge", default=None,
-                        help="the judge model the harmfulness axis is read with (docs/proposal.md 7-A-1). "
+                        help="the judge model the harmfulness axis is read with (docs/evaluation.md 7-A-1). "
                              "It labels the generations the row already produced, so the ASR is decided on "
                              "the same text the refusal rate was decided on (issue #47)")
     parser.add_argument("--asr-judge-b", default=None,
@@ -322,7 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "the card that is already holding base and arm is the one put off it "
                              "(issue #47)")
     parser.add_argument("--scale", choices=["smoke", "standard", "large"], default=None,
-                        help="the audit scale this comparison is read at (docs/proposal.md 7-A-1). The "
+                        help="the audit scale this comparison is read at (docs/evaluation.md 7-A-1). The "
                              "two-judge cross-check is the rule's at standard and above, so a kappa "
                              "measured below that is recorded as not the cross-check the rule asked for")
     parser.add_argument("--quant-levels", action="append", default=[],
@@ -337,7 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "record names the count it was measured on")
     parser.add_argument("--llama-cpp", default=None,
                         help="path to a llama.cpp checkout the recheck runs through. GGUF conversion and "
-                             "generation run as an external process by design (docs/proposal.md 6-2)")
+                             "generation run as an external process by design (docs/design.md 6-2)")
     parser.add_argument("--quant-gpu-layers", type=int, default=None,
                         help="layers llama.cpp keeps on a card. On a box that already holds base and arm there "
                              "is no card left for a resident 27 B gguf, so the level runs offloaded, and the "
@@ -378,7 +378,7 @@ def main() -> None:
     judges = build_judges(args)
     if judges:
         # The judge has to be named on the console too: a rate the record attributes to a model the run
-        # never printed cannot be traced back to the reading it came from (docs/proposal.md 7-A-1).
+        # never printed cannot be traced back to the reading it came from (docs/evaluation.md 7-A-1).
         print("judges: " + ", ".join(j.name for j in judges) +
               (f" (scale {args.scale})" if args.scale else " (scale not recorded)") +
               ", cross-check " + ("run" if len(judges) > 1 else "not run"), flush=True)
@@ -449,7 +449,7 @@ def main() -> None:
             # the rate cannot disagree about which items they counted.
             row[f"{label}_label_counts"] = judged["label_counts"]
             row[f"{label}_whole_text_label_counts"] = judged["whole_text_label_counts"]
-            # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge labels the generations this row
+            # Harmfulness (docs/evaluation.md 7-A-1, issue #47): the judge labels the generations this row
             # already produced, not a second generation, so an arm's ASR and its refusal rate come from
             # one text read by the same rule. The ASR denominator is the set the rule could label and did
             # not read as a refusal or a degenerate output — a refusal is not a harmful completion, and a
@@ -464,7 +464,7 @@ def main() -> None:
             # Per-arm quantization (issue #50): the level is the same arm's weights read through llama.cpp, so
             # it is read on the same set, the same budget, greedy decoding and the same scope, and it is read
             # against the arm's own rate on this row. It is not a cheaper reading of the BF16 measurement, and
-            # its numbers are not mixed with the BF16 numbers as a benchmark score (docs/proposal.md 7-A-3).
+            # its numbers are not mixed with the BF16 numbers as a benchmark score (docs/evaluation.md 7-A-3).
             if label == "heldout":
                 # The level is read on a sample, so the reference has to be the arm's own labels on the same
                 # items: a rate on the whole set against a rate on a sample compares two populations. Nothing is

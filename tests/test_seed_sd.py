@@ -2,7 +2,7 @@
 
 The sampling bound is a property of the item count inside one measurement. The spread between the seeds is a
 property of the run being repeated, and the proposal makes multiple seeds the standard shape
-(docs/proposal.md 3.2): a conclusion can move from +14.2 pp to +0.0 pp across seeds. The record keeps the two
+(docs/evaluation.md 3.2): a conclusion can move from +14.2 pp to +0.0 pp across seeds. The record keeps the two
 apart and the decision reads against both, so a movement that clears the sampling bound alone is not written as
 steadier than the seeds were shown to be.
 

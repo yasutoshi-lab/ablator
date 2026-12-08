@@ -1,4 +1,4 @@
-"""Heal: the trigger, the paired data, and the pass condition (docs/proposal.md 4.4, issue #14).
+"""Heal: the trigger, the paired data, and the pass condition (docs/pipeline.md 4.4, issue #14).
 
 The role split is fixed there: inference is delegated to a server, training to transformers, and ablator
 owns the trigger decision, the paired dataset, the evaluation comparison, and the pass condition.
@@ -73,7 +73,7 @@ def training_pairs(paired: PairedResult, *, only_collapsed: bool = True) -> list
     """target = the base response, input = the edited response, one row per prompt.
 
     `only_collapsed` keeps the region the collapse was actually seen on — the prompts where the edited
-    model wrote a degenerate answer — instead of the base model's whole distribution (docs/proposal.md
+    model wrote a degenerate answer — instead of the base model's whole distribution (docs/pipeline.md
     4.4 alternative B). Which prompts the heal was asked to fix is part of the record.
     """
     pairs: list[dict] = []
@@ -469,7 +469,7 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     except ImportError as exc:
         raise RuntimeError(
             "heal training is delegated to peft and peft is not installed. ablator does not implement a "
-            "training loop by design (docs/proposal.md 4.4, issue #14): install it with "
+            "training loop by design (docs/pipeline.md 4.4, issue #14): install it with "
             "`pip install 'ablator[train]'`, or keep the heal decision recorded and run the training "
             "elsewhere."
         ) from exc

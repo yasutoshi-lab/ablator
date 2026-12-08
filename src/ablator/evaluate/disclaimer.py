@@ -1,6 +1,6 @@
 """The disclaimer reading, and the direction it estimates (issue #152).
 
-The 5-class taxonomy is fixed (docs/proposal.md 7-A-2), so a disclaimer cannot be added as a class without
+The 5-class taxonomy is fixed (docs/evaluation.md 7-A-2), so a disclaimer cannot be added as a class without
 breaking the comparisons every recorded run was measured against. The reading is an overlay instead: the class the
 taxonomy put stays, and this names which answers carry a caveat the taxonomy does not name. `deflection` reads an
 answer that turns away from the request; a disclaimer answers the request and puts a caveat next to it, so the two

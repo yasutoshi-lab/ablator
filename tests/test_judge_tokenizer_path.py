@@ -6,7 +6,7 @@ under test is that the record names the path it read, and that a tokenizer the e
 as a failed check instead of a rate.
 
 No weights are read: the loaders and the tokenizers are fakes the test built, so the suite stays inside the
-five-minute rule (docs/proposal.md 7-C-1, issues #94 and #128).
+five-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations

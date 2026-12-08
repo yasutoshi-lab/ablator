@@ -1,6 +1,6 @@
 """The direction estimation methods a run can choose (issue #143).
 
-The baseline is the difference-of-means (docs/proposal.md 4.2 [2]). The other methods are arms read against it on
+The baseline is the difference-of-means (docs/pipeline.md 4.2 [2]). The other methods are arms read against it on
 the same samples, so the record has to name which one answered for the direction the edit used. Every method here
 reads one layer: the samples are (n, hidden), the row the collector put at the position the run named.
 

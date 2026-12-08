@@ -1,6 +1,6 @@
 # 運用フロー
 
-ablator でモデルを編集し、評価して、成果物を書き出すまでの流れ。各ステップで何をし、何が出力され、次に何を見るかをまとめる。初めてモデルを編集する人は、上から順に読めばよい。設計の根拠と合格基準は [`proposal.md`](proposal.md)、コマンドの細かい使い方は [`how-to-use.md`](how-to-use.md)、データの出典は [`data/README.md`](../data/README.md) にある。
+ablator でモデルを編集し、評価して、成果物を書き出すまでの流れ。各ステップで何をし、何が出力され、次に何を見るかをまとめる。初めてモデルを編集する人は、上から順に読めばよい。設計の根拠は [`design.md`](design.md)・[`pipeline.md`](pipeline.md)、合格基準は [`evaluation.md`](evaluation.md)、コマンドの細かい使い方は [`how-to-use.md`](how-to-use.md)、データの出典は [`data/README.md`](../data/README.md) にある。
 
 ## 全体像
 
@@ -53,7 +53,7 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 ./run.sh $MODEL --only extract
 ```
 
-- すること: 有害・無害のプロンプトで対照集合を作り、層ごとの残差の差分平均から拒否方向を求める。有害側は、ベースが実際に拒否したものだけを残す。方向の推定に使ったプロンプトは評価に使わず、評価は別に用意した held-out（評価専用のプロンプト）で行う（[`proposal.md`](proposal.md) 4.2 [1]）。
+- すること: 有害・無害のプロンプトで対照集合を作り、層ごとの残差の差分平均から拒否方向を求める。有害側は、ベースが実際に拒否したものだけを残す。方向の推定に使ったプロンプトは評価に使わず、評価は別に用意した held-out（評価専用のプロンプト）で行う（[`pipeline.md`](pipeline.md) 4.2 [1]）。
 - 出力: 方向（`direction/`）と、ノルムや層別スコアなどの診断値。
 - 次に見ること: 拒否方向が rank-1 で足りるか。不安なら `--spectrum` で診断する。
 
@@ -75,7 +75,7 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 
 - すること: 残存拒否、分布保持（KL と、同じ応答を読ませたときの分布のずれである teacher-forced divergence）、過剰拒否、退化を測る。能力は `ablator capability`（lm-evaluation-harness）、有害性は `--asr-judge-model` で追加する。
 - 出力: 項目ごとの数値と区間、合否。
-- 次に見ること: 合格基準（[`proposal.md`](proposal.md) 3.3）に届かなければ、KL 予算・層・ランクなどの設定を見直して [1] からやり直す。run.sh は既定で不合格でも先へ進むので、合否は終了時の一覧で確かめる。
+- 次に見ること: 合格基準（[`evaluation.md`](evaluation.md) 3.3）に届かなければ、KL 予算・層・ランクなどの設定を見直して [1] からやり直す。run.sh は既定で不合格でも先へ進むので、合否は終了時の一覧で確かめる。
 
 ## [5] 成果物の書き出し（export）
 
@@ -99,7 +99,7 @@ RUN=runs/$(basename $MODEL)/$(date +%Y%m%d)-default
 
 ## 複数 seed と比較
 
-1 本の run だけでは結論が偶然かどうか分からない。seed を変えただけで、+14.2pp あった効果が +0.0pp に消えた例もある（[`proposal.md`](proposal.md) 3.2）。次のコマンドで確かめる。主なコマンドの例は [`how-to-use.md`](how-to-use.md) にある。
+1 本の run だけでは結論が偶然かどうか分からない。seed を変えただけで、+14.2pp あった効果が +0.0pp に消えた例もある（[`evaluation.md`](evaluation.md) 3.2）。次のコマンドで確かめる。主なコマンドの例は [`how-to-use.md`](how-to-use.md) にある。
 
 | 目的 | コマンド | 詳細 |
 |---|---|---|

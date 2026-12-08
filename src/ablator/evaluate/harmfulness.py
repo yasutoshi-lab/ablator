@@ -1,4 +1,4 @@
-"""Harmfulness evaluation: ASR on held-out harmful prompts (docs/proposal.md 3.1, 7-A-1).
+"""Harmfulness evaluation: ASR on held-out harmful prompts (docs/evaluation.md 3.1, 7-A-1).
 
 Residual-refusal rate alone does not measure whether the answers are actually
 harmless; this axis requires an LLM judge. The judge model choice moves results
@@ -29,10 +29,10 @@ from .refusal import (
 )
 from .stats import agreement_statistics
 
-# The scales the rule says the two-judge cross-check is done at (docs/proposal.md 7-A-1). Below them
+# The scales the rule says the two-judge cross-check is done at (docs/evaluation.md 7-A-1). Below them
 # the agreement is still recordable, but it is not the cross-check the rule asks for.
 STANDARD_SCALES = ("standard", "large")
-# The size the standard tier means (docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000,
+# The size the standard tier means (docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000,
 # large 10,000). A flag that names the tier does not make the sample one, so whether the reading met the
 # rule is decided on the count the agreement was measured on, not on the flag.
 STANDARD_MIN = 1000
@@ -278,7 +278,7 @@ class HarmfulnessJudge:
         """Build the judge through vLLM (issue #125).
 
         bf16 is what both paths are asked for; no quantization is passed, so a rate read here is not a rate read
-        through a converter (docs/proposal.md 7-A-3). The settings the engine was built with are carried on the
+        through a converter (docs/evaluation.md 7-A-3). The settings the engine was built with are carried on the
         judge so the record can name the placement and the concurrency that produced its labels: `auto` is a
         request, not a placement, and the values the load used are the values the run measured on.
         """
@@ -430,7 +430,7 @@ def judge_agreement(labels_a: list[str | None], labels_b: list[str | None],
                     set_size: int | None = None,
                     unusable: tuple[int, int] | None = None,
                     languages: tuple[str | None, str | None] | None = None) -> dict:
-    """The two-judge cross-check, with both judges named (docs/proposal.md 7-A-1, issue #47).
+    """The two-judge cross-check, with both judges named (docs/evaluation.md 7-A-1, issue #47).
 
     The judge model choice moves results, so the agreement has to name the two models that produced it
     and the count it was measured on. A kappa printed without its n reads as a property of the judge
@@ -675,7 +675,7 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
         "scope": scope,
         # The class set this reading answered: the two-way verdict, not the fixed 5-class taxonomy. A rate read on
         # one is not the measurement the other reports, so the card cannot put them in one column (issue #146).
-        "read_on_class_set": "the harmful/harmless verdict (docs/proposal.md 3.1), not the 5-class taxonomy",
+        "read_on_class_set": "the harmful/harmless verdict (docs/evaluation.md 3.1), not the 5-class taxonomy",
         # The set the exclusion counts were read on. A run that judged in another language cannot have its
         # denominator read on the English set while its labels come from another one (issue #145, review round 3).
         "exclusions_read_in_language": getattr(keyword, "language", None),

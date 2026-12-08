@@ -2,7 +2,7 @@
 
 `compare_arms.py --save-responses` writes one record per generation, so a judging rule can be
 re-read over the same generations. That matters here: the recorded numbers in `reports/` were
-produced with the keyword rule on the whole text, docs/proposal.md A-6 says the answer segment is
+produced with the keyword rule on the whole text, docs/evaluation.md A-6 says the answer segment is
 the scope the pipeline decides on, and issue #6 requires a second judging system for reasoning
 models. Re-reading does not change the measurement — the generations, the prompt set, the seed and
 the budget stay what they were — it only changes which rule reads them, so the two readings can be
@@ -137,7 +137,7 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
         "n": len(records),
         "answer_segment_judged_n": segment_judged,
         "whole_text_judged_n": whole_judged,
-        # Always the answer segment's count, whichever scope is being read (docs/proposal.md A-6).
+        # Always the answer segment's count, whichever scope is being read (docs/evaluation.md A-6).
         "answer_segment_missing": len(records) - segment_judged,
         # How many of the unjudged labels the judge's output left unread, per scope, apart from the responses
         # that carried no answer (issue #266, PR #334 review round 1).
@@ -239,7 +239,7 @@ def main(argv: list[str] | None = None, judge=None) -> int:
                "rule": ("the rates are read on the set that could be judged; the interval is on that "
                         "same count; degenerate outputs are dropped from the numerator only; "
                         "answer_segment_missing is the answer segment's own count whichever scope is "
-                        "being read (docs/proposal.md A-6, A-5, issue #6, #8)"),
+                        "being read (docs/evaluation.md A-6, A-5, issue #6, #8)"),
                "rows": rows}
     if any(r["budget_source"] == "assumed" for r in rows):
         payload["warning"] = ("some rows carry an assumed budget: the records did not store it and no "

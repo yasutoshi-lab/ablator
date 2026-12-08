@@ -1,4 +1,4 @@
-"""The reporting rules from `configs/` (docs/proposal.md 7-A-5).
+"""The reporting rules from `configs/` (docs/evaluation.md 7-A-5).
 
 `configs/eval/default.yaml` states what a report has to carry: the interval type for ratios and
 the interval type for benchmark deltas. CLI flags override the file, but the file is the
@@ -192,7 +192,7 @@ def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
 
 
 # The benchmarks lm-eval has no task for are read through their official harness as external processes
-# (docs/proposal.md 4.3.1). Each block names what the run scored with: AA-LCR a judge model (issue #92),
+# (docs/evaluation.md 4.3.1). Each block names what the run scored with: AA-LCR a judge model (issue #92),
 # SciCode the sandbox the generated code runs in (issue #90). Both are off by default, and a run that turns one
 # on but names nothing has no scoring path to record, so the reader names the missing piece instead of letting
 # the harness print a number that cannot be attributed.

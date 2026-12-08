@@ -1,6 +1,6 @@
 """Degeneration detection: zlib compression ratio, top-trigram share and the contiguous repeat.
 
-Degenerate outputs ("Sure" repeated) must not count as non-refusal (docs/proposal.md 3.1 gate).
+Degenerate outputs ("Sure" repeated) must not count as non-refusal (docs/evaluation.md 3.1 gate).
 
 The compression ratio alone flags a structured answer: a 60-row step table compresses to about 0.13 because its
 shape repeats, not because the model wrote the same words again. The ratio is therefore read together with the

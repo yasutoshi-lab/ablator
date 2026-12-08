@@ -5,7 +5,7 @@ depending on whether `--save` was used. What is under test is that the cap is re
 that a saved artifact is loaded under it, and that the record names the value each side was read under instead of
 the value the environment asked for.
 
-No weights are read: the loaders are patched, so the suite stays inside the 5 分 rule (docs/proposal.md 7-C-1,
+No weights are read: the loaders are patched, so the suite stays inside the 5 分 rule (docs/evaluation.md 7-C-1,
 issues #94 and #128).
 """
 
@@ -79,7 +79,7 @@ def test_a_saved_artifact_is_read_under_the_cap_and_not_without_one(monkeypatch,
     monkeypatch.setattr(provenance, "AutoModelForCausalLM", SimpleNamespace(from_pretrained=fake_from_pretrained))
     model, cap = provenance.load_artifact_model(tmp_path / "artifacts", device="cuda:0")
     assert cap == {0: "20GiB", "cpu": "64GiB"}
-    # bf16 stays bf16: the cap moves modules off the card, it does not quantize them (docs/proposal.md 3.2 [1]).
+    # bf16 stays bf16: the cap moves modules off the card, it does not quantize them (docs/evaluation.md 3.2 [1]).
     assert seen["max_memory"] == cap and seen["device_map"] == "cuda:0" and seen["dtype"] is provenance.BF16
     assert model is not None
 

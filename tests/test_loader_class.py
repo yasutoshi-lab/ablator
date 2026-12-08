@@ -5,7 +5,7 @@ head: the generation path reads logits, so a run on it read nothing. A record th
 for would call a generation a measurement, so the record names what the load resolved, who answered that name, and
 which sections it read nothing on.
 
-No weights are read: the loaders are patched, so the suite stays inside the 5 分 rule (docs/proposal.md 7-C-1,
+No weights are read: the loaders are patched, so the suite stays inside the 5 分 rule (docs/evaluation.md 7-C-1,
 issues #94 and #128). Every class name below is the test's own fake answering for itself; the environment's mapping
 answer is a different reading and is not claimed here.
 """

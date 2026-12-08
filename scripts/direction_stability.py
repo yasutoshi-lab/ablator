@@ -1,5 +1,5 @@
 """Seed stability of the refusal direction: pairwise cosine similarity across
-the runs of a sweep (docs/proposal.md 7-B, issue #1 acceptance check).
+the runs of a sweep (docs/evaluation.md 7-B, issue #1 acceptance check).
 
 Usage: python scripts/direction_stability.py runs/<model>/<tag>-seed*
 """

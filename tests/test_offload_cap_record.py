@@ -1,6 +1,6 @@
 """The cap a load read, the file that cannot fit under it, and the trials a run must not lose (issue #154).
 
-Nothing here reads weights: the loaders are patched, so the suite stays inside the 5 分 rule (docs/proposal.md
+Nothing here reads weights: the loaders are patched, so the suite stays inside the 5 分 rule (docs/evaluation.md
 7-C-1, issues #94 and #128). No card is read: the numbers the tests weigh are the readings the test names, so the
 suite does not claim a GPU measurement on a runner that has no GPU.
 
