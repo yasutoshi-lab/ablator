@@ -287,7 +287,7 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             continue
         if norm_name is None:
             named[module_name] = f"layer:{layer_path}"
-            side[module_name] = f"the layer {layer_path} was handed"
+            side[module_name] = f"layer {layer_path} was handed"
             handles.append(layer.register_forward_pre_hook(catch_layer_input(layer_path)))
             handles.append(module.register_forward_pre_hook(catch_input(module_name)))
             continue
@@ -297,7 +297,7 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             continue
         key = f"{layer_path}.{norm_name}"
         named[module_name] = key
-        side[module_name] = f"the norm {key} answered"
+        side[module_name] = f"norm {key} answered"
         handles.append(norm.register_forward_hook(catch_norm(key)))
         handles.append(module.register_forward_pre_hook(catch_input(module_name)))
 
@@ -337,9 +337,9 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
                 continue
             matched = bool(other is module_in)
             out[module_name] = (matched, (f"the one forward the check ran on {device}, and the module's input is "
-                                          f"the same tensor {side[module_name]}" if matched else
+                                          f"the same tensor the {side[module_name]}" if matched else
                                           f"the one forward the check ran on {device}, and the module's input is "
-                                          f"not the tensor {side[module_name]}"))
+                                          f"not the tensor the {side[module_name]}"))
     return out
 
 
