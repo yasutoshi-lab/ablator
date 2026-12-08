@@ -583,9 +583,14 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                    for item in range(moved_answer.shape[0]))
                                if moved_answer is not None and answer_only is not None else None)
             inconclusive = rounding > 0.2 * signal
-            single_consumer = answer_residual is not None and answer_residual <= tol
+            # The consumer is read only when the two sides hand the norm the same row: a path that does not
+            # transmit the change as the mean changes the norm's input on the module side alone, and the block's
+            # answer moves for that reason, not because the module reaches somewhere else (issue #200, review
+            # round 8).
+            path_transmits_the_change = row_residual <= tol
+            single_consumer = (answer_residual <= tol) if (path_transmits_the_change and answer_residual is not None) else None
             topology[entry["index"]] = {
-                "read_as_linear": (not inconclusive) and row_residual <= tol and single_consumer,
+                "read_as_linear": (not inconclusive) and path_transmits_the_change and single_consumer,
                 "residual": row_residual,
                 "answer_residual": answer_residual,
                 "tolerance_named": tol,
@@ -594,20 +599,20 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 "probe_can_name": not inconclusive,
                 "norm_is_the_only_consumer_read_as": single_consumer,
                 "probe_forwards_read": 2,
-                "read_as": ("the change the run put on the streams reached the norm as the mean of that change, and "
-                            "reached the block's answer only through the norm, so the row is read as the mean this "
-                            "block takes of the module's outputs and the module has no other consumer here — not "
-                            "only as equal to it at the items the run collected"
-                            if (row_residual <= tol and single_consumer and not inconclusive) else
+                "read_as": (("the change the run put on the streams reached the norm as the mean of that change, "
+                             "and reached the block's answer only through the norm, so the row is read as the mean "
+                             "this block takes of the module's outputs and the module has no other consumer here, "
+                             "not only as equal to it at the items the run collected")
+                            if (path_transmits_the_change and single_consumer and not inconclusive) else
                             ("the change the probe put is smaller than the rounding the model's precision puts at "
                              f"this width (rounding {rounding}, change {signal}), so the run cannot read the path "
                              "here and names the block as undecided" if inconclusive else
-                             (f"the change reached the block's answer by another path than the norm (answer "
-                              f"residual {answer_residual}, tolerance {tol}), so the weight edit writes more than "
-                              "the row the hook changes and the block is not read as the same intervention"
-                              if not single_consumer else
-                              f"the change the run put on the streams reached the norm as another reading, not the "
-                              f"mean of it (residual {row_residual}, tolerance {tol})"))),
+                            (f"the change the run put on the streams reached the norm as another reading, not the "
+                             f"mean of it (residual {row_residual}, tolerance {tol})" if not path_transmits_the_change
+                             else f"the change reached the block's answer by another path than the norm (answer "
+                                  f"residual {answer_residual}, tolerance {tol}), so the weight edit writes more "
+                                  "than the row the hook changes and the block is not read as the same "
+                                  "intervention")),
             }
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty

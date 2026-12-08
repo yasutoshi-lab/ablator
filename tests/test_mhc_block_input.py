@@ -862,7 +862,7 @@ def test_the_probe_reads_the_path_and_not_only_the_sampled_values(tiny_model_and
     read = mhc.collect_block_inputs(nonlinear, tokenizer, _sets(), batch_size=2)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["read_as_linear"] is False, probe
-    assert "not the mean of it" in probe["read_as"], probe
+    assert "another reading, not the mean of it" in probe["read_as"], probe
     entry = mhc.block_input_edit_targets(nonlinear, record=read)["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
     got = mhc.apply_block_input_edit(nonlinear, _row(4), {0: 0.5}, record=read)
@@ -1027,8 +1027,9 @@ def test_the_probe_names_a_block_whose_module_reaches_more_than_the_norm(tiny_mo
     model.model.layers[0] = MixerElsewhereBlock(2, 4)  # the name is read, the output does not reach the row
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
-    assert probe["norm_is_the_only_consumer_read_as"] is False, probe
-    assert "another path than the norm" in probe["read_as"], probe
+    # The path does not transmit the change, so the consumer is not read from the answer here.
+    assert probe["norm_is_the_only_consumer_read_as"] is None, probe
+    assert "another reading, not the mean of it" in probe["read_as"], probe
 
     both = TinyMHCModel(layers=1)
     both.model.layers[0] = StreamsAndNormBlock(2, 4)
