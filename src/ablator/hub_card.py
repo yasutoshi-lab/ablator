@@ -189,7 +189,8 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
     edit = manifest.get("edit") or {}
     rows: list[tuple[str, Any]] = [
         ("arm", arm),
-        ("direction_layer", manifest.get("direction_layer", edit.get("direction_layer"))),
+        ("direction_layer", edit.get("direction_layer") if edit.get("direction_layer") is not None
+         else manifest.get("direction_layer")),
         ("rank", edit.get("rank")),
         ("alpha", (f"{edit.get('alpha_attn')} / {edit.get('alpha_mlp')}"
                    if edit.get("alpha_attn") is not None or edit.get("alpha_mlp") is not None else None)),

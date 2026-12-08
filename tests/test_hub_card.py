@@ -265,3 +265,13 @@ def test_an_unverified_base_is_not_filled_in_from_the_provenance(tmp_path):
                    read_base_card=lambda base, revision: BASE_CARD)
     ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     assert "test/fixture-base" not in ja and "base_model" not in ja.split("---")[1]
+
+
+def test_the_settings_are_the_edit_that_wrote_the_artifact(tmp_path):
+    """PR #556 review round 5: a later edit that did not save replaces the block, not the uploaded weights."""
+    events = recorded("edit", "save", "eval", "capability") + recorded("edit")
+    events[0]["details"] = {"rank": 1, "alpha_attn": 1.0, "alpha_mlp": 1.0}
+    events[4]["details"] = {"rank": 4, "alpha_attn": 0.3, "alpha_mlp": 0.3}
+    run(tmp_path, events=events)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "| 取り除いた方向の数（rank） | `1` |" in ja and "`0.3 / 0.3`" not in ja

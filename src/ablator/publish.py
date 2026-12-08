@@ -36,7 +36,7 @@ import yaml
 from . import hub_card
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, _applied_edit, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
+from .report import CRITERION_BY_SECTION, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
 
 # docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -705,7 +705,10 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     recorded_base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
     # The card and its metadata read the base from the model and the provenance, so both name the artifact's base,
     # and an unverified one is not filled in from the run's provenance (PR #556 review round 4).
-    manifest = {**manifest, "model": base, "provenance": {**(manifest.get("provenance") or {}), "source": base}}
+    # The settings are the edit that wrote the artifact, as the report reads them: a later edit that did not save
+    # replaces the manifest's block but not the weights (PR #556 review round 5).
+    manifest = {**manifest, "model": base, "provenance": {**(manifest.get("provenance") or {}), "source": base},
+                "edit": edit_record(manifest, arm, True)}
     if base is None:
         # A base the record cannot verify has no license the card can say the model inherits.
         license = {"read_as": "the artifact names no verified base", "written_on_card": False}
