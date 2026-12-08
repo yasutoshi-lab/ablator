@@ -350,24 +350,9 @@ class AblationHook:
         r = d.to(device, torch.float32)
         g = gamma.to(device, torch.float32) if gamma is not None else None
 
-        def pre_hook(_module, inputs):
-            """The input side: the module reads the residual, so the projection runs on what comes in (issue #144).
-
-            The weight edit on the input side writes `W - alpha outer(W r, r)`. A forward pass through the edited
-            weight gives `y - alpha (x . r) (W r)`, which is not the same reading as projecting `x` alone: the
-            hook on the input side projects the input, so the module's own weight still turns the projected piece
-            into the output. The record names which of the two the run read, so a hook is not read as a weight
-            edit it did not run.
-            """
-            alpha = self.alphas[layer]
-            x = inputs[0]
-            r_local = r.to(x.device) if r.device != x.device else r
-            if r_local.dim() == 1:
-                projected = x - alpha * (x @ r_local).unsqueeze(-1) * r_local
-            else:
-                projected = x - alpha * (x @ r_local.T) @ r_local
-            return (projected, *inputs[1:])
-
+        # The input side has its own hook, `_make_input_hook`, which reads the strength through `strength_for`; this
+        # factory makes the output side's only. An input-side closure that was never registered, and that read the
+        # per-layer number past `strength_for`, was removed (issue #504).
         def hook(_module, _inputs, output):
             # The strength is read at the point the forward runs, and the module the record names a strength for is
             # read at that strength (issue #152, review round 4).
@@ -751,23 +736,8 @@ class ResidualStreamHook:
             d = d / d.norm().clamp_min(1e-12)
         r = d.to(torch.float32)
 
-        def pre_hook(_module, inputs):
-            """The input side: the module reads the residual, so the projection runs on what comes in (issue #144).
-
-            The weight edit on the input side writes `W - alpha outer(W r, r)`. A forward pass through the edited
-            weight gives `y - alpha (x . r) (W r)`, which is not the same reading as projecting `x` alone: the
-            hook on the input side projects the input, so the module's own weight still turns the projected piece
-            into the output. The record names which of the two the run read, so a hook is not read as a weight
-            edit it did not run.
-            """
-            x = inputs[0]
-            r_local = r.to(x.device) if r.device != x.device else r
-            if r_local.dim() == 1:
-                projected = x - alpha * (x @ r_local).unsqueeze(-1) * r_local
-            else:
-                projected = x - alpha * (x @ r_local.T) @ r_local
-            return (projected, *inputs[1:])
-
+        # The residual hook reads the layer's output only; an input-side closure that was never registered, and that
+        # read an `alpha` it never defined, was removed (issue #504).
         def hook(_module, _inputs, output):
             first = output[0] if isinstance(output, tuple) else output
             if r.dim() == 0:
@@ -847,7 +817,10 @@ class ResidualStreamHook:
         entry = self.clamp.record()
         entry["read_at"] = "the residual the decoder layer put, at inference time only"
         entry["weights_written"] = False
-        entry["level_named_by"] = self.floor_named_by
+        # The level is the floor the run named, or none; the hook keeps no other attribute for it (issue #504).
+        entry["level_named_by"] = ("the floor the run named, so only the part past it was taken out"
+                                   if self.floor is not None else
+                                   "the run named no floor, so the level is the one the clamp reading put")
         entry["fired_layers"] = {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)}
         return entry
 
