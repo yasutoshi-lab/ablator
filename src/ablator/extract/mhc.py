@@ -1690,23 +1690,32 @@ def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor,
     if rows == len(put_by):
         return {index: direction[position] for position, (index, _) in enumerate(put_by)}, None
     named_blocks = [entry["index"] for entry in blocks]
+    embedding_named = record is not None and _embedding_module(model) is not None
+    # The collector's rows are the embedding row plus one row per block it read, so the embedding mapping is read
+    # before the row count is read as one row per block: a direction taken from the collector's own output has this
+    # shape when a block put no row, and that block is named as putting no row here, not as a row the run cannot
+    # place (issue #44, issue #200, review round 2, review round 31, review round 37).
+    if rows == len(put_by) + 1 and embedding_named and record.get("embedding_row_put"):
+        return ({index: direction[position + 1] for position, (index, _) in enumerate(put_by)},
+                "row 0 is the embedding row the collector put, read before any block ran. This hook reads the "
+                "projection at the row each block's input norm is handed, so that row is not projected here, and "
+                "the run names it as the row the model put the streams from (issue #200, review round 2, "
+                "review round 37)")
     if rows == len(named_blocks) and len(put_by) != len(named_blocks):
         skipped = [path for index, path in [(entry["index"], entry["norm_path"]) for entry in blocks]
                    if index not in {index for index, _ in put_by}]
-        raise ValueError(f"the direction carries {rows} rows for {len(named_blocks)} blocks, but the record put "
-                         f"rows for {len(put_by)} blocks and named {', '.join(skipped)} as putting no row, so the "
-                         "run cannot read which row those blocks project (issue #44, issue #200, review round 2, "
-                         "review round 33)")
-    if rows == len(put_by) + 1 and record and _embedding_module(model) is not None and not record.get("embedding_row_put"):
+        message = (f"the direction carries {rows} rows for {len(named_blocks)} blocks, but the record put "
+                   f"rows for {len(put_by)} blocks and named {', '.join(skipped)} as putting no row, so the "
+                   "run cannot read which row those blocks project")
+        if embedding_named and not record.get("embedding_row_put"):
+            message += (". The record named an embedding module but put no row from it, so row 0 is not read as "
+                        "the embedding row here either")
+        raise ValueError(message + " (issue #44, issue #200, review round 2, review round 33, review round 37)")
+    if rows == len(put_by) + 1 and embedding_named and not record.get("embedding_row_put"):
         raise ValueError(f"the direction carries {rows} rows for {len(put_by)} blocks. The record named an "
                          "embedding module but put no row from it, because that module answered with the streams "
                          "separate, so row 0 is not read as the embedding row here and the run cannot read which "
                          "row each block projects (issue #200, review round 2, review round 31, review round 32)")
-    if rows == len(put_by) + 1 and record and _embedding_module(model) is not None and record.get("embedding_row_put"):
-        return ({index: direction[position + 1] for position, (index, _) in enumerate(put_by)},
-                "row 0 is the embedding row the collector put, read before any block ran. This hook reads the "
-                "projection at the row each block's input norm is handed, so that row is not projected here, and "
-                "the run names it as the row the model put the streams from (issue #200, review round 2)")
     raise ValueError(f"the direction carries {rows} rows for {len(put_by)} blocks the record put rows for, so the "
                      "run cannot read which row each block projects. The collector gives one row per block it read; "
                      "a basis has to name the row per block (issue #44, issue #200, review round 1, review round 2, "

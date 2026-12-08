@@ -2663,15 +2663,20 @@ def test_a_block_whose_input_norm_ran_no_times_put_no_row_and_is_named_as_not_re
     assert got["written"] == [], got
     assert got["unwritten_requested_blocks"] == ["model.layers.1.input_layernorm"], got
 
-    # A row for every block is not read as the mapping when the record put rows for fewer blocks, and the row the
-    # record put is read at the block it names (issue #200, review round 2, review round 33).
+    # The collector's rows are the embedding row plus one row per block it read, so a 2-row direction here is read
+    # through the record's mapping: row 0 is the embedding row, row 1 is the block the record put a row for. The
+    # same count read as one row per block the model holds would leave the skipped block without a row to project,
+    # so the record names which row is which instead of rejecting the shape (issue #200, review round 2, review
+    # round 33, review round 37).
+    hook = mhc.block_input_hook(model, torch.stack([_row(4), _row(4)]), {0: 0.5}, record=read)
     try:
-        mhc.block_input_hook(model, torch.stack([_row(4), _row(4)]), {0: 0.5}, record=read)
-    except ValueError as error:
-        assert "but the record put rows for 1 blocks and named model.layers.1.input_layernorm as putting no row" \
-            in str(error), error
-    else:
-        raise AssertionError("the run read a row for a block that put none")
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+        assert "row 0 is the embedding row the collector put" in hook.record()["embedding_row"], hook.record()
+        assert hook.record()["requested_blocks_the_record_put_no_row_from"] == [], hook.record()
+    finally:
+        hook.remove()
+    # Without the record's mapping the same count is read as one row per block the model holds, and the run has no
+    # reading for the block it put no row from (issue #200, review round 2, review round 33).
     hook = mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read)
     try:
         assert list(hook.unit_rows) == [0], hook.unit_rows
@@ -2943,3 +2948,53 @@ def test_the_batched_observation_reads_the_same_numbers_as_the_per_position_solv
                    for position in range(5)]
     assert batched_wide == single_wide, (batched_wide, single_wide)
     assert "not the stream count" in batched_wide[0]["read_as"], batched_wide
+
+
+def test_an_embedding_row_the_record_named_is_mapped_before_the_count_is_read_as_one_row_per_block(
+        tiny_model_and_tokenizer):
+    """The collector's rows are the embedding row plus one row per block it read. When a block put no row, that shape
+    is also the count of one row per block the model holds: the record names the embedding row it put, so the
+    direction taken from the record's own output is read through that mapping instead of being rejected as an
+    ambiguous count, and the block the record put no row from is still named as unwritten (issue #44, issue #200,
+    review round 2, review round 33, review round 37)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[1] = NormNotRunBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["embedding_row_put"] is True, read
+    assert [path for _, path in read["rows_put_by"]] == ["model.layers.0.input_layernorm"], read["rows_put_by"]
+
+    # The per-item rows the record puts are 2: the embedding row and the row of the one block it read. Read as one
+    # row per block the model holds, the same count would leave the skipped block without a row to project, so the
+    # record's own mapping names which row is which (issue #200, review round 37).
+    direction = read["rows"][0]
+    assert int(direction.shape[0]) == 2, direction.shape
+    got = mhc.apply_block_input_edit(model, direction, {0: 0.5}, record=read)
+    assert [entry["block"] for entry in got["written"]] == ["model.layers.0.input_layernorm"], got
+    assert got["unwritten_requested_blocks"] == [], got
+    assert "row 0 is the embedding row the collector put" in got["embedding_row"], got
+
+    hook = mhc.block_input_hook(model, direction, {0: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+        assert "row 0 is the embedding row the collector put" in hook.record()["embedding_row"], hook.record()
+        assert hook.record()["requested_blocks_the_record_put_no_row_from"] == [], hook.record()
+    finally:
+        hook.remove()
+
+    # A direction that carries the count of the model's blocks while the record put no embedding row is still the
+    # ambiguous reading: the run names the block it put no row from, and names the embedding module it read nothing
+    # from as not putting the extra row (issue #200, review round 2, review round 33, review round 37).
+    quiet = EmbeddingNotRunModel(layers=2)
+    quiet.model.layers[1] = NormNotRunBlock(2, 4)
+    quiet_read = mhc.collect_block_inputs(quiet, tokenizer, _sets(), batch_size=2)
+    assert quiet_read["embedding_row_put"] is False, quiet_read
+    assert [path for _, path in quiet_read["rows_put_by"]] == ["model.layers.0.input_layernorm"], quiet_read
+    try:
+        mhc.block_input_hook(quiet, torch.stack([_row(4), _row(4)]), {0: 0.5}, record=quiet_read)
+    except ValueError as error:
+        assert "but the record put rows for 1 blocks and named model.layers.1.input_layernorm as putting no row" \
+            in str(error), str(error)
+        assert "row 0 is not read as the embedding row here either" in str(error), str(error)
+    else:
+        raise AssertionError("the run read a row for a block the record put none, through an embedding row it put")
