@@ -585,7 +585,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
 
     def probe_batch(block_entries, inputs, saved_by_block, number: int) -> None:
         nonlocal probing
+        # The collector's hooks read the collection forward, not the probe's pair, so the probe is read while the
+        # collector is not putting rows (issue #200, review round 14, review round 21).
         probing = True
+        try:
+            probe_one_batch(block_entries, inputs, saved_by_block, number)
+        finally:
+            probing = False
+
+    def probe_one_batch(block_entries, inputs, saved_by_block, number: int) -> None:
         # The state the collection left is put back after the probe: the probe reads its own draws and its own
         # buffer updates, and the batches the run walks later continue from where the collection forward left them
         # (issue #200, review round 21).
