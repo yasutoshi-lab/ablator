@@ -362,9 +362,11 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
     per_block = per_block / torch.linalg.norm(per_block, dim=-1, keepdim=True)
     seen: list[torch.Tensor] = []
     measure = lambda module, args: seen.append(args[0][0, -1].double())
-
+    handles = [block.input_layernorm.register_forward_pre_hook(measure) for block in model.model.layers]
     model(torch.tensor([[1, 2]]))
     reference = list(seen)
+    for handle in handles:
+        handle.remove()
 
     seen.clear()
     hook = mhc.block_input_hook(model, per_block, {0: 1.0, 1: 0.0})
