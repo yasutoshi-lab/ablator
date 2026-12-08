@@ -160,26 +160,61 @@ def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str]:
     except (TypeError, OSError):
         return None, "the layer's forward could not be read, so the path is not named"
     lines = [line.strip() for line in source.splitlines()]
-    calls: list[tuple[int, str, str]] = []
-    for position, line in enumerate(lines):
-        match = re.search(r"self\.([A-Za-z_][A-Za-z0-9_]*)\(", line)
-        if match is None:
-            continue
-        attr = match.group(1)
-        module = getattr(layer_module, attr, None)
-        if module is None:
-            continue
-        kind = type(module).__name__.lower()
-        calls.append((position, attr, "norm" if "norm" in kind else "other"))
-    target = next((c for c in calls if c[1] == leaf), None)
+
+    def resolve(attr_path: str):
+        obj = layer_module
+        for part in attr_path.split("."):
+            obj = getattr(obj, part, None)
+            if obj is None:
+                return None
+        return obj
+
+    calls: list[tuple[int, int, str, str]] = []
+    for line_no, line in enumerate(lines):
+        for match in re.finditer(r"self\.([A-Za-z0-9_.]+)\(", line):
+            attr_path = match.group(1)
+            module = resolve(attr_path)
+            if module is None or not isinstance(module, torch.nn.Module):
+                continue
+            kind = type(module).__name__.lower()
+            calls.append((line_no, match.start(), attr_path, "norm" if "norm" in kind else "other"))
+    target = next((c for c in calls if c[2].split(".")[-1] == leaf), None)
     if target is None:
         return None, (f"the layer's forward does not call {leaf}, so the path the module reads is not named from "
                       "the source")
-    earlier = [c for c in calls if c[0] < target[0] and c[2] == "norm"]
-    if not earlier:
-        return None, (f"the layer's forward calls {leaf} with no norm call before it, so the module reads the "
-                      "residual directly")
-    return earlier[-1][1], f"the layer's own forward, read as a norm call ({earlier[-1][1]}) before {leaf}"
+    # A norm call that sits inside the module call's arguments is evaluated before the module runs, so it is the
+    # input the module reads; a norm call on an earlier line names the same reading through the variable the module
+    # is handed. A norm call after the module's own call is not in front of it (issue #508).
+    line = lines[target[0]]
+    open_at = line.find("(", target[1])
+    depth, close_at = 0, len(line)
+    for i in range(open_at, len(line)):
+        if line[i] == "(":
+            depth += 1
+        elif line[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close_at = i
+                break
+    inside = [c for c in calls if c[3] == "norm" and c[0] == target[0] and open_at < c[1] < close_at]
+    earlier = [c for c in calls if c[3] == "norm" and c[0] < target[0]]
+    feeding = inside or earlier
+    if not feeding:
+        return None, (f"the layer's forward calls {leaf} with no norm call before it or in its arguments, so the "
+                      "module reads the residual directly")
+    first = feeding[0] if inside else earlier[0]
+    return first[2].split(".")[-1], (f"the layer's own forward, read as a norm call ({first[2]}) that feeds {leaf}"
+                                     f"{', inside its arguments' if inside else ' on an earlier line'}")
+
+
+def decoder_layer_path(name: str) -> str | None:
+    """The decoder layer a module name puts, which is the block the norm sits on (issue #508, issue #260).
+
+    Reading the part before the module's leaf would name `model.layers.0.self_attn` as the layer, and the layer's
+    norm is not held there.
+    """
+    match = re.match(r"^(.*?\blayers\.\d+)", name)
+    return match.group(1) if match else None
 
 
 def path_was_read_on(model, norm_name: str | None, module_name: str) -> tuple[bool | None, str]:
@@ -193,8 +228,10 @@ def path_was_read_on(model, norm_name: str | None, module_name: str) -> tuple[bo
     """
     if norm_name is None:
         return None, "no norm was named for this module, so there is nothing to compare the input against"
+    layer_path = decoder_layer_path(module_name)
+    if layer_path is None:
+        return None, f"the name {module_name} puts no decoder layer, so the norm it reads through is not read"
     try:
-        layer_path, leaf = module_name.rsplit(".", 1)
         layer = model.get_submodule(layer_path)
         norm = getattr(layer, norm_name, None)
         module = model.get_submodule(module_name)
@@ -247,9 +284,9 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
     out: dict[str, dict] = {}
     for name in names:
         leaf = name.split(".")[-1]
-        layer_path = name.rsplit(".", 1)[0]
+        layer_path = decoder_layer_path(name)
         try:
-            layer = model.get_submodule(layer_path)
+            layer = model.get_submodule(layer_path) if layer_path else None
         except AttributeError:
             layer = None
         table_name = ATTENTION_INPUT_NORMS.get(model_type, "__not_in_table__")
@@ -386,7 +423,9 @@ def gains_from_record(model, edit_cfg: dict, names: list[str] | None = None) -> 
         if not entry or entry.get("reading") != "rms_gain" or not entry.get("applied"):
             continue
         norm_name = entry.get("norm_name")
-        layer_path, _ = name.rsplit(".", 1)
+        layer_path = decoder_layer_path(name)
+        if layer_path is None:
+            continue
         try:
             norm = getattr(model.get_submodule(layer_path), norm_name, None)
         except AttributeError:
@@ -523,7 +562,9 @@ def project_in_columns(W: torch.Tensor, r: torch.Tensor, alpha: float,
     for start in range(0, W.shape[1], GAIN_BLOCK):
         stop = start + GAIN_BLOCK
         row_block = rows[:, start:stop]
-        left = g[start:stop].unsqueeze(-1) * W[:, start:stop].to(dtype)      # W diag(g) on this block of columns
+        # The gain sits on the columns the module reads, so the block is scaled on that axis, not on the rows the
+        # output side sums over (issue #258, issue #508).
+        left = W[:, start:stop].to(dtype) * g[start:stop].unsqueeze(0)
         right = row_block / inv[start:stop].unsqueeze(0)                     # R diag(1/g) on the same block
         out[:, start:stop] = left - alpha * (left @ right.T) @ right
     return out

@@ -210,7 +210,7 @@ def test_a_mean_subtracting_norm_and_a_meta_norm_are_refused_with_the_reason():
         def __init__(self, weight, device):
             super().__init__()
             norm = nn.LayerNorm(8)
-            norm.weight = weight.to(device)
+            norm.weight = nn.Parameter(weight.to(device))
             self.input_layernorm = norm
             self.self_attn = nn.Module()
             self.self_attn.q_proj = nn.Linear(8, 6, bias=False)
@@ -227,7 +227,7 @@ def test_a_mean_subtracting_norm_and_a_meta_norm_are_refused_with_the_reason():
         "model.layers.0.self_attn.q_proj"]
     assert entry["reading"] == "centered"
     assert "subtracts the mean" in entry["read_as"]
-    assert record_view(entry)["gain"] is None or "gain" not in record_view(entry)
+    assert "gain" not in record_view(entry)
 
     meta = stub(Layer(torch.empty(8, device="meta"), "meta"))
     entry = classify_input_paths(meta, ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
@@ -286,7 +286,9 @@ def test_the_input_side_outside_the_decoder_is_named_on_the_side_the_record_name
     as an output-side edit on the same name (issue #144, issue #260, issue #508)."""
     assert kind_of("model.layers.0.self_attn.q_proj.weight", "shared", "out+qkv") == "attn_in"
     assert kind_of("model.layers.0.self_attn.o_proj.weight", "shared", "out+qkv") == "attn"
-    assert kind_of("model.layers.0.self_attn.q_proj.weight", "shared", "out") == "attn"
+    # On the output side alone `q_proj` is not a tensor the path writes, so it names no target, which is not read as
+    # an input side that matched nothing (issue #144).
+    assert kind_of("model.layers.0.self_attn.q_proj.weight", "shared", "out") is None
     assert kind_of("vision_tower.layers.0.self_attn.q_proj.weight", "shared", "out+qkv") == "attn_in"
 
 
