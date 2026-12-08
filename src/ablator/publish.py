@@ -644,6 +644,22 @@ def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tupl
     return staged, masked
 
 
+def artifact_base(manifest: dict) -> tuple[str | None, str | None]:
+    """The base the artifact was made from and the commit it was read at (PR #556 review round 2).
+
+    The save or export that wrote the artifact records the model and the commit it read when it names a model,
+    the way the capability path reads them. A writer that names no model leaves the run's provenance as the base.
+    """
+    producer = next(((e.get("details") or {}) for e in reversed(manifest.get("events", []) or [])
+                     if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                     and (e.get("details") or {}).get("format") != "adapter"), None) or {}
+    provenance = manifest.get("provenance") or {}
+    if producer.get("model"):
+        revision = producer.get("resolved_revision")
+        return producer["model"], revision if revision != "local" else None
+    return manifest.get("model") or provenance.get("source"), provenance.get("revision")
+
+
 def card_evidence(manifest: dict, arm: str | None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
@@ -679,9 +695,11 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
                 artifact_hashes: dict[str, str], records: list[str],
                 read_base_card: hub_card.BaseCardReader | None) -> tuple[Path, Path, dict, dict]:
     """The Japanese and English cards the hub shows (issue #547)."""
-    provenance = manifest.get("provenance") or {}
-    base = manifest.get("model") or provenance.get("source")
-    base_card = read_base_card(base, provenance.get("revision")) if read_base_card else None
+    base, revision = artifact_base(manifest)
+    # The card names the base the artifact was made from, which a later edit or export can record apart from the
+    # run's provenance (PR #556 review round 2).
+    manifest = {**manifest, "model": base}
+    base_card = read_base_card(base, revision) if read_base_card else None
     named = hub_card.license_from_card(base_card)
     if not license.get("written_on_card") and named:
         # The run named no license, and the base's own card does: that is the license the derived model inherits
@@ -702,7 +720,7 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
     ja.write_text(hub_card.redact(hub_card.render("ja", **common), extra=extra)[0], encoding="utf-8")
     en.write_text(hub_card.redact(hub_card.render("en", **common), extra=extra)[0], encoding="utf-8")
-    base_read = {"read": base_card is not None, "base": base, "revision": provenance.get("revision"),
+    base_read = {"read": base_card is not None, "base": base, "revision": revision,
                  "evidence": evidence}
     return ja, en, base_read, license
 

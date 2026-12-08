@@ -192,3 +192,24 @@ def test_a_local_base_path_is_not_written_on_the_card(tmp_path):
     for name in (publish.CARD_NAME, publish.CARD_NAME_EN):
         card = (tmp_path / "run" / name).read_text(encoding="utf-8")
         assert str(local) not in card and hub_card.LOCAL_MODEL_MARK in card
+
+
+def test_the_base_card_is_read_at_the_commit_the_artifact_was_made_from(tmp_path):
+    """PR #556 review round 2: the writer of the artifact can record another base commit than the provenance."""
+    events = recorded("edit", "save", "eval", "capability")
+    events[1]["details"] = {"model": "test/fixture-base", "resolved_revision": "a" * 40}
+    asked = []
+    m = manifest(events=events)
+    m.update(provenance={"source": "test/fixture-base", "revision": "f" * 40})
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"w")
+    publish.upload(tmp_path, "org/derived", public=False, manifest=m, hub=hub_for(FakeApi(), False), existing=[],
+                   read_base_card=lambda base, revision: asked.append((base, revision)))
+    assert asked == [("test/fixture-base", "a" * 40)]
+
+
+def test_redact_masks_absolute_paths_under_any_root():
+    clean, _ = hub_card.redact("read /lustre/proj/x/model and /models/llama, kept: nats/token, a / b, ~/x")
+    assert "/lustre" not in clean and "/models/llama" not in clean
+    assert "nats/token" in clean and "a / b" in clean

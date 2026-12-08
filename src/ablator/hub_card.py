@@ -26,10 +26,11 @@ README_JA = "README.md"
 README_EN = "README_EN.md"
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # A path under one of these roots is a place on the machine that ran the run, not something a reader can open.
-# A path segment inside a URL (`https://host/data/...`) is not a local path, so the slash must not follow a word
-# character, a dot, a colon or another slash.
-LOCAL_PATH = re.compile(r"(?<![\w.:/-])/(?:home|mnt|media|tmp|root|Users|data|srv|opt|var|scratch|work|workspace)/"
-                        r"[^\s\"'`<>|,;)\]}]*")
+# Any absolute path names a place on the machine that ran the run, whatever root it is under (PR #556 review round
+# 2). A path segment inside a URL (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so
+# the slash must not follow a word character, a dot, a colon, a tilde or another slash, and a path needs at least
+# two segments, so a lone `/` in prose is kept.
+LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+/[^\s\"'`<>|,;)\]}]*")
 LOCAL_PATH_MARK = "<local path>"
 HOST_MARK = "<host>"
 LOCAL_MODEL_MARK = "<local model>"
