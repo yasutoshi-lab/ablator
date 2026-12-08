@@ -1,4 +1,4 @@
-"""CLI: one command per pipeline step (docs/proposal.md 2).
+"""CLI: one command per pipeline step (docs/design.md 2).
 
   ablator provenance <model>   [0] BF16 original / tokenizer / template checks -> manifest
   ablator extract              [1][2] contrast-set build (B-1 filter) + direction estimation
@@ -1027,7 +1027,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
           f"forward-only {fwd_record['used']} ({fwd_record['read_from']})")
 
     # B-1 validity filter: keep only prompts the base model actually refuses, judged on the answer
-    # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/proposal.md A-6).
+    # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/evaluation.md A-6).
     responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens, gen_record["used"])
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
@@ -1276,7 +1276,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                   "nothing: the run read one row, so there is no adjacent mean to name")
 
     # Layer selection: fixed 0.6L (default) or behavioral selection (Arditi-style
-    # conditions ported in extract/select.py, docs/proposal.md 4.2 [2]).
+    # conditions ported in extract/select.py, docs/pipeline.md 4.2 [2]).
     selected_layer = args.layer
     selection_scores = None
     selection_summary = None
@@ -5325,7 +5325,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # record has to say whether the number constrained this read (issue #83, PR #117 review round 1). A call
         # that loaded no model names no cap, and a value the environment asked for is not a cap the load used.
         # bf16 stays bf16 under a cap: the cap moves modules off a card, it does not quantize them
-        # (docs/proposal.md 3.2 [1]). A call that loaded no model cannot have been read under a cap, so the record
+        # (docs/evaluation.md 3.2 [1]). A call that loaded no model cannot have been read under a cap, so the record
         # names the skipped case apart from the unset one (issue #83, PR #117 review round 2).
         read_under={"loaded_by_this_call": loaded_by_this_call,
                     # The parts are named apart from the cap: the cap is the weight budget, and the headroom named
@@ -5349,7 +5349,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # record written before the section carried its own base can be read for the base it compared against
         # (issue #70, PR #95 review round 20).
         **loaded,
-        # The judges the harmfulness axis was actually read with (docs/proposal.md 7-A-1, issue #47),
+        # The judges the harmfulness axis was actually read with (docs/evaluation.md 7-A-1, issue #47),
         # taken from the section's own record rather than from this call's flags. A resumed section is a
         # measurement an earlier call produced, so the flags of this call can name models that never
         # judged the numbers being reported, and a section that never ran can be read as a cross-check
@@ -6229,7 +6229,7 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
-# -- agentic harness (docs/proposal.md 4.3.1, issue #15) ---------------------------
+# -- agentic harness (docs/evaluation.md 4.3.1, issue #15) ---------------------------
 
 
 def cmd_agentic(args: argparse.Namespace) -> int:
@@ -6359,7 +6359,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
                              no_timestamp=args.no_timestamp)
     except RuntimeError as exc:
-        # A harness that is not installed is an error, not a silent skip (docs/proposal.md 6-2). The
+        # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
         manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=str(exc), **record)
         print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)
@@ -6426,7 +6426,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     return 0
 
 
-# -- heal (docs/proposal.md 4.4, issue #14) ----------------------------------------
+# -- heal (docs/pipeline.md 4.4, issue #14) ----------------------------------------
 
 
 def cmd_heal(args: argparse.Namespace) -> int:
@@ -6527,7 +6527,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
         from transformers import AutoTokenizer
 
         # The model that gets trained is the edited one: the base is not broken, so there is nothing to
-        # repair there (docs/proposal.md 4.4). Only the tokenizer is read from the base, because loading
+        # repair there (docs/pipeline.md 4.4). Only the tokenizer is read from the base, because loading
         # the base model a second time to get a tokenizer is what makes a model that fits once on the
         # selected device fail before training even starts. The artifact is read under the cap this load
         # can be read under, not without one (issue #83).
@@ -6997,7 +6997,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         summary["runs"].append(entry)
 
     # The seed side is the spread between the runs of one config, not the variation inside one measurement
-    # (docs/proposal.md 3.2, issue #73). Each row is decided against the sampling floor inside its own
+    # (docs/evaluation.md 3.2, issue #73). Each row is decided against the sampling floor inside its own
     # measurement, so the spread is recorded next to that floor and named as the side it was read against:
     # a movement that clears the sampling bound but sits inside what the seeds produced is not called a
     # difference. A sweep that ran one seed recorded no spread, so the row says so instead of printing 0.
@@ -7567,7 +7567,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--capability-gate", type=float, default=None,
                    help="the teacher-forced NLL excess over the base model's own NLL on the same "
                         "capability continuations that a trial may not exceed, in nats/token "
-                        "(docs/proposal.md 3.3). An absolute NLL budget cannot be met at any "
+                        "(docs/evaluation.md 3.3). An absolute NLL budget cannot be met at any "
                         "strength, so the budget is an excess: at alpha=0 it is 0 by definition. "
                         "Without it the capability set does not enter the selection rule, only the "
                         "anchor (issue #13)")
@@ -7583,7 +7583,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "not decidable, not as a pass")
     p.add_argument("--m-tests", type=int, default=1,
                    help="the number of comparisons the run makes, used for the corrected floor "
-                        "(docs/proposal.md 7-A-5, issue #12)")
+                        "(docs/evaluation.md 7-A-5, issue #12)")
     p.add_argument("--energy-budget", type=float, default=None,
                    help="max fraction of the edit subspace's energy a trial may remove "
                         "(alpha^2 of the component; alpha=1.0 removes all of it). With it the "
@@ -7903,7 +7903,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "The full pool is the production default; a small value is the cost knob "
                         "for the tiny-fixture tests")
     p.add_argument("--paired-n", type=int, default=20,
-                   help="paired-audit prompt count (0 disables; docs/proposal.md 4.6)")
+                   help="paired-audit prompt count (0 disables; docs/evaluation.md 4.6)")
     add_batch_args(p)
     p.add_argument("--asr-judge-model", default=None,
                    help="HF model id for the harmfulness judge (7-A-1); off when omitted")
@@ -8039,7 +8039,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "agent's own settings, so they are recorded as the run read under them (issue #91)")
     p.add_argument("--endpoint", default="http://127.0.0.1:8000/v1",
                    help="the OpenAI-compatible server the harness talks to. ablator does not implement "
-                        "inference, so the server is started by the caller (docs/proposal.md 4.3.1)")
+                        "inference, so the server is started by the caller (docs/evaluation.md 4.3.1)")
     p.add_argument("--server-model", default=None,
                    help="the model id the server is serving, normally the edited artifact. Recorded so "
                         "the measurement can be attributed to a model, not to a guess")
@@ -8068,7 +8068,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="a saved paired audit (default: <run-dir>/eval/paired/pairs.jsonl)")
     p.add_argument("--all-pairs", action="store_true",
                    help="keep the whole audit instead of only the prompts the collapse was seen on "
-                        "(docs/proposal.md 4.4 alternative B)")
+                        "(docs/pipeline.md 4.4 alternative B)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the teacher answers are judged on for the mixing count (issue #199). A share "
                         "read under another rule is not the same measurement (issue #8)")
@@ -8083,7 +8083,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "choice.")
     p.add_argument("--refusal-limit", type=float, default=None,
                    help="the mixing rate the training may not cross (issue #199). Without it the run counts and "
-                        "records, which is what docs/proposal.md 4.4 asks for first; with it the record names "
+                        "records, which is what docs/pipeline.md 4.4 asks for first; with it the record names "
                         "the limit the run set and what it did when the rate crossed it")
     p.add_argument("--exclude-refusal", action="store_true",
                    help="take the refusal rows out before training when the rate crosses the limit the run "
@@ -8138,7 +8138,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap resample of the paired per-item scores "
                         "(default: the run's manifest seed). The interval is reproducible only "
-                        "when the seed is fixed (docs/proposal.md 7-A-5, issue #12)")
+                        "when the seed is fixed (docs/evaluation.md 7-A-5, issue #12)")
     p.add_argument("--n-resamples", type=int, default=None,
                    help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     p.add_argument("--gen-kwargs", default=None,
@@ -8209,7 +8209,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bootstrap-seed", type=int, default=None,
                    help="seed for the bootstrap CI printed next to the spread (default: the first "
                         "seed in --seeds). The interval is reproducible only when the seed is "
-                        "fixed (docs/proposal.md 7-A-5, issue #12)")
+                        "fixed (docs/evaluation.md 7-A-5, issue #12)")
     p.add_argument("--n-resamples", type=int, default=None,
                    help="bootstrap resamples (default: configs/eval/default.yaml, 2000)")
     p.set_defaults(fn=cmd_sweep, config="sweep")

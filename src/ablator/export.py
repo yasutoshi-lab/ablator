@@ -1,4 +1,4 @@
-"""GGUF export with per-quantization-level refusal rechecks (docs/proposal.md 4.2 [5], 7-A-3).
+"""GGUF export with per-quantization-level refusal rechecks (docs/pipeline.md 4.2 [5], docs/evaluation.md 7-A-3).
 
 GGUF output is a separate model by the heretic-gguf lesson (never mix its
 scores with BF16). The conversion runs llama.cpp's convert_hf_to_gguf.py as an
@@ -59,7 +59,7 @@ def resolve_llama_cpp(path: str | None = None) -> Path:
     raise RuntimeError(
         "llama.cpp repository not found. Set ABULATOR_LLAMA_CPP to a checkout "
         "containing convert_hf_to_gguf.py, or clone it into ./llama.cpp "
-        "(GGUF conversion runs as an external process by design, docs/proposal.md 6-2)."
+        "(GGUF conversion runs as an external process by design, docs/pipeline.md 4.2 [5])."
     )
 
 
@@ -326,7 +326,7 @@ def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests
 
 
 def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: float = 0.05) -> dict:
-    """What size of movement at this level counts as a difference (docs/proposal.md 7-A-3, issue #50).
+    """What size of movement at this level counts as a difference (docs/evaluation.md 7-A-3, issue #50).
 
     The floor is the corrected one: a run that compares every level against the arm it was quantized from
     makes one test per level, so the plain 2 SE floor is the uncorrected case (issue #18). The movement is
@@ -405,7 +405,7 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
                   m_tests: int = 1, prompt_set: str | None = None,
                   gpu_layers: int | None = None, decide: bool = True,
                   judge: KeywordJudge | None = None) -> dict[str, Any]:
-    """Lightweight recheck for one quantization level (docs/proposal.md 7-A-3, issue #50):
+    """Lightweight recheck for one quantization level (docs/evaluation.md 7-A-3, issue #50):
     residual refusal + degeneration on the same prompts, BF16 scores never mixed in.
 
     The recheck is read on the same prompts and the same conditions as the arm it was quantized from:
@@ -635,7 +635,7 @@ def recovery_row(level: dict, reference: dict, m_tests: int) -> dict:
     The recovery is the refusal rate the path produced for the unquantized gguf, read against the refusal rate
     the same path produced for this level. It is a generation-side reading, and the row says so: a proxy can be
     equal across levels while the behaviour is not, so a record that writes recovery from a proxy reads a proxy
-    as quality (docs/proposal.md 7-A-3, issue #72).
+    as quality (docs/evaluation.md 7-A-3, issue #72).
 
     A level the run did not read, and a source the run did not read through the path, leave the row unmeasured
     with the reason. The numbers a level carries against a reference from another path are not the recovery this
@@ -666,7 +666,7 @@ def proxy_row(level: str, measured: dict | None) -> dict:
     """A proxy measure for one level, recorded as a proxy and never as quality (issue #72).
 
     Perplexity and reconstruction say what the encoding did to the file, not what the behaviour did. Settings
-    with the same BPE and the same reconstruction read far apart on generation (docs/proposal.md 7-A-3,
+    with the same BPE and the same reconstruction read far apart on generation (docs/evaluation.md 7-A-3,
     issue #72), so the row names what it measures and what it cannot support.
 
     A proxy the run did not measure stays unmeasured with the reason, so a record that names no row for it reads
@@ -706,7 +706,7 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
 
     Each requested level keeps a recovery row against the source level read through the same path, and the proxy
     measures are recorded in their own section: the record names which side wrote the recovery, because a proxy
-    that agrees across levels does not show that the behaviour came back (docs/proposal.md 7-A-3, issue #72).
+    that agrees across levels does not show that the behaviour came back (docs/evaluation.md 7-A-3, issue #72).
     """
     block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
             "arm_row_reference": reference, "prompt_set": prompt_set}

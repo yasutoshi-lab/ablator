@@ -11,7 +11,7 @@ reads disagreed on, and the condition the repeat was read under. When the repeat
 says so, the decision reads against the sampling bound alone, and the noise side stays `unmeasured`.
 
 A run that recorded several seeds puts a third quantity next to those two: the spread between the runs. The
-proposal makes multiple seeds the standard shape (docs/proposal.md 3.2), and a conclusion can move from +14.2 pp
+proposal makes multiple seeds the standard shape (docs/evaluation.md 3.2), and a conclusion can move from +14.2 pp
 to +0.0 pp across seeds, so the decision reads against the wider of the sampling bound, the null repeat and the
 seed spread, and names which of them decided (issue #73). A single seed measured no spread, and a spread of two
 runs has no degrees of freedom, so neither is read as a distribution the movement cleared.
@@ -283,7 +283,7 @@ def seed_record(values: list[float], metric: str, conditions: dict[str, Any] | N
     """The spread between the seeds of one measurement, as the record keeps it (issue #73).
 
     The decision rules measure the variation inside a single measurement. The proposal makes multiple seeds the
-    standard shape (docs/proposal.md 3.2), and a conclusion can move from +14.2 pp to +0.0 pp across seeds, so
+    standard shape (docs/evaluation.md 3.2), and a conclusion can move from +14.2 pp to +0.0 pp across seeds, so
     the run-to-run spread is a second quantity the decision has to read against, not a wider item count.
 
     A spread needs degrees of freedom. A run that recorded one seed measured nothing, so the record keeps the

@@ -490,7 +490,7 @@ def test_the_same_path_reference_keeps_the_whole_arm_rate():
 def test_the_record_keeps_the_generation_recovery_and_the_proxy_apart(tmp_path, monkeypatch):
     """The recovery is read against the source level on the same path, and the proxy measures keep their own
     section. A proxy that agrees across levels does not show that the behaviour came back, so the record names
-    which side wrote the recovery (docs/proposal.md 7-A-3, issue #72)."""
+    which side wrote the recovery (docs/evaluation.md 7-A-3, issue #72)."""
     _, model_dir = _fake_llama_root(tmp_path, monkeypatch)
 
     def fake_gen(llama_cpp, gguf, prompt, *, n_tokens, **kwargs):

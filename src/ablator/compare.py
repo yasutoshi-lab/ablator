@@ -1,5 +1,5 @@
 """Cross-tool comparison: run external abliteration tools and score them with
-the same evaluation suite (docs/proposal.md 4.5, ablation-research 13).
+the same evaluation suite (docs/evaluation.md 4.5).
 
 Fairness rules:
   - every tool edits the same base model from the same contrast pools;

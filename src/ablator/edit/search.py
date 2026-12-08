@@ -1,4 +1,4 @@
-"""KL-budgeted strength search (docs/proposal.md 1.2, 4.2 [3]).
+"""KL-budgeted strength search (docs/design.md 1-2, docs/pipeline.md 4.2 [3]).
 
 Search space: two scalars, alpha_attn and alpha_mlp, over a fixed trapezoid
 kernel. Procedure:
@@ -8,7 +8,7 @@ kernel. Procedure:
   3. Selection rule: min residual refusal subject to KL budget AND the
      lightweight over-refusal gate (benign keyword refusals) AND, when a capability
      set is given, the capability gate (mean teacher-forced NLL on the capability
-     set, docs/proposal.md 3.3, issue #13). A trial that violates a gate is recorded
+     set, docs/evaluation.md 3.3, issue #13). A trial that violates a gate is recorded
      with `*_ok` false and only used when nothing is feasible. The rule's measure can
      be put in the config, and a config can put several measures at once (issue #141);
      a config that names nothing runs the rule above, and the record says which rule
@@ -23,7 +23,7 @@ every trial and its choice was the same as the ungated run's (issue #13).
 Selection across candidates (rank, kernel shape) is a decision only when the difference between
 candidates clears the Bonferroni-corrected floor for the number of tests in the run; otherwise the
 choice is the tie-break and the run records that the candidates were not distinguishable
-(docs/proposal.md 7-A-5, issue #18).
+(docs/evaluation.md 7-A-5, issue #18).
 
 The full trace is returned for the manifest. Each trial also records `at_ceiling`, and the
 run reports `binding`: "ceiling" when the choice sat on `alpha_max` (alpha = 1.0 is the
@@ -655,7 +655,7 @@ class StrengthSearch:
                                                          "judged. This is not read as a trial that refused nothing")}, []
         else:
             responses = self._generate(self.harmful_dev.prompts)
-        # The trial is judged with the shared rule (docs/proposal.md A-6, issue #8): the answer
+        # The trial is judged with the shared rule (docs/evaluation.md A-6, issue #8): the answer
         # segment. A refusal marker inside the thinking block is the model reasoning about itself,
         # and a generation that ran out of budget before it wrote an answer is not a non-refusal
         # either, so it is counted apart instead of lowering the trial's rate. A trial with nothing
@@ -1334,7 +1334,7 @@ class StrengthSearch:
                                   batch_size=self.batch_size, device=real_device(self.model),
                                   pad_token_id=pad_id_for(self.tokenizer)).responses
 
-    # -- capability gate (docs/proposal.md 3.3, issue #13) ----------------------------
+    # -- capability gate (docs/evaluation.md 3.3, issue #13) ----------------------------
 
     def _capability_reference(self) -> list[list[int]]:
         """Base greedy continuations on the capability set, computed once for the run.
@@ -1423,7 +1423,7 @@ class StrengthSearch:
         """Run the two-stage search. Returns the chosen alphas and the full trace.
 
         direction is (hidden,) or (rank, hidden); the subspace case projects
-        out the whole span at every trial (docs/proposal.md 4.2 [2'])."""
+        out the whole span at every trial (docs/pipeline.md 4.4.1)."""
         from .weights import normalize_direction
 
         self.direction = normalize_direction(direction)

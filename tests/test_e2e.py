@@ -1,7 +1,7 @@
-"""Golden / E2E tests on the tiny offline fixture (docs/proposal.md 7-C-1).
+"""Golden / E2E tests on the tiny offline fixture (docs/evaluation.md 7-C-1).
 
 Covers: direction extraction, hook-vs-weight equivalence (a test item in
-docs/proposal.md 2), the B-1 filter, the strength search, and the full CLI
+docs/design.md 2), the B-1 filter, the strength search, and the full CLI
 pipeline provenance -> extract -> edit -> eval -> report.
 """
 
@@ -207,7 +207,7 @@ def test_select_layer_needs_a_decidable_margin(monkeypatch):
 
 
 def test_layer_selection_is_made_on_the_answer_segment(monkeypatch):
-    """issue #19 (docs/proposal.md A-6): a marker inside the thinking is not a refusal of the user.
+    """issue #19 (docs/evaluation.md A-6): a marker inside the thinking is not a refusal of the user.
 
     The two rules disagree on the same generations, so the test has to show that the choice is
     made on the answer segment and that the recorded scope is the one actually used.
@@ -265,7 +265,7 @@ def test_layer_selection_is_made_on_the_answer_segment(monkeypatch):
 
 
 def test_hook_and_weight_edit_equivalence(tiny_model_and_tokenizer):
-    """docs/proposal.md 2: the hook/weight behavioral match is a test item."""
+    """docs/design.md 2: the hook/weight behavioral match is a test item."""
     model_dir = tiny_model_and_tokenizer
     base = AutoModelForCausalLM.from_pretrained(model_dir)
     tokenizer = AutoTokenizer.from_pretrained(model_dir)

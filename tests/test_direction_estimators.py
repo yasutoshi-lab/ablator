@@ -2,7 +2,7 @@
 
 What is under test is what a method can answer, what it cannot, and what the record says when it cannot. No card is
 read here: every number is on tensors the test puts, and the fake tokenizer and the fake model answer for the call
-the collector would make. The suite stays inside the 5 分 rule (docs/proposal.md 7-C-1, issues #94 and #128).
+the collector would make. The suite stays inside the 5 分 rule (docs/evaluation.md 7-C-1, issues #94 and #128).
 
 The discipline the tests hold the code to: a rule that ran and found nothing is a measurement, and a rule that could
 not run is not. A clip count of 0 and a percentile the sample could not decide are two different records, and a

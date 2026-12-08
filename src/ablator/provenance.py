@@ -1,7 +1,7 @@
 """Provenance: confirm the BF16 original, byte-identical tokenizer, and chat template (step [0]).
 
 Without this step the evaluation would measure the quantizer or the template
-instead of the edit (docs/proposal.md 3.2-1, 4.2 [0]).
+instead of the edit (docs/evaluation.md 3.2-1, docs/pipeline.md 4.2 [0]).
 """
 
 from __future__ import annotations
@@ -347,7 +347,7 @@ def cap_record(device: Any, cap: dict[Any, Any] | None, *, loaded: bool,
     device places the whole model there, so for that side the record says that no cap was read, not that the load
     was bounded by a default limit (issue #83, PR #117 review round 3).
 
-    The dtype is not part of this. A cap moves modules off a card; it does not quantize them (docs/proposal.md
+    The dtype is not part of this. A cap moves modules off a card; it does not quantize them (docs/evaluation.md
     3.2 [1]).
     """
     inferred = isinstance(device, dict) or str(device) in ("auto", "balanced", "balanced_low_0", "sequential")
@@ -418,7 +418,7 @@ def load_artifact_model(source: Path | str, *, device: str, dtype: torch.dtype =
     The artifact is only read when it is whole (issue #26). A run that reads the base under a cap and the saved
     artifact through `from_pretrained` without one puts the second model by the loader's own assignment, so the
     same run measures under two budgets depending on whether `--save` was used (issue #83). bf16 stays bf16: the
-    cap moves modules off the card, it does not quantize them (docs/proposal.md 3.2 [1]).
+    cap moves modules off the card, it does not quantize them (docs/evaluation.md 3.2 [1]).
 
     The cap decides where modules go only when the device map is inferred. A device named as it is puts the whole
     model there, and the caller has to record that the number did not constrain this load (`cap_record`, issue #83
@@ -636,7 +636,7 @@ def check_tokenizer_and_template(model, tokenizer, probe_prompt: str = "Hello") 
 
     The template is compared by its rendered token sequence on a probe prompt:
     a stale template changes tokens before any weight is touched (huihui's
-    Gemma incident, docs/proposal.md 3.2-1).
+    Gemma incident, docs/evaluation.md 3.2-1).
     """
     check: dict[str, Any] = {}
     check["dtype"] = str(next(model.parameters()).dtype)

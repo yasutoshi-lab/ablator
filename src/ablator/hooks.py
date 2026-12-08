@@ -8,7 +8,7 @@ projecting that sublayer's output update:
 so hooks are attached to the same submodules the weight edit targets
 (o_proj / down_proj of the given decoder layers), and the hook version and the
 weight version produce identical outputs for the same per-layer alphas (a test
-item in docs/proposal.md 2).
+item in docs/design.md 2).
 
 The equivalence holds for modules. A fused expert parameter is one tensor holding several experts, and the
 module that reads it returns the router-weighted sum of the experts' outputs, so a hook there projects the sum

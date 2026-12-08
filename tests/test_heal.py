@@ -1,4 +1,4 @@
-"""The heal decision (docs/proposal.md 4.4, issue #14): trigger, training set, pass condition.
+"""The heal decision (docs/pipeline.md 4.4, issue #14): trigger, training set, pass condition.
 
 ablator owns the decision and the record, not the training loop. What has to hold is that a heal
 candidate is decided on measured values and says which crossed, that the training set is the region the

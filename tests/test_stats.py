@@ -1,4 +1,4 @@
-"""Reporting-rule tests (issue #12, docs/proposal.md 7-A-5): every number a report prints is
+"""Reporting-rule tests (issue #12, docs/evaluation.md 7-A-5): every number a report prints is
 printed with its interval and the method that produced the interval.
 
 These run on fixed inputs with a fixed seed, so the suite itself is the check that the
@@ -202,7 +202,7 @@ def test_the_gate_scale_is_read_against_the_aggregate_the_gate_constrains():
 
 
 def test_two_judges_agreement_is_kappa_with_the_raw_agreement_next_to_it():
-    """issue #47, docs/proposal.md 7-A-1: kappa alone can read as agreement when it is not.
+    """issue #47, docs/evaluation.md 7-A-1: kappa alone can read as agreement when it is not.
 
     At a skewed label distribution the observed agreement can be high while kappa is near zero, because
     chance agreement is already near it. The record prints both, on the count they were measured on.

@@ -1,7 +1,7 @@
 """The edit as a LoRA pair, and what the record can say about representing it (issue #149).
 
 A rank-k projection is exactly a rank-k LoRA delta: `B @ A` with `A = r @ W_base` and `B = -alpha * r`. The pair
-is written in PEFT's key form without importing peft, because ablator does not depend on peft (docs/proposal.md
+is written in PEFT's key form without importing peft, because ablator does not depend on peft (docs/pipeline.md
 4.4) and a run that has peft reads the same file.
 
 The row rescale `norm_mode=full` and the row normalization `norm_mode=pre` are terms on each row, not low-rank

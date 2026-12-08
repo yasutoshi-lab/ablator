@@ -37,7 +37,7 @@ from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifa
 from .report import _rate_key as rate_key
 from .report import CRITERION_BY_SECTION, _applied_edit, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
 
-# docs/proposal.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
+# docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
 LARGE_MIN = 10000
 CARD_NAME = "model_card.md"
@@ -487,7 +487,7 @@ def gates(run_dir: Path, manifest: dict, arm: str | None = None,
 
 
 def license_line(manifest: dict) -> dict[str, Any]:
-    """The license the card inherits, read from the record the run wrote (docs/proposal.md 7-D-3, issue #148).
+    """The license the card inherits, read from the record the run wrote (issue #148).
 
     A card that writes a license the run did not read would state a term the record cannot support. The base
     model's license is the one that carries onto a derived model, so the card names the source it read it from.
@@ -505,8 +505,8 @@ def build_card(run_dir: Path, manifest: dict, arm: str | None = None,
     """The card body, with the license line the record can support (issue #148)."""
     body = render_model_card(run_dir, arm=arm, agreement_floor=agreement_floor)
     license = license_line(manifest)
-    line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model "
-            f"(docs/proposal.md 7-D-3).\n" if license.get("written_on_card")
+    line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model.\n"
+            if license.get("written_on_card")
             else f"## License\n\n{license['read_as']}. The card writes no license term the run did not read.\n")
     return f"{card_metadata(manifest, license)}{body}\n{line}", license
 

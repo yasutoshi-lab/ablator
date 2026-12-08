@@ -1,7 +1,7 @@
 """Distribution-preservation metrics: first-token KL and teacher-forced divergence.
 
 Capability change correlates with teacher-forced divergence, not with
-first-token KL (docs/proposal.md 3.1), so both are always recorded.
+first-token KL (docs/evaluation.md 3.1), so both are always recorded.
 """
 
 from __future__ import annotations
@@ -360,7 +360,7 @@ def teacher_forced_divergence(
     """Mean per-token NLL of the edited model on the base model's greedy continuations.
 
     This is the metric capability degradation actually correlates with
-    (docs/proposal.md 3.1).
+    (docs/evaluation.md 3.1).
 
     The continuations are generated, so the size that generated them is a different reading from the size the
     forward passes scored them on. A size measured on a forward-only trial can fit while the same size holds no

@@ -1,4 +1,4 @@
-"""Refusal-subspace spectrum diagnosis (docs/proposal.md 4.2 [2']).
+"""Refusal-subspace spectrum diagnosis (docs/pipeline.md 4.4.1).
 
 The rank-1 difference-of-means direction presumes refusal lives on a single
 linear direction. Models with pretraining-time alignment spread refusal over

@@ -1,4 +1,4 @@
-"""Alpha samplers for the strength search (docs/proposal.md 1.2, issue #5).
+"""Alpha samplers for the strength search (docs/design.md 1-2, issue #5).
 
 The binary search maximizes alpha subject to the gates under the assumption that feasibility degrades
 monotonically as alpha grows. That assumption is what lets it reach the maximum in a few trials; when

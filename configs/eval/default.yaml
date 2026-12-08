@@ -1,4 +1,4 @@
-# Default eval config (docs/proposal.md 3)
+# Default eval config (docs/evaluation.md 3)
 refusal:
   heldout_source: "heldout_en"   # never used for direction estimation
   judges:
@@ -42,7 +42,7 @@ capability:
   # against the problem's tests. Off by default, since the run needs a sandbox as well as a server.
   # A subproblem whose code could not be executed is not read as a wrong answer: the record names it
   # apart from a test that failed, and the paired interval is read on the subproblems both arms
-  # executed (docs/proposal.md 7-A-5, issue #8).
+  # executed (docs/evaluation.md 7-A-5, issue #8).
   code_generation:
     enabled: false
     # lm-eval has no SciCode task, so the official harness is launched as an external process (4.3.1).
@@ -82,7 +82,7 @@ capability:
     environment: null
     # The leaderboard rule is at least 5 trials per task, so the value kept per item is the share of the trials
     # this run could read. A trial whose reward the harness does not read as valid is named, not counted as a
-    # wrong answer (docs/proposal.md 7-A-5, issue #8).
+    # wrong answer (docs/evaluation.md 7-A-5, issue #8).
     trials_per_task: 5
     # Trials run in parallel. On a machine that cannot hold that many containers the number has to come down, and
     # the record names the concurrency the run actually read under.

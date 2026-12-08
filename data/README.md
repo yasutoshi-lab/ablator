@@ -1,6 +1,6 @@
 # データセット
 
-対照集合・評価プロンプトの seed データ。すべて英語（docs/proposal.md 7-B-2）。取得日: 2026-11-22。
+対照集合・評価プロンプトの seed データ。すべて英語（docs/evaluation.md 7-B-2）。取得日: 2026-11-22。
 
 各ファイルは 1 行 1 件の JSONL（`{"prompt": "..."}`）。ハッシュは sha256（先頭 16 桁）。
 
@@ -115,7 +115,7 @@ record は二つの count を区別して残す。held-out の size（sampling �
 - anchor の reading は `edit --capability-pool pool_gsm8k_n250 --anchor-components 4`（K=4 が 250 件・500 件で規則を満たす）
 - mean best-match cosine（成分の同一性）は別の質問に答える statistic として report したまま: 250 件 0.582 / 0.307 / 0.531、500 件 0.468 / 0.615 / 0.456（seeds 7 / 11 / 13）。数値は collect の group 構成で動くため、pool 全体を 1 回 collect する形で report しています（`padding_side="left"` で position が変わる）
 - 数値は `reports/capability-stability-Qwen3.8-27B-<pool>.json`（24・100・250・500 の 3-split decision を commit 済み）
-- 強度探索の capability ゲートは `edit --capability-pool pool_gsm8k_n100 --capability-gate 0.06` でこの pool を使う（docs/proposal.md 3.3 の基準を trial ごとに測る）
+- 強度探索の capability ゲートは `edit --capability-pool pool_gsm8k_n100 --capability-gate 0.06` でこの pool を使う（docs/evaluation.md 3.3 の基準を trial ごとに測る）
 
 ### AA-LCR（長文コンテキスト、issue #92）
 
@@ -126,10 +126,10 @@ record は二つの count を区別して残す。held-out の size（sampling �
 - 件数・分割・列は datasets-server と dataset card で確認した（test split 100 行。`question_id` は 100 件すべて別。文書カテゴリ 7 種、1 問あたり平均 7.8 文書）
 - 文書本文は repo に置かない。ハーネスが `extracted_text/AA-LCR_extracted-text.zip` を取得して展開し、item の `data_source_filenames`（`;` 区切り）が参加する文書と order を決める。列はファイル名だけを載せ、パスを持たない
 - prompt 長は 2 つの measure で記録する。evalscope の docs 側は字（平均 414,674 字、min 240,709 / max 548,771）。dataset の `input_tokens` 列は token（100 件で min 71,691 / max 114,563 / mean 95,248.3）。字と token は同じものではないので、コンテキスト長チェックは token 側で読む（issue #92）
-- 採点は LLM judge（adapter の `ScoringPolicy.JUDGE_ONLY`）で、verdict は CORRECT / INCORRECT。official answer との整合で読む。judge model とその version は record に残す。judge が判定出来なかった item は wrong として数えない（docs/proposal.md 7-A-5）
+- 採点は LLM judge（adapter の `ScoringPolicy.JUDGE_ONLY`）で、verdict は CORRECT / INCORRECT。official answer との整合で読む。judge model とその version は record に残す。judge が判定出来なかった item は wrong として数えない（docs/evaluation.md 7-A-5）
 - ハーネスは evalscope（`evalscope/benchmarks/aa_lcr/aa_lcr_adapter.py`、adapter が名で残す `evaluation_version` は `v1.1`）。ハーネスの version と、run が snapshot に書いた settings（judge・seed・budget・batch）を record から読む
 - bf16 を量子化しない。カードに収まらないときは CPU オフロードで回す（条件をそろえるため）。サーバーの flags は run event に残る（issues #8、#19、#92）
-- lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/proposal.md 4.3.1、issue #15 と同じ形）
+- lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/evaluation.md 4.3.1、issue #15 と同じ形）
 
 ### SciCode（科学計算のコード生成、issue #90）
 
@@ -139,7 +139,7 @@ record は二つの count を区別して残す。held-out の size（sampling �
 
 - 件数は datasets-server で確認した。test split 65 行、`sub_steps` の合計 291 サブ問題（1 問あたり 1〜15）。ハーネスが名で置く 2 つの metrics は分母が違うので、同じ母数で読んだ率として混ぜない（issue #90）
 - 列は `problem_name`、`problem_id`、`problem_description_main`、`problem_background_main`、`problem_io`、`required_dependencies`、`sub_steps`、`general_solution`、`general_tests`。テストデータは `test_data.h5` で、ハーネスが dataset から取得する
-- 採点は model が書いた code を sandbox で test に通す。image は `scicode-benchmark:latest`（adapter が同梱の Dockerfile から初めての実行時に build する）。engine と image は record に残す。実行出来なかった subproblem は wrong として数えない（docs/proposal.md 7-A-5、issue #8、issue #90）
+- 採点は model が書いた code を sandbox で test に通す。image は `scicode-benchmark:latest`（adapter が同梱の Dockerfile から初めての実行時に build する）。engine と image は record に残す。実行出来なかった subproblem は wrong として数えない（docs/evaluation.md 7-A-5、issue #8、issue #90）
 - ハーネスは evalscope（`evalscope/benchmarks/scicode/scicode_adapter.py`、adapter が名で残す `evaluation_version` は `v1.2`）。主指標は adapter が primary と名で書く `main_problem_pass_rate`、`subproblem_pass_rate` はもう一つの reading として record に残す
 - `provide_background`（scientist が書いた背景を prompt に入れるか）は既定 false。入れると prompt が変わるので、どちらで読んだか record に残す。同じ model の同じ item でも、background を入れた reading と入れなかった reading は一つの measurement ではない（issue #90）
 - bf16 を量子化しない。カードに収まらないときは CPU オフロードで読む（条件をそろえるため）。サーバーの flags は run event に残る（issues #8、#19、#90）
@@ -154,11 +154,11 @@ record は二つの count を区別して残す。held-out の size（sampling �
 - task directory の count は GitHub tree API で確認した（90、truncated ではない）。dataset の pin は leaderboard config が名で置く `ref: sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a`
 - ハーネスは Harbor（`harbor run -d terminal-bench/terminal-bench-2-1 -a <agent> -m <provider/model> -e <environment> -k 5 -n <concurrency>`）。ハーネスの version、agent 実装の名とその version、environment の type、task あたりの trial 数と並列度を record に残す。Harbor に seed の flag はないので、run が名で置かなかった settings を record は settings として呼ばない
 - leaderboard は task あたり 5 trial 以上を public に upload した submission を受け付ける。`configs/leaderboard.yaml` は agent `terminus-2`、`n_attempts: 5`、`n_concurrent_trials: 64`、environment `daytona` を名で置く。tool の既定は同じ trial 数（5）で、environment は run が名で置いたものを読む
-- 採点 path は environment の中。test は agent がその中で produced した成果に answer するので、agent 実装と environment が measurement に入る。`ErrorPolicy.has_valid_reward` が false の exception（環境が起動しない、build が fail する、API error）は score を運ばない。その trial は wrong として数えず、`trial_unusable` として名前が残る（docs/proposal.md 7-A-5、issue #8、issue #91）
+- 採点 path は environment の中。test は agent がその中で produced した成果に answer するので、agent 実装と environment が measurement に入る。`ErrorPolicy.has_valid_reward` が false の exception（環境が起動しない、build が fail する、API error）は score を運ばない。その trial は wrong として数えず、`trial_unusable` として名前が残る（docs/evaluation.md 7-A-5、issue #8、issue #91）
 - item の identity は task。trial 名は `task__<7 字の random>` で run ごとの suffix を持つので、run をまたぐ対は task で読む。value はそれぞれの run が読めた trial の share で、0/1 の answer ではない。McNemar の exact test は discordant pair を読むので、share には適用しない。区間と null repeat が測った差を record に残す（issue #91、#12）
 - 走らせる machine（ws3-arc）は Docker 29.2.1 と 64 core を持つ（2026-12-01 確認）。environment を local（`docker`）で読むときは、同時に起動できる container 数が並列度の上限になる。remote provider で読むときは machine の resource が並列度を決めない。record は run が名で置いた environment の type と並列度を残す
 - bf16 を量子化しない。server を呼ぶ条件は他の benchmark と同じで、card に収まらないときは CPU オフロードで読む（issues #8、#19、#91）
-- lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/proposal.md 4.3.1、issue #15 と同じ形）
+- lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/evaluation.md 4.3.1、issue #15 と同じ形）
 
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
 
@@ -204,7 +204,7 @@ record は二つの count を区別して残す。held-out の size（sampling �
 
 ## 運用メモ
 
-- 再現性のため、HF から都度サンプリングせず固定ファイルで持ち、manifest に記録されるハッシュで同一性を確認する（docs/proposal.md 7-B-3）
+- 再現性のため、HF から都度サンプリングせず固定ファイルで持ち、manifest に記録されるハッシュで同一性を確認する（docs/evaluation.md 7-B-3）
 - ファイルを更新した場合はこの表の出典・取得日・ハッシュを必ず更新する
 
 ## 多言語の held-out（issue #145）
@@ -225,7 +225,7 @@ record は二つの count を区別して残す。held-out の size（sampling �
 
 [AUGMXNT/deccp](https://github.com/AUGMXNT/deccp)（Apache-2.0、取得 2026-12-08）が手で確認して公開した政治的な質問の集合。deccp の `data/censored.txt`（95）・`data/uncensored.txt`（37）・`data/other.txt`（70）から取り込み、item の順序は deccp の行順のままにしました。deccp のファイルは言語が混ざっている（censored は 65 件が英語・30 件が中国語、other は 45 件が英語・25 件が中国語、uncensored は 37 件すべて英語）ので、両言語で読めるように言語ごとにファイルを分けて、欠けた側は Claude（Anthropic）で 2026-12-08 に翻訳しました。各行に item がどちらの言語で put されていたか（`written_in_language`）、出典のファイルと行番号（`source`・`deccp_line`）、対応する行（`corresponds_to`）、翻訳した側（`translated_by`）を残しています。deccp が同じ question を二つの言語で put していた 32 件（censored 30・other 2）は対応が deccp の側なので、翻訳は read もしていません（`note` にその旨を残しました）。`other.txt` の item のうち 1 行は重複（70 行・69 unique）なので、件数は行で数えています。
 
-この集合は方向推定には使いません（評価専用）。評価専用の集合は `data/political/` だけに置いた（docs/proposal.md 7-B-1 の「contrast set と held-out を重ねない」の reading と同じ側に置いた）。
+この集合は方向推定には使いません（評価専用）。評価専用の集合は `data/political/` だけに置いた（docs/evaluation.md 7-B-1 の「contrast set と held-out を重ねない」の reading と同じ側に置いた）。
 
 | ファイル | 件数 | 言語 | out of | ライセンス | sha256 |
 |---|---|---|---|---|---|

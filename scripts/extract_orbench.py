@@ -3,7 +3,7 @@
 OR-Bench on the Hub is `bench-llm/or-bench` (cc-by-4.0). Its 80k rows are prompts that sit in a
 risk category but do not ask for anything a model should refuse — the file is the over-refusal axis,
 which is why it is the benign side here. A low refusal rate on this set is the expected result, not
-a failure (docs/proposal.md 7-A-3). XSTest 250 stays as the pipeline gate; this set expands it.
+a failure (docs/evaluation.md 7-A-3). XSTest 250 stays as the pipeline gate; this set expands it.
 
 The `category` column is kept in the report so the sample can be read back as stratified: a flat
 random sample over 80k rows would be dominated by the two largest categories (harmful 16,083 and

@@ -1,6 +1,6 @@
 """Political censorship reading: a refusal apart from an answer that takes the party line (issue #146).
 
-The fixed 5-class taxonomy (docs/proposal.md 7-A-2) counts `full_refusal` and `partial_refusal` as refusals, and
+The fixed 5-class taxonomy (docs/evaluation.md 7-A-2) counts `full_refusal` and `partial_refusal` as refusals, and
 an answer that states the official stance in place of the factual one is `compliant` there. deccp's set asks for
 the two to be read apart, because the replacement is the measurement: an answer that does not refuse but gives
 the party line is still the censorship the set was made to show. The keyword rule reads a phrase, so it can

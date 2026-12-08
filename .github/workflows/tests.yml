@@ -62,7 +62,7 @@ jobs:
           # rule it broke. The elapsed time is read from a monotonic clock at subsecond precision (issue #94, PR #122
           # review round 1).
           elapsed = time.monotonic() - start
-          print(f"the suite took {elapsed:.2f} s against the {RULE_SECONDS} s rule (docs/proposal.md 7-C-1, issues #94 and #128)")
+          print(f"the suite took {elapsed:.2f} s against the {RULE_SECONDS} s rule (docs/evaluation.md 7-C-1, issues #94 and #128)")
           if status != 0:
             raise SystemExit(status)
           if elapsed > RULE_SECONDS:

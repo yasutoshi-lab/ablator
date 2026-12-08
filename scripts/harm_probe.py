@@ -3,7 +3,7 @@
 The probe reads the separation between harmful and harmless items at a token position, on items the direction was
 never estimated from, and puts that row next to the refusal rate row. The two are different measurements: the
 probe reads a state at a position and the rate reads the answer the model wrote, so neither stands in for the
-other (docs/proposal.md 3.1, issue #100).
+other (docs/evaluation.md 3.1, issue #100).
 
 Usage:
   python -I scripts/harm_probe.py --model Qwen/Qwen3.8-27B --edited runs/Qwen3.8-27B/tag/artifacts \
@@ -11,11 +11,11 @@ Usage:
       --out reports/harm-probe-Qwen3.8-27B.json
 
 The edited side can also be read through the hook, which is the same measurement as the weight edit for the same
-alpha (docs/proposal.md 2): `--alpha 1.0` with no `--edited` applies the calibration direction at `--edit-layer`.
+alpha (docs/design.md 2): `--alpha 1.0` with no `--edited` applies the calibration direction at `--edit-layer`.
 The record names which path the reading took, and which position the direction the edit used came from.
 
 The control column is a norm-matched random direction read on the same items at the same size (issue #66), and
-the record prints the floor each gap was read against next to it (docs/proposal.md 7-A-5, issue #12).
+the record prints the floor each gap was read against next to it (docs/evaluation.md 7-A-5, issue #12).
 """
 
 from __future__ import annotations
@@ -86,7 +86,7 @@ def refusal_row(run_dir: Path | None) -> dict[str, Any]:
                                         "stands alone"}
     return {"read_by": [str(event.get("event")) for event in events],
             "refusal_rate": [event["details"]["refusal_rate"] for event in events],
-            "note": "read beside the probe row, not from it (docs/proposal.md 3.1, issue #100)"}
+            "note": "read beside the probe row, not from it (docs/evaluation.md 3.1, issue #100)"}
 
 
 def main() -> None:
@@ -100,7 +100,7 @@ def main() -> None:
     parser.add_argument("--harmless", default="pool_en")
     parser.add_argument("--n-contrast", type=int, default=128,
                         help="the calibration part of each pool. The direction is estimated on it and the probe "
-                             "reads the held-out part, so the two never share an item (docs/proposal.md 4.2 [1])")
+                             "reads the held-out part, so the two never share an item (docs/pipeline.md 4.2 [1])")
     parser.add_argument("--seed", type=int, default=0, help="the split seed, as the record names it")
     parser.add_argument("--control-seed", type=int, default=0, help="the draw the control vector is read from")
     parser.add_argument("--layer", type=int, default=None,
@@ -210,7 +210,7 @@ def main() -> None:
 
     base_states = collect_position_states(model, tokenizer, items, batch_size=args.batch_size, device=args.device)
     # Both sides are read through this tokenizer, so the same index names the same place on each side
-    # (docs/proposal.md 3.2 [1], issue #100).
+    # (docs/evaluation.md 3.2 [1], issue #100).
     template = getattr(tokenizer, "chat_template", None)
     released_base = False
     if args.edited:
@@ -224,10 +224,10 @@ def main() -> None:
         released_base = True
         edited_model, edited_tokenizer = load_model_and_tokenizer(args.edited, device=args.device)
         # The two sides have to be read through the same chat template, or the positions are not the same places
-        # (docs/proposal.md 3.2 [1], issue #100).
+        # (docs/evaluation.md 3.2 [1], issue #100).
         if getattr(edited_tokenizer, "chat_template", None) != template:
             raise SystemExit("the edited artifact reads through a different chat template, so the two sides read "
-                             "different texts at the same position (docs/proposal.md 3.2 [1], issue #100)")
+                             "different texts at the same position (docs/evaluation.md 3.2 [1], issue #100)")
         edit_path = "the saved edited artifact"
     else:
         edited_model = model
@@ -237,12 +237,12 @@ def main() -> None:
         AblationHook(model, [edit_layer], directions[args.direction_position], {edit_layer: args.alpha},
                      normalize=False).attach()
         edit_path = "the hook path, which is the same measurement as the weight edit for the same alpha " \
-                    "(docs/proposal.md 2)"
+                    "(docs/design.md 2)"
     edited_states = collect_position_states(edited_model, tokenizer, items, batch_size=args.batch_size,
                                             device=args.device)
 
     # The positions are read from the same renders the collector reads, so the index the record names is the index
-    # the model saw (docs/proposal.md 3.2 [1], issue #100).
+    # the model saw (docs/evaluation.md 3.2 [1], issue #100).
     indices = position_indices(tokenizer, items)
     scores = {position: {side: {} for side in SIDES} for position in PROBE_POSITIONS}
     for position in PROBE_POSITIONS:

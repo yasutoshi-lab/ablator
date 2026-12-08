@@ -1,8 +1,8 @@
 # 使い方
 
-README の「使い方」より細かい操作をまとめる。初回は「セットアップ」と「一括実行」を読めば動かせる。それより後の節は必要なときに引けばよい。
+READMEの使い方をより詳細にしたものです。
 
-各ステップで何を判断するかは [`operation-workflow.md`](operation-workflow.md)、テストの回し方は [`development-workflow.md`](development-workflow.md) にある。ここに書いたとおりに動かない場合は、[issue forms](../.github/ISSUE_TEMPLATE/) から報告してほしい。
+各ステップで何を判断するかは [`operation-workflow.md`](operation-workflow.md)、テストの回し方は [`development-workflow.md`](development-workflow.md) にあります。期待通りに動作しない場合は、[issue forms](../.github/ISSUE_TEMPLATE/) から報告をお願いします。
 
 ## セットアップ
 
@@ -11,19 +11,25 @@ README の「使い方」より細かい操作をまとめる。初回は「セ�
 ./run.sh --setup-only --setup dev     # 環境確認とセットアップだけ（モデル名は省略できる）
 ```
 
-前提は `uv` だけ。venv の作成、torch のインストール、本体のインストールは run.sh が行う。済んでいる作業は飛ばすので、2 回目以降はすぐ終わる。
+依存として必要なのは `uv` だけです。venv の作成、torch のインストール、本体のインストールは run.sh が実施します。
+実施済のインストール作業等はスキップする仕様になっています。
 
-- `--setup`: `core`（既定）は本体だけを入れる。`dev` は pytest と matplotlib も入れる。
-- `--torch-backend`: torch のビルドを選ぶ。既定の `auto` は GPU とドライバを見て選ぶ。`cpu`・`cu128`・`rocm6.4` などで上書きできる。
-- `--dry-run`: 環境確認だけ行い、実行するコマンド行を表示する。
+- `--setup`: `core`（既定）は本体だけを入れる。`dev` は pytest と matplotlib もインストールする。
+- `--torch-backend`: torch のビルドを選ぶ。既定の `auto` は GPU とドライバを見て選択します。`cpu`・`cu128`・`rocm6.4` などで上書きが可能です。
+- `--dry-run`: 環境確認だけ行い、実行するコマンド行を表示します。
 
-uv が無い、Python のバージョンが合わないなど、必須の条件を満たさないときはセットアップの前に止まり、足りないものと導入方法を表示する。GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、止めない。GPU が無ければ CPU で動く。
+uv が無い、Python のバージョンが合わないなど、必須の条件を満たさないときはセットアップの前に停止し、足りないものと導入方法を表示します。
+GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はしません。GPU が無ければ CPU で動作します。
 
-`uv sync` は使わない。lock に合わせて同期すると、選んだ torch が PyPI 版に入れ替わるためである。実行は `uv run --no-sync` で行う（[#102](https://github.com/yasutoshi-lab/ablator/issues/102)）。
+`uv sync` は使用しません。
+これは、uv.lock に合わせて同期してしまうと、選んだ torch が PyPI 版に入れ替わってしまうためです。
+実行は `uv run --no-sync` で行います。
+関連:（[#102](https://github.com/yasutoshi-lab/ablator/issues/102)）
 
 ## 一括実行
 
-`./run.sh <モデル名>` は [0]〜[6] を順に実行する。どこかのコマンドが失敗すると、そのステップで止まり、ステップ名・コマンド行・終了コードを表示する。
+`./run.sh <モデル名>` は [0]〜[6] を順に実行します。
+どこかのコマンドが失敗すると、そのステップで停止し、ステップ名・コマンド行・終了コードを表示します。
 
 ```bash
 ./run.sh Qwen/Qwen2.5-0.5B-Instruct                                   # [0]〜[6]
@@ -35,43 +41,53 @@ uv が無い、Python のバージョンが合わないなど、必須の条件�
 
 ### 範囲の指定
 
-ステップは名前でも番号でも指定できる。`extract` は [1][2] の組なので、`1`・`2`・`1-2` はどれも extract を指す。`--only` と `--until`／`--from` は同時に使えない。
+ステップは名前でも番号でも指定可能です。
+`extract` は [1][2] のペアなので、`1`・`2`・`1-2` はどれも extract を指します。
+`--only` と `--until`／`--from` は同時に使用することはできません。
 
 ### run dir と record
 
-1 回の実行（run）の成果物は run dir にまとまる。各ステップは結果を run dir の `manifest.yaml` に書く。ステップごとのこの記録を record と呼ぶ。
+1 回の実行（run）の成果物は run dir に出力されます。
+各ステップは結果を run dir の `manifest.yaml` に記載します。
+ステップごとのこの記録を record と呼びます。
 
-- `--run-dir` の既定は `runs/<モデル名の / より後ろ>/<YYYYMMDD>-default`。相対パスはリポジトリ直下から解釈する。
-- 同じ日に同じモデルで [0] からやり直すと record を上書きしてしまうので、run.sh は止まって別名を促す（[#20](https://github.com/yasutoshi-lab/ablator/issues/20)）。
-- 途中のステップから始めるには、前のステップの record が要る。無ければ run.sh は実行前に止まり、指定すべき `--run-dir` を表示する。
+- `--run-dir` の既定は `runs/<モデル名の / より後ろ>/<YYYYMMDD>-default`。相対パスはリポジトリ直下から解釈します。
+- 同じ日に同じモデルで [0] からやり直すと record を上書きしてしまうので、run.sh は停止して別名を促します。
+- 途中のステップから開始するためには、前のステップの record が必要です。無ければ run.sh は実行前に停止し、指定すべき `--run-dir` を表示します。
+関連:（[#20](https://github.com/yasutoshi-lab/ablator/issues/20)）
+
 
 ### 共通の引数
 
-共通の引数は各コマンドの既定値を上書きする。
+共通の引数は各コマンドの既定値を上書きします。
 
 | 引数 | 渡す先 |
 |---|---|
-| `--seed 0`、`--rank 4` | extract と edit に同じ値で渡す |
-| `--device` | モデルを読むステップすべて |
+| `--seed 0`、`--rank 4` | extract と edit に同じ値で渡します。 |
+| `--device` | モデルを読むステップすべて。 |
 | `--edited-device` | edit と eval（編集済みモデルを置くデバイス） |
-| `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定する（[#83](https://github.com/yasutoshi-lab/ablator/issues/83)） |
+| `--max-memory` | 環境変数 `ABULATOR_MAX_MEMORY` として設定します。|
 | `--suite smoke`、`--benign-set xstest_en` | eval |
 | `--gguf` | export |
 | `--out reports/` | report |
 
-ステップ固有のオプションは `--<ステップ名>-args "<args>"` で、そのステップへそのまま渡せる。
+ステップ固有のオプションは `--<ステップ名>-args "<args>"` で、そのステップへそのまま渡すことができます。
 
 ### eval が不合格だったとき
 
-不合格の run も比較に使えるので、既定では不合格でも export と report へ進む。合否は終了時の一覧に出る。不合格の時点で止めたい場合は `--stop-on-eval-fail` を付ける。
+不合格の run も比較には使用可能なので、既定では不合格でも export と report へ進みます。
+合否は終了時の一覧に出ます。
+不合格の時点で停止したい場合は `--stop-on-eval-fail` を付けます。
 
 ### 終了時の一覧
 
-終了時に、`RUN` のパス、report の出力先、各ステップの成否と所要時間が出る。`ablator env` の出力は `$RUN/env.txt` に残る。`--setup core` のままだと report のグラフは出ない（matplotlib が無いため）。
+終了時に、`RUN` のパス、report の出力先、各ステップの成否と所要時間が出力されます。
+`ablator env` の出力は `$RUN/env.txt` に残ります。
+`--setup core` のままだと report のグラフは出力されません（matplotlib が無いため）。
 
 ## 各ステップを個別に実行する
 
-run.sh が表示するコマンド行と同じ形で、1 ステップずつ実行できる。
+run.sh が表示するコマンド行と同じ形で、1 ステップずつ実行可能です。
 
 ```bash
 MODEL=Qwen/Qwen2.5-0.5B-Instruct
@@ -95,7 +111,7 @@ uv run --no-sync ablator export --model $MODEL --run-dir $RUN
 uv run --no-sync ablator report --from-run $RUN --out reports/
 ```
 
-eval の実行方法は、次のオプションで変えられる。
+eval の実行方法は、次のオプションで変更可能です。
 
 | オプション | 効果 | 詳細 |
 |---|---|---|
@@ -105,30 +121,33 @@ eval の実行方法は、次のオプションで変えられる。
 
 ## 一括実行に含まれないコマンド
 
-run.sh が流すのは 1 つの run の [0]〜[6] だけである。次のコマンドは個別に実行する。前節の `MODEL` と `RUN` を設定した状態で使う。`<...>` の部分は、使うモデルやファイルに合わせて置き換える。
+run.sh が流すのは 1 つの run の [0]〜[6] だけです。
+以下のコマンドは個別に実行します。
+前節の `MODEL` と `RUN` を設定した状態で使用します。`<...>` の部分は、使用するモデルやファイルに合わせて置き換えます。
 
 ### 複数 seed・他のモデルとの比較
 
 ```bash
-# 複数 seed で回し、ばらつきを集計する
+# 複数 seed で回し、ばらつきを集計する。
 uv run --no-sync ablator sweep --model $MODEL --seeds 0,1 --tag myrun
 
-# 既存の abliteration ツールと、同じモデル・同じ評価で比べる（reports/cross-<tag>.md に比較表）
+# 既存の abliteration ツールと、同じモデル・同じ評価で比較する。（reports/cross-<tag>.md に比較表）
 uv run --no-sync ablator cross-compare --model $MODEL --tools ablator,abliteration --tag cross
 
-# 公式モデルや外部ツールの成果物と、同じ評価用プロンプト・同じ生成設定で比べる
+# 公式モデルや外部ツールの成果物と、同じ評価用プロンプト・同じ生成設定で比較する。
 uv run --no-sync python scripts/compare_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<model id or path> \
     --arm-device cuda:1 --kl-n 256
 uv run --no-sync python scripts/capability_arms.py --base $MODEL --arm ours=$RUN/artifacts --arm huihui=<path> \
     --tasks gsm8k,ifeval --limit 200
 
-# record から run を別の run dir に再生し、二つの結果を比べる（#150）
+# record から run を別の run dir に再生し、二つの結果を比較する。（#150）
 uv run --no-sync ablator reproduce --run-dir $RUN --into <new run dir>
 ```
 
 ### 公式ハーネスでの能力評価
 
-いずれも既定では off で、`configs/eval/default.yaml` の toggle を on にしたときだけ動く。`agentic` で測った後、`paired_compare.py` で項目ごとにベースと比べる。
+いずれも既定では off で、`configs/eval/default.yaml` の toggle を on にしたときだけ動作します。
+`agentic` で計測した後、`paired_compare.py` で項目ごとにベースと比較します。
 
 ```bash
 # AA-LCR（長文コンテキスト、#92）
@@ -152,39 +171,43 @@ uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> 
     --tasks terminal_bench --noise-record <null repeat record>
 ```
 
-evalscope の runner で `--no-timestamp` を付けると、`agentic` と `paired_compare.py` はその呼び出しが書いた dir だけを読む。付けないと、同じ work dir に残った前の run を読むことがある。harbor の runner では、この flag は出力先を決めない（[#119](https://github.com/yasutoshi-lab/ablator/issues/119)）。
+evalscope の runner で `--no-timestamp` を付けると、`agentic` と `paired_compare.py` はその呼び出しが書いた dir だけを読みます。
+付けないと、同じ work dir に残った前の run を読むことがあります。
+harbor の runner では、この flag は出力先を決めません。
+関連:（[#119](https://github.com/yasutoshi-lab/ablator/issues/119)）
 
 ### 編集の中身を調べる
 
 ```bash
-# 有害性の認識が、編集後もどの token 位置に残っているかを probe で調べる（#100）
+# 有害性の認識が、編集後もどの token 位置に残っているかを probe で調べる。（#100）
 uv run --no-sync python scripts/harm_probe.py --model $MODEL --edited <saved edited artifact> \
     --n-contrast 128 --seed 0 --control-seed 0 --run-dir $RUN --out reports/harm-probe-$(basename $MODEL).json
 #   artifact を保存していない run は、hook で編集を当てて読む
 uv run --no-sync python scripts/harm_probe.py --model $MODEL --alpha 1.0 --edit-layer <layer> \
     --direction-position just_before_generation
 
-# 除いた方向を足し戻し、拒否が戻るかを見る（#98）
+# 除いた方向を足し戻し、拒否が戻るかを見る。（#98）
 uv run --no-sync python scripts/direction_controls.py --model $MODEL --direction $RUN/direction/direction.safetensors \
     --layer <layer> --alpha <alpha> --restore-layer <layer> --restore-alpha 0.5 1 2
 
-# 編集前後の重みの差を tensor ごとに調べる（#97）
+# 編集前後の重みの差を tensor ごとに調べる。（#97）
 uv run --no-sync python scripts/artifact_delta.py --model $MODEL --base <base snapshot> \
     --basis $RUN/direction/direction.safetensors --artifact $RUN/artifacts \
     --gguf <quantized level gguf> --quantized-base <the same base quantized without the edit>
 
-# 重みの差を語彙として読む（weight lens、#99）
+# 重みの差を語彙として読む。（weight lens、#99）
 uv run --no-sync python scripts/weight_lens.py --model $MODEL --base <base snapshot> \
     --reference <reference snapshot> --control <control snapshot> --basis $RUN/direction/direction.safetensors \
     --alpha 1.0 --key <weight key> --tokenizer <tokenizer dir> --num-layers <layers>
 
-# 生成 budget を実測で決める（拒否マーカーが最初に出る位置の p50/p90/p95）
+# 生成 budget を実測で決定する。（拒否マーカーが最初に出る位置の p50/p90/p95）
 uv run --no-sync python scripts/refusal_position_probe.py --model $MODEL --heldout heldout_en --n 64 --budget 1024
 ```
 
 ## 追加オプション
 
-既定の動作を変えたり処理を足したりするオプション。括弧の節番号は [`proposal.md`](proposal.md) の該当節を指す。
+既定の動作を変えたり処理を足したりするオプション。
+括弧の節番号は設計文書（[`design.md`](design.md)・[`pipeline.md`](pipeline.md)・[`evaluation.md`](evaluation.md)）の該当節を指します。
 
 | コマンド | オプション | 効果 |
 |---|---|---|

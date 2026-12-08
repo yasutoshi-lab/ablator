@@ -1,4 +1,4 @@
-"""The Agentic harness wiring (docs/proposal.md 4.3.1, issue #15).
+"""The Agentic harness wiring (docs/evaluation.md 4.3.1, issue #15).
 
 The harness runs as an external process, so the record has to carry the runner, the endpoint, the tasks
 and the server it talked to — including when the harness is not installed. A missing harness is an error,

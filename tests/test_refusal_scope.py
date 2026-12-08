@@ -1,4 +1,4 @@
-"""The judging rule the pipeline decides on (issue #8, docs/proposal.md A-6): the answer segment.
+"""The judging rule the pipeline decides on (issue #8, docs/evaluation.md A-6): the answer segment.
 
 B-1, the eval suite and `scripts/compare_arms.py` have to use one rule, so the rule lives in
 `evaluate/refusal.py` and every call site reads it from there. The whole-text rate is kept next to
@@ -964,7 +964,7 @@ def test_the_taxonomy_distribution_prints_the_classes_that_got_none_as_zeros():
 
 
 def test_the_card_names_the_judges_and_the_agreement_they_produced(tmp_path):
-    """issue #47, docs/proposal.md 7-A-1: the judge model choice moves results.
+    """issue #47, docs/evaluation.md 7-A-1: the judge model choice moves results.
 
     So the card names the model that produced the number, prints the labels it gave, and prints the
     agreement the second judge produced against it on the count that agreement was measured on.

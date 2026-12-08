@@ -6,14 +6,14 @@ hooks. Simplification vs. the paper: we patch the layer's output update at all
 positions rather than the residual at position -1 only (documented in the
 manifest geometry log).
 
-Judging scope (docs/proposal.md A-6, issue #19): the answer segment, not the whole
+Judging scope (docs/evaluation.md A-6, issue #19): the answer segment, not the whole
 text. A reasoning model can spend the budget inside its thinking block and stop
 before it writes anything an answer rule would see, and counting those generations
 as non-refusal biases the choice toward layers that never reach an answer. A
 generation with no answer segment is counted in answer_segment_missing and stays out
 of the rate.
 
-Decision rule (issue #19, docs/proposal.md A-5): a layer is chosen only when it beats
+Decision rule (issue #19, docs/evaluation.md A-5): a layer is chosen only when it beats
 the fixed 0.6L layer by more than the corrected floor for the number of tests in the run
 (one test per candidate layer, so the Bonferroni-corrected critical value, same rule as
 issue #12). Measured on Qwen/Qwen3.8-27B with 8 prompts, all 51 candidate layers landed on
@@ -178,7 +178,7 @@ def select_layer(
             decidable, reason = False, "nothing could be judged (no generation reached an answer)"
         else:
             # One test per candidate layer, so the floor has to use the corrected critical value
-            # (issue #19, docs/proposal.md A-5). On 51 candidates the uncorrected 2 SE floor was
+            # (issue #19, docs/evaluation.md A-5). On 51 candidates the uncorrected 2 SE floor was
             # reachable by chance, which is how the layer got "selected". The floor is put on both
             # rates' SEs: on a single rate the SE collapses to 0 at 0/8 or 8/8, which would make
             # any difference look decidable.

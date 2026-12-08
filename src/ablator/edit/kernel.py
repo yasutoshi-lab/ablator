@@ -1,4 +1,4 @@
-"""Per-layer strength distributions (docs/proposal.md 4.2 [3], issue #140).
+"""Per-layer strength distributions (docs/pipeline.md 4.2 [3], issue #140).
 
 The shape (position/width) is fixed by config and excluded from the search space unless the run searches it; only
 the global scales alpha_attn / alpha_mlp are searched by default. `run_shape_search` is the path that puts the

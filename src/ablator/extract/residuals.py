@@ -34,7 +34,7 @@ def build_texts(tokenizer, prompts: list[str]) -> list[str]:
     """The texts as the model is handed them: the chat template when the tokenizer has one, otherwise raw.
 
     The residual collector and the position probe have to read the same shape, or the token index the probe names
-    is not the index the model saw (docs/proposal.md 3.2 [1], issue #100).
+    is not the index the model saw (docs/evaluation.md 3.2 [1], issue #100).
     """
     return [render_pair(tokenizer, prompt)[1] for prompt in prompts]
 

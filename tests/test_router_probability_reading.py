@@ -4,7 +4,7 @@ The tests read the counters apart from a model: the tuple the router answered wi
 and the config the run read. What has to hold is that the function is named by the config or by the flag the run
 used and never by what the row's values look like, that a run which named nothing reads no probability, and that
 the weight the model applies on its selection is kept apart from the row the mapping divides. No card is read:
-the numbers the tests weigh are the tensors the test put (docs/proposal.md 7-C-1).
+the numbers the tests weigh are the tensors the test put (docs/evaluation.md 7-C-1).
 """
 
 import pytest

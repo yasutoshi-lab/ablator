@@ -2,7 +2,7 @@
 
 bf16 stays fixed on both paths. Quantization is not a cheaper reading of the same measurement: a level is the
 same weights read through a different converter, so the run would compare a quantized arm against a BF16 arm
-(docs/proposal.md 7-A-3, memory rule). On a host where the model does not fit in VRAM the weight part is put in
+(docs/evaluation.md 7-A-3, memory rule). On a host where the model does not fit in VRAM the weight part is put in
 RAM instead, and the record names the amount it was read with.
 
 Splitting across cards is preferred over offload because the transfer is what makes the generation slow. vLLM

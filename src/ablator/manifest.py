@@ -1,7 +1,7 @@
 """Manifest handling: the center of provenance, config, seed, and judge-version recording.
 
 Every CLI command appends to the manifest regardless of success/failure
-(see docs/proposal.md section 2 and 7-C-3).
+(see docs/design.md section 2 and docs/evaluation.md 7-C-3).
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ MANIFEST_NAME = "manifest.yaml"
 # at the same alpha measures sufficiency: the behaviour appears when it is there. The record names which side
 # this run read, and the side it read nothing on stays `unmeasured` rather than a number.
 CLAIM_SIDES = ("necessity", "sufficiency")
-# Bump on schema changes (docs/proposal.md 7-C-3).
+# Bump on schema changes (docs/evaluation.md 7-C-3).
 # v2: the `edit` event is the per-call record — it carries the arm name, the gates that call
 # searched against, and its own trace, so a second edit in the same run dir cannot erase the
 # first arm's decision (issue #20).

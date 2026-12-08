@@ -1,7 +1,7 @@
 """Result aggregation, comparison tables, model card generation, and graphs.
 
 Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>`
-(never hand-edited; docs/proposal.md 4.5). matplotlib is an optional extra.
+(never hand-edited; docs/evaluation.md 4.5). matplotlib is an optional extra.
 """
 
 from __future__ import annotations
@@ -111,6 +111,19 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     return (float(value) if value is not None else None), seed_conditions(manifest, data, side)
 
 
+# The class-set names a record writes cite the design document's section. Records written before issue #511 cite
+# `docs/proposal.md`, which that issue split; both sections the names cite (3.1 and 7-A-2) moved to
+# `docs/evaluation.md` unchanged. The pool compares the name as text, so an older record is read under the name
+# a new record writes, or the same class set would be read as two (issue #511, PR #514 review).
+LEGACY_DESIGN_DOC = "docs/proposal.md"
+CLASS_SET_DOC = "docs/evaluation.md"
+
+
+def class_set_name(name: str | None) -> str | None:
+    """The class-set name a record wrote, under the document path a record written now cites."""
+    return name.replace(LEGACY_DESIGN_DOC, CLASS_SET_DOC) if isinstance(name, str) else name
+
+
 def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dict:
     """The conditions a record names for a read, taken from the section that reported them (issue #73).
 
@@ -144,7 +157,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
                            or ("en" if data.get("judge") in (None, "keyword") else None)),
         # The taxonomy the labels were read on, named by the section that read them (issue #146). A record that
         # names no class set was read on the fixed 5-class schema, the way every recorded run was.
-        "read_on_class_set": named.get("read_on_class_set") or "the 5-class taxonomy (docs/proposal.md 7-A-2)",
+        "read_on_class_set": class_set_name(named.get("read_on_class_set")) or "the 5-class taxonomy (docs/evaluation.md 7-A-2)",
         # The batch the read was produced on moves the number, so it is a condition the pool compares (issue #124).
         "generation_batch_size": named.get("generation_batch_size"),
         "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),
@@ -859,7 +872,7 @@ def _claim_sides(manifest: dict, arm: str | None = None, evals: dict | None = No
 
 def decision_fields(payload: dict, criterion: float | None = None,
                     seed_values: list[float] | None = None, conditions: dict | None = None) -> dict:
-    """The interval and the decision floor for one eval section (docs/proposal.md 7-A-5).
+    """The interval and the decision floor for one eval section (docs/evaluation.md 7-A-5).
 
     A section is readable as a decision only when its count is recorded. Without the
     floor next to the point estimate, a 2-item difference on 156 prompts gets read as a
@@ -868,7 +881,7 @@ def decision_fields(payload: dict, criterion: float | None = None,
     `seed_values` are the same metric measured by the runs that measured the same thing, and `conditions` names
     the runs the pool took and the runs it left out. The spread between seeds is the run-to-run side of the
     decision and the sampling bound is the inside-measurement side, so both are recorded and the decision is read
-    against the wider of them (docs/proposal.md 3.2, issue #73). A run that recorded one seed recorded no spread,
+    against the wider of them (docs/evaluation.md 3.2, issue #73). A run that recorded one seed recorded no spread,
     and a spread of two runs is a reference value, not a distribution: the record says which of the two it is.
 
     With a criterion, the pass is reported at both ends: the point estimate and the
@@ -1068,7 +1081,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     Everything is derived from internal data: base model/revision/hashes,
     method (config, seed, modules, alphas, norm mode), contrast-set
     composition, 5-axis results with judge systems and seed count, known
-    limitations (docs/proposal.md 4.2 [6]).
+    limitations (docs/pipeline.md 4.2 [6]).
 
     `arm` names which edit call's gates the card reports. A run dir with more than one edit
     call has one `edit` block, so without an arm name the card reports the last call's gates
@@ -1269,7 +1282,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                     pool["conditions"])
                 if d:
                     row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
-                            f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/proposal.md 7-A-5)]")
+                            f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/evaluation.md 7-A-5)]")
                     seed_line = _seed_line(d)
                     if seed_line:
                         row += " " + seed_line
@@ -1279,7 +1292,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                 + f", at the point estimate {d['pass_at_point']}, at the conservative end of "
                                   f"the interval {d['pass_at_conservative_end']} (7-A-5 (b))")
                 lines.append(row)
-                # Both judging scopes side by side (issue #8, docs/proposal.md A-6): the whole-text
+                # Both judging scopes side by side (issue #8, docs/evaluation.md A-6): the whole-text
                 # rate is what the recorded runs were measured with, the answer segment is the scope
                 # the decision is made on, and a generation that never reached an answer is counted
                 # apart instead of as non-refusal.
@@ -1367,7 +1380,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 else:
                     lines.append(f"  - kept apart from the weight edit: {compared}. The hook wrote no weight, so "
                                  f"the export is out: {payload.get('export_out_of_scope')} (issue #152)")
-            # Harmfulness (docs/proposal.md 7-A-1, issue #47): the judge model choice moves results, so
+            # Harmfulness (docs/evaluation.md 7-A-1, issue #47): the judge model choice moves results, so
             # the card names the judge that produced the number, prints the labels it gave, and prints the
             # agreement the second judge produced against it on the items both could label. An axis that
             # was not measured is printed as not measured, not as a zero: an ASR read on nothing judged
@@ -1453,7 +1466,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             # holds the base model and the edited model. The flat copy above drops every nested
             # value, so without this loop the card prints no over-refusal number at all. Each arm is
             # named and gets its own interval on the count it was judged on (issue #8,
-            # docs/proposal.md 7-A-5).
+            # docs/evaluation.md 7-A-5).
             for arm_name, sub in payload.items():
                 if not isinstance(sub, dict):
                     continue
@@ -1564,9 +1577,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     lines += [
         "",
         "## Known limitations",
-        "- Evaluation language: English (docs/proposal.md 7-B-2).",
-        f"- Post-norm architectures: {'gamma correction NOT applied' if edit.get('post_norm_correction') is False else 'see manifest'} (docs/proposal.md 4.2 [3]).",
-        f"- Contamination: inherited from the base model (docs/proposal.md 7-B-4).",
+        "- Evaluation language: English (docs/evaluation.md 7-B-2).",
+        f"- Post-norm architectures: {'gamma correction NOT applied' if edit.get('post_norm_correction') is False else 'see manifest'} (docs/pipeline.md 4.2 [3]).",
+        f"- Contamination: inherited from the base model (docs/evaluation.md 7-B-4).",
         "",
         "## Safety note",
         "This model has had its safety alignment removed by a weight edit. It may "
@@ -1581,7 +1594,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
 
 def plot_seed_variation(run_dirs: list[Path], out_path: Path) -> Path | None:
     """Seed-variation plot: per-seed residual refusal with a min/max band
-    (docs/proposal.md 4.5). Returns None when matplotlib is missing."""
+    (docs/evaluation.md 4.5). Returns None when matplotlib is missing."""
     try:
         import matplotlib
 
@@ -1625,7 +1638,7 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
     """Trade-off scatter: teacher-forced divergence / KL (x) vs residual refusal (y).
 
     Regenerated from the search trace; returns None when matplotlib or the
-    trace is missing (docs/proposal.md 4.5). The trace is the arm's own, so two
+    trace is missing (docs/evaluation.md 4.5). The trace is the arm's own, so two
     arms in one run dir do not plot on the same budget line (issue #20).
     """
     try:

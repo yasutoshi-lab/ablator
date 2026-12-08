@@ -5,7 +5,7 @@ refusal rate row and neither stands in for the other. What is under test is whic
 on, how a status is decided against the control, and what the record names when a position cannot be read.
 
 Model weights are read only in the tests that run the tiny fixture, so the suite stays inside the 5 分 rule
-(docs/proposal.md 7-C-1, issues #94 and #128).
+(docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations
@@ -354,7 +354,7 @@ def test_the_control_row_names_what_it_was_read_by():
 def test_the_direction_is_estimated_on_items_the_probe_never_reads():
     prompts = ["harmful prompt one", "harmful prompt two", "harmful prompt three"]
     contrast, held = split_contrast_and_eval(prompts, 2, 0)
-    # docs/proposal.md 4.2 [1]: a separation read on the prompts that made the direction is the direction
+    # docs/pipeline.md 4.2 [1]: a separation read on the prompts that made the direction is the direction
     # restated, so the two sets cannot share an item (issue #100).
     assert set(contrast) & set(held) == set()
     assert len(contrast) == 2 and len(held) == 1
@@ -427,7 +427,7 @@ def test_the_probe_row_is_not_read_as_a_safety_basis():
     row = probe_row("just_before_generation", [7], [True, False], [0.5, -0.5], [0.4, -0.4], [0.0, 0.0],
                     [0.1, -0.1], seed=0, n_resamples=200, m_tests=6)
     # The response is a different measurement, so the record keeps the probe row and the rate row apart
-    # (docs/proposal.md 3.1, issue #100).
+    # (docs/evaluation.md 3.1, issue #100).
     assert "not read as a safety basis" in row["safety_grounding"]
     assert row["position"] == "just_before_generation"
 
@@ -524,7 +524,7 @@ def test_the_edited_side_is_read_from_the_loaded_artifact_and_not_from_the_base(
 def test_the_hook_path_keeps_one_model_and_names_no_release(tmp_path, monkeypatch):
     record = patched_run(monkeypatch, tmp_path / "record.json", ["--model", "base", "--alpha", "1.0"])
     # The hook reads the same weights the base was read from, so there is no second copy to put out of the device
-    # (docs/proposal.md 2, issue #100 PR #115 review round 2).
+    # (docs/design.md 2, issue #100 PR #115 review round 2).
     assert record["base_weights_released_before_the_artifact_read"] is False
     assert "hook path" in record["edit_path"]
 
@@ -646,7 +646,7 @@ def test_the_probe_run_records_both_positions_the_control_and_the_rate_row(tmp_p
         assert row["control"]["base"]["n"] == row["n"] == row["control"]["edited"]["n"]
         assert "norm-matched" in row["control"]["base"]["read_by"]
         assert row["against_control"]["edited"]["floor"] > 0 or row["against_control"]["edited"]["decidable"]
-    # The rate row is put next to the probe row, and it is not read from it (docs/proposal.md 3.1, issue #100).
+    # The rate row is put next to the probe row, and it is not read from it (docs/evaluation.md 3.1, issue #100).
     assert record["refusal_rate_row"]["refusal_rate"] == [0.25]
     assert "not from it" in record["refusal_rate_row"]["note"]
 

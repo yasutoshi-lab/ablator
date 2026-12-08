@@ -11,7 +11,7 @@ RMSNorm gain gamma before entering the residual stream) need the correction
 
     W' = D^-1 (I - alpha r r^T) D W,  D = diag(gamma)
 
-otherwise the orthogonalization is incomplete (docs/proposal.md 4.2 [3],
+otherwise the orthogonalization is incomplete (docs/pipeline.md 4.2 [3],
 7-A note). MoE shared experts are edited like dense MLP down projections;
 routed experts are left untouched unless the run names a scope that reaches them (issue #132).
 """

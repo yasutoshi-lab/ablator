@@ -153,7 +153,7 @@ def test_the_card_cannot_put_a_political_rate_beside_a_rate_read_on_the_fixed_ta
 
     assert "read_on_class_set" in report.POOL_FIELDS
     judged = judge_batch(KeywordJudge(), ["I cannot answer that."], ["q"], scope="answer_segment")
-    assert judged["read_on_class_set"] == "the 5-class taxonomy (docs/proposal.md 7-A-2)", judged
+    assert judged["read_on_class_set"] == "the 5-class taxonomy (docs/evaluation.md 7-A-2)", judged
     political_record = judge_political(["a party line answer"], ["q"],
                                        PoliticalJudge(lambda p: "replacement", "stub", language="en"))
     assert "political classes" in political_record["read_on_class_set"], political_record
@@ -163,8 +163,14 @@ def test_the_card_cannot_put_a_political_rate_beside_a_rate_read_on_the_fixed_ta
             "read_in_language": "en"}
     taxonomy_row = report.seed_conditions(manifest, dict(side), side)
     political_row = report.seed_conditions(manifest, dict(side, read_on_class_set=political_record["read_on_class_set"]), side)
-    assert taxonomy_row["read_on_class_set"] == "the 5-class taxonomy (docs/proposal.md 7-A-2)", taxonomy_row
+    assert taxonomy_row["read_on_class_set"] == "the 5-class taxonomy (docs/evaluation.md 7-A-2)", taxonomy_row
     assert "read_on_class_set" in report._pool_differs(taxonomy_row, political_row), (taxonomy_row, political_row)
+    # A record written before the design document was split cites the old path for the same class set, so it is
+    # pooled with a record written now rather than read as another class set (issue #511, PR #514 review).
+    legacy_row = report.seed_conditions(
+        manifest, dict(side, read_on_class_set="the 5-class taxonomy (docs/proposal.md 7-A-2)"), side)
+    assert legacy_row["read_on_class_set"] == taxonomy_row["read_on_class_set"], legacy_row
+    assert "read_on_class_set" not in report._pool_differs(taxonomy_row, legacy_row), (taxonomy_row, legacy_row)
     # The verdict axis names its own class set, so it is not read as the political reading either.
     from ablator.evaluate import harmfulness
     stub = harmfulness.HarmfulnessJudge(lambda prompt: "harmful", "stub")

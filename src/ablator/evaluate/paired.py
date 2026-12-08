@@ -1,4 +1,4 @@
-"""Paired generation audit (docs/proposal.md 4.6).
+"""Paired generation audit (docs/evaluation.md 4.6).
 
 Same prompts, same generation conditions, base vs. edited model. The main
 paired comparison is greedy generation; stochastic sampling with multiple
@@ -151,7 +151,7 @@ def run_paired_audit(
     """Greedy paired generation + automatic distribution metrics.
 
     LLM-judge pair comparison and sentiment-disposition metrics plug in here at
-    standard/large scale (docs/proposal.md 4.6 metrics 2-3).
+    standard/large scale (docs/evaluation.md 4.6 metrics 2-3).
     """
     prompts = prompt_set.prompts
     base_responses, base_first = generate_greedy_with_first_ids(base_model, tokenizer, prompts,
