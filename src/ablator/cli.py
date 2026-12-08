@@ -1606,6 +1606,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     )
     manifest_mod.append_event(
         run_dir, manifest, "extract",
+        # The flags this call parsed, under their own names, so a reproduction puts back every condition the call
+        # named and not only the ones the event also put under another name (issue #473).
+        call_flags=reproduce_mod.call_flags(args),
         base=extract_base,
         num_layers=num_layers, b1_kept=filter_stats["kept"],
         # The block that put the layer count, named as the side the reading took it from (issue #209).
@@ -2308,6 +2311,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # #142, review rounds 6 and 7).
         trials = no_choice_trials(result)
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  call_flags=reproduce_mod.call_flags(args),
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
                                   # An empty trace is carried as nothing read, not as a placeholder entry the event
@@ -2971,6 +2975,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print(f"WARNING: {artifact_left} (issue #386)", file=sys.stderr)
     manifest_mod.append_event(
         run_dir, manifest, "edit", arm=args.arm, seed=args.seed,
+        # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
+        # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
+        call_flags=reproduce_mod.call_flags(args),
         artifact_left_from_an_earlier_call=artifact_left,
         # The cap the call named on the rank search, apart from the rank the search chose: a reproduce run puts the
         # cap back as an input, so `--rank 1` replays as a search at rank 1 (issue #256, PR #323 review round 1).
@@ -6917,12 +6924,22 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
         entry = {"step": step, "values": plan["values"],
                  "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
+                 "named_by_the_record_not_as_an_input": plan["named_by_the_record_not_as_an_input"],
                  "read_the_parser_default": plan["read_the_parser_default"],
                  "run_dir_named_by": "the call that started this run"}
         if plan["cannot_name"]:
             steps.append({**entry, "status": "not_run",
                           "reason": f"no side named {', '.join(plan['cannot_name'])}"})
             continue
+        if plan["not_restorable"]:
+            # The record names a flag as given without its value, so running the parser's default there is another
+            # run, not this record read again (issue #473). The steps after it read its record, so the run stops
+            # there, as it does on a rule this code cannot read (PR #519 review round 1).
+            steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
+                          "reason": "the record does not put the value of "
+                                    + ", ".join(sorted(plan["not_restorable"]))})
+            stopped = step
+            break
         # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
         # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
         unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
