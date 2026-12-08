@@ -3676,6 +3676,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # changed a stage without changing the top-level numbers is a different intervention (issue #152,
                 # review round 9).
                 "stages": [stage for stage in (edit_cfg.get("taxonomy_stages") or [])],
+                # The hook leaves out the layers the edit left out, so a re-edit that changed only the exclusion is
+                # another intervention (issue #478).
+                "layers_excluded": sorted(int(i) for i in ((edit_cfg.get("layers_excluded") or {})
+                                                           .get("excluded") or [])),
                 # A record read before issue #472 ran the hook without the post-norm gains the edit applies, so on a
                 # post-norm model it holds another intervention and is not reused.
                 "post_norm_gains": "resolved as the weight edit resolves them (issue #472)",
@@ -4666,6 +4670,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                              "nothing put, not as a count of zero (issue #209)")
         edit_cfg = manifest.get("edit") or {}
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        # The layers the edit left out are not written by the weight edit, so the hook does not reach them either:
+        # the kernel's record names the shape, not the exclusion (issue #478).
+        excluded_by_edit = {int(i) for i in ((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])}
+        for i in excluded_by_edit:
+            if 0 <= i < len(kernel):
+                kernel[i] = 0.0
         alpha_attn = float(edit_cfg.get("alpha_attn") or 0.0)
         alpha_mlp = float(edit_cfg.get("alpha_mlp") or 0.0)
         # The weight edit writes each side at its own strength, so the hook side has to run the same: the attention
@@ -4718,6 +4728,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # layers with the same per-layer strengths. A reading restricted to the layer the direction was extracted
         # at is a different intervention from the one the record compares (issue #152, review round 3).
         covered = [i for i, k in enumerate(kernel) if float(k) > 0]
+        if not covered and int(layer) in excluded_by_edit:
+            raise SystemExit(f"the edit left out layer {int(layer)}, the only layer the clamp reading could attach "
+                             "to, so the hook would run an intervention the edit did not write (issue #478)")
         layers = covered or [int(layer)]
         if covered and int(layer) not in covered:
             row_reading_layers = "the layers the kernel covers, not the layer the direction was read at"
