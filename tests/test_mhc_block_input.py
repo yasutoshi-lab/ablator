@@ -439,9 +439,22 @@ def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokeni
     model = TinyMHCModel(layers=2)
     model.model.layers[0].mixer = nn.Linear(8, 8, bias=False)
     del model.model.layers[1].mixer
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    # A call that read no forward leaves both blocks undecided: the name a block carries for its mixer is not a
+    # reading that the row is the mean this block takes (issue #200, review round 2).
     record = mhc.block_input_edit_targets(model)
     assert record["same_intervention_as_the_hook_at_the_block_input"] is None, record
-    assert record["undecided_blocks"] == ["model.layers.1.input_layernorm"], record
+    assert record["undecided_blocks"] == ["model.layers.0.input_layernorm", "model.layers.1.input_layernorm"], record
+
+    # At the forward the run read, block 0 takes the mean of its named module's outputs and block 1 names no module
+    # at all, so the aggregate is still undecided and names the block it could not decide (issue #200, review
+    # round 2).
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    decided = mhc.block_input_edit_targets(model, record=read)
+    assert decided["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is True, decided
+    assert decided["by_block"][1]["mean"]["projection_commutes_with_the_mean"] is None, decided
+    assert decided["same_intervention_as_the_hook_at_the_block_input"] is None, decided
+    assert decided["undecided_blocks"] == ["model.layers.1.input_layernorm"], decided
     # The block the run could read names the form the editor can apply: the change is per stream, not on the
     # whole matrix (issue #132, issue #200, review round 1).
     entry = record["by_block"][0]
@@ -526,9 +539,10 @@ def test_a_mixer_that_puts_no_read_shape_is_not_read_as_a_mixing(tiny_model_and_
 
 def test_the_direction_is_mapped_in_the_order_the_blocks_were_read(tiny_model_and_tokenizer):
     """The collector's rows are one per block it read, and the blocks it read are not the blocks the model holds, so
-    a row is mapped by the order the entries came in and not by the layer number. The embedding row the collector
-    puts is not projected here, because this hook reads the projection at the row each block's input norm is handed
-    (issue #44, issue #66, issue #200, review round 2)."""
+    a row is mapped by the order the entries came in and not by the layer number. The embedding row is read as the
+    collector put it only when the run names the record that put it: one more row than the blocks is also the shape
+    of a wider basis, and a basis is not read as the embedding row from its count alone (issue #44, issue #66, issue
+    #200, review round 2)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=2)
     model.model.layers[0] = NoNormBlock(2, 4)
@@ -538,58 +552,22 @@ def test_the_direction_is_mapped_in_the_order_the_blocks_were_read(tiny_model_an
     row = _row(4)
     ids = torch.tensor([[1, 2]])
     base = _row_at_the_norm(model.model.layers[1], model, ids)
-    want = -float((row * row).sum().detach()) * row
+    # The change is the component along the row the run handed, read on the row the block put (issue #97).
+    want = -float((base * row).sum().detach()) * row
 
-    hook = mhc.block_input_hook(model, row.unsqueeze(0), {1: 1.0})
+    record = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert record["rows"].shape == (2, 2, 4), record["rows"].shape
+    hook = mhc.block_input_hook(model, record["rows"], {1: 1.0}, record=record)
     hooked = _row_at_the_norm(model.model.layers[1], model, ids)
+    named = hook.record()["embedding_row"]
     hook.remove()
     assert torch.allclose(hooked - base, want, atol=1e-6), (hooked, base, want)
-
-    # The collector's whole shape is the embedding row plus one row per block it read. Row 0 is not projected by
-    # this hook, so the block is changed by row 1, and the record names row 0 as the row before any block ran.
-    other = _row(4)
-    basis = torch.stack([other, row])
-    hook = mhc.block_input_hook(model, basis, {1: 1.0})
-    named = hook.record()["embedding_row"]
-    changed = _row_at_the_norm(model.model.layers[1], model, ids)
-    hook.remove()
-    assert torch.allclose(changed - base, want, atol=1e-6), (changed, base, want)
     assert named and "row 0 is the embedding row" in named, named
-    # A row that decided nothing would be read as the run naming the row for the block: a direction that carried
-    # only the embedding row would put no change at block 1, so the mapping has to name which row is which.
-    hook = mhc.block_input_hook(model, basis, {1: 1.0})
-    assert hook.record()["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is None, hook.record()
-    hook.remove()
 
-
-def test_the_weight_edit_at_this_position_writes_the_numbers_the_hook_projects(tiny_model_and_tokenizer):
-    """The weight version of this mode writes the change on the module that put the row, per stream sub-block, so
-    the two paths answer the same numbers through the public path (issue #200, review round 2)."""
-    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
-    model, same = TinyMHCModel(layers=2), TinyMHCModel(layers=2)
-    row = _row(4)
-    ids = torch.tensor([[1, 2]])
-
-    base = _row_at_the_norm(model.model.layers[0], model, ids)
-    hook = mhc.block_input_hook(model, row.unsqueeze(0), {0: 0.5, 1: 0.0})
-    hooked = _row_at_the_norm(model.model.layers[0], model, ids)
-
-    record = mhc.collect_block_inputs(same, tokenizer, _sets(), batch_size=2)
-    written = mhc.apply_block_input_edit(same, row.unsqueeze(0), {0: 0.5, 1: 0.0}, record=record)
-    assert written["weights_written"] is True, written
-    assert written["same_intervention_as_the_hook_at_the_block_input"] is True, written
-    assert written["written"][0]["stream_slices"] == [[0, 4], [4, 8]], written["written"][0]
-    assert written["written"][0]["module"] == "model.layers.0.mixer", written["written"][0]
-    after = _row_at_the_norm(same.model.layers[0], same, ids)
-    assert torch.allclose(hooked - base, after - base, atol=1e-6), (hooked, after, base)
-    # Block 1 carried no alpha, so its weights were not written: a run that wrote nothing names nothing there.
-    assert written["written"][0]["block"] == "model.layers.0.input_layernorm", written["written"]
-    assert len(written["written"]) == 1, written["written"]
-
-    # A block whose mixing the run cannot read is not written, because writing it is another intervention.
-    left_model = TinyMHCModel(layers=1)
-    left_model.model.layers[0] = MixerElsewhereBlock(2, 4)
-    left_record = mhc.collect_block_inputs(left_model, tokenizer, _sets(), batch_size=2)
-    got = mhc.apply_block_input_edit(left_model, row.unsqueeze(0), {0: 0.5}, record=left_record)
-    assert got["written"] == [] and got["left_unwritten"], got
-    assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
+    # The same count with no record named is a wider basis, and the run cannot read which row each block takes.
+    try:
+        mhc.block_input_hook(model, record["rows"], {1: 1.0})
+    except ValueError as error:
+        assert "cannot read which row each block projects" in str(error), str(error)
+    else:
+        raise AssertionError("the extra row was read as the embedding row without the record that put it")

@@ -459,24 +459,26 @@ def _observation_for(record: dict[str, Any] | None, block_path: str) -> dict[str
     return None
 
 
-def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor
+def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor,
+                   record: dict[str, Any] | None = None
                    ) -> tuple[dict[int, torch.Tensor], str | None]:
     """Which row each block projects, read in the order the collector put the rows (issue #44, issue #200, review
     round 2).
 
     The collector's rows are the embedding row plus one row per block it read, and the blocks it read are not the
     blocks the model holds, so a row is mapped by the order the entries came in and not by the layer number. A
-    direction that carries the collector's whole shape is read with its first row as the embedding row: this hook
-    projects at the row each block's input norm is handed, and the embedding row is the row the model put the
-    streams from before any block ran, so that row is not projected here and the reading names that. A wider basis
-    is not read as one row for every block without the run naming which row each block takes.
+    direction that carries the collector's whole shape is read with its first row as the embedding row only when the
+    run names the record that put it: one more row than the blocks is also the shape of a wider basis, and a basis
+    is not read as the embedding row from its count alone. This hook projects at the row each block's input norm is
+    handed, so the embedding row is not projected here, and the reading names that. A wider basis is not read as one
+    row for every block without the run naming which row each block takes.
     """
     if direction.dim() == 1:
         return {entry["index"]: direction for entry in blocks}, None
     rows = int(direction.shape[0])
     if rows == len(blocks):
         return {entry["index"]: direction[position] for position, entry in enumerate(blocks)}, None
-    if rows == len(blocks) + 1 and _embedding_module(model) is not None:
+    if rows == len(blocks) + 1 and record and _embedding_module(model) is not None:
         return ({entry["index"]: direction[position + 1] for position, entry in enumerate(blocks)},
                 "row 0 is the embedding row the collector put, read before any block ran. This hook reads the "
                 "projection at the row each block's input norm is handed, so that row is not projected here, and "
@@ -500,7 +502,7 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
         raise ValueError("the model puts no input norm on its decoder blocks, so this mode has no position to read "
                          "(issue #200)")
     hidden, _ = hidden_size_from(getattr(model, "config", None))
-    rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction)
+    rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction, record)
     unit = {}
     for index, row in rows_by_block.items():
         norm = float(row.norm())
@@ -646,7 +648,7 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
         raise ValueError("the model puts no input norm on its decoder blocks, so this mode has no position to read "
                          "(issue #200)")
     hidden, hidden_named_by = hidden_size_from(getattr(model, "config", None))
-    rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction)
+    rows_by_block, embedding_row_named = _rows_by_block(model, blocks, direction, record)
     editable = find_edit_modules(model, moe_experts=moe_experts, targets="out", mhc_block_input=True)
     decoder_path, _ = text_decoder_layers(model)
     written, left = [], []
