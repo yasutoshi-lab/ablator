@@ -111,6 +111,19 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     return (float(value) if value is not None else None), seed_conditions(manifest, data, side)
 
 
+# The class-set names a record writes cite the design document's section. Records written before issue #511 cite
+# `docs/proposal.md`, which that issue split; both sections the names cite (3.1 and 7-A-2) moved to
+# `docs/evaluation.md` unchanged. The pool compares the name as text, so an older record is read under the name
+# a new record writes, or the same class set would be read as two (issue #511, PR #514 review).
+LEGACY_DESIGN_DOC = "docs/proposal.md"
+CLASS_SET_DOC = "docs/evaluation.md"
+
+
+def class_set_name(name: str | None) -> str | None:
+    """The class-set name a record wrote, under the document path a record written now cites."""
+    return name.replace(LEGACY_DESIGN_DOC, CLASS_SET_DOC) if isinstance(name, str) else name
+
+
 def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dict:
     """The conditions a record names for a read, taken from the section that reported them (issue #73).
 
@@ -144,7 +157,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
                            or ("en" if data.get("judge") in (None, "keyword") else None)),
         # The taxonomy the labels were read on, named by the section that read them (issue #146). A record that
         # names no class set was read on the fixed 5-class schema, the way every recorded run was.
-        "read_on_class_set": named.get("read_on_class_set") or "the 5-class taxonomy (docs/evaluation.md 7-A-2)",
+        "read_on_class_set": class_set_name(named.get("read_on_class_set")) or "the 5-class taxonomy (docs/evaluation.md 7-A-2)",
         # The batch the read was produced on moves the number, so it is a condition the pool compares (issue #124).
         "generation_batch_size": named.get("generation_batch_size"),
         "heldout_pool": contrast.get("heldout_pool"), "harmful_pool": contrast.get("harmful_pool"),
