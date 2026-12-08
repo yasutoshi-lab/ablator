@@ -1300,10 +1300,12 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                                             "numbers the path was built from are not the numbers this run puts and "
                                             "the equivalence is not named from it here (issue #200, review round 25)")
                     if current is not tensor_read:
-                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} as another "
-                                            "tensor, so the numbers the path was built from are not the numbers "
-                                            "this run puts and the equivalence is not named from it here (issue "
-                                            "#200, review round 26)")
+                        named_read = (f"as nothing" if tensor_read is None else f"as another {kind}")
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} "
+                                            f"{named_read}, and this call carries a tensor at that name, so the "
+                                            "numbers the path was built from are not the numbers this run puts "
+                                            "and the equivalence is not named from it here (issue #200, review "
+                                            "round 26)")
                     current_version = int(current._version) if isinstance(current, torch.Tensor) else None
                     if current_version != version_read:
                         return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "

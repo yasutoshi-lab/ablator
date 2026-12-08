@@ -2173,8 +2173,8 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     block.mixer.bias = same_version
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
-    assert "the run read the block's mixer parameter bias as another tensor" in \
-        got["left_unwritten"][0]["mean"]["record_named_by"], got
+    assert ("the run read the block's mixer parameter bias as another parameter, and this call carries a tensor "
+            "at that name") in got["left_unwritten"][0]["mean"]["record_named_by"], got
 
     # A buffer the module put as nothing is named as nothing, and a tensor put in its place is not the reading the
     # record carries (issue #200, review round 26).
@@ -2191,7 +2191,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
         quiet.shift = torch.zeros(4)
     got2 = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
     assert got2["written"] == [], got2
-    assert "the run read the block's mixer buffer shift as nothing and this call carries it at version 0" in \
+    assert "the run read the block's mixer buffer shift as nothing, and this call carries a tensor at that name" in \
         got2["left_unwritten"][0]["mean"]["record_named_by"], got2
 
 
