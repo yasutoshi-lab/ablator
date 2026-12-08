@@ -141,7 +141,7 @@ def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name()
     # The shard path cannot run the layer's forward, so the family it does not name is read as not decided.
     name, read_from = input_norm_name("not_a_family_in_the_table", "model.layers.0",
                                       {"model.layers.0.input_layernorm.weight"})
-    assert name is None and "names no path for" in read_from
+    assert name is None and "does not name" in read_from
 
 
 def test_the_gain_projection_empties_the_component_the_norm_reads():
