@@ -862,7 +862,7 @@ def test_the_probe_reads_the_path_and_not_only_the_sampled_values(tiny_model_and
     read = mhc.collect_block_inputs(nonlinear, tokenizer, _sets(), batch_size=2)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["read_as_linear"] is False, probe
-    assert "did not transmit the change as the mean at every batch the run walked" in probe["read_as"], probe
+    assert "did not transmit the change as the mean at every token position of every batch the run walked" in probe["read_as"], probe
     entry = mhc.block_input_edit_targets(nonlinear, record=read)["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
     got = mhc.apply_block_input_edit(nonlinear, _row(4), {0: 0.5}, record=read)
@@ -1030,7 +1030,7 @@ def test_the_probe_names_a_block_whose_module_reaches_more_than_the_norm(tiny_mo
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     # The path does not transmit the change, so the consumer is not read from the answer here.
     assert probe["norm_is_the_only_consumer_read_as"] is None, probe
-    assert "did not transmit the change as the mean at every batch the run walked" in probe["read_as"], probe
+    assert "did not transmit the change as the mean at every token position of every batch the run walked" in probe["read_as"], probe
 
     both = TinyMHCModel(layers=1)
     both.model.layers[0] = StreamsAndNormBlock(2, 4)
@@ -1162,7 +1162,7 @@ def test_the_probe_reads_the_path_at_every_batch_the_run_walked(tiny_model_and_t
     assert per_batch[0]["transmits_the_change"] is True, per_batch
     assert per_batch[1]["transmits_the_change"] is False, per_batch
     assert probe["read_as_linear"] is False, probe
-    assert "at every batch the run walked" in probe["read_as"], probe
+    assert "at every token position of every batch the run walked" in probe["read_as"], probe
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is None, read
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
@@ -1292,7 +1292,7 @@ def test_a_record_put_on_another_model_does_not_authorize_a_write(tiny_model_and
     got = mhc.apply_block_input_edit(other, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
     assert other.model.layers[0].mixer.weight.abs().sum() > 0, other.model.layers[0].mixer.weight
-    assert "another model" in got["by_block"][0]["mean"]["record_named_by"], got
+    assert "another model" in got["left_unwritten"][0]["mean"]["record_named_by"], got
 
     # The same model, but a different module at the same path name: the record read the outputs of the module it
     # named, not the module the block carries now.
