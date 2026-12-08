@@ -570,7 +570,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 saved = saved_by_block[entry["index"]]
                 eps = torch.finfo(precisions.get(entry["index"], torch.float32)).eps
                 row = per_block[entry["index"]][-1]
+                # The scale has to name both sides of the comparison: the row the norm is handed, and the answer
+                # the block puts, whose rounding is read at its own width (issue #200, review round 16).
                 rounding = max(rounding_at(eps, row[item], place) for item in range(row.shape[0]))
+                answer_rounding = max(rounding_at(eps, saved[item], place) for item in range(saved.shape[0]))
+                rounding = max(rounding, answer_rounding)
                 # The perturbation is scaled so that the change the probe puts is larger than the rounding the
                 # model's precision puts at that row: a change under the rounding cannot be read as transmitting,
                 # and a genuine mean would be named as undecided (issue #200, review round 7, review round 16).
