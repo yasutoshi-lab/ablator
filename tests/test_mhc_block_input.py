@@ -2186,7 +2186,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     read2 = mhc.collect_block_inputs(model2, tokenizer, _sets(), batch_size=2)
     entry2 = read2["mixing_named_by"][0]
     versions2 = {name: (params, buffers) for name, module, params, buffers in entry2["path_state_read_at"]}
-    assert versions2["mixer"]["shift"][1] is None, versions2
+    assert versions2["mixer"][1]["shift"][1] is None, versions2
     with torch.no_grad():
         quiet.shift = torch.zeros(4)
     got2 = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
