@@ -300,3 +300,102 @@ def test_the_controls_read_the_rows_this_mode_gave_in_the_same_shape():
     wrong = controls.valid_wrong_row(direction.shape[0], 1, blocks)
     assert wrong == 2, wrong
     assert torch.equal(controls.other_layer_row(direction, wrong), direction[2]), wrong
+
+
+def test_the_rows_are_read_in_the_order_the_prompts_came_in(tiny_model_and_tokenizer):
+    """A prompt set that spans batches puts its rows in the order the prompts came in, and a shorter last batch
+    does not make the collector assemble a shape it cannot read. Both sides are read on one device and one dtype
+    before they are stacked, and the collector keeps no autograd graph (issue #200, review round 1)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    prompts = PromptSet("p", ["the first item", "the second item", "the third item"])
+    read = mhc.collect_block_inputs(model, tokenizer, prompts, batch_size=2)
+    assert read["rows"].shape == (3, 3, 4), read["rows"].shape
+    assert not read["rows"].requires_grad, read["rows"]
+
+    # The embedding row is the model's own, read in the order the prompts came in.
+    seen: list[torch.Tensor] = []
+    handle = model.embed.register_forward_hook(lambda module, args, out: seen.append(out[0, -1].double()))
+    model(torch.tensor([[1, 2], [3, 4]]))
+    handle.remove()
+    first = seen[0]
+    second = seen[1]
+    assert not torch.allclose(first, second), (first, second)
+    assert torch.allclose(read["rows"][0][0].double(), first, atol=1e-5), (read["rows"][0][0], first)
+    assert torch.allclose(read["rows"][0][1].double(), second, atol=1e-5), (read["rows"][0][1], second)
+
+
+def test_the_projection_reads_the_component_along_the_unit_row(tiny_model_and_tokenizer):
+    """A direction handed as `2r` with alpha 1 removes the same component as `r` with alpha 1, because the change
+    is the component along the unit row (issue #97, issue #200, review round 1)."""
+    model, doubled = TinyMHCModel(layers=1), TinyMHCModel(layers=1)
+    row = _row(4)
+    seen: list[torch.Tensor] = []
+
+    def keep(module, args):
+        seen.append(args[0][:, -1, :].double())
+
+    for name, direction in (("r", row), ("2r", row * 2)):
+        seen.clear()
+        hook = mhc.block_input_hook(model if name == "r" else doubled, direction, {0: 1.0})
+        handle = (model if name == "r" else doubled).model.layers[0].input_layernorm.register_forward_pre_hook(keep)
+        (model if name == "r" else doubled)(torch.tensor([[1, 2]]))
+        hook.remove()
+        handle.remove()
+        if name == "r":
+            base = seen[0]
+        else:
+            assert torch.allclose(base, seen[0], atol=1e-6), (base, seen[0])
+
+
+def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer):
+    model = TinyMHCModel(layers=2)
+    basis = torch.randn(3, 4, dtype=torch.float64)
+    try:
+        mhc.block_input_hook(model, basis, {0: 1.0, 1: 1.0})
+    except ValueError as error:
+        assert "cannot read which row each block projects" in str(error), str(error)
+    else:
+        raise AssertionError("a basis wider than the blocks was read as the first row for every block")
+
+    # One row per block is the shape the collector gives, and each block reads its own row.
+    per_block = torch.randn(2, 4, dtype=torch.float64)
+    per_block = per_block / torch.linalg.norm(per_block, dim=-1, keepdim=True)
+    seen: list[torch.Tensor] = []
+    measure = lambda module, args: seen.append(args[0][0, -1].double())
+    handles = [block.input_layernorm.register_forward_pre_hook(measure) for block in model.model.layers]
+    model(torch.tensor([[1, 2]]))
+    reference = list(seen)
+    hook = mhc.block_input_hook(model, per_block, {0: 1.0, 1: 1.0})
+    seen.clear()
+    model(torch.tensor([[1, 2]]))
+    hook.remove()
+    for handle in handles:
+        handle.remove()
+    assert len(reference) == 2 and len(seen) == 2, (reference, seen)
+    # Block 0 reads its own row, so its change is the component along that row and not the row block 1 carries
+    # (issue #44, issue #200, review round 1).
+    for index in (0, 1):
+        change = seen[index] - reference[index]
+        want = -float((reference[index] * per_block[index]).sum()) * per_block[index]
+        assert torch.allclose(change, want, atol=1e-6), (index, change, want)
+        other = -float((reference[index] * per_block[1 - index]).sum()) * per_block[1 - index]
+        if abs(float((reference[index] * per_block[1 - index]).sum())) > 1e-6:
+            assert not torch.allclose(change, other, atol=1e-6), (index, change, other)
+
+
+def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokenizer):
+    model = TinyMHCModel(layers=2)
+    model.model.layers[0].mixer = nn.Linear(8, 8, bias=False)
+    del model.model.layers[1].mixer
+    record = mhc.block_input_edit_targets(model)
+    assert record["same_intervention_as_the_hook_at_the_block_input"] is None, record
+    assert record["undecided_blocks"] == ["model.layers.1.input_layernorm"], record
+    # The block the run could read names the form the editor can apply: the change is per stream, not on the
+    # whole matrix (issue #132, issue #200, review round 1).
+    entry = record["by_block"][0]
+    assert entry["stream_slices"] == [[0, 4], [4, 8]], entry
+    assert entry["edit_form"].startswith("the rank-1 change is applied to each stream"), entry
+    assert entry["row_width_named_by"], entry
+    # `editable` is the sublayer side, which this record says is not the same intervention as the hook here.
+    assert [name.split(".")[-1] for name in record["editable"]["attn"]] == ["o_proj"], record["editable"]

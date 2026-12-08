@@ -24,7 +24,8 @@ import torch
 import torch.nn as nn
 
 from ..data import PromptSet
-from ..edit.weights import find_edit_modules, hyper_connection_streams, text_decoder_layers
+from ..edit.weights import (find_edit_modules, hidden_size_from, hyper_connection_streams,
+                           text_decoder_layers)
 from ..extract.residuals import _build_inputs
 from ..provenance import real_device
 
@@ -197,6 +198,7 @@ def _embedding_path(model, module) -> str:
     return "the embedding module the model names"
 
 
+@torch.no_grad()
 def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size: int = 8,
                          device: str | None = None, progress: Callable[[int, int], None] | None = None
                          ) -> dict[str, Any]:
@@ -247,7 +249,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             handle.remove()
 
     block_rows = torch.stack([torch.cat(per_block[entry["index"]]).to(torch.float32).cpu() for entry in blocks])
-    rows = (torch.cat([torch.stack(per_block["embedding"]), block_rows]) if embedding is not None else block_rows)
+    # The captures are read per batch, so the rows are put in the order the prompts came in. A run that read the
+    # embedding on a card cannot be assembled against rows moved off it, so both sides are read on one device and
+    # one dtype before they are stacked (issue #200, review round 1, issue #118).
+    embedding_rows = (torch.cat(per_block["embedding"]).to(torch.float32).cpu().unsqueeze(0)
+                      if embedding is not None else None)
+    rows = torch.cat([embedding_rows, block_rows]) if embedding_rows is not None else block_rows
     return {
         "rows": rows,
         "read_at": ("the row each block's input norm is handed, as the pre-hook saw it, at the final token "
@@ -297,11 +304,25 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float]):
     if not blocks:
         raise ValueError("the model puts no input norm on its decoder blocks, so this mode has no position to read "
                          "(issue #200)")
-    row = direction[0] if direction.dim() == 2 else direction
-    row_norm = float(row.norm())
-    if row_norm == 0.0:
-        raise ValueError("the direction carries no norm, so the projection at this position writes nothing "
-                         "(issue #97)")
+    # One row per block: the direction the collector gave is read at the block it was measured at, so a stack of
+    # rows has to be the blocks this mode read. A basis with more rows than blocks cannot be read as one row per
+    # block without the run naming which row each block takes, so it is not read as the first row for every block
+    # (issue #44, issue #200, review round 1).
+    if direction.dim() == 1:
+        rows_by_block = {entry["index"]: direction for entry in blocks}
+    elif direction.dim() == 2 and int(direction.shape[0]) == len(blocks):
+        rows_by_block = {entry["index"]: direction[entry["index"]] for entry in blocks}
+    else:
+        raise ValueError(f"the direction carries {int(direction.shape[0])} rows for {len(blocks)} blocks, so the "
+                         "run cannot read which row each block projects. The collector gives one row per block it "
+                         "read; a basis has to name the row per block (issue #44, issue #200, review round 1)")
+    unit = {}
+    for index, row in rows_by_block.items():
+        norm = float(row.norm())
+        if norm == 0.0:
+            raise ValueError(f"the row the run handed for block {index} carries no norm, so the projection at this "
+                             "position writes nothing (issue #97)")
+        unit[index] = row / norm
     handles = []
 
     def project(module, args):
@@ -312,21 +333,23 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float]):
         if alpha is None or float(alpha) == 0.0:
             return
         x = args[0]
-        # The row is read in float64, but the projection runs on the input the block handed, so the row is put in
-        # the dtype that input carries. Reading a float64 row against a float32 input would mix dtypes on the
-        # multiply (issue #204, issue #200).
-        row_here = row.to(x.device).to(x.dtype)
-        component = (x * row_here).sum(dim=-1, keepdim=True)
-        return (x - float(alpha) * component * (row_here / row_norm),) + tuple(args[1:])
+        # The row is read as a unit vector, so the change is the component along it and not the magnitude of the
+        # vector the caller handed: both factors are read under the same unit row. The projection runs on the dtype
+        # the block hands its input in, so the row is put in that dtype here (issue #97, #204, #200, review round
+        # 1).
+        r_hat = unit[key].to(x.device).to(x.dtype)
+        component = (x * r_hat).sum(dim=-1, keepdim=True)
+        return (x - float(alpha) * component * r_hat,) + tuple(args[1:])
 
     for entry in blocks:
         entry["norm"]._mhc_block_index = entry["index"]
         handles.append(entry["norm"].register_forward_pre_hook(project))
 
     class BlockInputHook:
-        def __init__(self, handles, blocks):
+        def __init__(self, handles, blocks, unit):
             self._handles = handles
             self.blocks = blocks
+            self.unit_rows = unit
 
         def remove(self) -> None:
             for handle in self._handles:
@@ -343,7 +366,7 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float]):
                               "injection": injection_reading(entry)} for entry in blocks],
             }
 
-    return BlockInputHook(handles, blocks)
+    return BlockInputHook(handles, blocks, unit)
 
 
 def block_input_edit_targets(model, moe_experts: str = "shared") -> dict[str, Any]:
@@ -361,12 +384,28 @@ def block_input_edit_targets(model, moe_experts: str = "shared") -> dict[str, An
     editable = find_edit_modules(model, moe_experts=moe_experts, targets="out", mhc_block_input=True)
     decoder_path, _ = text_decoder_layers(model)
     per_block = []
+    hidden, hidden_named_by = hidden_size_from(getattr(model, "config", None))
     for entry in blocks:
         module_name = (f"{decoder_path}.{entry['index']}.{entry['mixer_name']}"
                        if decoder_path and entry["mixer_name"] else None)
+        mixer = entry["mixer"]
+        # The row this mode reads is the hidden width the direction carries, so the sub-blocks are read at that
+        # width. A module whose output is not a multiple of it cannot be read as the side that put the row
+        # (issue #144, issue #200, review round 1).
+        mixer_out = int(mixer.out_features) if mixer is not None else None
         per_block.append({
             "block": entry["norm_path"],
             "edit_target": module_name,
+            "edit_form": ("the rank-1 change is applied to each stream's sub-block of the module's weight, "
+                          "because the row this mode reads is the mean of the module's outputs read per stream. "
+                          "Reading the whole weight as one matrix would project the concatenated streams, which "
+                          "is another intervention (issue #200, issue #132, review round 1)"),
+            "stream_slices": ([[stream * int(hidden), (stream + 1) * int(hidden)]
+                               for stream in range(int(mixer_out) // int(hidden))]
+                              if mixer is not None and mixer_out and hidden else None),
+            "row_width_named_by": (hidden_named_by if hidden else
+                                   "the config put no hidden width, so the row this mode reads cannot be named "
+                                   "(issue #209, issue #144, issue #200)"),
             "target_named_by": ("the module the block puts the streams through, so the edit writes the row the hook "
                                 "read (issue #200)" if module_name else
                                 "no module the run can name: the block put the row without a module the edit can "
@@ -374,12 +413,17 @@ def block_input_edit_targets(model, moe_experts: str = "shared") -> dict[str, An
             "mean": mean_reading(entry),
             "injection": injection_reading(entry),
         })
+    # A block whose equivalence cannot be established is not read as an equivalence the model has, so the
+    # aggregate names nothing when any block is undecided (issue #200, review round 1).
+    undecided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is None]
     decided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is not None]
     return {
         "read_at": "the row each block's input norm reads, as `collect_block_inputs` put it (issue #200)",
         "editable": editable,
         "same_intervention_as_the_hook_at_the_block_input": (
-            all(entry["mean"]["projection_commutes_with_the_mean"] for entry in decided) if decided else None),
+            None if undecided else (all(entry["mean"]["projection_commutes_with_the_mean"]
+                                        for entry in decided) if decided else None)),
+        "undecided_blocks": [entry["block"] for entry in undecided],
         "named_by": ("the projection at this position is read as the weight edit on the module that put the row, "
                      "and not as the weight edit on the sublayer, because the block's input norm sits between them "
                      "and is not linear. A block that takes the row through a path it puts, or that puts a norm on "
