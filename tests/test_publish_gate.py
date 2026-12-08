@@ -1090,3 +1090,24 @@ def test_an_evaluation_of_the_saved_artifact_is_not_read_as_a_later_unsaved_edit
     # Reconstructed instead, the evaluation measured the latest edit, which the export then wrote.
     measured_on_artifact["details"]["weights_source"] = "reconstruction"
     assert publish.eval_decision(tmp_path, m, "a")["sections"]["refusal"]["attributed_to"]["matched"] is True
+
+
+def test_without_a_repo_the_call_names_one_from_the_base_and_the_account(tmp_path, monkeypatch):
+    """Issue #547: `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-abliterated` by default."""
+    m = manifest({"refusal_target": 0.05})
+    m["model"] = "Qwen/Qwen4-35B-A3B"
+    write_manifest(tmp_path, m)
+    monkeypatch.setattr(publish, "hub_account", lambda api=None: "someone")
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, arm=None)
+    assert cli.cmd_publish(args) == 1
+    assert manifest_mod.load(tmp_path)["events"][-1]["details"]["repo"] == "someone/Qwen4-35B-A3B-abliterated"
+
+
+def test_without_a_repo_or_an_account_nothing_is_read_or_uploaded(tmp_path, monkeypatch):
+    m = manifest({"refusal_target": 0.05})
+    m["model"] = "Qwen/Qwen4-35B-A3B"
+    write_manifest(tmp_path, m)
+    monkeypatch.setattr(publish, "hub_account", lambda api=None: None)
+    args = argparse.Namespace(run_dir=str(tmp_path), repo=None, public=False, arm=None)
+    assert cli.cmd_publish(args) == 1
+    assert manifest_mod.load(tmp_path).get("events", []) == []

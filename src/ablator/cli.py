@@ -7210,6 +7210,15 @@ def cmd_publish(args: argparse.Namespace) -> int:
     arm = getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm")
     # What the audit gate guarantees is the count the cross-check was measured on. A standard for the
     # agreement value enters the decision only when this call names one (issue #303).
+    if not args.repo:
+        # Without `--repo` the repo is named from the base the artifact was made from (issue #547).
+        base, _ = publish.artifact_base(manifest)
+        args.repo = publish.default_repo(base, publish.hub_account())
+        if not args.repo:
+            print("REFUSED: no --repo was given, and no default could be named: the artifact's base is not a hub "
+                  "id, or the hub token names no account")
+            return 1
+        print(f"repo: {args.repo} (named from the base {base}; give --repo to choose another)")
     read = publish.gates(run_dir, manifest, arm, getattr(args, "agreement_floor", None))
     if not read["passed"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
@@ -8359,7 +8368,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
     add_common(p)
-    p.add_argument("--repo", required=True, help="the HF repo id to upload to")
+    p.add_argument("--repo", default=None,
+                   help="the HF repo id to upload to. Without it the repo is `<account>/<base name>-abliterated`, "
+                        "named from the artifact's base and the account the hub token is for (issue #547)")
     p.add_argument("--public", action="store_true",
                    help="publish as a public repo. Without the flag the repo stays private, because an upload "
                         "is hard to take back (issue #148)")

@@ -393,3 +393,29 @@ def test_a_refusal_eval_before_the_last_save_is_left_off(tmp_path):
     assert "拒否率の記録はありますが" in ja and "| 拒否率 |" not in ja
     assert result["base_card"]["evidence"]["refusal"]["matched"] is False
     assert result["base_card"]["evidence"]["capability"]["matched"] is True
+
+
+def test_the_default_repo_is_the_base_name_under_the_account():
+    assert publish.default_repo("Qwen/Qwen4-35B-A3B", "someone") == "someone/Qwen4-35B-A3B-abliterated"
+    assert publish.default_repo("Qwen/Qwen4-35B-A3B", "someone", gguf=True) == \
+        "someone/Qwen4-35B-A3B-abliterated-GGUF"
+
+
+def test_no_default_repo_without_a_hub_base_or_an_account(tmp_path):
+    assert publish.default_repo(None, "someone") is None
+    assert publish.default_repo(str(tmp_path), "someone") is None
+    assert publish.default_repo("Qwen/Qwen4-35B-A3B", None) is None
+
+
+def test_the_account_is_the_one_the_token_names():
+    class Api:
+        def __init__(self, answer):
+            self.answer = answer
+
+        def whoami(self):
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+
+    assert publish.hub_account(Api({"name": "someone"})) == "someone"
+    assert publish.hub_account(Api(OSError("no token"))) is None

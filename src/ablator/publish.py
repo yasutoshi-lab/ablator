@@ -840,6 +840,35 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
 read_base_card: hub_card.BaseCardReader = hub_card.base_card_from_hub
 
 
+REPO_SUFFIX = "-abliterated"
+GGUF_SUFFIX = "-GGUF"
+
+
+def default_repo(base: str | None, account: str | None, *, gguf: bool = False) -> str | None:
+    """The repo a publish without `--repo` uploads to: `<account>/<base name>-abliterated`, with `-GGUF` after it
+    for GGUF files, so `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-abliterated`.
+
+    A base that is not a hub id (a local path, or none the record verified) and an account the hub did not name
+    give no default, and the call has to name the repo.
+    """
+    if not account or not isinstance(base, str) or not hub_card.HUB_ID.match(base) or Path(base).exists():
+        return None
+    return f"{account}/{base.split('/')[-1]}{REPO_SUFFIX}{GGUF_SUFFIX if gguf else ''}"
+
+
+def hub_account(api: Any | None = None) -> str | None:
+    """The account the hub token is for, or None when the hub library or the token cannot name one."""
+    try:
+        if api is None:
+            import huggingface_hub
+
+            api = huggingface_hub.HfApi()
+        name = (api.whoami() or {}).get("name")
+    except Exception:  # noqa: BLE001 - no account named is the answer for any failure
+        return None
+    return name if isinstance(name, str) and name else None
+
+
 def list_repo(repo: str, api: Any | None = None) -> list[str] | None:
     """The content the repo held before this call, read through the hub library.
 
