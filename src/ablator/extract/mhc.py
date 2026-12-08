@@ -1007,8 +1007,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # issue #200, review round 18).
         "shape_read_as": (("the rows are the embedding row the model put plus one per block the hook reached. The "
                            "count is read as the rank the controls compare against, and the embedding row is a row "
-                           f"the model carries here ({int(rows.shape[0])} rows for {len(blocks)} blocks and the "
-                           "embedding row).")
+                           f"the model carries here ({int(rows.shape[0])} rows: the embedding row and the "
+                           f"{len(blocks)} rows the hook reached.")
                           if embedding is not None and embedding_rows is not None else
                           ("the rows are one per block the hook reached. The count is read as the rank the controls "
                            "compare against, not as a layer count plus an embedding row (issue #66, issue #200). "
