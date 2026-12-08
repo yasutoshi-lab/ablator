@@ -1680,6 +1680,94 @@ class StatefulPathBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+def buffers_of(holder):
+    """The buffers each module in the block carries, read as the state a forward can update (issue #200, review
+    round 21)."""
+    return [(module, name, value) for module in holder.modules() for name, value in module._buffers.items()
+            if isinstance(value, torch.Tensor)]
+
+
+class FailingProbeBlock(nn.Module):
+    """A block whose first forward the run walks answers and whose next forward raises, as a probe forward that
+    runs out of memory does (issue #200, review round 22)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.norm_with_state = nn.BatchNorm1d(hidden)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.forwards = 0
+
+    def forward(self, x):
+        self.forwards += 1
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        row = self.norm_with_state(row.reshape(-1, self.hidden)).reshape(row.shape)
+        if self.forwards == 2:
+            raise RuntimeError("the probe forward ran out of memory")
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_a_failed_probe_forward_put_back_the_state_the_collection_left(tiny_model_and_tokenizer):
+    """A forward that raises leaves the hooks removed, but the model can carry the buffer the failed probe moved
+    and the caller's RNG can stay at the probe's state. The state the collection left is put back in a finally, so
+    a failed collection does not silently change what the model does after it (issue #200, review round 22)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    prompts = _sets()
+
+    def build():
+        model = TinyMHCModel(layers=1)
+        block = FailingProbeBlock(2, 4)
+        model.model.layers[0] = block
+        model.train()
+        return model, block
+
+    model, block = build()
+    torch.manual_seed(8)
+    try:
+        mhc.collect_block_inputs(model, tokenizer, prompts, batch_size=2)
+        raise AssertionError("the run should raise on the forward that failed")
+    except RuntimeError as error:
+        assert "ran out of memory" in str(error), error
+    state_after_failure = torch.get_rng_state()
+    buffers_after_failure = {(name, tuple(value.shape)): value.clone() for module, name, value in buffers_of(block)}
+
+    # A run that read no path is the same collection forward, so the failing run carries the state it left.
+    same, other_block = build()
+    torch.manual_seed(8)
+    mhc.collect_block_inputs(same, tokenizer, prompts, batch_size=2, probe=False)
+    assert torch.equal(state_after_failure, torch.get_rng_state()), (state_after_failure, torch.get_rng_state())
+    other_buffers = {(name, tuple(value.shape)): value for module, name, value in buffers_of(other_block)}
+    assert len(other_buffers) == len(buffers_after_failure) and all(
+        torch.allclose(buffers_after_failure[key], other_buffers[key]) for key in buffers_after_failure), \
+        (buffers_after_failure, other_buffers)
+
+
+def test_the_probe_put_the_states_for_each_device_the_host_carries(tiny_model_and_tokenizer):
+    """On a CUDA host the probe read the device state from a name the probe did not carry, so a probed mixer
+    raised instead of answering the same draw on the side the forward ran on (issue #200, review round 22). This
+    machine carries no CUDA device, so the reading is fixed with stubs that record the states the run put."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    puts: list[list[bytes]] = []
+    available, get_all, set_all = torch.cuda.is_available, torch.cuda.get_rng_state_all, torch.cuda.set_rng_state_all
+    torch.cuda.is_available = lambda: True
+    torch.cuda.get_rng_state_all = lambda: [torch.get_rng_state()]
+    torch.cuda.set_rng_state_all = lambda states: puts.append([bytes(state) for state in states])
+    try:
+        model = TinyMHCModel(layers=1)
+        model.model.layers[0] = StochasticPathBlock(2, 4)
+        model.train()
+        read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    finally:
+        torch.cuda.is_available, torch.cuda.get_rng_state_all, torch.cuda.set_rng_state_all = (available, get_all,
+                                                                                               set_all)
+    # Each side of a pair is put at the same state, for every device the host names, and the state the collection
+    # left is put back after the batch's probe: one put per forward, and one put back.
+    assert len(puts) == read["probe_forwards_read"] + 1, (len(puts), read["probe_forwards_read"])
+    assert all(put == puts[0] for put in puts), puts
+    assert all(len(put) == 1 for put in puts), puts
+
 def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_tokenizer):
     """A forward that updates running statistics changes the model, so a probe that runs extra forwards on the live
     model can leave the state the collection did not read. The probe puts the state the collection left back after
@@ -1689,10 +1777,6 @@ def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_token
     model = TinyMHCModel(layers=1)
     model.model.layers[0] = block
     model.train()
-    def buffers_of(holder):
-        return [(module, name, value) for module in holder.modules() for name, value in module._buffers.items()
-                if isinstance(value, torch.Tensor)]
-
     start = [(module, name, value.clone()) for module, name, value in buffers_of(block)]
 
     # The forward updates the buffer object in place, so the state is put back as a copy: the reading the test

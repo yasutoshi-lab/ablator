@@ -511,7 +511,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # (issue #200, review round 7, review round 16).
         return max(1e-9, 8.0 * float(eps) * max(1.0, float(value.norm())) * (int(walked_before) + 1))
 
-    def probe_pair(block_entries, inputs, changes_by_block, on_module: bool, state, buffers):
+    def probe_pair(block_entries, inputs, changes_by_block, on_module: bool, state, buffers, cuda_state):
         rows: dict[int, torch.Tensor] = {}
         answers: dict[int, torch.Tensor] = {}
         puts: dict[int, torch.dtype] = {}
@@ -577,8 +577,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     # (issue #200, review round 21).
                     module._buffers[name] = value.clone()
             torch.set_rng_state(state)
-            if cuda_states is not None:
-                torch.cuda.set_rng_state_all([cuda_state])
+            if cuda_state is not None:
+                # The state is put for each device the host carries, so the two sides answer the same draw on the
+                # side the forward runs on (issue #200, review round 22).
+                torch.cuda.set_rng_state_all(cuda_state)
             model(**{key: (value.to(device) if isinstance(value, torch.Tensor) else value)
                      for key, value in inputs.items()})
         finally:
@@ -597,193 +599,196 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             probing = False
 
     def probe_one_batch(block_entries, inputs, saved_by_block, number: int) -> None:
-        # The state the collection left is put back after the probe: the probe reads its own draws and its own
-        # buffer updates, and the batches the run walks later continue from where the collection forward left them
-        # (issue #200, review round 21).
+        # The state the collection left is put back after the probe, also when a forward fails: the probe reads its
+        # own draws and its own buffer updates, and a run that raises here does not leave the model or the caller's
+        # random sequence changed for the batches it walks after (issue #200, review round 21, review round 22).
         probe_state = torch.get_rng_state()
-        cuda_state = torch.cuda.get_rng_state() if cuda_states is not None else None
+        probe_cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
         buffer_state = {module: {name: value.clone() for name, value in module._buffers.items()
                                  if isinstance(value, torch.Tensor)}
                         for module in model.modules() if module._buffers}
-        base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
-        base_mean = base.mean(dim=-2).to(torch.float32)
-        names = ("all_positive", "mixed_sign", "doubled", "sign_flip")
-        readings_at: dict[int, dict[str, dict[str, Any]]] = {entry["index"]: {} for entry in block_entries}
-        for name in names:
-            changes_by_block: dict[int, dict[int, torch.Tensor]] = {}
+        try:
+            base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
+            base_mean = base.mean(dim=-2).to(torch.float32)
+            names = ("all_positive", "mixed_sign", "doubled", "sign_flip")
+            readings_at: dict[int, dict[str, dict[str, Any]]] = {entry["index"]: {} for entry in block_entries}
+            for name in names:
+                changes_by_block: dict[int, dict[int, torch.Tensor]] = {}
+                for entry in block_entries:
+                    saved = saved_by_block[entry["index"]]
+                    eps = torch.finfo(precisions.get(entry["index"], torch.float32)).eps
+                    row = per_block[entry["index"]][-1]
+                    # The scale has to name both sides of the comparison: the row the norm is handed, and the answer
+                    # the block puts, whose rounding is read at its own width (issue #200, review round 16).
+                    rounding = max(rounding_at(eps, row[item], place_of(entry)) for item in range(row.shape[0]))
+                    answer_rounding = max(rounding_at(eps, saved[item], place_of(entry)) for item in range(saved.shape[0]))
+                    rounding = max(rounding, answer_rounding)
+                    scale = max(1.0, 6.0 * rounding / max(1e-12, float(base_mean.norm())))
+                    per_item = {}
+                    for item in range(saved.shape[0]):
+                        if name == "sign_flip":
+                            # The flip is scaled too: a change that is smaller than the rounding the answer is read at
+                            # names no consumer, so the run cannot say the block has no other consumer there
+                            # (issue #200, review round 16).
+                            per_item[item] = -2.0 * saved[item].mean(dim=0) * scale
+                        elif name == "all_positive":
+                            per_item[item] = base.reshape(-1).abs() * scale
+                        elif name == "doubled":
+                            per_item[item] = base.reshape(-1) * 2.0 * scale
+                        else:
+                            per_item[item] = base.reshape(-1) * scale
+                    changes_by_block[entry["index"]] = per_item
+                module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block, True,
+                                                                         probe_state, buffer_state, probe_cuda_states)
+                row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False,
+                                                                 probe_state, buffer_state, probe_cuda_states)
+                for place, entry in enumerate(block_entries):
+                    key = entry["index"]
+                    moved_row, moved_answer = module_side_rows.get(key), module_side_answers.get(key)
+                    row_only, answer_only = row_only_rows.get(key), row_only_answers.get(key)
+                    if moved_row is None or row_only is None:
+                        continue
+                    eps = torch.finfo(puts.get(key, torch.float32)).eps
+                    # The record keeps the aggregate the run read and the position that decided it, not a dict per
+                    # position: a per-position retention over the whole prompt set is host memory the reading does not
+                    # need, and the caller can name `keep_positions=True` to put the detail (issue #200, review round
+                    # 12, review round 19).
+                    read = {"perturbation": name, "signal_named": None, "positions_read": 0,
+                            # The pair is run once per perturbation per batch and read at every block the run can
+                            # interpret, so the cost does not grow with the block count (issue #200, review round 16).
+                            "probe_forwards_read": 2, "row_residual": None, "answer_residual": None,
+                            "tolerance_named": None, "rounding_named": None, "answer_rounding_named": None,
+                            "probe_can_name": True, "transmits_the_change": True, "consumer_can_name": True,
+                            "consumer_read_as": True, "propagated_nothing": True,
+                            "consumer_nothing_named": False, "consumer_can_name_nothing": False,
+                            "propagated_nothing_named": False,
+                            "decided_by_position": None, "consumer_decided_by_position": None,
+                            "read_at_each_position": [] if keep_positions else None}
+                    for item in range(moved_row.shape[0]):
+                        signal = float(changes_by_block[key][item].reshape(int(streams), int(hidden)).mean(dim=0).norm())
+                        for pos in range(moved_row.shape[1]):
+                            row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
+                            rounding = rounding_at(eps, moved_row[item, pos], place)
+                            tol = min(rounding, 0.2 * signal)
+                            answer_residual = (float((moved_answer[item, pos] - answer_only[item, pos]).norm().detach())
+                                               if moved_answer is not None and answer_only is not None else None)
+                            answer_rounding = (rounding_at(eps, moved_answer[item, pos], place)
+                                               if answer_residual is not None else None)
+                            consumer_tol = (min(answer_rounding, 0.2 * signal) if answer_rounding is not None else None)
+                            # The consumer is read only when the two sides hand the norm the same row at that position:
+                            # a path that does not transmit the change moves the block's answer for that reason, not
+                            # because the module reaches somewhere else (issue #200, review round 8, review round 12).
+                            transmits = row_residual <= tol
+                            can_name = rounding <= 0.2 * signal
+                            consumer_can_name = (answer_rounding <= 0.2 * signal) if answer_rounding is not None else None
+                            consumer = (answer_residual <= consumer_tol) if (transmits and consumer_tol is not None
+                                                                            and answer_residual is not None) else None
+                            propagated = (answer_residual <= answer_rounding) if (answer_rounding is not None
+                                                                                 and answer_residual is not None) else None
+                            if keep_positions:
+                                read["read_at_each_position"].append({"item": item, "position": pos,
+                                                                      "row_residual": row_residual,
+                                                                      "answer_residual": answer_residual,
+                                                                      "tolerance_named": tol, "rounding_named": rounding,
+                                                                      "answer_rounding_named": answer_rounding,
+                                                                      "consumer_tolerance_named": consumer_tol,
+                                                                      "signal_named": signal, "probe_can_name": can_name,
+                                                                      "transmits_the_change": transmits,
+                                                                      "consumer_can_name": consumer_can_name,
+                                                                      "consumer_read_as": consumer,
+                                                                      "propagated_nothing": propagated})
+                            if read["signal_named"] is None or signal < read["signal_named"]:
+                                read["signal_named"] = signal
+                            if read["row_residual"] is None or row_residual > read["row_residual"]:
+                                # The position that put the worst residual is the position that decided this reading.
+                                read["row_residual"] = row_residual
+                                read["decided_by_position"] = {"item": item, "position": pos,
+                                                               "tolerance_named": tol}
+                            if answer_residual is not None and (read["answer_residual"] is None
+                                                                or answer_residual > read["answer_residual"]):
+                                read["answer_residual"] = answer_residual
+                                read["consumer_decided_by_position"] = {"item": item, "position": pos,
+                                                                        "consumer_tolerance_named": consumer_tol}
+                            if read["tolerance_named"] is None or tol < read["tolerance_named"]:
+                                read["tolerance_named"] = tol
+                            if read["rounding_named"] is None or rounding > read["rounding_named"]:
+                                read["rounding_named"] = rounding
+                            if answer_rounding is not None and (read["answer_rounding_named"] is None
+                                                                or answer_rounding > read["answer_rounding_named"]):
+                                read["answer_rounding_named"] = answer_rounding
+                            read["positions_read"] += 1
+                            read["probe_can_name"] = read["probe_can_name"] and can_name
+                            read["transmits_the_change"] = read["transmits_the_change"] and transmits
+                            read["consumer_can_name"] = read["consumer_can_name"] and (consumer_can_name is not False)
+                            read["consumer_can_name_nothing"] = read["consumer_can_name_nothing"] or (
+                                consumer_can_name is None)
+                            # A position that names no consumer names nothing in the aggregate either, so the aggregate
+                            # does not read a missing decision as False (issue #200, review round 8, review round 12).
+                            read["consumer_read_as"] = read["consumer_read_as"] and (consumer is not False)
+                            read["consumer_nothing_named"] = read["consumer_nothing_named"] or (consumer is None)
+                            read["propagated_nothing"] = read["propagated_nothing"] and (propagated is not False)
+                            read["propagated_nothing_named"] = read["propagated_nothing_named"] or (propagated is None)
+                    if read["positions_read"]:
+                        readings_at[key][name] = read
             for entry in block_entries:
-                saved = saved_by_block[entry["index"]]
-                eps = torch.finfo(precisions.get(entry["index"], torch.float32)).eps
-                row = per_block[entry["index"]][-1]
-                # The scale has to name both sides of the comparison: the row the norm is handed, and the answer
-                # the block puts, whose rounding is read at its own width (issue #200, review round 16).
-                rounding = max(rounding_at(eps, row[item], place_of(entry)) for item in range(row.shape[0]))
-                answer_rounding = max(rounding_at(eps, saved[item], place_of(entry)) for item in range(saved.shape[0]))
-                rounding = max(rounding, answer_rounding)
-                scale = max(1.0, 6.0 * rounding / max(1e-12, float(base_mean.norm())))
-                per_item = {}
-                for item in range(saved.shape[0]):
-                    if name == "sign_flip":
-                        # The flip is scaled too: a change that is smaller than the rounding the answer is read at
-                        # names no consumer, so the run cannot say the block has no other consumer there
-                        # (issue #200, review round 16).
-                        per_item[item] = -2.0 * saved[item].mean(dim=0) * scale
-                    elif name == "all_positive":
-                        per_item[item] = base.reshape(-1).abs() * scale
-                    elif name == "doubled":
-                        per_item[item] = base.reshape(-1) * 2.0 * scale
-                    else:
-                        per_item[item] = base.reshape(-1) * scale
-                changes_by_block[entry["index"]] = per_item
-            module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block, True,
-                                                                     probe_state, buffer_state)
-            row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False,
-                                                             probe_state, buffer_state)
-            for place, entry in enumerate(block_entries):
                 key = entry["index"]
-                moved_row, moved_answer = module_side_rows.get(key), module_side_answers.get(key)
-                row_only, answer_only = row_only_rows.get(key), row_only_answers.get(key)
-                if moved_row is None or row_only is None:
+                parts = [readings_at[key][name] for name in names if readings_at[key].get(name)]
+                if not parts:
                     continue
-                eps = torch.finfo(puts.get(key, torch.float32)).eps
-                # The record keeps the aggregate the run read and the position that decided it, not a dict per
-                # position: a per-position retention over the whole prompt set is host memory the reading does not
-                # need, and the caller can name `keep_positions=True` to put the detail (issue #200, review round
-                # 12, review round 19).
-                read = {"perturbation": name, "signal_named": None, "positions_read": 0,
-                        # The pair is run once per perturbation per batch and read at every block the run can
-                        # interpret, so the cost does not grow with the block count (issue #200, review round 16).
-                        "probe_forwards_read": 2, "row_residual": None, "answer_residual": None,
-                        "tolerance_named": None, "rounding_named": None, "answer_rounding_named": None,
-                        "probe_can_name": True, "transmits_the_change": True, "consumer_can_name": True,
-                        "consumer_read_as": True, "propagated_nothing": True,
-                        "consumer_nothing_named": False, "consumer_can_name_nothing": False,
-                        "propagated_nothing_named": False,
-                        "decided_by_position": None, "consumer_decided_by_position": None,
-                        "read_at_each_position": [] if keep_positions else None}
-                for item in range(moved_row.shape[0]):
-                    signal = float(changes_by_block[key][item].reshape(int(streams), int(hidden)).mean(dim=0).norm())
-                    for pos in range(moved_row.shape[1]):
-                        row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
-                        rounding = rounding_at(eps, moved_row[item, pos], place)
-                        tol = min(rounding, 0.2 * signal)
-                        answer_residual = (float((moved_answer[item, pos] - answer_only[item, pos]).norm().detach())
-                                           if moved_answer is not None and answer_only is not None else None)
-                        answer_rounding = (rounding_at(eps, moved_answer[item, pos], place)
-                                           if answer_residual is not None else None)
-                        consumer_tol = (min(answer_rounding, 0.2 * signal) if answer_rounding is not None else None)
-                        # The consumer is read only when the two sides hand the norm the same row at that position:
-                        # a path that does not transmit the change moves the block's answer for that reason, not
-                        # because the module reaches somewhere else (issue #200, review round 8, review round 12).
-                        transmits = row_residual <= tol
-                        can_name = rounding <= 0.2 * signal
-                        consumer_can_name = (answer_rounding <= 0.2 * signal) if answer_rounding is not None else None
-                        consumer = (answer_residual <= consumer_tol) if (transmits and consumer_tol is not None
-                                                                        and answer_residual is not None) else None
-                        propagated = (answer_residual <= answer_rounding) if (answer_rounding is not None
-                                                                             and answer_residual is not None) else None
-                        if keep_positions:
-                            read["read_at_each_position"].append({"item": item, "position": pos,
-                                                                  "row_residual": row_residual,
-                                                                  "answer_residual": answer_residual,
-                                                                  "tolerance_named": tol, "rounding_named": rounding,
-                                                                  "answer_rounding_named": answer_rounding,
-                                                                  "consumer_tolerance_named": consumer_tol,
-                                                                  "signal_named": signal, "probe_can_name": can_name,
-                                                                  "transmits_the_change": transmits,
-                                                                  "consumer_can_name": consumer_can_name,
-                                                                  "consumer_read_as": consumer,
-                                                                  "propagated_nothing": propagated})
-                        if read["signal_named"] is None or signal < read["signal_named"]:
-                            read["signal_named"] = signal
-                        if read["row_residual"] is None or row_residual > read["row_residual"]:
-                            # The position that put the worst residual is the position that decided this reading.
-                            read["row_residual"] = row_residual
-                            read["decided_by_position"] = {"item": item, "position": pos,
-                                                           "tolerance_named": tol}
-                        if answer_residual is not None and (read["answer_residual"] is None
-                                                            or answer_residual > read["answer_residual"]):
-                            read["answer_residual"] = answer_residual
-                            read["consumer_decided_by_position"] = {"item": item, "position": pos,
-                                                                    "consumer_tolerance_named": consumer_tol}
-                        if read["tolerance_named"] is None or tol < read["tolerance_named"]:
-                            read["tolerance_named"] = tol
-                        if read["rounding_named"] is None or rounding > read["rounding_named"]:
-                            read["rounding_named"] = rounding
-                        if answer_rounding is not None and (read["answer_rounding_named"] is None
-                                                            or answer_rounding > read["answer_rounding_named"]):
-                            read["answer_rounding_named"] = answer_rounding
-                        read["positions_read"] += 1
-                        read["probe_can_name"] = read["probe_can_name"] and can_name
-                        read["transmits_the_change"] = read["transmits_the_change"] and transmits
-                        read["consumer_can_name"] = read["consumer_can_name"] and (consumer_can_name is not False)
-                        read["consumer_can_name_nothing"] = read["consumer_can_name_nothing"] or (
-                            consumer_can_name is None)
-                        # A position that names no consumer names nothing in the aggregate either, so the aggregate
-                        # does not read a missing decision as False (issue #200, review round 8, review round 12).
-                        read["consumer_read_as"] = read["consumer_read_as"] and (consumer is not False)
-                        read["consumer_nothing_named"] = read["consumer_nothing_named"] or (consumer is None)
-                        read["propagated_nothing"] = read["propagated_nothing"] and (propagated is not False)
-                        read["propagated_nothing_named"] = read["propagated_nothing_named"] or (propagated is None)
-                if read["positions_read"]:
-                    readings_at[key][name] = read
-        for module, named in buffer_state.items():
-            for name, value in named.items():
-                module._buffers[name] = value.clone()
-        torch.set_rng_state(probe_state)
-        if cuda_states is not None:
-            torch.cuda.set_rng_state_all([cuda_state])
-        for entry in block_entries:
-            key = entry["index"]
-            parts = [readings_at[key][name] for name in names if readings_at[key].get(name)]
-            if not parts:
-                continue
-            for part in parts:
-                if part["consumer_nothing_named"]:
-                    part["consumer_read_as"] = None
-                if part["consumer_can_name_nothing"]:
-                    part["consumer_can_name"] = None
-                if part["propagated_nothing_named"]:
-                    part["propagated_nothing"] = None
-            probe_pairs[key][number] = {"batch": number,
-                                        "perturbations_read": len(parts),
-                                        "positions_read": sum(part["positions_read"] for part in parts),
-                                        "probe_forwards_read": 2 * len(parts),
-                                        "row_residual": max(part["row_residual"] for part in parts),
-                                        "answer_residual": max((part["answer_residual"] for part in parts
-                                                                if part["answer_residual"] is not None), default=None),
-                                        "tolerance_named": min(part["tolerance_named"] for part in parts),
-                                        "rounding_named": max(part["rounding_named"] for part in parts),
-                                        "answer_rounding_named": max((part["answer_rounding_named"] for part in parts
-                                                                      if part["answer_rounding_named"] is not None),
-                                                                     default=None),
-                                        "signal_named": min(part["signal_named"] for part in parts),
-                                        "probe_can_name": all(part["probe_can_name"] for part in parts),
-                                        "transmits_the_change": all(part["transmits_the_change"] for part in parts),
-                                        # A perturbation that names no consumer names nothing at the batch level
-                                        # either, so the aggregate does not read a missing decision as False (issue
-                                        # #200, review round 8, review round 12, review round 19).
-                                        "consumer_can_name": (None if any(part["consumer_can_name_nothing"] for part in parts)
-                                                             else all(part["consumer_can_name"] for part in parts)),
-                                        "consumer_read_as": (None if any(part["consumer_nothing_named"] for part in parts)
-                                                            else all(part["consumer_read_as"] for part in parts)),
-                                        "propagated_nothing": (None if any(part["propagated_nothing_named"] for part in parts)
-                                                               else all(part["propagated_nothing"] for part in parts)),
-                                        # The aggregate names the worst, and the position that put it is named, so
-                                        # which position decided the reading does not disappear into the aggregate
-                                        # (issue #200, review round 12, review round 19).
-                                        "decided_by_position": [
-                                            {"perturbation": part["perturbation"], "decided_by_position": part["decided_by_position"]}
-                                            for part in parts if part["row_residual"] == max(
-                                                p["row_residual"] for p in parts)],
-                                        "consumer_decided_by_position": [
-                                            {"perturbation": part["perturbation"],
-                                             "consumer_decided_by_position": part["consumer_decided_by_position"]}
-                                            for part in parts if part["answer_residual"] is not None and
-                                            part["answer_residual"] == max(
-                                                (p["answer_residual"] for p in parts if p["answer_residual"] is not None),
-                                                default=None)],
-                                        "read_at_each_perturbation": parts}
+                for part in parts:
+                    if part["consumer_nothing_named"]:
+                        part["consumer_read_as"] = None
+                    if part["consumer_can_name_nothing"]:
+                        part["consumer_can_name"] = None
+                    if part["propagated_nothing_named"]:
+                        part["propagated_nothing"] = None
+                probe_pairs[key][number] = {"batch": number,
+                                            "perturbations_read": len(parts),
+                                            "positions_read": sum(part["positions_read"] for part in parts),
+                                            "probe_forwards_read": 2 * len(parts),
+                                            "row_residual": max(part["row_residual"] for part in parts),
+                                            "answer_residual": max((part["answer_residual"] for part in parts
+                                                                    if part["answer_residual"] is not None), default=None),
+                                            "tolerance_named": min(part["tolerance_named"] for part in parts),
+                                            "rounding_named": max(part["rounding_named"] for part in parts),
+                                            "answer_rounding_named": max((part["answer_rounding_named"] for part in parts
+                                                                          if part["answer_rounding_named"] is not None),
+                                                                         default=None),
+                                            "signal_named": min(part["signal_named"] for part in parts),
+                                            "probe_can_name": all(part["probe_can_name"] for part in parts),
+                                            "transmits_the_change": all(part["transmits_the_change"] for part in parts),
+                                            # A perturbation that names no consumer names nothing at the batch level
+                                            # either, so the aggregate does not read a missing decision as False (issue
+                                            # #200, review round 8, review round 12, review round 19).
+                                            "consumer_can_name": (None if any(part["consumer_can_name_nothing"] for part in parts)
+                                                                 else all(part["consumer_can_name"] for part in parts)),
+                                            "consumer_read_as": (None if any(part["consumer_nothing_named"] for part in parts)
+                                                                else all(part["consumer_read_as"] for part in parts)),
+                                            "propagated_nothing": (None if any(part["propagated_nothing_named"] for part in parts)
+                                                                   else all(part["propagated_nothing"] for part in parts)),
+                                            # The aggregate names the worst, and the position that put it is named, so
+                                            # which position decided the reading does not disappear into the aggregate
+                                            # (issue #200, review round 12, review round 19).
+                                            "decided_by_position": [
+                                                {"perturbation": part["perturbation"], "decided_by_position": part["decided_by_position"]}
+                                                for part in parts if part["row_residual"] == max(
+                                                    p["row_residual"] for p in parts)],
+                                            "consumer_decided_by_position": [
+                                                {"perturbation": part["perturbation"],
+                                                 "consumer_decided_by_position": part["consumer_decided_by_position"]}
+                                                for part in parts if part["answer_residual"] is not None and
+                                                part["answer_residual"] == max(
+                                                    (p["answer_residual"] for p in parts if p["answer_residual"] is not None),
+                                                    default=None)],
+                                            "read_at_each_perturbation": parts}
+
+        finally:
+            for module, named in buffer_state.items():
+                for name, value in named.items():
+                    module._buffers[name] = value.clone()
+            torch.set_rng_state(probe_state)
+            if probe_cuda_states is not None:
+                torch.cuda.set_rng_state_all(probe_cuda_states)
 
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
