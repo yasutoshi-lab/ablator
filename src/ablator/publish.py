@@ -696,6 +696,13 @@ def card_evidence(manifest: dict, arm: str | None) -> dict[str, dict[str, Any]]:
     written = max((i for i, e in enumerate(all_events)
                    if e.get("event") in ("save", "export") and e.get("status") == "ok"
                    and (e.get("details") or {}).get("format") != "adapter"), default=None)
+    # The refusal record is also read against the last write: a save or export after the eval, even of the same
+    # edit, can write other weights than the ones it measured (PR #556 review round 12).
+    producer = section_producer(evals, "refusal")
+    measured_at = next((i for i, e in enumerate(all_events) if e is producer), None)
+    if refusal.get("matched") and (written is None or measured_at is None or measured_at < written):
+        refusal = {**refusal, "matched": False,
+                   "read_as": "the refusal eval came before the save or export that wrote the artifact"}
     scored = max((i for i, e in enumerate(all_events)
                   if e.get("event") == "capability" and e.get("status") == "ok"), default=None)
     details = (all_events[scored].get("details") or {}) if scored is not None else {}

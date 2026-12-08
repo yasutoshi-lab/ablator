@@ -384,3 +384,12 @@ def test_relative_links_in_the_base_card_open_the_base_repository(tmp_path):
     assert f'<img src="{root}/resolve/{rev}/assets/b.png">' in ja
     assert "[site](https://example.org/x)" in ja and "[top](#top)" in ja
     assert "```\n[kept](LICENSE)\n```" in ja
+
+
+def test_a_refusal_eval_before_the_last_save_is_left_off(tmp_path):
+    """PR #556 review round 12: a save after the eval, even of the same edit, can write other weights."""
+    result, _, _ = run(tmp_path, events=recorded("edit", "save", "eval") + recorded("save", "capability"))
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "拒否率の記録はありますが" in ja and "| 拒否率 |" not in ja
+    assert result["base_card"]["evidence"]["refusal"]["matched"] is False
+    assert result["base_card"]["evidence"]["capability"]["matched"] is True
