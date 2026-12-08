@@ -46,6 +46,9 @@ RECORD_PARTS = {
     # The adapter a heal trains is not an edit the manifest and the direction rebuild: it is the training's own
     # output, so a cited adapter that is gone is a record the report can no longer be read back from (issue #411).
     "heal_adapter": "survives",
+    # The tensors a transplant blended cannot be rebuilt from the manifest and the direction: the strengths cannot
+    # produce a blended tensor, so a reconstruction reads them from this file (issue #469).
+    "transplant_tensors": "survives",
     "weight_artifact": "reconstructible from the manifest plus the direction file",
 }
 
@@ -155,6 +158,10 @@ def record_part(relpath: str) -> str | None:
     # and 2).
     if name.endswith(WEIGHT_SUFFIXES) and path.parts[-3:-1] == ("heal", "adapter"):
         return "heal_adapter"
+    # The file the edit keeps the transplant's tensors in (`<run>/transplant/tensors.safetensors`), read on the
+    # directory right above it as the heal adapter is (issue #469).
+    if name == "tensors.safetensors" and path.parts[-2:-1] == ("transplant",):
+        return "transplant_tensors"
     if name.endswith(WEIGHT_SUFFIXES):
         return "weight_artifact"
     return None
@@ -561,6 +568,11 @@ def recorded_measurements_missing(run_dir: Path) -> list[str]:
         if event.get("event") == "heal" and details.get("pairs") and \
                 not (run_dir / "heal" / "pairs.jsonl").exists():
             missing.append("heal/pairs.jsonl recorded by the heal event")
+    # The edit's transplant tensors are read back by every reconstruction, so a record that names the file and a run
+    # dir that no longer holds it can no longer be read back (issue #469).
+    tensors_file = ((manifest.get("edit") or {}).get("transplant_arm") or {}).get("tensors_file")
+    if tensors_file and not (run_dir / tensors_file).exists():
+        missing.append(f"{tensors_file} recorded by the edit")
     return missing
 
 

@@ -682,6 +682,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                                 direction_source=(
                                                                     f"the direction file the run named ({t_direction})"
                                                                     if t_direction else None))
+            # The routing reading measures the shift on the model it holds, so it keeps no tensor file: the record
+            # names the tensors by hash and says they were not kept (issue #469).
+            transplant_record = transplant_arm.keep_tensors(transplant_record, None)
             # The transplant is a weight write, so the after reading runs on the model the intervention left. There is no
             # hook side to attach here (issue #136).
         # The hook path writes no weight, so the after reading has to run through the hook the intervention named. Without
@@ -2742,6 +2745,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                                              "put it. The arm scores each layer's row against this "
                                                              "one vector, so a layer past the direction's layer is "
                                                              "not read as scored on its own direction (issue #136)"))
+    # The blended tensors are kept in the run's tensors file, not in the manifest: the record names each one by key,
+    # shape, dtype and hash, and a reconstruction reads them back from the file (issue #469).
+    transplant_record = transplant_arm.keep_tensors(transplant_record, run_dir)
     transplant_record["classification_named_by"] = (
         f"the flag the run named ({args.transplant_classification})"
         if getattr(args, "transplant_classification", None) else "the run named no arm on the transplant")
@@ -3953,7 +3959,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # back on the model this call measures. A record that names a tensor this model does not carry is not
             # the edit the record describes, and the call stops before it reads rates off a different model
             # (issue #136, review round 3).
-            replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}))
+            replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}),
+                                                                               run_dir=run_dir)
             # The check is read after both replays: a blended tensor is not something the strengths can produce, so
             # the write is called a reproduction of the record only when this call put the recorded tensors back on
             # the model it measures (issue #136, review round 4).
@@ -5417,9 +5424,19 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # under a picked axis is not the tensor the intervention wrote (issue #136, review round 3).
     transplant_block = (edit_cfg.get("transplant_arm") or {}).get("layers") or {}
     recorded_transplant: dict[str, dict] = {}
+    # The tensors are read from the run's tensors file the record names, checked against the hash each entry names;
+    # a record written before issue #469 holds them as values (issue #469).
+    tensors_file = (edit_cfg.get("transplant_arm") or {}).get("tensors_file")
+    opened: dict = {}
+    transplant_unread: list[dict] = []
     for entry in transplant_block.values():
-        for expert, values in (entry.get("tensors_written") or {}).items():
+        for expert, named_values in (entry.get("tensors_written") or {}).items():
             number = int(expert)
+            values, why = transplant_arm.recorded_tensor(named_values, run_dir, tensors_file, opened)
+            if values is None:
+                transplant_unread.append({"layer": entry.get("layer"), "expert": number, "named_as": why})
+                continue
+            values = values.reshape(-1)
             # The record is read back from JSON, where an expert key is text, so both spellings are read: a number
             # the record put is not the same as a key the file serialized (issue #134, #136, review round 3).
             experts_named = entry.get("parameters_named_by_expert") or {}
@@ -5437,6 +5454,17 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
             # number, and the record names which side decided it (issue #136, review round 3).
             block = recorded_transplant.setdefault(name, {"axis": axis, "axis_named_by": phrase, "experts": {}})
             block["experts"][number] = values
+    if transplant_unread:
+        # A tensor the record names that this call cannot read is not a tensor it can put back, so nothing is
+        # written and the event names which ones (issue #469).
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", **loaded, reproduced_recorded_edit=False,
+                                  transplant_not_read=transplant_unread,
+                                  reason="the record names tensors the transplant wrote that this call could not "
+                                         "read from the run's tensors file, so it wrote no artifact")
+        print(f"REFUSED: the shard path cannot read tensors the transplant record names: {transplant_unread} "
+              "(issue #469)")
+        return False
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
@@ -5773,7 +5801,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         # the way the evaluation's reconstruction puts them back. The reproduction is read after the write: a
         # record that blended a tensor this call did not put back is not the edit the artifact would carry
         # (issue #467, issue #136).
-        replayed_transplant = transplant_arm.replay_recorded_transplant(model, edit_cfg)
+        replayed_transplant = transplant_arm.replay_recorded_transplant(model, edit_cfg, run_dir=run_dir)
         blended = any(entry.get("blended") for entry in
                       ((edit_cfg.get("transplant_arm") or {}).get("layers") or {}).values())
         if blended and not reproduced_recorded_edit(

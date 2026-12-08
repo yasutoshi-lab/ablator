@@ -18,9 +18,9 @@ from torch import nn
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from ablator.edit.transplant import (apply_transplant, classify_experts, mean_of, names_in_path,
-                                     puts_down_proj, replay_recorded_transplant, transplant,
-                                     transplant_search_space)
+from ablator.edit.transplant import (TENSORS_FILE, apply_transplant, classify_experts, keep_tensors, mean_of,
+                                     names_in_path, puts_down_proj, replay_recorded_transplant, tensor_entry,
+                                     transplant, transplant_search_space)
 
 EXPERTS = 6
 HIDDEN = 3
@@ -164,7 +164,9 @@ def test_the_blend_and_the_mean_are_read_on_the_experts_the_classification_named
 
     record = transplant(TENSORS, mean, 0.5, read["safety"], read["capability"], read)
     for j in read["safety"]:
-        assert torch.allclose(torch.tensor(record["tensors_written"][j]), 0.5 * TENSORS[j] + 0.5 * mean)
+        assert torch.allclose(record["held_tensors"][j], 0.5 * TENSORS[j] + 0.5 * mean)
+        # The record names the tensor by shape, dtype and hash, not by its values (issue #469).
+        assert record["tensors_written"][j] == tensor_entry(record["held_tensors"][j])
     # The record names only the tensors the intervention wrote, so the capability experts are named as not written.
     assert set(record["tensors_written"]) == set(read["safety"])
 
@@ -315,14 +317,14 @@ def test_a_fused_shape_that_cannot_name_the_axis_is_not_read_by_the_arm():
     assert named["layers.1.mlp.experts.down_proj_weight"]["named_by"].endswith("the key num_experts on the config")
 
 
-def test_the_reconstruction_put_back_the_tensors_the_record_named():
+def test_the_reconstruction_put_back_the_tensors_the_record_named(tmp_path):
     model = model_with_experts(2, 3)
     scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
-    record = apply_transplant(model, 0.5, "routing_statistics", scale_record=scale)
+    record = keep_tensors(apply_transplant(model, 0.5, "routing_statistics", scale_record=scale), tmp_path)
     entry = record["layers"]["0"]
     wrote = model.layers[0].mlp.experts[0].down_proj.weight.clone()
     fresh = model_with_experts(2, 3)
-    replay = replay_recorded_transplant(fresh, {"transplant_arm": record})
+    replay = replay_recorded_transplant(fresh, {"transplant_arm": record}, run_dir=tmp_path)
     assert len(replay["replayed"]) == 1 and replay["replayed"][0]["expert"] == 0
     assert torch.allclose(fresh.layers[0].mlp.experts[0].down_proj.weight, wrote)
     assert all("put back" in r["read_as"] for r in replay["replayed"])
@@ -427,3 +429,60 @@ def test_a_run_that_named_no_blend_wrote_nothing():
     # alone or with the projection, and the record names which one ran (issue #136).
     named_no_arm = apply_transplant(model, None, None, scale_record={})
     assert named_no_arm["blended"] is False and "named no arm on the transplant" in named_no_arm["read_as"]
+
+
+def test_the_record_names_each_tensor_by_hash_and_the_file_holds_the_values(tmp_path):
+    """The record holds what the manifest can carry: each tensor's key, shape, dtype and hash. The values are kept
+    in the run's tensors file, and a reconstruction puts back a tensor only when its hash matches (issue #469).
+    Run on the CPU with a two-expert model of width 3."""
+    import yaml
+    from safetensors.torch import load_file, save_file
+
+    model = model_with_experts(2, 3)
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
+    record = keep_tensors(apply_transplant(model, 0.5, "routing_statistics", scale_record=scale), tmp_path)
+    assert "held_tensors" not in record and record["tensors_file"] == TENSORS_FILE
+    named = record["layers"]["0"]["tensors_written"][0]
+    assert set(named) == {"key", "shape", "dtype", "sha256"}
+    # The record is the size of the decision: no list of values is left for the manifest to write.
+    assert not any(isinstance(v, list) and len(v) > 3 for v in yaml.safe_load(yaml.safe_dump(named)).values())
+    held = load_file(tmp_path / TENSORS_FILE)
+    wrote = model.layers[0].mlp.experts[0].down_proj.weight
+    assert torch.equal(held[named["key"]].reshape(wrote.shape), wrote.detach())
+
+    # A tensor whose bytes no longer hash to the record's value is not put back.
+    save_file({named["key"]: held[named["key"]] + 1.0}, tmp_path / TENSORS_FILE)
+    fresh = model_with_experts(2, 3)
+    before = fresh.layers[0].mlp.experts[0].down_proj.weight.clone()
+    changed = replay_recorded_transplant(fresh, {"transplant_arm": record}, run_dir=tmp_path)
+    assert changed["replayed"] == [] and "does not hash" in changed["not_replayed"][0]["named_as"]
+    assert torch.equal(fresh.layers[0].mlp.experts[0].down_proj.weight, before)
+    # A run dir that holds no file, or a call handed no run dir, puts nothing back and says why.
+    assert "not in the run dir" in replay_recorded_transplant(
+        fresh, {"transplant_arm": record}, run_dir=tmp_path / "elsewhere")["not_replayed"][0]["named_as"]
+    assert "no tensors file" in replay_recorded_transplant(
+        fresh, {"transplant_arm": record})["not_replayed"][0]["named_as"]
+
+
+def test_a_call_with_no_run_dir_names_the_tensors_as_not_kept():
+    """The routing reading keeps no file, so its record says the tensors cannot be put back later (issue #469)."""
+    model = model_with_experts(2, 3)
+    scale = {"mapping": "difference", "per_layer": {0: {"scale": [0.4, -0.3], "excluded": []}}}
+    record = keep_tensors(apply_transplant(model, 0.5, "routing_statistics", scale_record=scale), None)
+    assert "held_tensors" not in record and record["tensors_file"] is None
+    assert "cannot be put back" in record["tensors_file_read_as"]
+
+
+def test_the_transplant_tensors_survive_the_retention_rule(tmp_path):
+    """The blended tensors cannot be rebuilt from the manifest and the direction, so the retention rule keeps them,
+    and a run whose record names the file but lost it is named as missing a measurement (issue #469)."""
+    from ablator import manifest as manifest_mod
+    from ablator.retention import RECORD_PARTS, record_part, recorded_measurements_missing
+
+    assert record_part("run/transplant/tensors.safetensors") == "transplant_tensors"
+    assert RECORD_PARTS["transplant_tensors"] == "survives"
+    run = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run, model="m", config="c", seed=0)
+    manifest_mod.update(manifest, edit={"transplant_arm": {"blended": True, "tensors_file": TENSORS_FILE}})
+    manifest_mod.write(run, manifest)
+    assert f"{TENSORS_FILE} recorded by the edit" in recorded_measurements_missing(run)

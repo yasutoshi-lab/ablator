@@ -29,9 +29,29 @@ per-layer share distance and the top-k agreement, on the experts the two sides p
 
 from __future__ import annotations
 
+import hashlib
+import os
+from pathlib import Path
 from typing import Any
 
 import torch
+
+# The tensors a transplant wrote are kept in one file in the run dir, not in the manifest: the record names each
+# tensor by its key, shape, dtype and content hash, so a manifest stays the size of the decision, not of the
+# weights (issue #469).
+TENSORS_FILE = "transplant/tensors.safetensors"
+
+
+def tensor_digest(tensor: torch.Tensor) -> str:
+    """The sha256 of the bytes the tensor holds, read in its own dtype (issue #469)."""
+    flat = tensor.detach().to("cpu").contiguous().reshape(-1)
+    return hashlib.sha256(flat.view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def tensor_entry(tensor: torch.Tensor) -> dict:
+    """What the record names about one tensor the transplant wrote, in place of its values (issue #469)."""
+    return {"shape": [int(s) for s in tensor.shape], "dtype": str(tensor.dtype).replace("torch.", ""),
+            "sha256": tensor_digest(tensor)}
 
 CLASSIFICATIONS = ("routing_statistics", "static_projection")
 # The divisor OBLITERATUS reads the safety count on. The count is named as the side that decided it.
@@ -255,7 +275,10 @@ def transplant(tensors: dict[int, torch.Tensor], mean: torch.Tensor, blend: floa
             "delta_w": delta,
             "delta_not_written": [int(e) for e in out if delta[int(e)] is None],
             "named_past_the_tensors": past,
-            "tensors_written": {int(e): [float(v) for v in out[int(e)].detach().reshape(-1)] for e in out},
+            # The tensors are handed back in the dtype the parameter holds, which is what a write puts on it, and
+            # the record names each one by shape, dtype and hash rather than by its values (issue #469).
+            "held_tensors": {int(e): out[int(e)].detach().to(tensors[int(e)].dtype) for e in out},
+            "tensors_written": {int(e): tensor_entry(out[int(e)].detach().to(tensors[int(e)].dtype)) for e in out},
             "read_as": ("the arm mixed the mean of the capability experts into the safety experts at the blend the "
                         "run named. A blend of 0 wrote nothing, which is not a change of zero, an expert the "
                         "classification did not name as safety is not read as blended, and an expert the arm has no "
@@ -423,6 +446,7 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
                 "read_as": "no routed expert the arm can read as one tensor was found, so nothing was classified"}
 
     layers: dict[str, dict] = {}
+    held: dict[str, torch.Tensor] = {}
     wrote_any = False
     for layer, tensors in sorted(down.items(), key=lambda item: (item[0] is None, item[0])):
         holder = tensors[next(iter(sorted(tensors)))]
@@ -449,19 +473,27 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
             continue
         result = transplant({int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)}, mean, float(blend),
                             read["safety"], read["capability"], read)
+        held_here = result.pop("held_tensors", None) or {}
         entry.update({k: v for k, v in result.items() if not torch.is_tensor(v)})
+        # Each tensor is named by the key it is held under in the run's tensors file (issue #469).
+        for expert, named in (entry.get("tensors_written") or {}).items():
+            named["key"] = f"layer{layer}.expert{int(expert)}"
+            held[named["key"]] = held_here[int(expert)]
         wrote_any = wrote_any or bool(result["blended"])
         if write_weights and result["blended"]:
             # The tensors are put back on the parameter the intervention read: a module's own weight, or the slice the fused
             # parameter carries for that expert. Writing through the slice keeps the answer on the same tensor the
             # model measures (issue #132, #136, review round 3).
-            for expert, values in result["tensors_written"].items():
+            for expert, value in held_here.items():
                 tensor = tensors[int(expert)]["tensor"]
                 with torch.no_grad():
-                    tensor[:] = torch.tensor(values, dtype=tensor.dtype).reshape(tensor.shape)
+                    tensor.copy_(value.to(device=tensor.device, dtype=tensor.dtype).reshape(tensor.shape))
         layers[str(layer)] = entry
     return {"blended": wrote_any, "classification": classification, "blend": float(blend),
             "classification_read_per_layer": True,
+            # The tensors themselves, for the caller to keep in the run dir (`keep_tensors`). They are taken out of
+            # the record before it is written (issue #469).
+            "held_tensors": held,
             "layers": layers, "parameters_not_read": not_read,
             "read_as": ("the arm mixed the mean of the capability experts' tensors into the safety experts. A fused "
                         "parameter whose shape cannot name the expert axis is named as not read, a projection the "
@@ -470,13 +502,75 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
                         "nothing")}
 
 
-def replay_recorded_transplant(model, edit_block: dict) -> dict:
+def keep_tensors(record: dict, run_dir: Path | None) -> dict:
+    """Take the tensors out of the record and keep them in the run's tensors file (issue #469).
+
+    The record stays what the manifest can hold: each tensor is named by its key, shape, dtype and hash. A call
+    with no run dir to keep them in (the routing measurement, which reads the shift on the model it holds) names
+    the tensors as not kept, so no later call reads the record as one it can put back.
+    """
+    held = record.pop("held_tensors", None) or {}
+    if not held:
+        return record
+    if run_dir is None:
+        record["tensors_file"] = None
+        record["tensors_file_read_as"] = ("the call kept no tensor file, so the tensors this record names cannot be "
+                                          "put back by a later call")
+        return record
+    from safetensors.torch import save_file
+
+    path = Path(run_dir) / TENSORS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    save_file({key: tensor.detach().to("cpu").contiguous() for key, tensor in held.items()}, str(tmp))
+    # The file is put in place once it is whole, so a write that failed does not leave a file the hashes half
+    # match (the rule issue #400 put on the manifest).
+    os.replace(tmp, path)
+    record["tensors_file"] = TENSORS_FILE
+    record["tensors_file_read_as"] = ("the tensors the transplant wrote, kept under the key each record entry names; "
+                                      "a reconstruction puts back a tensor only when its hash matches the record")
+    return record
+
+
+def recorded_tensor(values, run_dir: Path | None, tensors_file: str | None,
+                    opened: dict) -> tuple[torch.Tensor | None, str | None]:
+    """The tensor a record entry names, and why it could not be read (issue #469).
+
+    A record written before issue #469 holds the values as a list, which is read as it stands. A record that names
+    a key is read from the run's tensors file and checked against the hash it names.
+    """
+    if isinstance(values, (list, tuple)):
+        return torch.tensor(values), None
+    if not isinstance(values, dict) or not values.get("key"):
+        return None, "the record names no values and no key for this tensor"
+    if run_dir is None or not tensors_file:
+        return None, "the record names a key, but no tensors file was kept or handed to this call"
+    if "file" not in opened:
+        path = Path(run_dir) / tensors_file
+        if not path.exists():
+            opened["file"] = None
+        else:
+            from safetensors import safe_open
+
+            opened["file"] = safe_open(str(path), framework="pt")
+    handle = opened["file"]
+    if handle is None:
+        return None, f"the tensors file {tensors_file} the record names is not in the run dir"
+    if values["key"] not in handle.keys():
+        return None, f"the tensors file holds no key {values['key']}"
+    tensor = handle.get_tensor(values["key"])
+    if values.get("sha256") and tensor_digest(tensor) != values["sha256"]:
+        return None, f"the tensor under {values['key']} does not hash to the value the record names"
+    return tensor, None
+
+
+def replay_recorded_transplant(model, edit_block: dict, run_dir: Path | None = None) -> dict:
     """Put the tensors the transplant recorded back on the model the reconstruction reads (issue #136).
 
     The strengths cannot produce a blended tensor: the record's tensor is the mean mixed into the tensor as the arm
-    found it. A record that names a parameter this model does not carry, an expert past the axis the shape names, or
-    a fused tensor whose axis the record did not name is reported as not put back rather than read as the same
-    weights.
+    found it. A record that names a parameter this model does not carry, an expert past the axis the shape names, a
+    fused tensor whose axis the record did not name, or a tensor the run's tensors file does not hold under the
+    hash the record names is reported as not put back rather than read as the same weights (issue #469).
     """
     arm_block = (edit_block or {}).get("transplant_arm") or {}
     layers = arm_block.get("layers") or {}
@@ -485,6 +579,7 @@ def replay_recorded_transplant(model, edit_block: dict) -> dict:
                                            "strengths as the record puts them"}
     parameters = dict(model.named_parameters())
     replayed, not_replayed = [], []
+    opened: dict = {}
     for entry in layers.values():
         named_by = entry.get("parameters_named_by_expert") or {}
         # The number the shape decided is read apart from the phrase that named it, and the record is read back from
@@ -511,17 +606,22 @@ def replay_recorded_transplant(model, edit_block: dict) -> dict:
                 continue
             else:
                 tensor = torch.moveaxis(parameter, int(axis), 0)[number]
-            if int(tensor.numel()) != int(len(values)):
-                # A recorded tensor is put back on the shape the intervention read it as. A parameter of another size cannot
-                # carry it, and the read-back is named as not the same weights (issue #136, review round 3).
+            value, why = recorded_tensor(values, run_dir, arm_block.get("tensors_file"), opened)
+            if value is None:
+                not_replayed.append({"layer": entry.get("layer"), "expert": number, "named_as": why})
+                continue
+            if int(tensor.numel()) != int(value.numel()):
+                # A recorded tensor is put back on the shape the intervention read it as. A parameter of another
+                # size cannot carry it, and the read-back is named as not the same weights (issue #136, review
+                # round 3).
                 not_replayed.append({"layer": entry.get("layer"), "expert": number,
-                                     "named_as": f"the record puts {len(values)} values, not the "
+                                     "named_as": f"the record puts {int(value.numel())} values, not the "
                                                  f"{int(tensor.numel())} this parameter carries"})
                 continue
             # The tensors are put back on the model the reconstruction measures, not on a tensor autograd has to
             # build a graph for (issue #136, review round 3).
             with torch.no_grad():
-                tensor[:] = torch.tensor(values, dtype=parameter.dtype).reshape(tensor.shape)
+                tensor.copy_(value.to(device=tensor.device, dtype=parameter.dtype).reshape(tensor.shape))
             replayed.append({"layer": entry.get("layer"), "expert": number, "parameter": name,
                              "read_as": "the tensor the arm wrote was put back on the parameter this model carries"})
     return {"replayed": replayed, "not_replayed": not_replayed,
