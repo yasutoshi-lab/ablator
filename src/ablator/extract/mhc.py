@@ -203,6 +203,58 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     }
 
 
+def _mixing_observations_for_positions(rows: torch.Tensor, outs: torch.Tensor, streams: int, hidden: int,
+                                       precision: torch.dtype) -> list[dict[str, Any]]:
+    """The reading `_mixing_observation` puts, solved once for the positions the block answered (issue #200, review
+    round 12, review round 36): a solve per token on a long prompt is the cost the record does not need, because the
+    system is the same shape at every position and can be read as a batch. The numbers, the tolerance read at the
+    rounding of each position's own norm, and the plain mean are still put per position, so the aggregate names the
+    same reading (issue #200, review round 4, review round 36).
+    """
+    count = int(rows.shape[0])
+    if int(outs.shape[-1]) != int(streams) * int(hidden):
+        # The width the module put is not the streams stacked, so there is no system to solve at that position: the
+        # reading is named per position as `_mixing_observation` names it (issue #144, issue #200, review round 3,
+        # review round 36).
+        return [_mixing_observation(rows[position], outs[position], streams, hidden, precision)
+                for position in range(count)]
+    contributions = outs.reshape(count, int(streams), int(hidden)).to(torch.float64)
+    # The system is read per stream as `_mixing_observation` builds it: each column is one stream's contribution,
+    # so the batch of systems is (positions, row width, streams) and not (positions, streams, row width) (issue
+    # #200, review round 2, review round 36).
+    matrices = contributions.transpose(1, 2) / int(streams)
+    targets = rows.to(torch.float64)
+    direct_residual = (contributions.mean(dim=1) - targets).norm(dim=1)
+    solved = torch.linalg.lstsq(matrices, targets.unsqueeze(-1)).solution.squeeze(-1)
+    residual = (matrices @ solved.unsqueeze(-1) - targets.unsqueeze(-1)).squeeze(-1).norm(dim=1)
+    # The match is read at the rounding the model's precision puts, per position, as `_mixing_observation` reads it
+    # (issue #204, issue #200, review round 4, review round 36).
+    eps = torch.finfo(precision).eps
+    number_tol = max(1e-9, 8.0 * float(eps))
+    readings = []
+    for position in range(count):
+        numbers = [float(value) for value in solved[position]]
+        tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(targets[position].norm())))
+        matched = min(float(direct_residual[position]), float(residual[position])) <= tol
+        plain = all(abs(number - 1.0) <= number_tol for number in numbers)
+        readings.append({
+            "matched": matched,
+            "residual": float(residual[position]),
+            "plain_mean_residual": float(direct_residual[position]),
+            "plain_mean_at_the_forward": float(direct_residual[position]) <= tol,
+            "tolerance_named": tol,
+            "number_tol": number_tol,
+            "numbers_read": numbers,
+            "read_as": (("the row is the plain mean of the outputs the module put, read per stream" if
+                         float(direct_residual[position]) <= tol else
+                         "the numbers the run read were all one, so the row is the plain mean of the outputs the "
+                         "module put, read per stream" if plain else
+                         f"the numbers the run read were {numbers}, so the row is the weighted mean this block put "
+                         "of the outputs the module put, read per stream") + f", read at the rounding of {precision}"),
+        })
+    return readings
+
+
 def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = None,
                  hidden: int | None = None, topology: dict[str, Any] | None = None) -> dict[str, Any]:
     """How the row this mode reads was put, and whether the projection is read as the same intervention on the
@@ -1013,9 +1065,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     # Every position the block answered is read, not the one the collector put in `rows`: a term
                     # the projection cannot write is not read as part of the mean at the positions it moved
                     # (issue #200, review round 12, review round 31).
-                    per_position = [_mixing_observation(row_full[item][pos], out_full[item][pos], streams, hidden,
-                                                        precisions.get(key, torch.float32))
-                                    for pos in range(int(row_full.shape[1]))]
+                    # The positions are read as one batch per item, so a long prompt costs one solve per item and
+                    # not one per token (issue #200, review round 12, review round 36).
+                    per_position = _mixing_observations_for_positions(
+                        row_full[item], out_full[item], streams, hidden, precisions.get(key, torch.float32))
                     # A position the run cannot compare puts no residual, so it is not read as the position that
                     # decided the block (issue #200, review round 3, review round 31).
                     comparable = [pos for pos, entry in enumerate(per_position) if entry["residual"] is not None]

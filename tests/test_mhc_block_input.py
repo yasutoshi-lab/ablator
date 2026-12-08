@@ -2911,3 +2911,35 @@ def test_an_empty_block_mapping_is_honoured_by_a_shared_direction(tiny_model_and
         assert "the record put no row from this block" in got["left_unwritten"][0]["named_by"], got
     finally:
         hook.remove()
+
+
+def test_the_batched_observation_reads_the_same_numbers_as_the_per_position_solve():
+    """Solving the system once for the positions is a performance reading, not a different one: the numbers, the
+    tolerance at each position's own rounding, and the match are the same as the per-token solve, and a width that
+    is not the streams stacked is still named per position (issue #200, review round 2, review round 4, review
+    round 36)."""
+    rows = torch.randn(5, 4).to(torch.float32)
+    outs = torch.randn(5, 8).to(torch.float32)
+    batched = mhc._mixing_observations_for_positions(rows, outs, 2, 4, torch.float32)
+    per_position = [mhc._mixing_observation(rows[position], outs[position], 2, 4, torch.float32)
+                    for position in range(5)]
+    assert len(batched) == 5, batched
+    for read, single in zip(batched, per_position):
+        assert read["matched"] == single["matched"] and read["plain_mean_at_the_forward"] == \
+            single["plain_mean_at_the_forward"], (read, single)
+        assert abs(read["residual"] - single["residual"]) < 1e-9, (read, single)
+        assert abs(read["plain_mean_residual"] - single["plain_mean_residual"]) < 1e-9, (read, single)
+        assert read["tolerance_named"] == single["tolerance_named"] and read["number_tol"] == single["number_tol"], \
+            (read, single)
+        assert all(abs(read_number - single_number) < 1e-9 for read_number, single_number in
+                   zip(read["numbers_read"], single["numbers_read"])), (read, single)
+
+    # The batch cannot be read when the module's output is not the streams stacked at the row width: the positions
+    # are named per position instead of solved against a shape the run cannot interpret (issue #144, issue #200,
+    # review round 3, review round 36).
+    wide = torch.randn(5, 12).to(torch.float32)
+    batched_wide = mhc._mixing_observations_for_positions(rows, wide, 2, 4, torch.float32)
+    single_wide = [mhc._mixing_observation(rows[position], wide[position], 2, 4, torch.float32)
+                   for position in range(5)]
+    assert batched_wide == single_wide, (batched_wide, single_wide)
+    assert "not the stream count" in batched_wide[0]["read_as"], batched_wide
