@@ -2541,16 +2541,15 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
     the record never measured onto the saved weights (issue #140, review round 1).
     """
     from .weights import resolve_gammas
-    from .input_gain import input_gains_for
+    from .input_gain import gains_from_record
 
     num_layers = len(kernel_weights)
     skip = set(excluded or [])
-    # The gain the record's classification read per module (issue #508). A record with no rule version is rebuilt on
-    # the formula issue #144 wrote, so no gain is put on it here.
+    # The gain the record's classification put per module (issue #508). This is the rebuild path, so the reading is
+    # taken from the record, not read again on the model: a record with no rule version, or one that named `ignore`,
+    # puts nothing here and the weights written are the ones the record names.
     block = modules.get("input_gain") or {}
-    width, _ = hidden_size_from(getattr(model, "config", None))
-    gains = (input_gains_for(model, modules.get("attn_in") or [], int(width), block.get("mode") or "ignore")
-             if width is not None else {})
+    gains = gains_from_record(model, modules, modules.get("attn_in") or [])
     return apply_edit(
         model, direction,
         attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers) if i not in skip},
