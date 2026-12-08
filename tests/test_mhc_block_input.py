@@ -1010,7 +1010,7 @@ def test_the_probe_costs_two_forwards_per_perturbation_per_batch_not_per_block(t
     assert all(entry["path_read_at_the_probe"]["perturbations_read"] == 4 for entry in read["mixing_named_by"]), read
     assert all(entry["path_read_at_the_probe"]["batches_read"] == 1 for entry in read["mixing_named_by"]), read
     assert all(entry["path_read_at_the_probe"]["probe_forwards_read"] == 8 for entry in read["mixing_named_by"]), read
-    assert "the change is put at every block" in read["probe_named_by"], read["probe_named_by"]
+    assert "change is put at every block" in read["probe_named_by"], read["probe_named_by"]
     assert all(entry["mean"]["projection_commutes_with_the_mean"] is True for entry in read["mixing_named_by"]), read
 
     no_probe = mhc.collect_block_inputs(three, tokenizer, _sets(), batch_size=2, probe=False)
@@ -1586,7 +1586,8 @@ def test_the_probe_reads_the_pair_at_the_mode_the_caller_put_with_the_same_draw(
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["read_as_linear"] is True, probe
     assert model.training is True, model
-    assert read["probe_read_at_mode"].startswith("the mode the caller put on the model: training"), read
+    assert read["probe_read_at_mode"] == "training", read
+    assert "the mode the caller put on the model when the run collected: training" in read["probe_read_at_mode_named_by"], read
     assert "at the mode the caller put" in probe["linearity_read_as"], probe
     # The pair puts the caller's random state back after it, so the run's randomness is not consumed by the probe.
     before = torch.get_rng_state()
