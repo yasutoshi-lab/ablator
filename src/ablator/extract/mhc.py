@@ -94,33 +94,47 @@ def _named_part(block, names: tuple[str, ...], kind) -> tuple[str, Any] | None:
     return None
 
 
-def contents_differ(original, snapshot) -> bool:
+def contents_differ(original, snapshot, seen: set[tuple[int, int]] | None = None) -> bool:
         # The contents are read element by element: comparing a container that holds tensors with `!=` puts a
         # tensor the run cannot read as one answer, so the run reads each part at its own shape (issue #200, review
         # round 42).
+        if type(original) is not type(snapshot):
+            # A value put at another kind is not read as the state the run read at that name, so the record is read
+            # as stale instead of raising on the shape of the copy (issue #200, review round 49).
+            return True
+        if isinstance(original, (list, dict, tuple)) or (hasattr(original, "__dict__")
+                                                         and not isinstance(original, nn.Module)):
+            # A container can carry itself, so the run reads each pair once: a pair it already read is not read as a
+            # change, and the walk does not go around the cycle again (issue #200, review round 42, review round 49).
+            if seen is None:
+                seen = set()
+            pair = (id(original), id(snapshot))
+            if pair in seen:
+                return False
+            seen.add(pair)
         if isinstance(original, torch.Tensor):
             return original is not snapshot and not torch.equal(original, snapshot)
         if isinstance(original, list):
-            return len(original) != len(snapshot) or any(contents_differ(one, other)
-                                                          for one, other in zip(original, snapshot))
+            return len(original) != len(snapshot) or any(contents_differ(one, other, seen)
+                                                         for one, other in zip(original, snapshot))
         if isinstance(original, dict):
             # A key can be replaced without changing the length, so the names are read before the values
             # (issue #200, review round 42, review round 43).
             if set(original) != set(snapshot):
                 return True
-            return any(contents_differ(original[key], snapshot[key]) for key in original)
+            return any(contents_differ(original[key], snapshot[key], seen) for key in original)
         if isinstance(original, set):
             return original != snapshot
         if isinstance(original, tuple):
             # A tuple cannot be written at itself, so the parts are read one by one: a part the run can put back at
             # its own object is read as a change, and comparing a tuple that holds a tensor with `!=` would put one
             # answer for the whole tuple (issue #200, review round 42, review round 44).
-            return len(original) != len(snapshot) or any(contents_differ(one, other)
+            return len(original) != len(snapshot) or any(contents_differ(one, other, seen)
                                                          for one, other in zip(original, snapshot))
         if hasattr(original, "__dict__") and hasattr(snapshot, "__dict__"):
             # An object whose state is its instance dict is read at that state, not at the copy's identity
             # (issue #200, review round 42, review round 43).
-            return contents_differ(original.__dict__, snapshot.__dict__)
+            return contents_differ(original.__dict__, snapshot.__dict__, seen)
         return original is not snapshot and original != snapshot
 
 
@@ -240,18 +254,22 @@ def pair_ids(node) -> set[int]:
     return found
 
 
-def put_pair_at_its_object(node) -> set[int]:
+def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> set[int]:
     """Put the run's copy back at the object the model carries, and answer the objects it put at (issue #200, review
-    round 24, review round 42, review round 45, review round 46).
+    round 24, review round 42, review round 45, review round 46, review round 49).
 
     The contents are put at the objects, not at the names, so a model that reads the same object under another name
     keeps it. A part the run read as its own pair is put back at its own identity, so a reference the caller holds
-    outside the container keeps that object instead of the copy the run put in its place. A slot the probe removed is
-    put back at the slot the run read it at, not reached at an index the container no longer carries. A tuple is put
-    back at the objects inside it, because the run cannot write the tuple itself (issue #200, review round 44).
+    outside the container keeps that object instead of the copy the run put in its place. A slot that points back at
+    a pair the run already read is kept as the object it carries, so a cycle is not replaced by the copy. A slot the
+    probe removed is put back at the slot the run read it at, not reached at an index the container no longer
+    carries. A tuple is put back at the objects inside it, because the run cannot write the tuple itself (issue #200,
+    review round 44).
     """
+    if seen is None:
+        seen = set()
     obj, copies, children = node
-    if not contents_differ(obj, copies):
+    if not contents_differ(obj, copies, seen):
         return set()
     put_at = {id(obj)}
     if isinstance(obj, torch.Tensor):
@@ -259,22 +277,28 @@ def put_pair_at_its_object(node) -> set[int]:
     elif isinstance(obj, list):
         for index, value in enumerate(copies):
             child = children.get(index)
-            target = child[0] if child is not None else value
-            if index < len(obj):
-                obj[index] = target
-            else:
-                obj.append(target)
             if child is not None:
-                put_at |= put_pair_at_its_object(child)
+                if index < len(obj):
+                    obj[index] = child[0]
+                else:
+                    obj.append(child[0])
+                put_at |= put_pair_at_its_object(child, seen)
+            elif index < len(obj):
+                if contents_differ(obj[index], value, seen):
+                    obj[index] = value
+            else:
+                obj.append(value)
         del obj[len(copies):]
     elif isinstance(obj, dict):
         for key in set(obj) - set(copies):
             del obj[key]
         for key, value in copies.items():
             child = children.get(key)
-            obj[key] = child[0] if child is not None else value
             if child is not None:
-                put_at |= put_pair_at_its_object(child)
+                obj[key] = child[0]
+                put_at |= put_pair_at_its_object(child, seen)
+            elif key in obj and contents_differ(obj[key], value, seen):
+                obj[key] = value
     elif isinstance(obj, set):
         obj.clear()
         obj.update(copies)
@@ -282,15 +306,17 @@ def put_pair_at_its_object(node) -> set[int]:
         for index, value in enumerate(copies):
             child = children.get(index)
             if child is not None:
-                put_at |= put_pair_at_its_object(child)
+                put_at |= put_pair_at_its_object(child, seen)
     elif hasattr(obj, "__dict__"):
         for key in set(obj.__dict__) - set(copies.__dict__):
             del obj.__dict__[key]
         for key, value in copies.__dict__.items():
             child = children.get(key)
-            obj.__dict__[key] = child[0] if child is not None else value
             if child is not None:
-                put_at |= put_pair_at_its_object(child)
+                obj.__dict__[key] = child[0]
+                put_at |= put_pair_at_its_object(child, seen)
+            elif key in obj.__dict__ and contents_differ(obj.__dict__[key], value, seen):
+                obj.__dict__[key] = value
     return put_at
 
 
@@ -899,6 +925,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "read_as_not_put_back": set(),
         "read_as_no_state_before_the_probe": set(),
         "buffers_read_as_no_state_before_the_probe": set(),
+        "buffers_put_back_at_the_object": set(),
         "answered_through_getattr": set(),
         "read_as_unavailable": set(),
         "aliases_read_at_the_same_object": {},
@@ -917,20 +944,22 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # review round 39, review round 40).
         path_of = {module: path for path, module in attributes}
         for module, named in buffers.items():
-            for name, value in named.items():
-                if not isinstance(value, torch.Tensor):
+            for name, (original, copies) in named.items():
+                if not isinstance(original, torch.Tensor):
                     # A buffer the run read as nothing put is kept as the state the collection left, not copied
                     # (issue #200, review round 34, review round 46).
-                    module._buffers[name] = value
+                    module._buffers[name] = original
                     continue
-                # The buffer is put back at the object the module carries, so a model that holds the same buffer
-                # under another name, or that carries a reference to it, keeps that reference (issue #200, review
-                # round 21, review round 24).
-                target = module._buffers.get(name)
-                if isinstance(target, torch.Tensor) and target.shape == value.shape and target.dtype == value.dtype:
-                    target.copy_(value)
-                else:
-                    module._buffers[name] = value.clone()
+                # The contents are put back at the tensor object the run read at. When a forward put another tensor
+                # at the name, the name is put back at the object the run read, so a reference the caller holds
+                # outside the module keeps the tensor the collection left instead of the replacement, and the
+                # sharing the run read is not changed by the probe (issue #200, review round 21, review round 24,
+                # review round 49).
+                if contents_differ(original, copies):
+                    original.copy_(copies)
+                if module._buffers.get(name) is not original:
+                    non_buffer_state["buffers_put_back_at_the_object"].add(f"{path_of.get(module, '')}.{name}")
+                    module._buffers[name] = original
             for name in list(module._buffers):
                 # A forward can register a buffer the run read nothing for, so the run has no state to put back at
                 # its name: the name is put back to nothing and the reading names it, and the next side does not run
@@ -1131,7 +1160,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # including a module that carries no buffer at the collection: a forward can register one later, and the run
         # has no state to put back at a name it read nothing for (issue #200, review round 21, review round 24,
         # review round 34, review round 46).
-        buffer_state = {module: {name: value.clone() if isinstance(value, torch.Tensor) else value
+        buffer_state = {module: {name: (value, value.clone() if isinstance(value, torch.Tensor) else value)
                                  for name, value in module._buffers.items()}
                         for module in model.modules()}
         # The state the collection left at each module's own attributes, read before the probe runs: the random
@@ -1989,11 +2018,14 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         "an index the container no longer carries. A buffer a forward registered after the "
                         "collection left has no state the run read at its name, so the run puts nothing there and "
                         "names it at `buffers_read_as_no_state_before_the_probe`, so a later side does not run "
-                        "against a buffer an earlier side left. A state the run has no copy of — a lock, a file "
-                        "handle, or an object that carries one — is named as unavailable at "
-                        "`read_as_unavailable`, is not read as a state the run puts, and the pair is not run at that "
-                        "batch (issue #200, review round 21, review round 22, review round 24, review round 39, "
-                        "review round 40, review round 42, review round 44, review round 45, review round 46)."),
+                        "against a buffer an earlier side left. A buffer name a forward replaced with another "
+                        "tensor is put back at the tensor object the run read at, and that name is read at "
+                        "`buffers_put_back_at_the_object`, so the sharing the run read is not changed by the probe. "
+                        "A state the run has no copy of — a lock, a file handle, or an object that carries one — is "
+                        "named as unavailable at `read_as_unavailable`, is not read as a state the run puts, and "
+                        "the pair is not run at that batch (issue #200, review round 21, review round 22, review "
+                        "round 24, review round 39, review round 40, review round 42, review round 44, review "
+                        "round 45, review round 46, review round 49)."),
             "state_put_before_each_side": non_buffer_state["state_put_before_each_side"],
             "bindings_put_back": sorted(non_buffer_state["bindings_put_back"]),
             "contents_put_back_at_the_object": sorted(non_buffer_state["contents_put_back_at_the_object"]),
@@ -2001,6 +2033,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             "read_as_no_state_before_the_probe": sorted(non_buffer_state["read_as_no_state_before_the_probe"]),
             "buffers_read_as_no_state_before_the_probe": sorted(
                 non_buffer_state["buffers_read_as_no_state_before_the_probe"]),
+            "buffers_put_back_at_the_object": sorted(non_buffer_state["buffers_put_back_at_the_object"]),
             "answered_through_getattr": sorted(non_buffer_state["answered_through_getattr"]),
             "read_as_unavailable": sorted(non_buffer_state["read_as_unavailable"]),
             "aliases_read_at_the_same_object": sorted(

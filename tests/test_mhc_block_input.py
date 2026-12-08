@@ -3111,6 +3111,62 @@ class SlotCell:
         self.value = value
 
 
+class CyclicStateBlock(nn.Module):
+    """The module carries a dict that points at itself, so a comparison that walks the state must read each pair it
+    already read once instead of going around the cycle (issue #200, review round 42, review round 49)."""
+
+    def __init__(self, streams: int, hidden: int, state: dict):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.state = state
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        counts = self.state.get("counts")
+        if isinstance(counts, list):
+            counts.append(len(self.state))
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class ReplacedBufferBlock(nn.Module):
+    """A forward puts another tensor at a registered buffer's name, so the run must put back the tensor object the
+    run read at, not only the contents, to keep the sharing the model had (issue #200, review round 21, review
+    round 24, review round 49)."""
+
+    def __init__(self, streams: int, hidden: int, stat: torch.Tensor):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.register_buffer("stat", stat)
+        self.calls = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.calls += 1
+        if self.calls > 1:
+            self.stat = self.stat.clone() + 1
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class TypeStateBlock(nn.Module):
+    """The module carries a plain value at a name; a call can put another kind at that name, which the run cannot
+    read as the state it read there (issue #200, review round 43, review round 49)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.count = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
 class UncopyableCell:
     """An object whose state is an instance dict but carries a lock, so the run has no copy of it and cannot put
     one back (issue #200, review round 45)."""
@@ -3769,6 +3825,72 @@ def test_an_attribute_the_record_put_no_value_for_and_the_call_carries_is_not_re
     # A call that carries nothing the record put no value for reads the same path and writes (issue #200, review
     # round 48).
     del block.alternate_path
+    same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert same["written"], same
+
+
+def test_a_cyclic_container_the_run_read_is_compared_at_the_pair_it_already_compared(tiny_model_and_tokenizer):
+    """A container can carry itself, so a comparison that walks the state can go around the cycle and raise on the
+    depth instead of answering a change. The run reads each pair once: a pair it already read is not read as a
+    change, and the state the collection left is put back at the object (issue #200, review round 42, review
+    round 49)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    state: dict = {"counts": []}
+    state["self"] = state
+    block = CyclicStateBlock(2, 4, state)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward put one entry at the list the cycle carries, and the probe's forwards put more: the
+    # cycle is read at the pair the run already read, so the put-back is the state the collection left (issue #200,
+    # review round 42, review round 49).
+    assert state["self"] is state and state["counts"] == [2], state
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.state"], put_back
+
+
+def test_a_buffer_name_the_forward_replaced_is_put_back_at_the_tensor_object_the_run_read(
+        tiny_model_and_tokenizer):
+    """Copying the saved contents into the tensor the module carries at the name leaves the reference the caller
+    holds outside the module with the probe's move, and the model carries another object than the one the run read.
+    The run puts the contents back at the tensor object it read at and puts the name back at that object, so the
+    sharing the run read is kept (issue #200, review round 21, review round 24, review round 49)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    stat = torch.zeros(1)
+    outside = stat
+    block = ReplacedBufferBlock(2, 4, stat)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    put_back = read["probe_state_put_back"]
+    assert block._buffers["stat"] is stat and outside is stat, (block._buffers, outside)
+    assert torch.allclose(block._buffers["stat"], torch.zeros(1)), block._buffers["stat"]
+    assert sorted(put_back["buffers_put_back_at_the_object"]) == ["model.layers.0.stat"], put_back
+    assert put_back["state_put_before_each_side"] == 8, put_back
+
+
+def test_an_attribute_put_at_another_kind_is_read_as_changed_state(tiny_model_and_tokenizer):
+    """The comparison reads a container part by part, so it has to read the kind before the shape of the copy: a
+    value put at another kind at the same name is read as a change the record cannot answer with the copy, and the
+    record is read as stale instead of raising (issue #200, review round 43, review round 49)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = TypeStateBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["path_attributes_read_at"][""]["count"] == 0, entry
+
+    block.count = [0]
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    reason = got["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "this call carries [0] there" in reason, reason
+
+    # A call that carries the kind the record read writes and names the equivalence (issue #200, review round 49).
+    block.count = 0
     same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert same["written"], same
 
