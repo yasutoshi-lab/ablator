@@ -1444,6 +1444,9 @@ class StrengthSearch:
         # searcher, so which run put it is kept: a later run that restores from it did not take a copy, and the
         # record cannot count it as one it took (issue #194, review round 4).
         self._snapshot_takes = 0
+        # The seeds a stage left out belong to this run: a later run that fixed the input side searched no stage 3
+        # and left nothing out there (issue #493, review round 1).
+        self._seeds_left_out_by_stage = {}
 
         # The alphas each stage read, with their feasibility, so the grid can be read against them after the fact,
         # and what each stage's points could say about the monotonicity (issue #257).

@@ -72,3 +72,14 @@ def test_a_point_with_an_input_side_strength_is_read_by_stage_3():
     s.seed_from = [dict(_output_side_point(0.8), alpha_in=0.4)]
     s.run(torch.randn(16), torch.nn.Linear(2, 2), alpha_max=2.0)
     assert "left_out_by_stage" not in s._seeded_record()
+
+
+def test_a_reused_searcher_names_only_what_its_last_run_left_out():
+    """Review round 1: a run that fixed the input side searched no stage 3, so it left no seed out there."""
+    s = Run()
+    s.seed_from = [_output_side_point(0.8)]
+    s.run(torch.randn(16), torch.nn.Linear(2, 2), alpha_max=2.0)
+    assert 3 in s._seeded_record()["left_out_by_stage"]
+    s.alpha_in = 0.5
+    s.run(torch.randn(16), torch.nn.Linear(2, 2), alpha_max=2.0)
+    assert "left_out_by_stage" not in s._seeded_record()
