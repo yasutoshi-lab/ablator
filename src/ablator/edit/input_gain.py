@@ -113,15 +113,14 @@ def read_norm_gain(model, norm_name: str, norm, hidden: int) -> tuple[torch.Tens
     vector of ones to zero, so it is not read as a gain. An offloaded norm keeps a meta placeholder and answers the
     value its offload hook holds (issue #395).
     """
-    from ..evaluate.diagnostics import _applied_rms_gain, _offloaded_rms_gain
+    from ..evaluate.diagnostics import _applied_rms_gain
+    from .router import held_tensor, _offloaded_rms_gain
 
     weight = getattr(norm, "weight", None)
     if not isinstance(weight, torch.Tensor):
         return None, f"the norm {norm_name} holds no weight the run can read as a gain"
     gain = _applied_rms_gain(norm, weight)
     if gain is None and weight.device.type == "meta":
-        from .router import held_tensor
-
         held = held_tensor(model, norm_name, weight)
         gain = _offloaded_rms_gain(norm, held)
         if gain is not None:
