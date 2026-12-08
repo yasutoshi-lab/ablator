@@ -2245,9 +2245,8 @@ class NothingBufferOnPathBlock(nn.Module):
     def forward(self, x):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
-        # The state module is run at the row as the block hands it, so the input is read at the shape the module
-        # takes (issue #200, review round 27).
-        row = self.stream_stat(row.reshape(row.shape[0], self.hidden)).reshape(row.shape)
+        # The state module is carried on the block, not run here: the record reads the buffers each module on the
+        # path carries, and a buffer put as nothing is named as nothing (issue #200, review round 27).
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
