@@ -80,10 +80,13 @@ def _row(hidden: int, seed: int = 1) -> torch.Tensor:
 def _edit_each_stream_sub_block(mixer, row, alpha):
     """The weight edit that writes the same number as the projection at the row this mode reads: the module's
     output is read per stream, so the rank-1 change is applied to each stream's sub-block (issue #200)."""
+    width = row.shape[0]
     with torch.no_grad():
-        for stream in range(mixer.out_features // row.shape[0]):
-            block = mixer.weight[:, stream * row.shape[0]:(stream + 1) * row.shape[0]]
-            block.copy_(block - alpha * torch.outer(row, row).to(block.dtype))
+        for stream in range(mixer.out_features // width):
+            # The module's weight is read as (out, in), so the rank-1 change the projection answers is the row
+            # against the row the weight already carries (issue #200, issue #132).
+            sub = mixer.weight[stream * width:(stream + 1) * width, :]
+            sub.copy_(sub - alpha * torch.outer(row, sub.T @ row).to(sub.dtype))
 
 
 def test_the_row_read_is_the_mixing_the_model_put_not_a_mean_the_run_took(tiny_model_and_tokenizer):
@@ -97,8 +100,7 @@ def test_the_row_read_is_the_mixing_the_model_put_not_a_mean_the_run_took(tiny_m
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     assert read["rows"].shape == (4, 2, 4), read["rows"].shape
     # The row before the blocks is the embedding the model put the streams from.
-    assert read["rows_read_on"][0].startswith("model.embed"), read["rows_read_on"][0]
-    assert torch.equal(read["rows"][0].double(), read["rows"][0].double())  # the row the model put, not a mean the run took
+    assert read["rows_read_on"][0].startswith("embed"), read["rows_read_on"][0]
     assert read["streams"] == 2, read["streams"]
     assert "not a mean this run took" in read["read_at"], read["read_at"]
     assert "average of the streams" in read["stream_read_as"], read["stream_read_as"]
