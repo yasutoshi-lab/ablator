@@ -2420,3 +2420,41 @@ def test_the_hook_reads_a_row_of_one_number_as_no_projection_before_it_is_put(ti
         assert int(hook.unit_rows[0].shape[0]) == 4, hook.unit_rows[0]
     finally:
         hook.remove()
+
+
+class MixerNotRunBlock(nn.Module):
+    """A block that carries the name `mixer` on a module its forward does not call, so the run reads no output
+    from it while the input norm still answers (issue #200, review round 30)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        row = x.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_a_mixer_the_block_never_ran_leaves_the_equivalence_undecided(tiny_model_and_tokenizer):
+    """A name the block carries is not a reading. A mixer that ran no times puts no output, so the row is not read
+    as a mean of it, and the collection keeps the row the hook reached instead of raising: the projection at the
+    row can still be read for this block, and the weight side is named as undecided (issue #200, review round 3,
+    review round 30)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = MixerNotRunBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["rows"].shape == (2, 2, 4), read["rows"].shape
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert observed["matched"] is False, observed
+    assert "ran no times at this forward" in observed["read_as"], observed
+    assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is None, read
+    # The hook at the row still reads the block: the row was collected, so the projection is put for it.
+    hook = mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+    finally:
+        hook.remove()

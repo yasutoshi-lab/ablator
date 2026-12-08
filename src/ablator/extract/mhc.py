@@ -892,7 +892,19 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if entry["mixer"] is None:
                     continue
                 key = entry["index"]
-                if len(outputs[key]) != 1:
+                # A name the block carries is not a reading. A mixer that ran no times at this forward put no
+                # output, so the row the norm was handed is not read as a mean of it here: the block is left
+                # undecided, and the row the hook reached is still collected, so the projection at the row can be
+                # read for this block without the weight side (issue #200, review round 3, review round 30).
+                if not outputs[key]:
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": (f"the module the block names as its mixer "
+                                                          f"({entry['mixer_name']}) ran no times at this forward, so "
+                                                          "the run cannot read the row as a mean of its outputs "
+                                                          "here; the block is left undecided (issue #200, review "
+                                                          "round 3, review round 30)")})
+                    continue
+                if len(outputs[key]) > 1:
                     raise ValueError(f"the mixer the block names ({entry['mixer_name']}) ran "
                                      f"{len(outputs[key])} times in one forward, so the run cannot say which "
                                      "output the row was put from (issue #200, issue #382)")
