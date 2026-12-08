@@ -1045,3 +1045,38 @@ def test_the_probe_names_a_block_whose_module_reaches_more_than_the_norm(tiny_mo
     read = mhc.collect_block_inputs(single, tokenizer, _sets(), batch_size=2)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["norm_is_the_only_consumer_read_as"] is True and probe["read_as_linear"] is True, probe
+
+
+class ProportionalStreamsBlock(nn.Module):
+    """A block whose streams' outputs are linearly dependent, so the numbers fitted to the row are not unique
+    (issue #200, review round 8)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        contributions = torch.stack([contributions[:, 0], 2.0 * contributions[:, 0]], dim=-2)
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_the_plain_mean_is_read_before_the_numbers_are_fitted(tiny_model_and_tokenizer):
+    """A dependent set of stream outputs has no unique fit, so the fitted numbers can be other than one while the
+    row is exactly the plain mean this block takes. The run reads the mean directly, and the edit is not left
+    unwritten by the fit alone (issue #144, issue #200, review round 8)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = ProportionalStreamsBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert observed["plain_mean_at_the_forward"] is True, read
+    assert not all(abs(number - 1.0) <= observed["number_tol"] for item in observed["numbers_read"]
+                   for number in item), observed
+    assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is True, read
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert len(got["written"]) == 1, got
