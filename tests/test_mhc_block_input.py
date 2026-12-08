@@ -904,3 +904,38 @@ def test_a_tuple_output_the_run_can_stack_is_read_without_failing(tiny_model_and
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed is not None and observed["matched"] is True, read
     assert read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as_linear"] is True, read
+
+
+def test_the_edit_returns_a_record_for_a_block_it_cannot_write(tiny_model_and_tokenizer):
+    """A block the edit cannot write is named in the record, not raised on as a missing reading, and the edit does
+    not answer an aggregate that ignores it (issue #200, review round 6)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[1] = UnnamedMixingBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5}, record=read)
+    assert len(got["written"]) == 1 and len(got["left_unwritten"]) == 1, got
+    assert got["left_unwritten"][0]["mean"]["projection_commutes_with_the_mean"] is None, got
+    assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
+    # The block that was written is not read as the whole edit.
+    assert got["left_unwritten"][0]["block"] == "model.layers.1.input_layernorm", got
+
+
+def test_the_probe_costs_one_forward_per_block_it_can_read(tiny_model_and_tokenizer):
+    """The probe reuses the baseline row the collection already read, so it costs one forward per block the run can
+    read, not two, and a run that names `probe=False` reads no path and names no equivalence (issue #200, review
+    round 6)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=3)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["probe_forwards_read"] == 3, read["probe_forwards_read"]
+    assert read["probe_named_by"].startswith("the path between the module and the mean is read by putting a change"), \
+        read["probe_named_by"]
+    assert all(entry["mean"]["projection_commutes_with_the_mean"] is True for entry in read["mixing_named_by"]), read
+
+    no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
+    assert no_probe["probe_forwards_read"] == 0, no_probe["probe_forwards_read"]
+    assert all(entry["path_read_at_the_probe"] is None for entry in no_probe["mixing_named_by"]), no_probe
+    assert all(entry["mean"]["projection_commutes_with_the_mean"] is None for entry in no_probe["mixing_named_by"]), \
+        no_probe
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=no_probe)["written"] == [], no_probe
