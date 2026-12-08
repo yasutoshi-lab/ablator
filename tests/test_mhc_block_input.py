@@ -922,72 +922,77 @@ def test_the_edit_returns_a_record_for_a_block_it_cannot_write(tiny_model_and_to
     assert got["left_unwritten"][0]["block"] == "model.layers.1.input_layernorm", got
 
 
-def test_the_probe_names_a_block_it_cannot_read_at_low_precision(tiny_model_and_tokenizer):
-    """A tolerance read only at the rounding the model's precision puts can be larger than the change the probe
-    put, and then a path that does not transmit the change as the mean would pass. The run names such a block as
-    undecided instead of writing it (issue #204, issue #200, review round 7)."""
+def test_the_probe_scales_the_change_at_the_rounding_the_precision_puts(tiny_model_and_tokenizer):
+    """A fixed-size change is smaller than the rounding a low precision puts on a wide row, so a path that does
+    answer as the mean cannot be read as one and a genuine block is named as undecided. The run scales the change
+    at the rounding it measures at that row, so the comparison can name the path (issue #204, issue #200, review
+    round 7, review round 16)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     wide = TinyMHCModel(layers=1, streams=2, hidden=64)
     wide = wide.bfloat16()
     read = mhc.collect_block_inputs(wide, tokenizer, _sets(), batch_size=8)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
-    assert probe["probe_can_name"] is False, probe
-    assert probe["rounding_named"] > 0.2 * probe["signal_named"], probe
-    assert "cannot read the path here" in probe["read_as"], probe
+    assert probe["probe_can_name"] is True, probe
+    # The change is larger than five times the rounding the run measured, which is what the comparison needs
+    # (0.2 x signal >= rounding). At the fixed 0.1 the run used before this fix, the same row put a change under
+    # the rounding and the block could not be read.
+    assert probe["signal_named"] >= 5.0 * probe["rounding_named"], probe
+    assert probe["signal_named"] > 0.5, probe
+    assert probe["read_as_linear"] is True, probe
     entry = mhc.block_input_edit_targets(wide, record=read)["by_block"][0]
-    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
-    assert mhc.apply_block_input_edit(wide, _row(64), {0: 0.5}, record=read)["written"] == [], read
+    assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
+    assert mhc.apply_block_input_edit(wide, _row(64), {0: 0.5}, record=read)["written"] != [], read
 
 
-def test_the_probe_costs_two_forwards_per_perturbation_and_block_it_can_read(tiny_model_and_tokenizer):
+def test_the_probe_costs_two_forwards_per_perturbation_per_batch_not_per_block(tiny_model_and_tokenizer):
     """The probe reads the same change on the module side and on the row-only side, so it costs two forwards per
-    perturbation per block per batch the run walked, and a run that names `probe=False` reads no path and names no
-    equivalence (issue #200, review round 6, review round 8, review round 10, review round 13)."""
+    perturbation per batch the run walked. The change is put at every block the run can interpret at once, so the
+    count does not grow with the block count: an 80-block model would otherwise pay eight forwards per batch per
+    block (issue #200, review round 6, review round 8, review round 10, review round 13, review round 16)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
-    model = TinyMHCModel(layers=3)
-    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    # The block's answer is compared between the two sides at every perturbation the probe puts, at every batch
-    # the run walked: three blocks at one batch cost eight forwards each (issue #200, review round 8, review
-    # round 10, review round 13).
-    assert read["probe_forwards_read"] == 24, read["probe_forwards_read"]
+    three = TinyMHCModel(layers=3)
+    one = TinyMHCModel(layers=1)
+    read = mhc.collect_block_inputs(three, tokenizer, _sets(), batch_size=2)
+    # Four perturbations, two sides each, at one batch: eight forwards for the whole batch, not eight per block.
+    assert read["probe_forwards_read"] == 8, read["probe_forwards_read"]
+    single = mhc.collect_block_inputs(one, tokenizer, _sets(), batch_size=2)
+    assert single["probe_forwards_read"] == 8, single["probe_forwards_read"]
     assert all(entry["path_read_at_the_probe"]["perturbations_read"] == 4 for entry in read["mixing_named_by"]), read
     assert all(entry["path_read_at_the_probe"]["batches_read"] == 1 for entry in read["mixing_named_by"]), read
-    assert read["probe_named_by"].startswith("the path between the module and the mean is read by putting a change"), \
-        read["probe_named_by"]
+    assert all(entry["path_read_at_the_probe"]["probe_forwards_read"] == 8 for entry in read["mixing_named_by"]), read
+    assert "the change is put at every block" in read["probe_named_by"], read["probe_named_by"]
     assert all(entry["mean"]["projection_commutes_with_the_mean"] is True for entry in read["mixing_named_by"]), read
 
-    no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
+    no_probe = mhc.collect_block_inputs(three, tokenizer, _sets(), batch_size=2, probe=False)
     assert no_probe["probe_forwards_read"] == 0, no_probe["probe_forwards_read"]
     assert all(entry["path_read_at_the_probe"] is None for entry in no_probe["mixing_named_by"]), no_probe
     assert all(entry["mean"]["projection_commutes_with_the_mean"] is None for entry in no_probe["mixing_named_by"]), \
         no_probe
-    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=no_probe)["written"] == [], no_probe
+    assert mhc.apply_block_input_edit(three, _row(4), {0: 0.5}, record=no_probe)["written"] == [], no_probe
 
 
-class ModuleWithWidth(nn.Module):
-    """A module the run can read the streams stacked on, but that is not a linear module the edit can write
-    (issue #200, review round 8)."""
-
-    def __init__(self, streams: int, hidden: int):
-        super().__init__()
-        self.out_features = streams * hidden
-        self.streams, self.hidden = streams, hidden
-
-    def forward(self, x):
-        return x
-
-
-class WidthOnlyBlock(nn.Module):
-    def __init__(self, streams: int, hidden: int):
-        super().__init__()
-        self.streams, self.hidden = streams, hidden
-        self.mixer = ModuleWithWidth(streams, hidden)
-        self.input_layernorm = nn.LayerNorm(hidden)
-
-    def forward(self, x):
-        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
-        row = contributions.mean(dim=-2)
-        return x + self.input_layernorm(row).unsqueeze(-2)
+def test_a_block_that_answers_as_the_mean_after_a_block_it_could_not_read_is_left_undecided(
+        tiny_model_and_tokenizer):
+    """The change is put at every block at once, so a difference at a later block can have come through the path of
+    a block the run walked before it. A block is read as its own path only when every block before it answered as
+    the mean at the same positions; here the first block does not, so the second is named as undecided even though
+    its own numbers cannot be told apart from the mean (issue #200, review round 16)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[0] = NonlinearPathBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    first = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    second = read["mixing_named_by"][1]["path_read_at_the_probe"]
+    assert first["read_as_linear"] is False and first["decided_by_earlier_block"] is None, first
+    assert second["established_for_this_block_only"] is False, second
+    assert second["decided_by_earlier_block"] == ["0"], second
+    assert "walked before" in second["read_as"], second["read_as"]
+    assert all(entry["mean"]["projection_commutes_with_the_mean"] is None for entry in read["mixing_named_by"]), read
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5}, record=read)["written"] == [], read
+    # The blocks the run read at once are read by one pair per perturbation: eight forwards for the batch, not
+    # eight per block.
+    assert read["probe_forwards_read"] == 8, read["probe_forwards_read"]
+    assert all(entry["path_read_at_the_probe"]["probe_forwards_read"] == 8 for entry in read["mixing_named_by"]), read
 
 
 def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny_model_and_tokenizer):
