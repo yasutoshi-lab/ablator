@@ -31,8 +31,24 @@ MLP_SUFFIXES = ("down_proj",)
 # is not read as a model that names q_proj.
 # The names the families put on the projections that read the residual. In an MLA block the low-rank paths
 # (`q_a_proj`, `kv_a_proj_with_mqa`) read the residual, while `q_b_proj` and `kv_b_proj` read the latent,
+# A projection that fuses q, k and v and nothing else reads the residual the way the three do, and the input edit
+# `W (I - r r^T)` acts on every output row alike, so the row order inside the fused tensor does not matter:
+# Phi-3 `qkv_proj`, GPT-NeoX `query_key_value`, DBRX `Wqkv`, and the linear-attention `in_proj_qkv` of Qwen3.5
+# (issue #485).
 INPUT_ATTENTION_SUFFIXES = ("q_proj", "k_proj", "v_proj", "q_a_proj", "kv_a_proj_with_mqa",
-                            "q_b_proj", "kv_b_proj", "q_nope_proj", "q_latent_proj")
+                            "q_b_proj", "kv_b_proj", "q_nope_proj", "q_latent_proj",
+                            "qkv_proj", "query_key_value", "Wqkv", "in_proj_qkv")
+# The linear-attention projections that read the residual but carry more than q, k and v: the output gate `z` and
+# the decay and beta coefficients `a` / `b`. Projecting the direction out of the whole tensor would also change the
+# gate and the coefficients, and cutting the q/k/v rows out of `in_proj_qkvz` is a separate design decision, so
+# these are named as left out rather than edited or skipped without a word (issue #485).
+INPUT_PROJECTIONS_LEFT_OUT = {
+    "in_proj_qkvz": "the tensor fuses q, k and v with the output gate z",
+    "in_proj_ba": "the tensor holds the beta and decay coefficients, not q, k or v",
+    "in_proj_z": "the tensor holds the output gate z, not q, k or v",
+    "in_proj_b": "the tensor holds the beta coefficient, not q, k or v",
+    "in_proj_a": "the tensor holds the decay coefficient, not q, k or v",
+}
 TARGETS = ("out", "out+qkv")
 # Post-norm model families: arch -> the norm each side's update passes before it is added to the residual, read
 # from the decoder layer's forward in transformers. A name is not read across families: GLM-4 names its norms
@@ -331,6 +347,7 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
                          "the direction this edit reads is not the stream the model keeps (issue #135)")
     attn, mlp, fused, excluded = [], [], [], []
     attn_in: list[str] = []
+    input_layers: set[int] = set()
     count, count_named_by = expert_count_from(config)
     named_by = (f"the shape the parameter carries against the expert count {count_named_by}" if count is not None
                 else "the shape the parameter carries, with no expert count put by the config or its text block")
@@ -366,11 +383,26 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
                 continue
             if int(hidden) == int(module.in_features):
                 attn_in.append(name)
+                layer = _decoder_layer_number(name)
+                if layer is not None:
+                    input_layers.add(layer)
             else:
                 excluded.append({"name": name, "kind": "input_projection",
                                  "reason": (f"the module reads {module.in_features} inputs, not the residual width "
                                             f"{hidden} the direction carries, so the input edit cannot be read on it "
                                             "(issue #144, review round 2)")})
+            continue
+        if targets == "out+qkv" and _reads_the_residual_in_attention(model, name, module):
+            # A projection in the attention block that reads the residual and carries a name the input side does
+            # not edit is named, with the reason, so the record does not read the layer as edited on its input
+            # side (issue #485).
+            excluded.append({"name": name, "kind": "input_projection_not_named",
+                             "reason": (f"{INPUT_PROJECTIONS_LEFT_OUT[leaf]}, so the input edit, which acts on "
+                                        "every row, would change more than q, k and v (issue #485)"
+                                        if leaf in INPUT_PROJECTIONS_LEFT_OUT else
+                                        f"the module reads the residual inside the attention block, but `{leaf}` is "
+                                        "not a name the input side reads as q, k or v, so it was not edited "
+                                        "(issue #485)")})
             continue
         kind = "gate" if is_gate(name) else classify_expert(name)
         if kind == "gate":
@@ -415,6 +447,10 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
                           "output_side": side, "output_side_named_by": side_named_by})
         fused_note = ("the model carries named_parameters and the scope reached no fused parameter"
                       if not fused else "the parameters named above")
+    layers_without_input = []
+    if targets == "out+qkv":
+        output_layers = {_decoder_layer_number(name) for name in attn} - {None}
+        layers_without_input = sorted(output_layers - input_layers)
     return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts,
             "fused_note": fused_note, "excluded": excluded,
             # The input side the run named, and the name family each module came from (issue #144). A run that
@@ -426,7 +462,44 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out") 
                                  "a value the call named (issue #144)"),
             "input_side_named_by": ("the names the model put on the projections that read the residual"
                                     if attn_in else "no input-side module was named by the target the run chose"),
+            # A hybrid model edits the input side only on the layers whose projections carry a name it reads as q,
+            # k or v, so the layers whose output side is edited and whose input side is not are named (issue #485).
+            "layers_without_input_side": layers_without_input,
         }
+
+
+def refuse_empty_input_side(modules: dict) -> None:
+    """Raise when the run named the input side and no module carries it (issue #485).
+
+    Every trial the search would run on the input side changes nothing, and the strength it picks would be recorded
+    on no module, so the search does not start. `find_edit_modules` itself returns the empty side, so a reader that
+    only names what a model carries still gets the record.
+    """
+    if modules.get("targets") != "out+qkv" or modules.get("attn_in"):
+        return
+    left_out = [e["name"] for e in modules.get("excluded") or []
+                if str(e.get("kind", "")).startswith("input_projection")]
+    raise ValueError("the run named the input side (out+qkv), but no projection in the text decoder carries a name "
+                     f"the input side reads as q, k or v ({', '.join(INPUT_ATTENTION_SUFFIXES)}) at the residual "
+                     f"width. Projections left out: {left_out[:6]} (issue #485)")
+
+
+def _decoder_layer_number(name: str) -> int | None:
+    """The decoder layer a module name puts, read from the `layers.N.` part, or None (issue #485)."""
+    parts = name.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part in ("layers", "h", "blocks") and parts[i + 1].isdigit():
+            return int(parts[i + 1])
+    return None
+
+
+def _reads_the_residual_in_attention(model, name: str, module) -> bool:
+    """Whether a linear module sits in an attention block and reads the residual width (issue #485)."""
+    parts = name.split(".")[:-1]
+    if not any("attn" in part.lower() or "attention" in part.lower() for part in parts):
+        return False
+    hidden, _ = hidden_size_from(model.config)
+    return hidden is not None and int(module.in_features) == int(hidden)
 
 
 def module_breakdown(model, moe_experts: str = "shared", targets: str = "out") -> dict:

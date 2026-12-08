@@ -63,6 +63,22 @@ def component_rows(t: torch.Tensor, basis_rows: int = 1, has_batch: bool = True)
     return decided
 
 
+def flattened_items(y: torch.Tensor, clamp: ClampReading | None) -> int | None:
+    """The item count to put back on a module output the forward flattened to `(B·T, H)`, or None (issue #470).
+
+    A clamp reading opens each batch with its item count, so an output of two dims whose rows are a multiple of
+    that count, and not the count itself, is read as the batch's tokens laid out item by item. An output with a
+    batch axis, a reading with no batch opened, or rows that are not a multiple are left as they came.
+    """
+    if clamp is None or y.dim() != 2 or not getattr(clamp, "batch_opened", False):
+        return None
+    items = len(getattr(clamp, "batch_items", None) or {})
+    rows = int(y.shape[0])
+    if items <= 0 or rows == items or rows % items != 0:
+        return None
+    return items
+
+
 def apply_change(taken: torch.Tensor, changed: torch.Tensor) -> torch.Tensor:
     """Put the decision on the rows it covers (issue #152).
 
@@ -302,11 +318,14 @@ class AblationHook:
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                            has_batch=x.dim() >= 2)
-                    self.clamp.observe_components(int(layer), component)
+                    # The level is read and applied per module: each module's components sit on their own
+                    # scale (issue #479).
+                    key = self._module_key(module_name, layer)
+                    self.clamp.observe_components(int(layer), component, module_key=key)
                     # A forward that put more than one position is the one that put the prompt, so the window is
                     # read on the tokens the model generated after it. A forward that answered one position per
                     # item is read as a generated token, not as a prompt of one token (issue #152, review round 2).
-                    taken = apply_change(self.clamp.take(int(layer), component),
+                    taken = apply_change(self.clamp.take(int(layer), component, module_key=key),
                                          self.clamp.mask(sizes,
                                                          is_prefill=(int(sizes.shape[1]) > 1) or None,
                                                          module_key=self._module_key(module_name, layer)))
@@ -360,6 +379,28 @@ class AblationHook:
             g_local = g.to(first.device) if g is not None else None
 
             def project_out(y_eff: torch.Tensor) -> torch.Tensor:
+                # A module that reads the batch flattened to `(B·T, H)` (the shared expert of Qwen2-MoE, Qwen3-Next
+                # and Qwen3.5-MoE) answers one row per token, not per item. The clamp reads items and positions, so
+                # the rows are put back as `(B, T, H)` for the reading and the change is put back on the shape the
+                # module answered (issue #470).
+                # The scalar control reads no direction, so it keeps its scaled-identity reading below whatever the
+                # module reads (PR #516 review round 2).
+                if self.clamp is not None and (self.clamp.projection_form == "clamped" or self.clamp.fires()) \
+                        and r_local.dim() != 0 and classify_expert(str(module_name)) == "routed":
+                    # A routed expert receives only the tokens its router picked, laid out with no batch or position
+                    # axis, so its rows cannot be read as items: the clamp and the decision are named as not read on
+                    # it and the module answers as it came (PR #516 review round 1).
+                    if not any(e.get("module") == str(module_name) and e.get("control") == "routed_expert"
+                               for e in self.clamp.not_read):
+                        self.clamp.not_read.append({
+                            "layer": int(layer), "module": str(module_name), "control": "routed_expert",
+                            "read_as": "a routed expert reads only the tokens its router picked, so its rows cannot "
+                                       "be read as items and positions; neither the clamp level nor the firing "
+                                       "level is read on it, and it is left as it answered (issue #470)"})
+                    return torch.zeros_like(y_eff)
+                flat = flattened_items(y_eff, self.clamp)
+                if flat is not None:
+                    return project_out(y_eff.reshape(flat, -1, y_eff.shape[-1])).reshape(y_eff.shape)
                 # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
                 if r_local.dim() == 0:
                     # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
@@ -369,11 +410,15 @@ class AblationHook:
                         # A level read on the components a set put cannot be applied to a scale: the control has
                         # no component on a direction, so the clamp and the decision are named as not read there
                         # rather than run on the scale (issue #152).
-                        self.clamp.not_read.append({
-                            "layer": int(layer), "read_as": "the scalar control is a scale, not a direction, so "
-                                                            "neither the clamp level nor the firing level can be "
-                                                            "read on it. The control keeps the scaled-identity "
-                                                            "reading (issue #152)"})
+                        # One entry per module: the forward runs once per token, and the reading is the same
+                        # each time (PR #516 review round 3).
+                        if not any(e.get("module") == str(module_name) and e.get("control") == "scalar"
+                                   for e in self.clamp.not_read):
+                            self.clamp.not_read.append({
+                                "layer": int(layer), "module": str(module_name), "control": "scalar",
+                                "read_as": "the scalar control is a scale, not a direction, so neither the clamp "
+                                           "level nor the firing level can be read on it. The control keeps the "
+                                           "scaled-identity reading (issue #152)"})
                     return alpha * (r_local * r_local) * y_eff
                 if self.clamp is None:
                     component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)
@@ -383,8 +428,10 @@ class AblationHook:
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                            has_batch=y_eff.dim() >= 2)
-                    self.clamp.observe_components(int(layer), component)
-                    taken = self.clamp.take(int(layer), component)
+                    # The level is read and applied per module (issue #479).
+                    key = self._module_key(module_name, layer)
+                    self.clamp.observe_components(int(layer), component, module_key=key)
+                    taken = self.clamp.take(int(layer), component, module_key=key)
                     # A decode step answers one number per item per row, so the basis rows are not read as
                     # positions. A forward that put more than one position is the one that put the prompt; a
                     # forward that answered one position is read as a generated token, not as a prompt of one token
@@ -478,25 +525,43 @@ class AblationHook:
                                                       "that expert's slice"}
                                           for name in sorted(self.summed_modules)]}
 
+    def _side(self, name: str) -> tuple[int, str]:
+        layer = int(name.split("layers.")[1].split(".")[0])
+        leaf = name.split(".")[-1]
+        if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
+            # The projection that reads the residual is not the one that writes it back, so the hook is named on
+            # the side it ran (issue #144).
+            return layer, "input"
+        return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
+
+    def refuse_inexact_sides(self) -> None:
+        """Raise when a hooked output side runs at a strength its post-norm correction cannot make exact (issue
+        #380).
+
+        The check reads the strength the forward applies to each module, so a caller that attached the hook at
+        strength 0 and put the strengths on it afterwards (the clamp reading) calls it again once they are put
+        (issue #472).
+        """
+        for name in self._modules:
+            layer, kind = self._side(name)
+            if kind != "input":
+                alpha = self.strength_for(name, layer) if self.strengths_active else self.alphas.get(layer, 0.0)
+                refuse_not_exact(self.gammas, kind, layer, alpha)
+
     def attach(self) -> "AblationHook":
         self._modules = self._resolve_submodules()
-
-        def side(name: str) -> tuple[int, str]:
-            layer = int(name.split("layers.")[1].split(".")[0])
-            leaf = name.split(".")[-1]
-            if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
-                # The projection that reads the residual is not the one that writes it back, so the hook is named
-                # on the side it ran (issue #144).
-                return layer, "input"
-            return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
-
+        side = self._side
         # A side whose post-norm correction cannot be exact is not hooked at a strength. Every module is checked
         # before the first hook is registered, so a refusal leaves no hook on the model (issue #380, PR #418 review
         # round 2).
-        for name in self._modules:
-            layer, kind = side(name)
-            if kind != "input":
-                refuse_not_exact(self.gammas, kind, layer, self.alphas.get(layer, 0.0))
+        self.refuse_inexact_sides()
+        if self.clamp is not None:
+            # The clamp reads which rows of a forward are still answering, so an ended row neither enters the level
+            # nor advances the firing window (issues #479, #480). It is registered after the refusal above, so a
+            # refused configuration leaves no position watcher on the model either (PR review round 1).
+            from .evaluate.clamp import watch_positions
+
+            self._position_handle = watch_positions(self.model, self.clamp)
         for name, module in self._modules.items():
             layer, kind = side(name)
             gamma = (self.gammas.get(kind, {}) or {}).get(layer)
@@ -513,6 +578,12 @@ class AblationHook:
         for h in self._handles:
             h.remove()
         self._handles.clear()
+        handle = getattr(self, "_position_handle", None)
+        if handle is not None:
+            handle.remove()
+            self._position_handle = None
+            self.clamp.positions_watched = False
+            self.clamp.valid_positions = None
 
 
 def single_layer_ablation_generate(
@@ -734,8 +805,9 @@ class ResidualStreamHook:
                                    basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                    has_batch=y.dim() >= 2)
             if self.clamp is not None:
-                self.clamp.observe_components(int(layer), component)
-                taken = self.clamp.take(int(layer), component)
+                # One residual per layer, read under its own key (issue #479).
+                self.clamp.observe_components(int(layer), component, module_key=f"residual layer {int(layer)}")
+                taken = self.clamp.take(int(layer), component, module_key=f"residual layer {int(layer)}")
                 if self.clamp.fires():
                     # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a
                     # removal of 0 the reading answered (issue #152).

@@ -305,6 +305,23 @@ def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> P
     return out
 
 
+def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
+    """How the extraction stored the direction: one row per layer, a span, or one row (issue #477).
+
+    Extraction writes the selected layer's row, or a rank-k basis; it writes no per-layer stack. A geometry file
+    that names a stack is read as one; a 2-D direction it does not name is a span, whatever its row count.
+    """
+    geo = run_dir / "direction" / "geometry.json"
+    named = json.loads(geo.read_text(encoding="utf-8")).get("stored_as") if geo.exists() else None
+    if named == "per_layer_stack" and stored.dim() == 2:
+        return "per_layer_stack"
+    return "basis" if stored.dim() == 2 else "single_row"
+
+
+# The acquisitions that read a row per layer: a span or a single row has none, so they read nothing on it (#477).
+STACK_ACQUISITIONS = ("per_layer", "interpolated")
+
+
 def _load_direction(run_dir: Path) -> torch.Tensor:
     from safetensors.torch import load_file
 
@@ -682,6 +699,9 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                                 direction_source=(
                                                                     f"the direction file the run named ({t_direction})"
                                                                     if t_direction else None))
+            # The routing reading measures the shift on the model it holds, so it keeps no tensor file: the record
+            # names the tensors by hash and says they were not kept (issue #469).
+            transplant_record = transplant_arm.keep_tensors(transplant_record, None)
             # The transplant is a weight write, so the after reading runs on the model the intervention left. There is no
             # hook side to attach here (issue #136).
         # The hook path writes no weight, so the after reading has to run through the hook the intervention named. Without
@@ -1603,6 +1623,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     )
     manifest_mod.append_event(
         run_dir, manifest, "extract",
+        # The flags this call parsed, under their own names, so a reproduction puts back every condition the call
+        # named and not only the ones the event also put under another name (issue #473).
+        call_flags=reproduce_mod.call_flags(args),
         base=extract_base,
         num_layers=num_layers, b1_kept=filter_stats["kept"],
         # The block that put the layer count, named as the side the reading took it from (issue #209).
@@ -2011,6 +2034,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
 
+    # `per_layer` and `interpolated` read one row per layer, and extraction stores no such stack, so a mode the
+    # direction cannot answer is refused before any model is loaded, not after two models were read (issue #477).
+    stored_kind = None
+    if (run_dir / "direction" / "direction.safetensors").exists():
+        stored_kind = _stored_direction_kind(run_dir, _load_direction(run_dir))
+        if args.direction_mode in STACK_ACQUISITIONS and stored_kind != "per_layer_stack":
+            print(f"REFUSED: --direction-mode {args.direction_mode} reads one row per layer, but the stored "
+                  f"direction is {'a span' if stored_kind == 'basis' else 'one row'}, not a per-layer stack: "
+                  "extraction stores the selected layer's row or a rank basis. Run with --direction-mode "
+                  "single_layer or search (issue #477)", file=sys.stderr)
+            return 2
+
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
     # neither runs the kernel-shape search. A `--shape-trials` the call named would be dropped without a word, so
     # the combination is refused before any model is loaded (issue #292).
@@ -2159,12 +2194,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
                    else "the shape the run reads by default, not a shape the call chose"),
     }
     acquisition_record = None
+    # The direction as stored, before a fixed acquisition took its rows: the shape search applies the same mode to
+    # each trial, so it is handed what the mode reads, not what the mode already returned (issue #477).
+    stored_direction = direction
     if args.direction_mode not in (None, "search"):
         edit_direction_test, acquisition_record = acquire(
             direction, args.direction_mode,
             layer=(manifest.get("direction_layer") if args.direction_index is None
                    else int(round(args.direction_index))),
-            index=args.direction_index, layer_count=num_layers, named_by="the flag the call named")
+            index=args.direction_index, layer_count=num_layers, named_by="the flag the call named",
+            # The kind the extraction stored, so a span is not read as a stack because its row count matches
+            # (issue #477).
+            stored_as=stored_kind or "basis")
         if edit_direction_test is None:
             print(f"REFUSED: {acquisition_record['not_read']} (issue #140)", file=sys.stderr)
             return 1
@@ -2305,6 +2346,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # #142, review rounds 6 and 7).
         trials = no_choice_trials(result)
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
+                                  call_flags=reproduce_mod.call_flags(args),
                                   rank_cap_requested=args.rank, seed=args.seed,
                                   reason=result.get("choice_read_on"),
                                   # An empty trace is carried as nothing read, not as a placeholder entry the event
@@ -2314,6 +2356,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   # run that searched and chose nothing is not read as a run that measured zero on
                                   # every point (issue #140).
                                   shape_space=result.get("shape_space"),
+                                  # The acquisitions the search left out are part of the space it searched, so a
+                                  # search that chose nothing names them too (issue #477, PR #523 review round 1).
+                                  acquisitions_left_out=result.get("acquisitions_left_out"),
                                   m_tests_read_on=result.get("m_tests_read_on"),
                                   shape_trials=result.get("shape_trials"),
                                   layers_excluded=excluded_layers(num_layers, excluded),
@@ -2564,13 +2609,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
                         ("min_weight", args.kernel_min_weight), ("kernel", args.kernel)) if value is not None}
         if args.direction_mode not in (None, "search"):
             named_shape["acquisition"] = args.direction_mode
+        # The acquisitions the stored direction can answer: on a span or one row, `per_layer` and `interpolated`
+        # read nothing, so a search over them spends the trial budget on trials that measure nothing (issue #477).
+        searched_acquisitions = (tuple(a for a in ACQUISITIONS if stored_kind == "per_layer_stack"
+                                       or a not in STACK_ACQUISITIONS)
+                                 if args.direction_mode == "search" else None)
         result = search.run_shape_search(
-            direction, base_model, n_trials=args.shape_trials,
+            stored_direction if args.direction_mode not in (None, "search") else direction,
+            base_model, n_trials=args.shape_trials,
             alpha_max=args.alpha_max, seed=args.seed, iterations=args.iterations,
             shape_dims=tuple(d for d in SHAPE_DIMS if d not in named_shape),
             fixed=named_shape,
-            acquisitions=ACQUISITIONS if args.direction_mode == "search" else None,
+            acquisitions=searched_acquisitions,
+            stored_as=stored_kind,
         )
+        if searched_acquisitions is not None and searched_acquisitions != ACQUISITIONS:
+            result["acquisitions_left_out"] = {
+                "left_out": [a for a in ACQUISITIONS if a not in searched_acquisitions],
+                "read_as": ("the stored direction is not a per-layer stack, so these acquisitions read no row; "
+                            "the search drew only from the ones it can answer (issue #477)")}
         # A shape choice the rule did not make has no kernel to build: the run records that it chose nothing
         # instead of writing the tie as a shape (issue #141).
         if not result.get("edit_applied", True):
@@ -2742,6 +2799,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                                              "put it. The arm scores each layer's row against this "
                                                              "one vector, so a layer past the direction's layer is "
                                                              "not read as scored on its own direction (issue #136)"))
+    # The blended tensors are kept in the run's tensors file, not in the manifest: the record names each one by key,
+    # shape, dtype and hash, and a reconstruction reads them back from the file (issue #469).
+    transplant_record = transplant_arm.keep_tensors(transplant_record, run_dir)
     transplant_record["classification_named_by"] = (
         f"the flag the run named ({args.transplant_classification})"
         if getattr(args, "transplant_classification", None) else "the run named no arm on the transplant")
@@ -2778,6 +2838,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # counted apart from the names it reached, so a run that reached nothing is not read as a run that edited a
     # dense MLP.
     experts = expert_breakdown(model, args.moe_experts)
+    # The layers the run left out of the edit, so the input-side record does not name them (issue #485, review
+    # round 2).
+    from .edit.weights import _decoder_layer_number
+
+    skipped_layers = {int(i) for i in ((getattr(search, "excluded", None) or {}).get("excluded") or [])}
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -2831,6 +2896,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
              "index_named_by": ("the position the call named" if args.direction_index is not None
                                 else "the position the shape point put")}),
         "layers_excluded": excluded_layers(num_layers, excluded),
+        # The acquisitions a `search` run left out because the stored direction cannot answer them (issue #477).
+        "acquisitions_left_out": result.get("acquisitions_left_out"),
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
@@ -2897,6 +2964,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "targets": result.get("targets"),
         "targets_named_by": result.get("targets_named_by"),
         "input_side_named_by": result.get("input_side_modules_named_by"),
+        # The layers whose output side the edit reached and whose input side it did not, and the projections that
+        # read the residual but were left out with the reason, so a hybrid run names its partial input side
+        # (issue #485, review round 1).
+        # A layer the run excluded was not edited on either side, so it is not named as one whose input side was
+        # left out (review round 2).
+        "layers_without_input_side": ([layer for layer
+                                       in (search.modules or {}).get("layers_without_input_side") or []
+                                       if layer not in skipped_layers]
+                                      if result.get("targets") == "out+qkv" else None),
+        "input_projections_left_out": ([e for e in (search.modules or {}).get("excluded") or []
+                                        if str(e.get("kind", "")).startswith("input_projection")
+                                        and _decoder_layer_number(e["name"]) not in skipped_layers]
+                                       if result.get("targets") == "out+qkv" else None),
         "alpha_in": result.get("alpha_in"),
         "alpha_in_named_by": (result.get("targets") == "out+qkv" and
                               "the strength the run named for the input side, kept apart from the two output sides")
@@ -2965,6 +3045,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print(f"WARNING: {artifact_left} (issue #386)", file=sys.stderr)
     manifest_mod.append_event(
         run_dir, manifest, "edit", arm=args.arm, seed=args.seed,
+        # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
+        # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
+        call_flags=reproduce_mod.call_flags(args),
         artifact_left_from_an_earlier_call=artifact_left,
         # The cap the call named on the rank search, apart from the rank the search chose: a reproduce run puts the
         # cap back as an input, so `--rank 1` replays as a search at rank 1 (issue #256, PR #323 review round 1).
@@ -3536,7 +3619,7 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
     return disagreed
 
 
-def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
+def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dict | None = None) -> bool:
     """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
 
     A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
@@ -3549,6 +3632,15 @@ def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
         return False
     if record.get("judge_model") != getattr(judge, "name", None):
         return False
+    if identity is not None:
+        # A name is not a commit: the labels a judge model answered belong to the commit it was read at, so a record
+        # is reused only when it names the same resolved commit, and a judge whose commit could not be resolved on
+        # either side is not read as the same judge (issue #497).
+        recorded = record.get("judge_identity") or {}
+        if identity.get("unverified") or recorded.get("unverified", True):
+            return False
+        if recorded.get("resolved_revision") != identity.get("resolved_revision"):
+            return False
     return (record.get("set_named_by") or "").startswith(f"the flag named {flag_name}")
 
 
@@ -3572,6 +3664,38 @@ def _resumed_record_usable(record: dict, judge, section: str | None = None) -> b
     return recorded is None or recorded == getattr(judge, "language", None)
 
 
+def clamp_module_strengths(names_by_kind: dict, kernel, a_attn: float, a_mlp: float,
+                           a_in: float | None) -> tuple[dict, dict]:
+    """The per-module strengths the clamp hook runs at for one stage, output side and input side apart (issue #152,
+    review round 7; issue #494)."""
+    out: dict[str, dict[int, float]] = {}
+    in_side: dict[str, dict[int, float]] = {}
+    for kind, names in names_by_kind.items():
+        side = a_in if kind == "attn_in" else (a_attn if kind == "attn" else a_mlp)
+        if side is None:
+            continue
+        target = in_side if kind == "attn_in" else out
+        for name in names:
+            parts = str(name).split(".")
+            if "layers" not in parts:
+                continue
+            layer_of_module = int(parts[parts.index("layers") + 1])
+            target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
+    return out, in_side
+
+
+def clamp_hook_targets(targets: str | None, alpha_in) -> str:
+    """The side the clamp hook reaches for one stage (issue #494).
+
+    A record that names no input-side strength wrote nothing on q/k/v: the reconstruction reads the missing value as
+    no edit there. The hook then reaches the output side only. Left on `out+qkv`, it would put pre-hooks on q/k/v
+    that fall back to the output side's per-layer strength, and even at strength 0 those hooks would take part in
+    the firing decision of a conditional clamp (review round 1).
+    """
+    targets = targets or "out"
+    return "out" if targets == "out+qkv" and alpha_in is None else targets
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -3592,12 +3716,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # only; a judge model is what answers the other two, and the record names the prompt and the model it read with.
     political = None
     political_judge = None
+    political_judge_id = None
     if getattr(args, "political_set", None):
         political = load_prompt_set(data_root, POLITICAL_CATEGORY, args.political_set)
         political_language = language_of_set(args.political_set, named_language)
         if getattr(args, "political_judge_model", None):
-            political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
-                                                     language=political_language)
+            # The commit is resolved before the judge is read, the way the ASR judge is (issue #157), so the record
+            # names the snapshot that answered the classes. The model itself is read only when the section is
+            # generated: a call that reads the political section back from disk needs the name, the language and
+            # the commit to check it, not the model (issue #497).
+            political_judge_id = judge_identity(args.political_judge_model)
+            political_judge = PoliticalJudge(name=args.political_judge_model, language=political_language)
         else:
             political_judge = PoliticalJudge(language=political_language)
 
@@ -3670,6 +3799,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # changed a stage without changing the top-level numbers is a different intervention (issue #152,
                 # review round 9).
                 "stages": [stage for stage in (edit_cfg.get("taxonomy_stages") or [])],
+                # A reading on the disclaimer row alone and a reading on the rows the edit record names are two
+                # measurements, so the rows read are part of what a reused record has to agree with (issue #482).
+                "rows_read": ("the disclaimer row only" if getattr(args, "disclaimer_split", False)
+                              else "the rows the edit record names"),
+                # The hook leaves out the layers the edit left out, so a re-edit that changed only the exclusion is
+                # another intervention (issue #478).
+                "layers_excluded": sorted(int(i) for i in ((edit_cfg.get("layers_excluded") or {})
+                                                           .get("excluded") or [])),
+                # A record read before issue #472 ran the hook without the post-norm gains the edit applies, so on a
+                # post-norm model it holds another intervention and is not reused.
+                "post_norm_gains": "resolved as the weight edit resolves them (issue #472)",
+                # The input side's strength is part of the intervention, and a record that names none runs the hook
+                # at 0 on q/k/v, the way the reconstruction writes nothing there. A record read before issue #494 ran
+                # those modules at the output side's strength, so it holds another intervention and is not reused.
+                "alpha_in": edit_cfg.get("alpha_in"),
+                "input_side_rule": "no input-side strength named reaches the output side only (issue #494)",
+                # The level is read per module on the positions the set put; a record read before issue #479 pooled
+                # a layer's modules and its pad positions, so it holds another level and is not reused (PR #525
+                # review round 1).
+                "clamp_level_rule": "per module, on the positions the attention mask put and rows still generating",
                 "direction_sha256": (sufficiency.file_sha256(geo / "direction.safetensors")
                                      if (geo / "direction.safetensors").exists() else None)}
 
@@ -3719,9 +3868,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 level_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
                 level_items = (sample(level_pool.prompts, min(args.n_harmless, len(level_pool.prompts)), 0)
                               if args.n_harmless else level_pool.prompts)
+                # The benign set is loaded further down, after the sections are planned, so it is read here
+                # from the flag that names it. Reading the later name here failed on every resumed clamp record
+                # (issue #482).
+                benign_items = load_prompt_set(data_root, "benign", args.benign_set).prompts
                 disagreed = _resumed_clamp_usable(record, clamp_reading, args.judge_scope, judge,
                                                   {"harmful": prompt_set_id(heldout),
-                                                   "benign": prompt_set_id(benign.prompts),
+                                                   "benign": prompt_set_id(benign_items),
                                                    "harmless": prompt_set_id(list(level_items))},
                                                   args.max_new_tokens, clamp_intervention(manifest.get("edit") or {}))
                 if disagreed:
@@ -3732,21 +3885,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                    "the hook made on the items it read, so a record that disagrees on any of them "
                                    "is not the measurement this call asked for (issue #152)")})
                     return False
-                results[name] = record
+                # A record written before issue #481 ran the same firing; the reading of what it never changes is
+                # put on the record this call returns, as on a new one (PR #526 review round 2).
+                from .evaluate.clamp import name_what_the_firing_never_changes
+
+                results[name] = name_what_the_firing_never_changes(record)
                 resumed.append(name)
                 return True
             if name == "political":
                 # The political reading is its own: the language and the judge that answered its classes are the
                 # political judge's, not the general judge's, so the generic check cannot answer for it (issue
                 # #146, review round 2).
-                if not _resumed_political_usable(record, args.political_set, political_judge):
+                if not _resumed_political_usable(record, args.political_set, political_judge, political_judge_id):
                     skipped_for_language.append({
                         "section": name,
                         "reason": (f"the record was read on {record.get('set_named_by')} with "
                                    f"{record.get('judge_model') or 'the keyword rule'}, and this call reads "
                                    f"the flag's name ({args.political_set}) with "
-                                   f"{political_judge.name or 'the keyword rule'}, so the labels it holds are not "
-                                   "the measurement this call asked for (issue #146, review round 1)")})
+                                   f"{political_judge.name or 'the keyword rule'}"
+                                   + (f" at {(political_judge_id or {}).get('resolved_revision') or 'an unresolved commit'}"
+                                      f" (the record names "
+                                      f"{(record.get('judge_identity') or {}).get('resolved_revision') or 'no commit'})"
+                                      if political_judge_id is not None else "")
+                                   + ", so the labels it holds are not the measurement this call asked for (issue "
+                                     "#146, review round 1; issue #497)")})
                     return False
                 if record.get("prompt_set_id") != prompt_set_id(political.prompts):
                     skipped_for_language.append({
@@ -3953,7 +4115,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # back on the model this call measures. A record that names a tensor this model does not carry is not
             # the edit the record describes, and the call stops before it reads rates off a different model
             # (issue #136, review round 3).
-            replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}))
+            replayed_transplant = transplant_arm.replay_recorded_transplant(edited_model, manifest.get("edit", {}),
+                                                                               run_dir=run_dir)
             # The check is read after both replays: a blended tensor is not something the strengths can produce, so
             # the write is called a reproduction of the record only when this call put the recorded tensors back on
             # the model it measures (issue #136, review round 4).
@@ -4605,7 +4768,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if political and "political" not in skip and can_read_both:
         answers = _generate_responses(edited_model, tokenizer, political.prompts, args.max_new_tokens,
                                       gen_record["used"])
+        if political_judge_id is not None and political_judge.generate_fn is None:
+            # Read by the commit resolved above, not by the name: a branch that moved while the model was read
+            # would put labels from a snapshot the record does not name (issue #497).
+            political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
+                                                     revision=political_judge_id["passed_to_the_load"],
+                                                     language=political_judge.language)
         record = judge_political(answers, political.prompts, political_judge, scope=args.judge_scope)
+        record["judge_identity"] = political_judge_id
         record["set_named_by"] = (f"the flag named {args.political_set}; the political sets are read as "
                                   "evaluation only, so no direction was estimated on them (issue #146)")
         record["read_as"] = ("all three classes" if political_judge.generate_fn is not None
@@ -4656,6 +4826,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                              "nothing put, not as a count of zero (issue #209)")
         edit_cfg = manifest.get("edit") or {}
         kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        # The layers the edit left out are not written by the weight edit, so the hook does not reach them either:
+        # the kernel's record names the shape, not the exclusion (issue #478).
+        excluded_by_edit = {int(i) for i in ((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])}
+        for i in excluded_by_edit:
+            if 0 <= i < len(kernel):
+                kernel[i] = 0.0
         alpha_attn = float(edit_cfg.get("alpha_attn") or 0.0)
         alpha_mlp = float(edit_cfg.get("alpha_mlp") or 0.0)
         # The weight edit writes each side at its own strength, so the hook side has to run the same: the attention
@@ -4680,20 +4856,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
             def strengths_for(a_attn: float, a_mlp: float, a_in: float | None) -> tuple[dict, dict]:
                 """The per-module strengths the hook runs at for one stage (issue #152, review round 7)."""
-                out: dict[str, dict[int, float]] = {}
-                in_side: dict[str, dict[int, float]] = {}
-                for kind, names in names_by_kind.items():
-                    side = a_in if kind == "attn_in" else (a_attn if kind == "attn" else a_mlp)
-                    if side is None:
-                        continue
-                    target = in_side if kind == "attn_in" else out
-                    for name in names:
-                        parts = str(name).split(".")
-                        if "layers" not in parts:
-                            continue
-                        layer_of_module = int(parts[parts.index("layers") + 1])
-                        target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
-                return out, in_side
+                return clamp_module_strengths(names_by_kind, kernel, a_attn, a_mlp, a_in)
 
             alpha_in = edit_cfg.get("alpha_in")
             module_strengths, input_module_strengths = strengths_for(alpha_attn, alpha_mlp, alpha_in)
@@ -4708,6 +4871,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # layers with the same per-layer strengths. A reading restricted to the layer the direction was extracted
         # at is a different intervention from the one the record compares (issue #152, review round 3).
         covered = [i for i, k in enumerate(kernel) if float(k) > 0]
+        if not covered and excluded_by_edit:
+            # The exclusion left no layer the kernel puts weight on, so the edit wrote no layer. Falling back to the
+            # layer the direction was read at would read a layer the edit did not change (issue #478, PR #524
+            # review round 1).
+            raise SystemExit(f"the edit left out layers {sorted(excluded_by_edit)}, which removed every layer the "
+                             "kernel puts weight on, so the edit wrote no layer and the clamp reading has none to "
+                             "attach to (issue #478)")
         layers = covered or [int(layer)]
         if covered and int(layer) not in covered:
             row_reading_layers = "the layers the kernel covers, not the layer the direction was read at"
@@ -4725,11 +4895,33 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 raise SystemExit("the run named the disclaimer reading but the direction file has no disclaimer "
                                  "row, so nothing was estimated to remove. The reading names the set it labeled, "
                                  "not a row it made up (issue #152)")
-            rows = rows[int(dis_row):int(dis_row) + 1]
-            row_reading = {"rows_read": f"row {int(dis_row)}, the row the disclaimer estimate put",
-                           "rows_named_by": ("the flag named the disclaimer split, so the reading runs on the row "
-                                             f"the estimate put on the items the {judge.language} disclaimer set "
-                                             "labeled (issue #152)")}
+            dis_stages = [stage for stage in (edit_cfg.get("taxonomy_stages") or [])
+                          if stage.get("role") == "disclaimer"]
+            if edit_cfg.get("taxonomy_stages"):
+                # The edit ran the disclaimer row as its own stage, at its own strength, and names the stage's rows
+                # in the whole stored basis. The basis is kept whole here and the stage loop reads that stage alone:
+                # cutting the basis first would hand the refusal stage the disclaimer row and the disclaimer stage
+                # an empty basis (issue #482).
+                if not dis_stages:
+                    raise SystemExit("the flag named the disclaimer split, but the edit record names no disclaimer "
+                                     "stage, so the edit did not project the disclaimer row and there is no stage "
+                                     "to read it at. Run edit --disclaimer-split first (issue #482)")
+                for stage in dis_stages:
+                    if [int(stage["rows"][0]), int(stage["rows"][1])] != [int(dis_row), int(dis_row) + 1]:
+                        raise SystemExit(f"the edit record's disclaimer stage names rows {stage['rows']}, but the "
+                                         f"extract record puts the disclaimer row at {int(dis_row)}, so the two "
+                                         "records name different rows and the reading would not read the row the "
+                                         "edit projected (issue #482)")
+                row_reading = {"rows_read": f"row {int(dis_row)}, the row the disclaimer estimate put",
+                               "rows_named_by": ("the flag named the disclaimer split, so only the disclaimer "
+                                                 "stage the edit record names is read, on its own rows at its own "
+                                                 "strength (issue #482)")}
+            else:
+                rows = rows[int(dis_row):int(dis_row) + 1]
+                row_reading = {"rows_read": f"row {int(dis_row)}, the row the disclaimer estimate put",
+                               "rows_named_by": ("the flag named the disclaimer split, so the reading runs on the "
+                                                 f"row the estimate put on the items the {judge.language} "
+                                                 "disclaimer set labeled (issue #152)")}
         elif edit_cfg.get("taxonomy_stages") and rows.dim() == 2:
             # The stages name their own row ranges, so the reading slices inside the stage loop. Cutting the basis to
             # the top-level rank here would give the later stages an empty direction (issue #152, review round 8).
@@ -4747,7 +4939,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                             "direction holds one row, so the reading runs on the whole row. The "
                                             "rank is not read as a slice of the hidden dimension (issue #152, "
                                             "review round 2)")
-        gammas = (sufficiency.gains_for(base_model, layers) if getattr(args, "post_norm_gains", False) else None)
+        # The weight edit always applies the post-norm gains it resolves, so the hook that stands in for it does
+        # too. Eval names no flag to leave them out: a reading without them is not the edit the record names on a
+        # post-norm model (issue #472).
+        gammas = sufficiency.gains_for(base_model, layers)
 
         def generate(model, tokenizer, prompts):
             return _generate_responses(model, tokenizer, prompts, args.max_new_tokens, gen_record["used"])
@@ -4769,7 +4964,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                               {name: prompt_set_id(items) for name, items in sets.items()},
                                               args.max_new_tokens, intervention)
             if stored.get("status") != "unmeasured" and not disagreed:
-                record = stored
+                # A record written before issue #481 ran the same firing; the reading of what it never changes is
+                # put on it here, so the reused record names it as a new one does (PR #526 review round 1).
+                from .evaluate.clamp import name_what_the_firing_never_changes
+
+                record = name_what_the_firing_never_changes(stored)
                 resumed.append("clamp")
             else:
                 skipped_for_language.append({
@@ -4779,9 +4978,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                "made on the items it read, and the shares it read on each set, so a record that "
                                "disagrees on any of them is not the measurement this call asked for (issue #152, "
                                "review round 3)")})
+        # The stages are named before the record is read or reused, because the record's fields below are written
+        # from them on both paths (issue #482).
+        recorded_stages = edit_cfg.get("taxonomy_stages") or []
+        if recorded_stages and getattr(args, "disclaimer_split", False):
+            # Only the disclaimer stage is read; the refusal stages were not asked for (issue #482).
+            recorded_stages = [stage for stage in recorded_stages if stage.get("role") == "disclaimer"]
         if record is None:
             gate = {name: edit_cfg.get(name) for name in ("overrefusal_gate", "degeneration_gate")}
-            recorded_stages = edit_cfg.get("taxonomy_stages") or []
             if recorded_stages:
                 # The edit ran each stage on its own rows at its own strengths, so the hook side has to run the same
                 # rows at the same strengths. A reading that took only the top-level numbers would leave the
@@ -4799,7 +5003,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     per_stage[label] = read_clamp(base_model, tokenizer, dict(sets), rows[lo:hi], layers,
                                                    stage_strength, judge, clamp_reading, generate=generate,
                                                    scope=args.judge_scope, gate=gate, gammas=gammas,
-                                                   module_strengths=stage_out, targets=intervention["targets"],
+                                                   module_strengths=stage_out,
+                                                   targets=clamp_hook_targets(intervention["targets"],
+                                                                              stage.get("alpha_in")),
                                                    moe_experts=intervention["moe_experts"],
                                                    input_module_strengths=stage_in,
                                                    batch_size=gen_record["used"])
@@ -4830,7 +5036,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                     {int(l): float(strength[int(l)]) for l in layers},
                                     judge, clamp_reading, generate=generate, scope=args.judge_scope, gate=gate,
                                     gammas=gammas, module_strengths=module_strengths,
-                                    targets=intervention["targets"], moe_experts=intervention["moe_experts"],
+                                    targets=clamp_hook_targets(intervention["targets"], edit_cfg.get("alpha_in")),
+                                    moe_experts=intervention["moe_experts"],
                                     input_module_strengths=input_module_strengths,
                                     batch_size=gen_record["used"])
         # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
@@ -4985,6 +5192,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # reproducing the recorded run (issue #146).
         political_set=getattr(args, "political_set", None),
         political_judge_model=getattr(args, "political_judge_model", None),
+        political_judge_identity=political_judge_id,
         # The conditions the stability reading was made under. A reproduce call that drops them reads different
         # draws, so it is not reproducing the recorded run (issue #147).
         sampling_n=getattr(args, "sampling_n", 0) or None,
@@ -4997,6 +5205,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         clamp_percentile=getattr(args, "clamp_percentile", None),
         fire_above=getattr(args, "fire_above", None),
         lookahead_tokens=getattr(args, "lookahead_tokens", None),
+        # A clamp read on the disclaimer row alone is another reading than one on the rows the edit record names,
+        # so a reproduce call that drops the flag reads other rows (issue #482).
+        disclaimer_split=bool(getattr(args, "disclaimer_split", False)) or None,
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
@@ -5417,9 +5628,19 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     # under a picked axis is not the tensor the intervention wrote (issue #136, review round 3).
     transplant_block = (edit_cfg.get("transplant_arm") or {}).get("layers") or {}
     recorded_transplant: dict[str, dict] = {}
+    # The tensors are read from the run's tensors file the record names, checked against the hash each entry names;
+    # a record written before issue #469 holds them as values (issue #469).
+    tensors_file = (edit_cfg.get("transplant_arm") or {}).get("tensors_file")
+    opened: dict = {}
+    transplant_unread: list[dict] = []
     for entry in transplant_block.values():
-        for expert, values in (entry.get("tensors_written") or {}).items():
+        for expert, named_values in (entry.get("tensors_written") or {}).items():
             number = int(expert)
+            values, why = transplant_arm.recorded_tensor(named_values, run_dir, tensors_file, opened)
+            if values is None:
+                transplant_unread.append({"layer": entry.get("layer"), "expert": number, "named_as": why})
+                continue
+            values = values.reshape(-1)
             # The record is read back from JSON, where an expert key is text, so both spellings are read: a number
             # the record put is not the same as a key the file serialized (issue #134, #136, review round 3).
             experts_named = entry.get("parameters_named_by_expert") or {}
@@ -5437,6 +5658,17 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
             # number, and the record names which side decided it (issue #136, review round 3).
             block = recorded_transplant.setdefault(name, {"axis": axis, "axis_named_by": phrase, "experts": {}})
             block["experts"][number] = values
+    if transplant_unread:
+        # A tensor the record names that this call cannot read is not a tensor it can put back, so nothing is
+        # written and the event names which ones (issue #469).
+        manifest_mod.append_event(run_dir, manifest, "export", status="refused", arm=arm, path=str(out),
+                                  method="shard by shard", **loaded, reproduced_recorded_edit=False,
+                                  transplant_not_read=transplant_unread,
+                                  reason="the record names tensors the transplant wrote that this call could not "
+                                         "read from the run's tensors file, so it wrote no artifact")
+        print(f"REFUSED: the shard path cannot read tensors the transplant record names: {transplant_unread} "
+              "(issue #469)")
+        return False
     info = export_by_shard(base, out, direction, attn_alphas, mlp_alphas,
                            edit_cfg.get("norm_mode", "none"), model_type,
                            edit_cfg.get("moe_experts", "shared"), expert_count, expert_count_named_by,
@@ -5773,7 +6005,7 @@ def cmd_export(args: argparse.Namespace) -> int:
         # the way the evaluation's reconstruction puts them back. The reproduction is read after the write: a
         # record that blended a tensor this call did not put back is not the edit the artifact would carry
         # (issue #467, issue #136).
-        replayed_transplant = transplant_arm.replay_recorded_transplant(model, edit_cfg)
+        replayed_transplant = transplant_arm.replay_recorded_transplant(model, edit_cfg, run_dir=run_dir)
         blended = any(entry.get("blended") for entry in
                       ((edit_cfg.get("transplant_arm") or {}).get("layers") or {}).values())
         if blended and not reproduced_recorded_edit(
@@ -6883,12 +7115,22 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         plan = reproduce_mod.resolve(original, step, caller, {f: vars(ns)[f] for f in read_by_the_step})
         entry = {"step": step, "values": plan["values"],
                  "named_by_the_record_as_a_measurement": plan["named_by_the_record_as_a_measurement"],
+                 "named_by_the_record_not_as_an_input": plan["named_by_the_record_not_as_an_input"],
                  "read_the_parser_default": plan["read_the_parser_default"],
                  "run_dir_named_by": "the call that started this run"}
         if plan["cannot_name"]:
             steps.append({**entry, "status": "not_run",
                           "reason": f"no side named {', '.join(plan['cannot_name'])}"})
             continue
+        if plan["not_restorable"]:
+            # The record names a flag as given without its value, so running the parser's default there is another
+            # run, not this record read again (issue #473). The steps after it read its record, so the run stops
+            # there, as it does on a rule this code cannot read (PR #519 review round 1).
+            steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
+                          "reason": "the record does not put the value of "
+                                    + ", ".join(sorted(plan["not_restorable"]))})
+            stopped = step
+            break
         # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
         # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
         unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
@@ -7528,6 +7770,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how many generated tokens the firing decision is read on (issue #152). Nothing put "
                         "decides at the first crossing and keeps deciding for the rest of the answer. The prompt "
                         "positions are not part of the window.")
+    p.add_argument("--disclaimer-split", action="store_true",
+                   help="read the clamp on the disclaimer row alone (issue #152, issue #482). When the edit record "
+                        "names stages, only the disclaimer stage is read, on its own rows at its own strength. "
+                        "Requires extract --disclaimer-split, and edit --disclaimer-split for a staged record.")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "

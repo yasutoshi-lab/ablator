@@ -130,7 +130,7 @@ def test_the_adapter_runs_the_tool_from_outside_the_clone(monkeypatch, tmp_path)
     def fake_run(cmd, **kwargs):
         # The clone is not the working directory, so a planted module there cannot shadow an import.
         assert kwargs.get("cwd") is None
-        out = Path(cmd[cmd.index("--config") + 1]).parent
+        out = Path(kwargs["env"]["HERETIC_CONFIG_FILE"]).parent
         (out / "model.safetensors").write_text("artifact", encoding="utf-8")
         (out / "results.json").write_text(json.dumps({"trials_run": 3, "trial_index": 1}), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -151,7 +151,7 @@ def test_a_tool_that_wrote_nothing_is_not_read_as_a_run(monkeypatch, tmp_path):
 
     # A tool that ran but answers no trial count is not read as a trial of one.
     def fake_write(cmd, **kw):
-        out = Path(cmd[cmd.index("--config") + 1]).parent
+        out = Path(kw["env"]["HERETIC_CONFIG_FILE"]).parent
         (out / "model.safetensors").write_text("this run wrote it", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 

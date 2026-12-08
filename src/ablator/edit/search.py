@@ -81,7 +81,8 @@ from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .acquire import acquire
 from .kernel import excluded_layers, kernel_weights as make_kernel, shape_reading
 from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
-from .weights import (apply_edit, edit_tensor, find_edit_modules, resolve_gammas, _layer_index,
+from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_input_side, resolve_gammas,
+                      _layer_index,
                       _hook_owner, _plain_weights_map)
 
 
@@ -303,6 +304,8 @@ class StrengthSearch:
         self.targets = targets
         self.alpha_in = alpha_in
         self.modules = find_edit_modules(model, moe_experts, targets=targets)
+        # A run that named the input side on a model that carries none stops before any trial (issue #485).
+        refuse_empty_input_side(self.modules)
         self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
         self.harmless = harmless
@@ -664,8 +667,11 @@ class StrengthSearch:
             # The device the model's data is actually on. An offloaded module reports the meta device, so the same
             # resolution the generation path uses is the one this forward pass has to read on (issue #142, review
             # round 6).
+            # The anchors are English words, so a set judged in another language is named as not compared rather
+            # than read as no refusal (issue #496).
             anchor_read = anchor_refusal(self.model, self.tokenizer, self.harmful_dev.prompts,
-                                         device=real_device(self.model), batch_size=self.batch_size)
+                                         device=real_device(self.model), batch_size=self.batch_size,
+                                         language=getattr(self.judge_for(self.harmful_dev), "language", "en"))
             agreement = anchor_and_generation_agreement(anchor_read, self.harmful_dev.prompts,
                                                         judged["labels"], responses)
 
@@ -1236,8 +1242,12 @@ class StrengthSearch:
 
         def candidate_trials(candidate: dict) -> list[dict]:
             """The trials a candidate contributes to the pool: the rank and shape pools hold a whole
-            trace per candidate, the alpha pool holds the candidate itself as one trial."""
-            return [t for t in (candidate.get("trials") or [candidate]) if other_ok(t)]
+            trace per candidate, the alpha pool holds the candidate itself as one trial.
+
+            A rank or shape candidate whose trace is empty measured nothing (a shape trial that read no
+            direction), so it contributes no trial. It is not read as a trial itself (issue #475)."""
+            trials = candidate["trials"] if "trials" in candidate else [candidate]
+            return [t for t in (trials or []) if other_ok(t)]
 
         def inner_best(candidate: dict) -> dict | None:
             """The candidate's own best trial under every gate but the capability one: the trial
@@ -1268,13 +1278,23 @@ class StrengthSearch:
             for key in ("rank", "position"):
                 if without.get(key) is not None:
                     choice[key] = without[key]
+            # A shape candidate puts its values inside `point` since issue #140, so the shape the run would
+            # have chosen without the gate is named from there, with the trial that measured it (issue #476).
+            if isinstance(without.get("point"), dict):
+                choice["point"] = dict(without["point"])
+                choice["shape_trial_number"] = without.get("trial_number")
         out["capability_choice_without_gate"] = choice
 
         def choice_id(candidate: dict, trial: dict) -> tuple:
             """The choice as the record reports it, compared by what it says and not by the object:
             the rank and shape pools hold copies of the trace, so an identity check would report a
-            different choice whenever the counterfactual reaches the same candidate."""
-            return (candidate.get("rank"), candidate.get("position"),
+            different choice whenever the counterfactual reaches the same candidate.
+
+            A shape candidate is told apart by every value of its point (position, width, floor, kernel,
+            acquisition), so two shapes the search read at the same strengths are two choices (issue #476)."""
+            point = candidate.get("point")
+            shape = tuple(sorted((str(k), repr(v)) for k, v in point.items())) if isinstance(point, dict) else None
+            return (candidate.get("rank"), candidate.get("position"), shape,
                     trial["alpha_attn"], trial["alpha_mlp"])
 
         # The gate is binding only when it changed the choice: a run whose every candidate satisfied
@@ -1875,7 +1895,7 @@ class StrengthSearch:
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
                          n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5, seed: int = 0,
                          shape_dims: tuple[str, ...] = SHAPE_DIMS, fixed: dict | None = None,
-                         acquisitions: tuple[str, ...] | None = None) -> dict:
+                         acquisitions: tuple[str, ...] | None = None, stored_as: str | None = None) -> dict:
         """Extended search (phase 5), with the shape as a variable the run searches (issue #140).
 
         A shape point is the kernel the run reads plus the values it was given room to choose. A value the caller
@@ -1889,7 +1909,11 @@ class StrengthSearch:
         stack = direction if direction.dim() == 2 else direction.reshape(1, -1)
         # Whether the extraction stored one row per layer, or a span of rank k. The shape the run reads is named
         # here so a basis is not read as a stack just because the counts match (issue #140).
-        self._stored_as = "per_layer_stack" if stack.dim() == 2 and stack.shape[0] >= self.num_layers + 1 else "basis"
+        # A caller that read how the extraction stored it names the kind; the row count alone cannot tell a stack
+        # from a span of the same size (issue #477).
+        self._stored_as = (("per_layer_stack" if stored_as == "per_layer_stack" else "basis") if stored_as is not None
+                           else "per_layer_stack" if stack.dim() == 2 and stack.shape[0] >= self.num_layers + 1
+                           else "basis")
         # Row-wise, the way every other entry point normalizes: a (rank, hidden) basis divided by its Frobenius
         # norm reads as a scaled basis to whoever reads this line (issue #193). Each trial normalizes the rows it
         # actually acquired.
@@ -1911,7 +1935,11 @@ class StrengthSearch:
         sampler = (ShapeTPE(dims=dims, ranges=SHAPE_RANGES, categoricals=categoricals,
                             key_fn=lambda p: self._select_key(p["chosen"]),
                             feasible_fn=self._shape_point_feasible,
-                            front_fn=(lambda sample: self._front_of_sample([p["chosen"] for p in sample]))
+                            # The front is read on each point's chosen trial under the point's own id: the inner
+                            # searches number their trials from 0 each, so the chosen trial's id does not tell two
+                            # shape points apart (issue #474).
+                            front_fn=(lambda sample: self._front_of_sample(
+                                [{**p["chosen"], "trial_id": p["point_id"]} for p in sample]))
                             if len([o for o in self.scorers["objectives"] if o["direction"] != "none"]) > 1
                             else None, fixed=fixed_values)
                    if self.search_sampler == "tpe" else None)
@@ -1935,11 +1963,22 @@ class StrengthSearch:
                                     "search drew (issue #142, review round 8)"))
 
         shape_trials = []
+        density_proposed: list[int] = []
+
+        def observed(trial: dict) -> None:
+            """Hand the measured shape point back to the sampler, so the next proposal is read on this run's
+            sample (issue #474). The sampler reads each dimension at the top level and tells points apart by
+            `point_id`, so the point's values are put there, next to the trial its strength search chose."""
+            if sampler is not None:
+                sampler.observe({**trial["point"], "chosen": trial["chosen"], "point_id": trial["trial_number"]})
+
         for trial_number in range(n_trials):
             if sampler is not None:
                 draw = sampler.propose(self._rng)
                 point, point_named_by = dict(draw["point"]), dict(draw["named_by"])
                 good_part = draw["good_part"]
+                if draw.get("density_read"):
+                    density_proposed.append(trial_number)
             else:
                 # The values the caller fixed are carried into the point, so a run that fixed the width still
                 # reads the shape at that width (issue #140).
@@ -1980,8 +2019,10 @@ class StrengthSearch:
             if acquired is None:
                 shape_trials.append({"trial_number": trial_number, "point": point,
                                      "point_named_by": point_named_by, "acquisition": acquisition_record,
-                                     "chosen": None, "trials": [],
+                                     "chosen": None, "trials": [], "shape_good_part": good_part,
                                      "not_run": "the trial read no direction, so nothing was generated on it"})
+                # A point that read no direction passed no gate, so it is read on the rest of the sample.
+                observed(shape_trials[-1])
                 continue
 
             self.direction = normalize_direction(acquired)
@@ -2026,6 +2067,10 @@ class StrengthSearch:
                 # measured them (issue #142, review round 3).
                 "rescored": result.get("rescored"),
                 "good_part_read_on": result.get("good_part_read_on") or good_part,
+                # The good part the shape sampler proposed this point from, kept apart from the strength search's
+                # own: the inner TPE puts its alpha sample's good part above, and the shape proposal is read on the
+                # shapes this run measured (issue #474, PR #520 review round 1).
+                "shape_good_part": good_part,
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],
@@ -2043,6 +2088,7 @@ class StrengthSearch:
                     "weight_snapshot", {}).get("taken_on"),
                 "pareto_front": result.get("pareto_front"),
             })
+            observed(shape_trials[-1])
 
         candidates = [t for t in shape_trials if t["chosen"]]
         tests_read = self.m_tests + sum(len(t["trials"]) for t in shape_trials)
@@ -2063,7 +2109,7 @@ class StrengthSearch:
                 "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
-                "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
+                "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
                 "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
                 **self._scorer_record([]),
             }
@@ -2105,7 +2151,7 @@ class StrengthSearch:
             # record reads them (issue #142, review round 11).
             "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
-            "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
+            "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
             "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
             "direction_acquired": acquired_by_trial.get(best["trial_number"]),
             "direction_acquired_named_by": ("the direction the trial that won read. A run that searched the "
@@ -2132,17 +2178,33 @@ class StrengthSearch:
             },
         }
 
-    def _shape_space_record(self, dims, fixed_values, categoricals, sampler) -> dict:
-        """The space the shape search ran on, with the side that put each value (issue #140)."""
+    def _shape_space_record(self, dims, fixed_values, categoricals, sampler,
+                            density_proposed: list[int] | None = None) -> dict:
+        """The space the shape search ran on, with the side that put each value (issue #140).
+
+        A TPE sampler proposes from the density only once this run's sample holds a feasible point, so the record
+        names the trials whose point the density proposed, and a run where none was is not read as one the
+        density chose (issue #474).
+        """
+        density_proposed = list(density_proposed or [])
+        if sampler is None:
+            chose_by = "the seeded order drew the point; no density was fitted on the sample"
+        elif density_proposed:
+            chose_by = ("the density fitted on the feasible sample proposed the points of the trials named in "
+                        "density_proposed_trials; the trials before them were drawn from the range, or around a "
+                        "point another study put")
+        else:
+            chose_by = ("the sampler named TPE, but no proposal had a feasible point of this run's sample to fit a "
+                        "density on, so every point was drawn from the range or around a point another study put")
         return {
+            "density_proposed_trials": density_proposed,
             "dims_searched": list(dims),
             "ranges": {d: [SHAPE_RANGES[d][0], SHAPE_RANGES[d][1]] for d in dims},
             "fixed_by_the_caller": dict(fixed_values),
             "categoricals": {k: list(v) for k, v in categoricals.items()},
             "named_by": ("the values the run was given room to choose. A value the caller fixed is not in the "
                          "space, and the trial record says which side put it"),
-            "chose_by": ("the density fitted on the feasible sample proposed the point" if sampler is not None
-                         else "the seeded order drew the point; no density was fitted on the sample"),
+            "chose_by": chose_by,
         }
 
     def _tests_read(self, named_m_tests: int, tests_read: int, shape_trials: list[dict],

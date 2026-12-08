@@ -521,7 +521,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                                                "named_as": f"the record puts {len(values)} values, not the "
                                                           f"{int(view.numel())} the shape this shard carries"})
                     continue
-                view[:] = torch.tensor(values, dtype=tensor.dtype).reshape(view.shape)
+                # The caller hands the values as a tensor read from the run's tensors file, or as the list a record
+                # written before issue #469 holds (issue #469).
+                view[:] = torch.as_tensor(values).to(dtype=tensor.dtype).reshape(view.shape)
                 put.append(number)
             if put:
                 wrote.append(name)

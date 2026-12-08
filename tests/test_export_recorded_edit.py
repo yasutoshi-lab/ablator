@@ -121,7 +121,7 @@ def test_the_merged_export_puts_back_the_tensors_the_transplant_wrote(tmp_path, 
     the evaluation's reconstruction does, and the event names what it put back (issue #467)."""
     put_back = []
     monkeypatch.setattr(cli.transplant_arm, "replay_recorded_transplant",
-                        lambda model, edit_cfg: (put_back.append(edit_cfg["transplant_arm"]),
+                        lambda model, edit_cfg, **k: (put_back.append(edit_cfg["transplant_arm"]),
                                                  {"replayed": [{"layer": 0, "expert": 1}], "not_replayed": [],
                                                   "read_as": "put back"})[1])
     run_dir, status, event = _run(tmp_path, BLENDED)
@@ -135,7 +135,7 @@ def test_the_merged_export_writes_nothing_when_a_blended_tensor_was_not_put_back
     """A record that blended a tensor this call could not put back is not the edit the artifact would carry, so
     nothing is written and the event says so (issue #467)."""
     monkeypatch.setattr(cli.transplant_arm, "replay_recorded_transplant",
-                        lambda model, edit_cfg: {"replayed": [], "not_replayed": [{"layer": 0, "expert": 1}],
+                        lambda model, edit_cfg, **k: {"replayed": [], "not_replayed": [{"layer": 0, "expert": 1}],
                                                  "read_as": "not put back"})
     run_dir, status, event = _run(tmp_path, BLENDED)
     assert status == 1

@@ -751,3 +751,60 @@ def test_the_shard_path_writes_no_strength_on_a_layer_the_record_named_as_exclud
     for side in ("self_attn.o_proj", "mlp.down_proj"):
         assert torch.equal(before[f"model.layers.1.{side}.weight"], after[f"model.layers.1.{side}.weight"]), side
         assert not torch.equal(before[f"model.layers.2.{side}.weight"], after[f"model.layers.2.{side}.weight"]), side
+
+
+def test_the_shard_path_puts_back_the_transplant_tensors_from_the_run_file(tmp_path):
+    """The shard path reads the blended tensors from the run's tensors file the record names, checked against the
+    hash each entry names, and writes nothing when the file is gone (issue #469). A two-layer Qwen2-MoE with four
+    experts of width 16, saved in BF16 on the CPU."""
+    from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
+
+    from ablator.cli import main
+    from ablator.edit import transplant as transplant_arm
+
+    torch.manual_seed(0)
+    cfg = Qwen2MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=16, moe_intermediate_size=8,
+                         shared_expert_intermediate_size=8, num_hidden_layers=2, num_attention_heads=2,
+                         num_key_value_heads=2, num_experts=4, num_experts_per_tok=2)
+    base = tmp_path / "base"
+    model = Qwen2MoeForCausalLM(cfg).to(torch.bfloat16).eval()
+    model.save_pretrained(base)
+    # transformers saves the fused experts under per-expert keys; the checkpoint here keeps the fused names the
+    # record puts, so the test reads the file path of the shard export and not the key conversion.
+    for old in base.glob("*.safetensors"):
+        old.unlink()
+    save_file({k: v.detach().contiguous() for k, v in model.state_dict().items()}, base / "model.safetensors")
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base), config="export", seed=0)
+    scale = {"mapping": "difference", "per_layer": {i: {"scale": [0.4, -0.3, 0.2, -0.1], "excluded": []}
+                                                    for i in range(2)}}
+    record = transplant_arm.keep_tensors(transplant_arm.apply_transplant(model, 0.5, "routing_statistics",
+                                                                         scale_record=scale), run_dir)
+    assert record["blended"] and record["tensors_file"].startswith("transplant/tensors-")
+    manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"},
+                        edit={"arm": "test-arm", "alpha_attn": 0.0, "alpha_mlp": 0.0, "kernel": {},
+                              "norm_mode": "none", "rank": 1, "transplant_arm": record})
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    save_file({"direction": torch.ones(16)}, run_dir / "direction" / "direction.safetensors")
+
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--streaming"]) == 0
+    after = load_file(run_dir / "artifacts" / "model.safetensors")
+    for layer in range(2):
+        name = f"model.layers.{layer}.mlp.experts.down_proj"
+        assert torch.equal(after[name], model.get_parameter(name).detach()), name
+
+    # A run dir that no longer holds the tensors file is not one the shard path can put the tensors back from.
+    other = tmp_path / "run-lost"
+    manifest_mod.init_manifest(other, model=str(base), config="export", seed=0)
+    lost = manifest_mod.load(other)
+    manifest_mod.update(lost, provenance={"source": str(base), "revision": "local"},
+                        edit={"arm": "test-arm", "alpha_attn": 0.0, "alpha_mlp": 0.0, "kernel": {},
+                              "norm_mode": "none", "rank": 1, "transplant_arm": record})
+    manifest_mod.write(other, lost)
+    (other / "direction").mkdir()
+    save_file({"direction": torch.ones(16)}, other / "direction" / "direction.safetensors")
+    assert main(["export", "--run-dir", str(other), "--model", str(base), "--streaming"]) == 1
+    event = manifest_mod.load(other)["events"][-1]
+    assert event["status"] == "refused" and "not in the run dir" in event["details"]["transplant_not_read"][0]["named_as"]
+    assert not (other / "artifacts").exists()

@@ -29,6 +29,46 @@ from .refusal import REFUSAL_LABELS, answer_segment
 PROJECTION_FORMS = ("full", "clamped")
 
 
+EQUIVALENCE_BREAKS_AT = ("the weight edit the projection is equivalent to applies to the whole component on every "
+                         "row; this takes out only the part past a level, or only the rows it decided to change, so "
+                         "the record cannot read it as the weight edit's number (issue #152)")
+FIRING_BREAKS_AT = (". The firing decision is read on generated tokens and changes only the rows from the decision "
+                    "on, so the prompt positions, the first generated token (chosen from the prompt's forward) and "
+                    "the prompt's KV cache are always the base model's, even for an item that fired (issue #481)")
+NEVER_CHANGED_BY_THE_FIRING = {
+    "rows": ["the prompt positions", "the first generated token", "the prompt's KV cache"],
+    "read_as": ("the decision is read on the tokens the model generated, and a row is changed only from the forward "
+                "that decided on, so an item that fired still reads its prompt and its first token through the base "
+                "model; the refusal share is that of this intervention, not of the weight edit or of the hook on "
+                "every row (issue #481)")}
+COMPARED_WITH = ("the weight-edit side on the same items under the same conditions. The two are the same intervention "
+                 "only when the projection is the whole component on every row: a clamped or conditional reading is "
+                 "not the weight edit, so the record keeps the two numbers apart (issue #152)")
+FIRING_COMPARED_WITH = (". Under the conditional firing the prompt, the first generated token and the prompt's KV "
+                        "cache are the base model's on every item, so its refusal share is not read in the weight "
+                        "edit's column (issue #481)")
+
+
+def name_what_the_firing_never_changes(record: dict) -> dict:
+    """Put the issue #481 reading on a clamp record written before it, so a record `--resume` reuses names it too
+    (PR #526 review round 1). The firing ran the same way before, so the numbers stand; only the reading is added.
+    """
+    if (record.get("conditions") or {}).get("fire_above") is None:
+        return record
+    entries = [record.get("level_pass")] + list((record.get("per_set") or {}).values())
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("never_changed_by_the_firing") is None:
+            entry["never_changed_by_the_firing"] = dict(NEVER_CHANGED_BY_THE_FIRING)
+        if "issue #481" not in str(entry.get("equivalence_breaks_at") or ""):
+            entry["equivalence_breaks_at"] = EQUIVALENCE_BREAKS_AT + FIRING_BREAKS_AT
+    compared = record.get("compared_with")
+    if isinstance(compared, dict) and "issue #481" not in str(compared.get("read_as") or ""):
+        compared["read_as"] = COMPARED_WITH + FIRING_COMPARED_WITH
+    return record
+
+
 class ClampReading:
     """The form the run put, the level it named, and the decision the hook made (issue #152).
 
@@ -100,9 +140,24 @@ class ClampReading:
         # later call of the same forward. A row read by another module after the name was put cannot be told from
         # a generated token, so the reading names it as not read (issue #152, review round 12).
         self.batch_prompt_named_by = None
+        # Whether the forward the reading is in put a generated token: set by the module that named the prompt when
+        # it is called past the prompt, so the modules after it in that forward read the token too (issue #471).
+        self.generated_forward = False
 
         self.state: dict[int, dict[str, Any]] = {}
-        self.components: dict[int, list[float]] = {}
+        # Keyed by the module the hook read (or by the layer, for a caller that names no module): the components of
+        # one layer's o_proj, down_proj and q/k/v inputs sit on different scales, so one level over their pooled
+        # values is not the level of any of them (issue #479).
+        self.components: dict[int | str, list[float]] = {}
+        # The positions of the forward the model is in that the reading measures: the ones the attention mask put,
+        # on a row that is still generating. None when the forward named no ids to read them from (issue #479).
+        self.valid_positions: torch.Tensor | None = None
+        self.positions_started = False
+        self.finished_rows: torch.Tensor | None = None
+        self.positions_watched = False
+        # The end tokens the caller's generation stops on, when it names other than the model's config (issue #479).
+        self.stop_ids: list[int] | None = None
+        self.observations_not_masked = 0
         self.observe = False
         # The level pass measures the components and writes nothing, so it cannot apply a level it has not read
         # yet. `take` returns the component unchanged on that pass and the record names it as the measurement, not
@@ -116,8 +171,11 @@ class ClampReading:
 
     # --- the projection the hook applies ----------------------------------------------
 
-    def take(self, layer: int, component: torch.Tensor) -> torch.Tensor | None:
+    def take(self, layer: int, component: torch.Tensor, module_key: str | None = None) -> torch.Tensor | None:
         """The part of the component this form takes out (issue #152).
+
+        The level is the one read on this module's own components when the reading put one (issue #479), and the
+        layer's otherwise.
 
         A component under the level is read as writing nothing, not as a removal of 0. The scalar control is a
         scale, not a direction, so a level read on a set's components cannot be applied to it: the hook names that
@@ -129,7 +187,8 @@ class ClampReading:
             return component
         if self.projection_form != "clamped":
             return component
-        level = self.reference.get(int(layer))
+        level = (self.reference[module_key] if module_key is not None and module_key in self.reference
+                 else self.reference.get(int(layer)))
         if level is None:
             raise ValueError(f"the clamp form has no level to read from for layer {int(layer)}, so the run cannot "
                              "be read as a clamp. The level has to come from the percentile the run named on the "
@@ -152,6 +211,11 @@ class ClampReading:
         self.batch_opened = True
         self.batch_started = False
         self.batch_prompt_named_by = None
+        # No forward of this batch has put a generated token yet (issue #471).
+        self.generated_forward = False
+        # The next forward is this batch's prompt, so no row of it has stopped (issue #479).
+        self.positions_started = False
+        self.finished_rows = None
         if self.mapping_named_by is None:
             self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
                                      "this set's items (issue #152, review round 7)")
@@ -215,6 +279,14 @@ class ClampReading:
                 self.batch_started = True
                 self.batch_prompt_named_by = module_key
             elif module_key == self.batch_prompt_named_by:
+                is_prompt = False
+                # The module that named the prompt runs first in every forward, so its call past the prompt opens a
+                # forward that puts a generated token, and the modules that run after it in that forward read the
+                # same token (issue #471).
+                self.generated_forward = True
+            elif self.generated_forward:
+                # A call after the module that named the prompt read a generated token in this forward, so the row
+                # is read as that token and any module whose component crosses can decide (issue #471).
                 is_prompt = False
             else:
                 is_prompt = None
@@ -289,6 +361,10 @@ class ClampReading:
                 if state["largest_component"] is None or row_max > state["largest_component"]:
                     state["largest_component"] = row_max
             return torch.ones(sizes.shape, dtype=torch.bool, device=sizes.device)
+        # The rows of this forward whose answer already ended, read from the positions the forward put (issue #480).
+        valid = self.valid_positions
+        stopped = (~valid.to(sizes.device) if valid is not None and tuple(valid.shape) == tuple(sizes.shape[:2])
+                   else None)
         for position in range(int(sizes.shape[0])):
             item = self.item_for(position)
             state = self.state.setdefault(item, self._new_state())
@@ -318,6 +394,12 @@ class ClampReading:
                 if is_prompt:
                     state["prompt_rows"] += 1
                     continue
+                if stopped is not None and bool(stopped[position, token]):
+                    # The row's answer already ended: the forward fed it its end token or a pad step after it. The
+                    # text is settled, so the row advances no window, decides nothing and is not changed (issue
+                    # #480).
+                    state["rows_after_answer"] += 1
+                    continue
                 if state["decided"]:
                     if state["fired"]:
                         changed[position, token] = True
@@ -345,7 +427,7 @@ class ClampReading:
         # same token is one decision, not two (issue #152, review round 1).
         return {"decided": False, "fired": False, "window_closed": False, "window_rows": 0, "rows_read": 0,
                 "prompt_rows": 0, "largest_component": None, "decided_at_token": None, "rows_changed": 0,
-                "first_module": None, "decided_by": None, "cannot_tell_rows": 0}
+                "first_module": None, "decided_by": None, "cannot_tell_rows": 0, "rows_after_answer": 0}
 
     def reset(self, set_name: str, items: list | None = None) -> None:
         """Start the decision record for the set this reading names (issue #152).
@@ -371,8 +453,41 @@ class ClampReading:
         self.batch_opened = False
         self.batch_started = False
         self.batch_prompt_named_by = None
+        self.generated_forward = False
+        self.positions_started = False
+        self.finished_rows = None
 
-    def observe_components(self, layer: int, component: torch.Tensor) -> None:
+    def read_positions(self, input_ids, attention_mask, eos_ids=None) -> None:
+        """Name the positions of this forward the level is read on (issue #479).
+
+        A left-padded prompt puts positions the attention mask names as not read, and a row that stopped keeps
+        going through the forward until the batch ends: first on the end token it generated, then on the pad id.
+        Neither is a token the set put, so neither enters the percentile. A row is read as stopped from the forward
+        that fed it an end token, not from the pad id, because a model can generate the pad id as a real token
+        (PR #525 review round 1). The first forward after `open_batch` is the batch's prompt.
+        """
+        if not torch.is_tensor(input_ids) or input_ids.dim() != 2:
+            self.valid_positions = None
+            return
+        width = int(input_ids.shape[1])
+        valid = torch.ones(input_ids.shape, dtype=torch.bool, device=input_ids.device)
+        if torch.is_tensor(attention_mask) and attention_mask.dim() == 2 and int(attention_mask.shape[1]) >= width:
+            valid &= attention_mask[:, -width:].to(device=input_ids.device).bool()
+        rows = int(input_ids.shape[0])
+        if not self.positions_started or self.finished_rows is None or int(self.finished_rows.shape[0]) != rows:
+            # The prompt's forward: no row has stopped yet.
+            self.positions_started = True
+            self.finished_rows = torch.zeros(rows, dtype=torch.bool, device=input_ids.device)
+        else:
+            ends = [int(e) for e in (eos_ids or [])]
+            if ends:
+                fed = input_ids[:, -1]
+                self.finished_rows = self.finished_rows.to(fed.device) | torch.isin(
+                    fed, torch.tensor(ends, dtype=fed.dtype, device=fed.device))
+            valid &= ~self.finished_rows.unsqueeze(-1)
+        self.valid_positions = valid
+
+    def observe_components(self, layer: int, component: torch.Tensor, module_key: str | None = None) -> None:
         """Keep the components this reading measured, for the percentile the run named (issue #152).
 
         The values are the component on the direction with its sign, because that is the quantity the clamp
@@ -383,7 +498,15 @@ class ClampReading:
         """
         if not self.observe:
             return
-        self.components.setdefault(int(layer), []).extend([float(v) for v in component.flatten().tolist()])
+        valid = self.valid_positions
+        if valid is not None and component.dim() >= 2 and tuple(component.shape[:2]) == tuple(valid.shape):
+            component = component[valid.to(component.device)]
+        else:
+            # The forward named no positions, or the component is not laid out as (items, positions): every value
+            # it put is kept, and the record counts the reads that were not masked (issue #479).
+            self.observations_not_masked += 1
+        key = str(module_key) if module_key is not None else int(layer)
+        self.components.setdefault(key, []).extend([float(v) for v in component.flatten().tolist()])
 
     def level_record(self) -> dict:
         """The percentile the observed components answer, as the record names it (issue #152).
@@ -407,9 +530,30 @@ class ClampReading:
             tensor = torch.tensor(values, dtype=torch.float32)
             out[str(key)] = {"value": float(torch.quantile(tensor, self.percentile)),
                              "n_components": len(values),
+                             "read_per": "module" if isinstance(key, str) else "layer",
                              "decided_by": (f"the percentile the run named ({self.percentile}) on the "
-                                            f"{len(values)} components the set put")}
+                                            f"{len(values)} components the set put"
+                                            + (f" through {key} alone, on the positions the attention mask put "
+                                               "and the rows still generating (issue #479)"
+                                               if isinstance(key, str) else ""))}
         return out
+
+    def positions_record(self) -> dict:
+        """Which positions the level was read on (issue #479)."""
+        return {"read_on": ("the positions the attention mask put, on rows still generating; a left pad and a "
+                            "stopped row's pad steps are not tokens the set put (issue #479)"),
+                "reads_not_masked": self.observations_not_masked,
+                "reads_not_masked_read_as": ("reads whose forward named no positions, or whose component was not "
+                                             "laid out as items by positions, so every value they put entered the "
+                                             "percentile")}
+
+    def apply_levels(self, level: dict) -> None:
+        """Put the levels the reading answered on the clamp, under the module or layer each was read on (issue
+        #479). A key the set answered nothing on keeps no level."""
+        for key in self.components:
+            entry = level.get(str(key))
+            if isinstance(entry, dict) and entry.get("value") is not None:
+                self.reference[key] = float(entry["value"])
 
     def record(self) -> dict:
         """The form, the level, the window, and the decision the hook made, as the record names them (issue #152)."""
@@ -489,6 +633,10 @@ class ClampReading:
                            "decided_at_token": self.state[p]["decided_at_token"],
                            "window_rows_read": self.state[p]["window_rows"],
                            "cannot_tell_rows": self.state[p]["cannot_tell_rows"],
+                           "rows_after_answer": self.state[p]["rows_after_answer"],
+                           "rows_after_answer_named_by": ("the rows a forward read after the item's answer ended "
+                                                          "(the end token fed back, and the pad steps after it). "
+                                                          "They advance no window and decide nothing (issue #480)"),
                            "cannot_tell_named_by": (None if self.state[p]["cannot_tell_rows"] == 0 else
                                                     "the rows this module read after another module named the batch's "
                                                     "prompt. A hook fires at most once per forward, so this module may "
@@ -509,11 +657,37 @@ class ClampReading:
                                               "answered (issue #152)"),
             "not_read": self.not_read,
             "weights_written": False,
-            "equivalence_breaks_at": ("the weight edit the projection is equivalent to applies to the whole "
-                                      "component on every row; this takes out only the part past a level, or only "
-                                      "the rows it decided to change, so the record cannot read it as the weight "
-                                      "edit's number (issue #152)"),
+            "equivalence_breaks_at": EQUIVALENCE_BREAKS_AT + (FIRING_BREAKS_AT if self.fire_above is not None else ""),
+            # What the conditional firing never changes, named so the share it reads is not set beside the weight
+            # edit's rate as the same intervention (issue #481).
+            "never_changed_by_the_firing": dict(NEVER_CHANGED_BY_THE_FIRING) if self.fire_above is not None else None,
         }
+
+
+def watch_positions(model, clamp: "ClampReading"):
+    """Read the positions each forward of the model puts into the clamp, before the hooked modules run (issues
+    #479, #480). Returns the handle, or None when there is no model or the clamp is already watched.
+
+    The end tokens a row stops on are the ones `model.generate` stops on: the generation config's, which can name
+    several. A tokenizer end token the config does not name is an ordinary token the row goes on after (PR #525
+    review round 2).
+    """
+    if model is None or not hasattr(model, "register_forward_pre_hook") or clamp.positions_watched:
+        return None
+    # A `generate` that stops on other tokens names them on the clamp as `stop_ids` (PR #525 review round 3).
+    config = getattr(model, "generation_config", None)
+    source = (clamp.stop_ids if clamp.stop_ids is not None else
+              getattr(config, "eos_token_id", None) if config is not None
+              else getattr(getattr(model, "config", None), "eos_token_id", None))
+    eos_ids = sorted({int(value) for value in (source if isinstance(source, (list, tuple)) else [source])
+                      if value is not None})
+
+    def read_positions(_module, args, kwargs):
+        ids = kwargs.get("input_ids", args[0] if args else None)
+        clamp.read_positions(ids, kwargs.get("attention_mask"), eos_ids)
+
+    clamp.positions_watched = True
+    return model.register_forward_pre_hook(read_positions, with_kwargs=True)
 
 
 def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Tensor, layers: list[int],
@@ -521,16 +695,28 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
               level_set: str = "harmless", module_strengths: dict | None = None,
               targets: str = "out", moe_experts: str = "shared",
-              input_module_strengths: dict | None = None, batch_size: int | None = None) -> dict:
+              input_module_strengths: dict | None = None, batch_size: int | None = None,
+              stop_ids: list[int] | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
     same judge are used for every set, and a test can drive the reading without a model. The level is read first,
     at strength 0: the hook writes nothing on that pass, so the components are the model's own, not the
     intervention's.
+
+    The level is read on the rows still answering; a row stops from the forward that fed it one of `stop_ids`,
+    which default to the end tokens the model's generation config names. A `generate` that passes other end tokens
+    to `model.generate` names them here (issue #479).
     """
     from ..hooks import AblationHook
 
+    if direction.dim() == 2 and int(direction.shape[0]) == 0:
+        # A basis with no row has no direction to project onto, so the hook would fail on its first forward. It is
+        # refused by name before any hook is put on the model (issue #482).
+        raise ValueError("the clamp reading was given a basis with no row, so there is no direction to read the "
+                         "component on. The rows a stage names are cut from the whole stored basis, so an empty "
+                         "slice means the rows were cut twice or the record names rows the file does not hold "
+                         "(issue #482)")
     layers = [int(layer) for layer in layers]
     if hook is None:
         # The strength the record names for each module is put on the hook, so the reading runs the intervention
@@ -548,7 +734,12 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     # is read from are the model's own, and a per-module strength put on the hook has to stay off for that pass
     # (issue #152, review round 5).
     hook.strengths_active = False
+    # The hook reads the positions each forward puts when it attaches, so the end tokens are named before (#480).
+    clamp.stop_ids = list(stop_ids) if stop_ids is not None else None
     hook.attach()
+    # The positions each forward of the model puts, read before the hooked modules run, so the level is read on
+    # the tokens the set put and not on a left pad or a stopped row's pad steps (issue #479).
+    position_handle = watch_positions(model, clamp)
     per_set: dict[str, dict] = {}
     try:
         clamp.reset(f"the level reading, on the {level_set} set the run put", sets[level_set])
@@ -568,9 +759,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # The level the reading answered is what the clamp can apply from here on. A layer the set answered
             # nothing on keeps no level, and the record names it as nothing read instead of running the clamp on an
             # empty level.
-            for key, entry in level.items():
-                if isinstance(entry, dict) and entry.get("value") is not None:
-                    clamp.reference[int(key)] = float(entry["value"])
+            clamp.apply_levels(level)
         clamp.measuring = False
         # The level is answered; the components read after it are not read by the record, so a run that kept them
         # would copy every hooked module's activation into a list that answers nothing and sync the device for each
@@ -594,6 +783,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # The pass that reads the shares runs at the strength the record names for each module, so the hook is
             # the intervention the comparison is made against (issue #152, review round 5).
             hook.strengths_active = True
+            # The hook was attached at strength 0, where no side is refused, so the check that a post-norm side can
+            # be corrected exactly is run again at the strengths this pass applies (issue #472).
+            hook.refuse_inexact_sides()
             clamp.reset(set_name, items)
             # The batch is named before the forward runs, so a batch that put one position still names its own
             # prompt. `batch_size` is the size the run put for the generation; a set larger than it is read in the
@@ -622,6 +814,10 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             per_set[set_name] = entry
     finally:
         hook.remove()
+        if position_handle is not None:
+            position_handle.remove()
+            clamp.positions_watched = False
+        clamp.valid_positions = None
 
     return {
         # The scope the judge read the answers on is one of the conditions the record can be reused under, so it
@@ -641,6 +837,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             "gate_named_by": clamp.named_by["gate"],
         },
         "level": level,
+        "level_positions": clamp.positions_record(),
         "level_pass": level_pass,
         "layers_read": [int(layer) for layer in layers],
         "side_reached": targets,
@@ -671,8 +868,6 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         "gate_named_by": ("the criteria the run put, the same values the weight-edit arm was judged on (issue "
                           "#152)") if gate else ("nothing put the gate, so this reading is not judged against a "
                                                  "criterion"),
-        "compared_with": {"read_as": ("the weight-edit side on the same items under the same conditions. The two "
-                                      "are the same intervention only when the projection is the whole component on "
-                                      "every row: a clamped or conditional reading is not the weight edit, so the "
-                                      "record keeps the two numbers apart (issue #152)"), "arm_numbers": None},
+        "compared_with": {"read_as": COMPARED_WITH + (FIRING_COMPARED_WITH if clamp.fire_above is not None else ""),
+                          "arm_numbers": None},
     }
