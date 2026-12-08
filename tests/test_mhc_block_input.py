@@ -862,7 +862,7 @@ def test_the_probe_reads_the_path_and_not_only_the_sampled_values(tiny_model_and
     read = mhc.collect_block_inputs(nonlinear, tokenizer, _sets(), batch_size=2)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["read_as_linear"] is False, probe
-    assert "another reading, not the mean of it" in probe["read_as"], probe
+    assert "did not transmit the change as the mean at every batch the run walked" in probe["read_as"], probe
     entry = mhc.block_input_edit_targets(nonlinear, record=read)["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
     got = mhc.apply_block_input_edit(nonlinear, _row(4), {0: 0.5}, record=read)
@@ -1209,7 +1209,7 @@ def test_the_hook_does_not_check_a_row_for_a_block_it_never_projects(tiny_model_
 
     assert list(hook.unit_rows) == [0], hook.unit_rows
     assert len(before) == 2 and len(after) == 2, (before, after)
-    component = float((before[0] * row).sum())
+    component = float((before[0] * row).sum().detach())
     assert torch.allclose(after[0], before[0] - 0.5 * component * row, atol=1e-6), (after[0], before[0])
     # Block 1 carries no active alpha, so nothing is put on its row.
     assert torch.allclose(after[1], before[1], atol=1e-6), (after[1], before[1])

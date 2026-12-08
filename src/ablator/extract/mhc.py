@@ -608,22 +608,32 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 "norm_is_the_only_consumer_read_as": all(value["consumer_read_as"] for value in named),
                 "batches_read": len(named),
                 "probe_forwards_read": 2 * len(named),
-                "read_as": (("the change the run put on the streams reached the norm as the mean of that change at "
-                             "every batch the run walked, and reached the block's answer only through the norm, so "
-                             "the row is read as the mean this block takes of the module's outputs and the module "
-                             "has no other consumer here, not only as equal to it at the items the run collected")
-                            if read_as_linear else
-                            ("the change the probe put is smaller than the rounding the model's precision puts at "
-                             f"this width (rounding {named[0]['rounding_named']}, change {named[0]['signal_named']}), "
-                             "so the run cannot read the path here and names the block as undecided"
-                             if not all(value["probe_can_name"] for value in named) else
-                             ("the path did not transmit the change as the mean at every batch the run walked "
-                              f"(worst residual {max(value['row_residual'] for value in named)}, tolerance "
-                              f"{min(value['tolerance_named'] for value in named)})")
-                              if not all(value["transmits_the_change"] for value in named) else
-                              "the change reached the block's answer by another path than the norm at some batch, "
-                              "so the weight edit writes more than the row the hook changes and the block is not "
-                              "read as the same intervention")),
+                # A batch where the two sides did not hand the norm the same row names no consumer, so the
+                # aggregate names nothing there instead of reading a missing decision as False (issue #200, review
+                # round 8, review round 10).
+                "norm_is_the_only_consumer_read_as": (None if any(value["consumer_read_as"] is None for value in named)
+                                                       else all(value["consumer_read_as"] for value in named)),
+                "read_as": (
+                    ("the change the run put on the streams reached the norm as the mean of that change at every "
+                     "batch the run walked, and reached the block's answer only through the norm, so the row is "
+                     "read as the mean this block takes of the module's outputs and the module has no other "
+                     "consumer here, not only as equal to it at the items the run collected")
+                    if read_as_linear else
+                    ("the change the probe put is smaller than the rounding the model's precision puts at this "
+                     f"width (rounding {named[0]['rounding_named']}, change {named[0]['signal_named']}), so the "
+                     "run cannot read the path here and names the block as undecided")
+                    if not all(value["probe_can_name"] for value in named) else
+                    ("the path did not transmit the change as the mean at every batch the run walked (worst "
+                     f"residual {max(value['row_residual'] for value in named)}, tolerance "
+                     f"{min(value['tolerance_named'] for value in named)}"
+                     ")")
+                    if not all(value["transmits_the_change"] for value in named) else
+                    ("the block's answer could not be read at some batch the run walked, so the consumer is not "
+                     "read there and the equivalence is left undecided")
+                    if any(value["answer_residual"] is None for value in named) else
+                    ("the change reached the block's answer by another path than the norm at some batch, so the "
+                     "weight edit writes more than the row the hook changes and the block is not read as the "
+                     "same intervention")),
             }
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
@@ -936,8 +946,8 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
         norm = float(row.norm())
         if norm == 0.0:
             raise ValueError(f"the row the run handed for block {entry['index']} carries no norm, so the weight edit "
-                             "at this position writes nothing. No block was written, because the rows are read "
-                             "before the weights (issue #97, issue #200, review round 10)")
+                             "at this position writes nothing. The rows are read before any weight, so no block "
+                             "was written here (issue #97, issue #200, review round 10)")
         unit_rows[entry["index"]] = row / norm
 
     for entry in blocks:
