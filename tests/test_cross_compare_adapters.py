@@ -90,8 +90,12 @@ def test_abliterix_names_the_steering_mode_it_asked_for_not_the_default():
     # steering, not as an EGA run that changed nothing.
     assert "was not used" in record["ega_named_by"]
 
+    # issue #507: EGA left off on a MoE model was not used either; asked for, it reaches the experts.
     moe = abliterix_adapter.settings_for(dense, is_moe=True)
-    assert "expert modules" in moe["ega_named_by"] and "was not used" not in moe["ega_named_by"]
+    assert "left EGA off" in moe["ega_named_by"] and "was not used" in moe["ega_named_by"]
+    asked = abliterix_adapter.settings_for(argparse.Namespace(steering_mode="direct", ega="on", layer_frac=0.6,
+                                                              scale=1.0), is_moe=True)
+    assert "EGA can reach" in asked["ega_named_by"]
     inherited = abliterix_adapter.settings_for(argparse.Namespace(steering_mode="lora", ega="off",
                                                                   layer_frac=0.6, scale=1.0), is_moe=True)
     assert "not the mode ablator asked" in inherited["steering_mode_named_by"]
