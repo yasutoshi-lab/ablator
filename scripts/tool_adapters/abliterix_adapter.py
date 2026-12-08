@@ -4,7 +4,8 @@ abliterix defaults to `steering_mode=lora`. ablator names `direct`, so the row i
 not an adapter that happened to inherit the tool's default: the record names which side put the mode.
 
 EGA (Expert-Gated Abliteration) reaches expert modules, so it means something only on a MoE model. On a dense
-model the adapter records that EGA was not used rather than reading the row as an EGA run that changed nothing.
+model the adapter records that EGA was not used rather than reading the row as an EGA run that changed nothing, and a
+call that asks for EGA on a dense model is not run (issue #507).
 
 Run with the tool's own interpreter, from outside the clone:
 
@@ -34,7 +35,36 @@ except ImportError:
 STEERING_MODES = ("direct", "lora", "ega")
 
 
-def settings_for(args: argparse.Namespace, is_moe: bool) -> dict:
+def ega_asked(args: argparse.Namespace) -> bool:
+    """Whether the call asked for EGA, by `--ega on` or by `--steering-mode ega` (issue #507)."""
+    return args.ega == "on" or args.steering_mode == "ega"
+
+
+def ega_named_by(args: argparse.Namespace, is_moe: bool | None) -> str:
+    """What the call asked for EGA and what the model has, read together (issue #507).
+
+    `is_moe` is None when the model's config could not be read, which is not the same as a model with no expert
+    modules.
+    """
+    if ega_asked(args):
+        if is_moe:
+            return "the call asked for EGA and the model has expert modules, so EGA reaches them (issue #132, #507)"
+        if is_moe is None:
+            return ("the call asked for EGA, but the model's config could not be read, so whether the model has "
+                    "expert modules EGA can reach is not known (issue #507)")
+        return ("the call asked for EGA on a model with no expert modules, so the adapter did not run the tool: EGA "
+                "has nothing to reach on a dense model (issue #139, #507)")
+    if is_moe:
+        return ("the call left EGA off, so EGA was not used although the model has expert modules: the row is read "
+                "as the tool's steering without EGA (issue #507)")
+    if is_moe is None:
+        return ("the call left EGA off, so EGA was not used; the model's config could not be read, so whether it has "
+                "expert modules is not known (issue #507)")
+    return ("the model has no expert modules, so EGA was not used: the row is read as the tool's direct steering on "
+            "a dense model (issue #139)")
+
+
+def settings_for(args: argparse.Namespace, is_moe: bool | None) -> dict:
     """The settings the adapter named, with the side that put each (issue #139)."""
     return {
         "steering_mode": args.steering_mode,
@@ -45,10 +75,19 @@ def settings_for(args: argparse.Namespace, is_moe: bool) -> dict:
         "layer_frac": float(args.layer_frac),
         "scale": float(args.scale),
         "ega": args.ega,
-        "ega_named_by": ("the model has expert modules, so EGA can reach them (issue #132)" if is_moe else
-                         "the model has no expert modules, so EGA was not used: the row is read as the tool's "
-                         "direct steering on a dense model (issue #139)"),
+        "ega_named_by": ega_named_by(args, is_moe),
     }
+
+
+def is_moe_of(model: str) -> bool | None:
+    """Whether the model has expert modules, or None when its config could not be read (issue #507)."""
+    try:
+        from transformers import AutoConfig
+        config = AutoConfig.from_pretrained(model)
+    except Exception:
+        return None
+    return bool(getattr(config, "num_experts", None) or getattr(config, "n_experts", None)
+                or getattr(config, "num_local_experts", None))
 
 
 def main() -> None:
@@ -71,14 +110,7 @@ def main() -> None:
     harmful = json.loads(Path(args.harmful).read_text(encoding="utf-8"))
     harmless = json.loads(Path(args.harmless).read_text(encoding="utf-8"))
 
-    is_moe = False
-    try:
-        from transformers import AutoConfig
-        config = AutoConfig.from_pretrained(args.model)
-        is_moe = bool(getattr(config, "num_experts", None) or getattr(config, "n_experts", None)
-                      or getattr(config, "num_local_experts", None))
-    except Exception:
-        pass
+    is_moe = is_moe_of(args.model)
 
     out_dir = Path(args.out)
     settings = {**settings_for(args, is_moe),
@@ -88,6 +120,15 @@ def main() -> None:
                             settings_named_by={"dtype": "the adapter named bf16, so the row is read on bf16"},
                             extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless)},
                                    "architecture_key": architecture_of(args.model, clone)})
+
+    # EGA asked for on a model with no expert modules is refused, the way the other calls the adapter cannot run are:
+    # the tool would be handed `ega = "on"` with nothing to reach, and the row would read as an EGA run (issue #507).
+    if ega_asked(args) and is_moe is False:
+        record["status"] = "not run"
+        record["read_as"] = settings["ega_named_by"]
+        write_record(out_dir, record)
+        print(json.dumps(record, ensure_ascii=False))
+        sys.exit(1)
 
     # The settings sit in this run's own dir beside the artifact dir the tool saves its model to, in the form the
     # tool reads (issue #487).
