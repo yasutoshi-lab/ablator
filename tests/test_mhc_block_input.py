@@ -2623,3 +2623,84 @@ def test_an_embedding_that_answers_with_flattened_streams_is_not_read_as_a_row(t
         read["embedding_row_named_by"], read["embedding_row_named_by"]
     assert "not read as a layer count plus an embedding row" in read["shape_read_as"], read["shape_read_as"]
     assert list(mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read).unit_rows) == [0]
+
+
+class NormNotRunBlock(nn.Module):
+    """A block that names its input norm but answers without calling it, so the run put no row from it (issue #200,
+    review round 3, review round 33)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        out = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        # The block answers with the streams it was handed, and its named input norm is not called (issue #200,
+        # review round 33).
+        return x + out
+
+
+def test_a_block_whose_input_norm_ran_no_times_put_no_row_and_is_named_as_not_read(tiny_model_and_tokenizer):
+    """A decoder block can answer without calling its named input norm for a batch. The run keeps which parts put
+    nothing instead of indexing an empty list, names the block as not read, and maps a basis by the blocks it put
+    rows for (issue #200, review round 2, review round 3, review round 33)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[1] = NormNotRunBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    put_by = read["rows_put_by"]
+    assert [path for _, path in put_by] == ["model.layers.0.input_layernorm"], put_by
+    assert int(read["rows"].shape[0]) == 2, read["rows"]          # the embedding row plus the block it read
+    assert "ran no times at the forwards the run walked, so the run put no row from it here" in \
+        read["rows_read_on"][2], read["rows_read_on"]
+    observed = read["mixing_named_by"][1]["observed_at_the_forward"]
+    assert observed["matched"] is False, observed
+    assert "the block's input norm (model.layers.1.input_layernorm) ran no times at this forward" in \
+        observed["read_as"], observed
+    got = mhc.apply_block_input_edit(model, _row(4), {1: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert got["unwritten_requested_blocks"] == ["model.layers.1.input_layernorm"], got
+
+    # A row for every block is not read as the mapping when the record put rows for fewer blocks, and the row the
+    # record put is read at the block it names (issue #200, review round 2, review round 33).
+    try:
+        mhc.block_input_hook(model, torch.stack([_row(4), _row(4)]), {0: 0.5}, record=read)
+    except ValueError as error:
+        assert "but the record put rows for 1 blocks and named model.layers.1.input_layernorm as putting no row" \
+            in str(error), error
+    else:
+        raise AssertionError("the run read a row for a block that put none")
+    hook = mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+    finally:
+        hook.remove()
+
+
+class EmbeddingNotRunModel(TinyMHCModel):
+    """The model exposes an embedding module but answers the start without calling it, so the run read no shape
+    from it (issue #200, review round 18, review round 33)."""
+
+    def forward(self, input_ids=None, **kwargs):
+        row = self.embed.weight[input_ids[0][0]].reshape(1, 1, int(self.config.hidden_size))
+        x = row * torch.ones(1, 1, int(self.config.num_residual_streams), 1, dtype=row.dtype)
+        for block in self.model.layers:
+            x = block(x)
+        return x.mean(dim=-2)
+
+
+def test_an_embedding_the_model_names_but_never_ran_is_named_as_no_row_read(tiny_model_and_tokenizer):
+    """An embedding module that was not called puts no row, and that is not the same reading as a module that
+    answered with an incompatible shape: the run names the forwards it walked and what it read there (issue #200,
+    review round 18, review round 32, review round 33)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = EmbeddingNotRunModel(layers=1)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["embedding_row_put"] is False, read
+    assert int(read["rows"].shape[0]) == 1, read["rows"]
+    assert "ran no times at the forwards the run walked, so the run read nothing from it" in \
+        read["embedding_row_named_by"], read["embedding_row_named_by"]
+    assert "ran no times at the forwards the run walked" in read["shape_read_as"], read["shape_read_as"]
+    assert "ran no times at the forwards the run walked" in read["rows_read_on"][0], read["rows_read_on"]

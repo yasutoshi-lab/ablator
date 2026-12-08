@@ -485,6 +485,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     # different number at the positions before it (issue #200, review round 12, review round 31).
     row_fulls: dict[int, torch.Tensor | None] = {entry["index"]: None for entry in blocks}
     probe_undecided: dict[int, str | None] = {entry["index"]: None for entry in blocks}
+    # A named module can answer without calling itself, so a forward can put no row for a block or no embedding
+    # row. The run keeps which forwards put nothing instead of reading an empty list as a row (issue #200, review
+    # round 3, review round 33).
+    parts_not_read: dict[str, list[int]] = {entry["index"]: [] for entry in blocks}
+    embedding_no_row: list[tuple[int, tuple[int, ...], str]] = []
+    embedding_ran: list[int] = []
+    if embedding is not None:
+        parts_not_read["embedding"] = []
+        captured["embedding"] = []
     probe_forwards = 0
     probing = False
     # The two sides of a comparison have to answer the same forward: a model in training mode can put a different
@@ -497,11 +506,6 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     caller_mode = "training" if caller_training else "eval"
     rng_state = torch.get_rng_state()
     cuda_states = (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
-    if embedding is not None:
-        captured["embedding"] = []
-        # The shape the embedding module answered with, when it put separate streams instead of one row of the
-        # model's width (issue #200, review round 31).
-        embedding_no_row: list[tuple[int, int, tuple[int, ...]]] = []
     handles = []
     for entry in blocks:
         def keep(module, args, key=entry["index"]):
@@ -569,6 +573,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                               f"names ({int(hidden)})")
                 embedding_no_row.append((int(out.shape[0]), dims, reason))
                 return
+            embedding_ran.append(len(embedding_ran))
             captured["embedding"].append(out[:, -1, :].to(torch.float32).cpu())
 
         handles.append(embedding.register_forward_hook(keep_embedding))
@@ -933,11 +938,14 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # The path is read at the batch the collection walked, so nothing is kept for the batches behind it
             # (issue #200, review round 14).
             model(**inputs)
+            batch_number = start // int(batch_size)
             for key in captured:
                 if not captured[key]:
-                    # Nothing is kept for the embedding when the module answered with separate streams: that is
-                    # not a part that ran no times, it is a shape the record cannot put as a row (issue #200,
-                    # review round 31).
+                    # A part that ran no times at this forward put nothing to read. A shape the embedding answered
+                    # with is named as no row of the model's width, and the run keeps which forward put nothing
+                    # instead of indexing an empty list (issue #200, review round 3, review round 31, review
+                    # round 33).
+                    parts_not_read[key].append(batch_number)
                     continue
                 if len(captured[key]) != 1:
                     raise ValueError(f"the part the hook read ({key}) ran {len(captured[key])} times in one "
@@ -979,6 +987,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                               "read_as": ("the config put no stream count or no row width, so the "
                                                           "run cannot read the outputs as the streams stacked (issue "
                                                           "#209, issue #200, review round 2)")})
+                    continue
+                if not per_block[key]:
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": (f"the block's input norm ({entry['norm_path']}) ran no "
+                                                          "times at this forward, so the run put no row from it here "
+                                                          "and the block is left undecided (issue #200, review round "
+                                                          "3, review round 33)")})
                     continue
                 row = per_block[key][-1]
                 out_full = batch_outputs[key]
@@ -1219,10 +1234,18 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         block_rows = torch.zeros((len(blocks), 0, width), dtype=torch.float32)
         embedding_rows = torch.zeros((1, 0, width), dtype=torch.float32) if embedding is not None else None
     else:
-        block_rows = torch.stack([torch.cat(per_block[entry["index"]]) for entry in blocks])
+        # A block whose named input norm ran no times at the forwards the run walked put no row here, so the row
+        # count is the blocks the run actually read, and the block that put nothing is named as such (issue #200,
+        # review round 3, review round 33).
+        read_blocks = [entry for entry in blocks if per_block[entry["index"]]]
+        width = int(hidden) if hidden else 0
+        block_rows = (torch.stack([torch.cat(per_block[entry["index"]]) for entry in read_blocks])
+                      if read_blocks else torch.zeros((0, 0, width), dtype=torch.float32))
         embedding_rows = (torch.cat(per_block["embedding"]).unsqueeze(0)
                           if embedding is not None and per_block.get("embedding") else None)
     rows = torch.cat([embedding_rows, block_rows]) if embedding_rows is not None else block_rows
+    rows_put_by = ([(entry["index"], entry["norm_path"]) for entry in blocks if per_block[entry["index"]]]
+                   if prompt_set.prompts else [(entry["index"], entry["norm_path"]) for entry in blocks])
 
     # The equivalence is named from what the run read at the forward, not from the name the block carries. A block
     # the run read at several forwards is named by the worst match it saw, so a block that matched on one batch and
@@ -1293,11 +1316,19 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "and is not what this record puts (issue #200, issue #135)"),
         "rows_read_on": ([f"{_embedding_path(model, embedding)} (the row the model put the streams from, "
                           "before any block ran)" if embedding_rows is not None else
-                          f"{_embedding_path(model, embedding)} (the module answered at the shape "
-                          f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which "
-                          f"{embedding_no_row[0][2]}, so it put no single row of the model's width and the record "
-                          "puts no row from it; the count is the blocks the hook reached)"]
-                         if embedding is not None else []) + [entry["norm_path"] for entry in blocks],
+                          (f"{_embedding_path(model, embedding)} (the module answered at the shape "
+                           f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which "
+                           f"{embedding_no_row[0][2]}, so it put no single row of the model's width and the record "
+                           "puts no row from it; the count is the blocks the hook reached)" if embedding_no_row else
+                           f"{_embedding_path(model, embedding)} (the module the model names ran no times at the "
+                           "forwards the run walked, so the run read nothing from it and put no row; the count is "
+                           "the blocks the hook reached)")]
+                         if embedding is not None else []) + [
+                            (f"{entry['norm_path']} (the block names its input norm, but that module ran no times "
+                             "at the forwards the run walked, so the run put no row from it here; the block is "
+                             "named as not read (issue #200, review round 33))")
+                            if prompt_set.prompts and not per_block[entry["index"]] else entry["norm_path"]
+                            for entry in blocks],
         "embedding_row_named_by": (
             "the module the model names its embedding by. The row is the embedding the module put, read as the "
             "model's own and not as a mean this run took. A model that keeps distinct streams at the start has no "
@@ -1307,7 +1338,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
              f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which {embedding_no_row[0][2]}, so it "
              "put no single row of the model's width. The run put no embedding row, so the record's rows are the "
              "blocks the hook reached and that is not read as a layer count plus an embedding row (issue #200, "
-             "review round 18, review round 31, review round 32)") if embedding is not None else
+             "review round 18, review round 31, review round 32)") if embedding_no_row else
+            ("the module the model names its embedding by ran no times at the forwards the run walked, so the run "
+             "read nothing from it and put no row. The row count is the blocks this mode read, and that is not "
+             "read as a layer count plus an embedding row (issue #200, review round 33)") if embedding is not None
+            else
             "no embedding module the run could read, so there is no row before the blocks. The row count is the "
             "blocks this mode read, and that is not read as a layer count plus an embedding row (issue #200, "
             "issue #66)"),
@@ -1320,7 +1355,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "shape_read_as": (("the rows are the embedding row the model put plus one per block the hook reached. The "
                            "count is read as the rank the controls compare against, and the embedding row is a row "
                            f"the model carries here ({int(rows.shape[0])} rows: the embedding row and the "
-                           f"{len(blocks)} rows the hook reached.")
+                           f"{len(rows_put_by)} rows the hook reached.")
                           if embedding_rows is not None else
                           ("the embedding module the model names answered at the shape "
                            f"{embedding_no_row[0][1]} per call, which {embedding_no_row[0][2]}, so it put no row of "
@@ -1328,11 +1363,18 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "run kept no row from it. The rows are one per block the hook reached, and the count is "
                            "not read as a layer count plus an embedding row (issue #200, review round 31). "
                            f"{int(rows.shape[0])} rows for {len(blocks)} blocks.")
+                          if embedding_no_row else
+                          ("the embedding module the model names ran no times at the forwards the run walked, so "
+                           "the run read no shape from it and kept no row. The rows are one per block the hook "
+                           "reached, and the count is read as the rank the controls compare against, not as a "
+                           "layer count plus an embedding row (issue #200, review round 33)."
+                           f"{int(rows.shape[0])} rows for {len(rows_put_by)} blocks the run read.")
                           if embedding is not None else
                           ("the rows are one per block the hook reached. The count is read as the rank the controls "
                            "compare against, not as a layer count plus an embedding row (issue #66, issue #200). "
-                           f"{len(blocks)} rows for {len(blocks)} blocks.")),
+                           f"{len(rows_put_by)} rows for {len(rows_put_by)} blocks the run read.")),
         "embedding_row_put": embedding_rows is not None,
+        "rows_put_by": rows_put_by,
         "probe_read_at_mode": caller_mode,
         "probe_read_at_mode_named_by": (f"the mode the caller put on the model when the run collected: "
                                         f"{caller_mode}. The pair is read there, with the same random state put "
@@ -1517,22 +1559,36 @@ def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor,
     """
     if direction.dim() == 1:
         return {entry["index"]: direction for entry in blocks}, None
+    # The rows the record put are the blocks it read: a block whose named input norm ran no times put no row, so
+    # the order the mapping reads is the order the record put rows in, not the order the model holds blocks in
+    # (issue #44, issue #200, review round 2, review round 33).
+    put_by = (record.get("rows_put_by") if record else None) or [(entry["index"], entry["norm_path"])
+                                                                  for entry in blocks]
     rows = int(direction.shape[0])
-    if rows == len(blocks):
-        return {entry["index"]: direction[position] for position, entry in enumerate(blocks)}, None
-    if rows == len(blocks) + 1 and record and _embedding_module(model) is not None and not record.get("embedding_row_put"):
-        raise ValueError(f"the direction carries {rows} rows for {len(blocks)} blocks. The record named an "
+    if rows == len(put_by):
+        return {index: direction[position] for position, (index, _) in enumerate(put_by)}, None
+    named_blocks = [entry["index"] for entry in blocks]
+    if rows == len(named_blocks) and len(put_by) != len(named_blocks):
+        skipped = [path for index, path in [(entry["index"], entry["norm_path"]) for entry in blocks]
+                   if index not in {index for index, _ in put_by}]
+        raise ValueError(f"the direction carries {rows} rows for {len(named_blocks)} blocks, but the record put "
+                         f"rows for {len(put_by)} blocks and named {', '.join(skipped)} as putting no row, so the "
+                         "run cannot read which row those blocks project (issue #44, issue #200, review round 2, "
+                         "review round 33)")
+    if rows == len(put_by) + 1 and record and _embedding_module(model) is not None and not record.get("embedding_row_put"):
+        raise ValueError(f"the direction carries {rows} rows for {len(put_by)} blocks. The record named an "
                          "embedding module but put no row from it, because that module answered with the streams "
                          "separate, so row 0 is not read as the embedding row here and the run cannot read which "
-                         "row each block projects (issue #200, review round 2, review round 31)")
-    if rows == len(blocks) + 1 and record and _embedding_module(model) is not None and record.get("embedding_row_put"):
-        return ({entry["index"]: direction[position + 1] for position, entry in enumerate(blocks)},
+                         "row each block projects (issue #200, review round 2, review round 31, review round 32)")
+    if rows == len(put_by) + 1 and record and _embedding_module(model) is not None and record.get("embedding_row_put"):
+        return ({index: direction[position + 1] for position, (index, _) in enumerate(put_by)},
                 "row 0 is the embedding row the collector put, read before any block ran. This hook reads the "
                 "projection at the row each block's input norm is handed, so that row is not projected here, and "
                 "the run names it as the row the model put the streams from (issue #200, review round 2)")
-    raise ValueError(f"the direction carries {rows} rows for {len(blocks)} blocks, so the run cannot read which "
-                     "row each block projects. The collector gives one row per block it read; a basis has to name "
-                     "the row per block (issue #44, issue #200, review round 1, review round 2)")
+    raise ValueError(f"the direction carries {rows} rows for {len(put_by)} blocks the record put rows for, so the "
+                     "run cannot read which row each block projects. The collector gives one row per block it read; "
+                     "a basis has to name the row per block (issue #44, issue #200, review round 1, review round 2, "
+                     "review round 33)")
 
 
 def _alphas_read_on(alphas: dict[int, float], blocks: list[dict[str, Any]]) -> dict[str, Any]:
