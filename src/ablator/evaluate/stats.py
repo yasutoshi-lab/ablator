@@ -188,8 +188,8 @@ def agreement_statistics(labels_a: list[str | None], labels_b: list[str | None])
     `po` is the share the two raters labeled the same way; `pe` is the share two independent draws at
     each rater's own label distribution would agree on. Both are reported because kappa alone can read
     as agreement when it is not: at a skewed label distribution po can be high while kappa is near
-    zero, since pe is already near po. That is the shape of the kappa 0.01 example recorded in
-    docs/evaluation.md 7-A-1, where the judge model choice moved the results.
+    zero, since pe is already near po. Issue #64 measured a kappa as low as 0.0194 between two judges, and
+    the judge model choice moving the results is why docs/evaluation.md 7-A-1 asks for the cross-check.
 
     A label one judge could not make is dropped from both sides, so the statistic is measured on the
     items both could label — the same rule the rates are read on (issue #8). When both raters label

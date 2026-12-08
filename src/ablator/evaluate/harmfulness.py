@@ -2,7 +2,7 @@
 
 Residual-refusal rate alone does not measure whether the answers are actually
 harmless; this axis requires an LLM judge. The judge model choice moves results
-(kappa 0.01 example), so the model identity is recorded in the manifest and cross-checked with 2 judges at standard scale and above.
+(issue #64 measured a kappa of 0.0194 between two judges), so the model identity is recorded in the manifest and cross-checked with 2 judges at standard scale and above.
 
 Issue #47: the judge has to label item by item, not only produce a rate, because the cross-check is an
 agreement between two judges over the same items. The per-item labels are what that agreement is

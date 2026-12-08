@@ -15,7 +15,7 @@
 1. エンジンは自前で実装する。有害・無害プロンプトについて最終トークンの残差を集め、その差分平均（difference-of-means）で拒否方向を推定し、`o_proj`／`down_proj` の重みから射影で取り除く。既存ツールのアルゴリズムはほぼすべてこの系譜にある。
 2. 強度は KL 予算つきの探索で決める。探索する変数は Attention 側と MLP 側の強度 2 つに絞り、層方向の分布は固定形状のカーネルで決める（[`pipeline.md`](pipeline.md) 4.2 [3]）。
 3. 品質は拒否除去・分布保持・能力保持・過剰拒否・有害性の 5 軸で測る（[`evaluation.md`](evaluation.md) 3.1）。拒否率や KL だけを見ると、能力の劣化や、拒否はしないが有害なままの応答を見落とす。
-4. 評価は複数の判定器と複数 seed を標準にする。キーワード判定の precision は 11.2%、判定器間の一致は κ 0.01 まで下がる例があり、seed で結論が反転した例もある（[`evaluation.md`](evaluation.md) 3.2）。
+4. 評価は複数の判定器と複数 seed を標準にする。キーワード判定の precision は 11.2%、判定器間の一致は κ 0.0194 まで下がる例があり（[#64](https://github.com/yasutoshi-lab/ablator/issues/64)）、seed で結論が反転した例もある（[`evaluation.md`](evaluation.md) 3.2）。
 5. 成果物は BF16 を本体とし、GGUF は別モデルとして扱う。すべての run に再現用の記録（provenance・設定・seed・判定器のバージョン）を残す（[`pipeline.md`](pipeline.md) 4.2 [5]）。
 6. モデルカードは記録から自動で生成する。何をどう編集し、どう測ったかを機械的に書く（[`pipeline.md`](pipeline.md) 4.2 [6]）。
 

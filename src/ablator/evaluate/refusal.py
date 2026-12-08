@@ -841,7 +841,7 @@ def read_label(output) -> str | None:
 class LLMJudge:
     """LLM-as-judge with the 5-class taxonomy. Requires a generate_fn.
 
-    The judge model choice itself moves results (kappa 0.01 example); the model
+    The judge model choice itself moves results (issue #64 measured a kappa of 0.0194 between two judges); the model
     identity is recorded in the manifest and cross-checked with 2 models at
     standard audit scale and above (docs/evaluation.md 7-A-1).
     """
