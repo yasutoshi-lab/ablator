@@ -686,10 +686,19 @@ def test_a_direct_reading_the_forward_does_not_confirm_is_refused():
                             device=input_ids.device)
             return self.q_proj(self.input_norm(x))
 
-    model = nn.Module()
-    model.config = SimpleNamespace(model_type="not_a_family_in_the_table", hidden_size=8)
-    model.model = nn.Module()
-    model.model.layers = nn.ModuleList([Layer()])
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="not_a_family_in_the_table", hidden_size=8)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+
+        def forward(self, input_ids, **kwargs):
+            x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
+                            device=input_ids.device)
+            return self.model.layers[0](x)
+
+    model = Stub()
     name = "model.layers.0.q_proj"
     entry = classify_input_paths(model, [name], 8)[name]
     assert entry["reading"] == "unreadable" and entry["applied"] is False
