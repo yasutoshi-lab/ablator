@@ -7220,7 +7220,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
     existing = publish.list_repo(args.repo)
     result = publish.upload(run_dir, args.repo, public=args.public, manifest=manifest,
                             hub=publish.hub_publish, existing=existing, arm=arm,
-                            agreement_floor=getattr(args, "agreement_floor", None))
+                            agreement_floor=getattr(args, "agreement_floor", None),
+                            read_base_card=publish.read_base_card)
     if result["refused"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
                                   reason=result["reason"])

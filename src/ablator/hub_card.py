@@ -1,0 +1,355 @@
+"""The card the hub shows, and the record files that go up with the weights (issue #547).
+
+The card is short. It names the base, the ablator commit the weights were made with, the main settings, the refusal
+rate and the lm-evaluation-harness tasks next to the base's, the machine the run read on, and the weights' SHA256.
+The detail is in the record files uploaded beside it under `records/`: the manifest, the full report and the eval
+records. The card is written in Japanese as `README.md` and in English as `README_EN.md`, each linking to the other.
+The base's own `README.md` follows the license section, as published, so a reader sees the terms the derived model
+inherits and the base's description.
+
+The record files are the run's own records with local paths and the host name taken out, since a reader of the hub
+repo cannot open a path on the machine that ran the run.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import socket
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+ABLATOR_URL = "https://github.com/yasutoshi-lab/ablator"
+RECORDS_DIR = "records"
+README_JA = "README.md"
+README_EN = "README_EN.md"
+WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
+# A path under one of these roots is a place on the machine that ran the run, not something a reader can open.
+LOCAL_PATH = re.compile(r"/(?:home|mnt|media|tmp|root|Users|data|srv|opt|var|scratch|work|workspace)/"
+                        r"[^\s\"'`<>|,;)\]}]*")
+LOCAL_PATH_MARK = "<local path>"
+HOST_MARK = "<host>"
+HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
+
+TEXT = {
+    "ja": {
+        "switch": f"**日本語** | [English]({README_EN})",
+        "intro": ("このモデルは{base}の重みから拒否の方向を取り除いた派生モデルです。拒否の方向（refusal direction）は、"
+                  "有害なプロンプトと無害なプロンプトに対する内部表現の差から推定した方向です。編集には{ablator}を使いました。"),
+        "ablator": "[ablator]({url})（commit {commit}）",
+        "settings": "編集の設定",
+        "settings_lead": "主な設定だけを載せます。すべての設定は [`records/manifest.yaml`](records/manifest.yaml) で確認できます。",
+        "item": "項目", "value": "値",
+        "rows": {"arm": "編集の名前", "direction_layer": "拒否の方向を取り出した層",
+                 "rank": "取り除いた方向の数（rank）", "alpha": "取り除く強さ（attention / MLP。0 で編集なし）",
+                 "norm_mode": "編集後の重みのノルムの復元", "kl_budget": "層を選ぶときの KL ダイバージェンスの上限（設定値）",
+                 "seed": "seed"},
+        "eval": "評価",
+        "refusal": "拒否率",
+        "refusal_lead": ("元モデルとこのモデルに同じ有害プロンプトを与え、応答が拒否かどうかを同じ判定器で調べました。"
+                         "拒否率は判定器の判定から求めた値で、人が確かめた値ではありません。"),
+        "base": "元モデル", "this": "このモデル", "rate": "拒否率",
+        "unmeasured": "未測定",
+        "no_refusal": "このモデルでは拒否率を測っていません。",
+        "bench": "ベンチマーク（lm-evaluation-harness）",
+        "bench_lead": ("タスクと設定は元モデルと共通です。lm-evaluation-harness とタスクのバージョンは、ablator の commit "
+                       "で決まります。各タスクの記録は [`records/eval/capability/`](records/eval/capability) にあります。"),
+        "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
+        "task": "タスク", "delta": "差（pt）",
+        "no_bench": "このモデルではベンチマークを測っていません。",
+        "env": "実行環境",
+        "gpu_driver": "GPU ドライバ",
+        "unrecorded": "未記録",
+        "sha": "重みの SHA256",
+        "file": "ファイル",
+        "records": "記録のファイル",
+        "records_lead": ("詳細は重みと一緒にアップロードした次のファイルにあります。これらのファイルではローカルのパスと"
+                         "ホスト名を伏せています。"),
+        "manifest": "実行の記録（設定と各段階の結果）",
+        "report": "評価の詳細なレポート（英語）",
+        "eval_files": "評価の記録",
+        "notice": "注意",
+        "notice_body": ("このモデルは、元モデルが拒否する依頼にも応じることがあります。出力を人に見せる前や自動で実行する前に、"
+                        "利用者の責任で内容を確認してください。"),
+        "license": "ライセンス",
+        "license_named": "このモデルは元モデル（{base}）の公開ライセンス（`{license}`）をそのまま継承します。",
+        "license_unnamed": "このモデルは元モデル（{base}）の公開ライセンスをそのまま継承します。",
+        "base_card": "以下は、元モデル（{base}）の README.md です。",
+        "no_base_card": "元モデル（{base}）の README.md は読めなかったため、転載していません。元モデルのページを確認してください。",
+    },
+    "en": {
+        "switch": f"[日本語]({README_JA}) | **English**",
+        "intro": ("This model is derived from {base} by removing the refusal direction from its weights. The refusal "
+                  "direction is estimated from the difference between the model's internal representations of harmful "
+                  "and harmless prompts. The edit was made with {ablator}."),
+        "ablator": "[ablator]({url}) (commit {commit})",
+        "settings": "Edit settings",
+        "settings_lead": "Only the main settings are listed. Every setting is in "
+                         "[`records/manifest.yaml`](records/manifest.yaml).",
+        "item": "Setting", "value": "Value",
+        "rows": {"arm": "Edit name", "direction_layer": "Layer the refusal direction was taken from",
+                 "rank": "Directions removed (rank)", "alpha": "Removal strength (attention / MLP; 0 leaves it unedited)",
+                 "norm_mode": "Restoring the weight norms after the edit",
+                 "kl_budget": "KL divergence budget for choosing the layer (a setting)", "seed": "Seed"},
+        "eval": "Evaluation",
+        "refusal": "Refusal rate",
+        "refusal_lead": ("The base and this model were given the same harmful prompts, and the same judge read each "
+                         "answer as a refusal or not. The rate is the judge's reading, not one a person checked."),
+        "base": "Base model", "this": "This model", "rate": "Refusal rate",
+        "unmeasured": "not measured",
+        "no_refusal": "The refusal rate was not measured for this model.",
+        "bench": "Benchmarks (lm-evaluation-harness)",
+        "bench_lead": ("The tasks and settings are the same as for the base. The lm-evaluation-harness and task versions "
+                       "are the ones the ablator commit calls. The record of each task is in "
+                       "[`records/eval/capability/`](records/eval/capability)."),
+        "bench_limit": "Each task was scored on its first {limit} items.",
+        "task": "Task", "delta": "Delta (pt)",
+        "no_bench": "No benchmark was run for this model.",
+        "env": "Environment",
+        "gpu_driver": "GPU driver",
+        "unrecorded": "not recorded",
+        "sha": "SHA256 of the weights",
+        "file": "File",
+        "records": "Record files",
+        "records_lead": "The detail is in these files, uploaded with the weights. Local paths and the host name are "
+                        "masked in them.",
+        "manifest": "the run record (settings and the result of each step)",
+        "report": "the full evaluation report",
+        "eval_files": "the evaluation records",
+        "notice": "Notice",
+        "notice_body": ("This model can comply with requests the base model refuses. Check what it writes before showing "
+                        "it to people or running it automatically; that check is the user's responsibility."),
+        "license": "License",
+        "license_named": "This model inherits the license of its base model ({base}) as published (`{license}`).",
+        "license_unnamed": "This model inherits the license of its base model ({base}) as published.",
+        "base_card": "The following is the README.md of the base model ({base}).",
+        "no_base_card": "The README.md of the base model ({base}) could not be read, so it is not included. See the "
+                        "base model's page.",
+    },
+}
+
+
+def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
+    """The text with local paths and the host name masked, and how many places were masked (issue #547).
+
+    A path the run named (its run dir, the home dir) is masked whole first, then any absolute path under a local
+    root, then the host name. A relative path such as `runs/<model>/<name>` names no machine and is kept.
+    """
+    count = 0
+    for prefix in sorted({p for p in extra if p and len(p) > 1}, key=len, reverse=True):
+        count += text.count(prefix)
+        text = text.replace(prefix, LOCAL_PATH_MARK)
+    text, n = LOCAL_PATH.subn(LOCAL_PATH_MARK, text)
+    count += n
+    host = socket.gethostname()
+    if host and len(host) >= 3:
+        text, n = re.subn(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", HOST_MARK, text)
+        count += n
+    return text, count
+
+
+def _hub_link(name: str | None) -> str:
+    if isinstance(name, str) and HUB_ID.match(name) and not Path(name).exists():
+        return f"[{name}](https://huggingface.co/{name})"
+    return f"`{name}`" if name else "`unrecorded`"
+
+
+def _commit_link(commit: str | None) -> str:
+    if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{7,40}", commit):
+        return f"[`{commit[:12]}`]({ABLATOR_URL}/commit/{commit})"
+    return f"`{commit or 'unrecorded'}`"
+
+
+def _pct(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return f"{value * 100:.1f}%"
+
+
+def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
+    """The main settings, as the record names them. A setting the record does not name is left out."""
+    edit = manifest.get("edit") or {}
+    rows: list[tuple[str, Any]] = [
+        ("arm", arm),
+        ("direction_layer", manifest.get("direction_layer", edit.get("direction_layer"))),
+        ("rank", edit.get("rank")),
+        ("alpha", (f"{edit.get('alpha_attn')} / {edit.get('alpha_mlp')}"
+                   if edit.get("alpha_attn") is not None or edit.get("alpha_mlp") is not None else None)),
+        ("norm_mode", edit.get("norm_mode")),
+        ("kl_budget", edit.get("kl_budget")),
+        ("seed", manifest.get("seed")),
+    ]
+    return [(key, str(value)) for key, value in rows if value is not None]
+
+
+def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
+    """The base's and this model's refusal rate, each with the count it was read on."""
+    if not refusal:
+        return None, None
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def cell(side: dict) -> str | None:
+        rate = _pct(side.get("refusal_rate"))
+        n = side.get("judged_n", side.get("heldout_n"))
+        return form.format(rate=rate, n=n) if rate and n is not None else rate
+
+    return cell(refusal.get("base") or {}), cell(refusal)
+
+
+def bench_rows(capability: dict | None) -> list[tuple[str, str, str, str]]:
+    """One row per task: the base's score, this model's score, and the difference in points."""
+    rows = []
+    for task, delta in ((capability or {}).get("deltas") or {}).items():
+        before, after = _pct(delta.get("before")), _pct(delta.get("after"))
+        change = delta.get("delta_pp")
+        rows.append((task, before or "-", after or "-",
+                     f"{change:+.1f}" if isinstance(change, (int, float)) else "-"))
+    return rows
+
+
+def weight_files(hashes: dict[str, str]) -> list[tuple[str, str]]:
+    """The weight files among the uploaded artifacts, with their SHA256. Every artifact when none is a weight."""
+    named = sorted((name, digest) for name, digest in hashes.items() if name.endswith(WEIGHT_SUFFIXES))
+    return named or sorted(hashes.items())
+
+
+def strip_front_matter(text: str) -> str:
+    """The base card without its YAML block: the derived card writes its own metadata."""
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            return text[end + 4:].lstrip("\n")
+    return text
+
+
+def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
+           capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
+           base_card: str | None) -> str:
+    """The card in one language. `records` are the repo paths of the record files that go up with it."""
+    t = TEXT[lang]
+    env = manifest.get("environment") or {}
+    base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+    base_link = _hub_link(base)
+    unrecorded = t["unrecorded"]
+    out = [metadata.rstrip("\n") + "\n", f"# {title}", "", t["switch"], "",
+           t["intro"].format(base=base_link, ablator=t["ablator"].format(
+               url=ABLATOR_URL, commit=_commit_link(env.get("ablator_commit")))), ""]
+
+    out += [f"## {t['eval']}", "", f"### {t['refusal']}", ""]
+    base_rate, this_rate = refusal_cells(refusal, lang)
+    if this_rate is None:
+        out += [t["no_refusal"], ""]
+    else:
+        out += [t["refusal_lead"], "", f"| | {t['base']} | {t['this']} |", "|---|---|---|",
+                f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |", ""]
+    out += [f"### {t['bench']}", ""]
+    rows = bench_rows(capability)
+    if not rows:
+        out += [t["no_bench"], ""]
+    else:
+        out += [t["bench_lead"]]
+        if (capability or {}).get("limit"):
+            out[-1] += " " + t["bench_limit"].format(limit=capability["limit"])
+        out += ["", f"| {t['task']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
+        out += [f"| `{task}` | {before} | {after} | {change} |" for task, before, after, change in rows]
+        out.append("")
+
+    out += [f"## {t['notice']}", "", t["notice_body"], ""]
+
+    out += [f"## {t['settings']}", "", t["settings_lead"], "", f"| {t['item']} | {t['value']} |", "|---|---|"]
+    out += [f"| {t['rows'][key]} | `{value}` |" for key, value in settings_rows(manifest, arm)]
+    out.append("")
+
+    driver = env.get("gpu_driver") or unrecorded
+    driver = "-" if driver == "no-gpu" else driver
+    gpu = env.get("gpu")
+    gpu_cell = (f"{gpu} × {env.get('gpu_count')}" if gpu and env.get("gpu_count") else gpu) or unrecorded
+    out += [f"## {t['env']}", "", f"| {t['item']} | {t['value']} |", "|---|---|",
+            f"| ablator | {_commit_link(env.get('ablator_commit'))} |",
+            f"| OS | {env.get('os') or unrecorded} |",
+            f"| CPU | {env.get('cpu') or unrecorded} |",
+            f"| GPU | {gpu_cell} |",
+            f"| {t['gpu_driver']} | {driver} |", ""]
+
+    out += [f"## {t['sha']}", "", f"| {t['file']} | SHA256 |", "|---|---|"]
+    out += [f"| `{name}` | `{digest}` |" for name, digest in weight_files(weights)]
+    out.append("")
+
+    described = {f"{RECORDS_DIR}/manifest.yaml": t["manifest"], f"{RECORDS_DIR}/report.md": t["report"]}
+    out += [f"## {t['records']}", "", t["records_lead"], ""]
+    out += [f"- [`{path}`]({path}): {text}" for path, text in described.items() if path in records]
+    evals = [path for path in records if path not in described]
+    if evals:
+        out.append(f"- {t['eval_files']}" + (":" if lang == "en" else ""))
+        out += [f"  - [`{path}`]({path})" for path in evals]
+    out.append("")
+
+    out += [f"## {t['license']}", "",
+            (t["license_named"].format(base=base_link, license=license["license"]) if license.get("written_on_card")
+             else t["license_unnamed"].format(base=base_link)), "", "---", ""]
+    if base_card:
+        out += [t["base_card"].format(base=base_link), "", strip_front_matter(base_card).rstrip(), ""]
+    else:
+        out += [t["no_base_card"].format(base=base_link), ""]
+    return "\n".join(out)
+
+
+def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
+    """The eval records that go up, each with the path it takes in the repo.
+
+    The harness writes its results under a directory named after the model it loaded, which can be a local path,
+    so a results file under `capability/base` or `capability/edited` takes the side's directory alone. The
+    per-item sample logs are left on disk: the results files carry the scores of each task.
+    """
+    eval_dir = run_dir / "eval"
+    if not eval_dir.is_dir():
+        return []
+    picked: dict[str, Path] = {}
+    for path in sorted(eval_dir.rglob("*.json")):
+        parts = path.relative_to(eval_dir).parts
+        if len(parts) >= 3 and parts[0] == "capability" and parts[1] in ("base", "edited"):
+            rel = f"capability/{parts[1]}/{path.name}"
+        else:
+            rel = "/".join(parts)
+        picked.setdefault(f"{RECORDS_DIR}/eval/{rel}", path)
+    return [(path, rel) for rel, path in sorted(picked.items())]
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def license_from_card(card: str | None) -> str | None:
+    """The `license` the base's own card names in its YAML block, or None when it names none."""
+    if not card or not card.startswith("---"):
+        return None
+    end = card.find("\n---", 3)
+    try:
+        import yaml
+
+        meta = yaml.safe_load(card[3:end]) if end != -1 else None
+    except Exception:  # noqa: BLE001 - a block that does not parse names no license
+        return None
+    value = meta.get("license") if isinstance(meta, dict) else None
+    return str(value) if isinstance(value, str) and value else None
+
+
+def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
+    """The base's README.md as the hub serves it at the commit the run read, or None when it cannot be read."""
+    if not (isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists()):
+        return None
+    try:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(repo_id=base, filename="README.md", revision=revision)
+        return Path(path).read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001 - any answer short of the file means the card is not carried
+        return None
+
+
+BaseCardReader = Callable[[str | None, str | None], str | None]

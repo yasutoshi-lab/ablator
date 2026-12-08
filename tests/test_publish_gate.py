@@ -25,6 +25,12 @@ def write_eval(run_dir: Path, name: str, payload: dict) -> None:
         json.dump(payload, f)
 
 
+def handed(*artifacts: str, evals: tuple[str, ...] = ()) -> list[str]:
+    """What an upload hands the hub: both cards, the artifacts, and the record files (issue #547)."""
+    return sorted([publish.REPO_CARD_NAME, "README_EN.md", *artifacts, "records/manifest.yaml", "records/report.md",
+                   *(f"records/eval/{name}.json" for name in evals)])
+
+
 def manifest(edit: dict | None = None, events: list[dict] | None = None, license: str | None = None) -> dict:
     m = {"model": "test/fixture-base", "edit": edit or {}, "events": events or []}
     if license:
@@ -497,7 +503,7 @@ def test_a_repo_the_run_could_not_list_is_named_as_not_read(tmp_path):
     assert result["hub"]["visibility_asked"] == "public"
     assert result["hub"]["visibility_read_from_the_hub"] == "public"
     assert result["hub"]["same_visibility"] is True
-    assert sorted(result["uploaded"]) == sorted([publish.REPO_CARD_NAME, "config.json"])
+    assert sorted(result["uploaded"]) == handed("config.json")
     assert result["sha256"][publish.REPO_CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
     assert result["sha256"]["config.json"] == publish.hash_file(config)
 
@@ -586,7 +592,7 @@ def test_an_upload_the_hub_answered_nothing_to_is_not_reported_as_written(tmp_pa
     assert result["uploaded"] == []
     # The card was written on disk, so the record names which side the hub took.
     assert (tmp_path / publish.CARD_NAME).exists()
-    assert result["files_written_by_this_call"] == sorted([publish.REPO_CARD_NAME, "config.json"])
+    assert result["files_written_by_this_call"] == handed("config.json")
 
     partial = FakeApi(takes=["config.json"])
     took = publish.upload(tmp_path, "org/derived3", public=False, manifest=manifest(),
@@ -689,8 +695,8 @@ def test_the_publish_event_is_recorded_once_with_the_content_this_call_read(tmp_
     assert event["details"]["listing_read"] is False
     assert event["details"]["hub"]["visibility_read_from_the_hub"] == "private"
     assert event["details"]["hub"]["commit"] == "abc123"
-    assert sorted(event["details"]["uploaded"]) == sorted([publish.REPO_CARD_NAME, "config.json",
-                                                            "model.safetensors"])
+    assert sorted(event["details"]["uploaded"]) == handed("config.json", "model.safetensors",
+                                                          evals=("harmfulness", "refusal"))
     assert event["details"]["sha256"][publish.REPO_CARD_NAME] == publish.hash_file(tmp_path / publish.CARD_NAME)
 
 
@@ -722,8 +728,8 @@ def test_an_upload_the_hub_refused_records_an_error_not_a_success(tmp_path):
     assert event["details"]["hub"]["failed"] is True
     assert event["details"]["uploaded"] == []
     # The card is on disk, but the record does not call it content that reached the repo.
-    assert event["details"]["files_written_by_this_call"] == sorted([publish.REPO_CARD_NAME, "config.json",
-                                                                  "model.safetensors"])
+    assert event["details"]["files_written_by_this_call"] == handed("config.json", "model.safetensors",
+                                                                    evals=("harmfulness", "refusal"))
 
 
 def test_a_gate_that_cannot_be_read_stops_the_upload_before_the_repo_is_listed(tmp_path):

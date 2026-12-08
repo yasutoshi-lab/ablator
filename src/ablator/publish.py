@@ -33,6 +33,7 @@ from typing import Any
 
 import yaml
 
+from . import hub_card
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
 from .report import CRITERION_BY_SECTION, _applied_edit, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
@@ -46,9 +47,29 @@ CARD_NAME = "model_card.md"
 REPO_CARD_NAME = "README.md"
 
 
-def repo_path(path: Path) -> str:
-    """The path a file this call hands over takes in the repo: the card goes up as the repo's card (issue #391)."""
-    return REPO_CARD_NAME if path.name == CARD_NAME else path.name
+# The English card, written beside the Japanese one and linked from it (issue #547).
+CARD_NAME_EN = "model_card_en.md"
+# Where the record files that go up with the weights are staged on disk, masked (issue #547).
+RECORDS_STAGING = "hub_records"
+
+
+def repo_path(item: Path | tuple[Path, str]) -> str:
+    """The path a file this call hands over takes in the repo: the card goes up as the repo's card (issue #391).
+
+    A record file is handed with the path it takes in the repo, since its name alone does not say where it goes
+    (issue #547).
+    """
+    if isinstance(item, tuple):
+        return item[1]
+    if item.name == CARD_NAME:
+        return REPO_CARD_NAME
+    if item.name == CARD_NAME_EN:
+        return hub_card.README_EN
+    return item.name
+
+
+def local_path(item: Path | tuple[Path, str]) -> Path:
+    return item[0] if isinstance(item, tuple) else item
 
 
 # The metric each section writes, so a section the run called unmeasured can still be matched to the criterion
@@ -532,7 +553,7 @@ def card_metadata(manifest: dict, license: dict) -> str:
     return "---\n" + yaml.safe_dump(meta, sort_keys=True, allow_unicode=True) + "---\n\n"
 
 
-def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None = None) -> dict[str, Any]:
+def hub_publish(repo: str, files: list[Path | tuple[Path, str]], *, public: bool, api: Any | None = None) -> dict[str, Any]:
     """The upload, and what the hub answered about it (issue #148, PR #166 review round 2).
 
     The visibility is asked for as private unless the flag named it public, and the repo's own visibility is read
@@ -571,7 +592,8 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
     taken, commit = [], None
     for path in files:
         try:
-            result = api.upload_file(path_or_fileobj=str(path), path_in_repo=repo_path(path), repo_id=repo)
+            result = api.upload_file(path_or_fileobj=str(local_path(path)), path_in_repo=repo_path(path),
+                                     repo_id=repo)
         except (AttributeError, OSError, ValueError, RuntimeError) as error:
             return {"failed": True,
                     "reason": f"the hub answered nothing to this call ({type(error).__name__})",
@@ -594,13 +616,68 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
             "files_taken": taken}
 
 
+def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tuple[Path, str]], dict[str, int]]:
+    """The record files that go up with the weights, masked and staged on disk (issue #547).
+
+    The manifest, the full report and the eval records go up under `records/`, so the short card can point to the
+    detail. Each is the run's own text with local paths and the host name masked, and the count masked in each
+    file is kept in the record.
+    """
+    staging = run_dir / RECORDS_STAGING
+    extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
+    sources: list[tuple[str, str]] = []
+    manifest_file = run_dir / "manifest.yaml"
+    manifest_text = (manifest_file.read_text(encoding="utf-8") if manifest_file.exists()
+                     else yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True))
+    sources.append((f"{hub_card.RECORDS_DIR}/manifest.yaml", manifest_text))
+    sources.append((f"{hub_card.RECORDS_DIR}/report.md", report))
+    for path, rel in hub_card.eval_records(run_dir):
+        sources.append((rel, path.read_text(encoding="utf-8")))
+    staged, masked = [], {}
+    for rel, text in sources:
+        out = staging / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        clean, count = hub_card.redact(text, extra=extra)
+        out.write_text(clean, encoding="utf-8")
+        staged.append((out, rel))
+        masked[rel] = count
+    return staged, masked
+
+
+def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
+                artifact_hashes: dict[str, str], records: list[str],
+                read_base_card: hub_card.BaseCardReader | None) -> tuple[Path, Path, dict, dict]:
+    """The Japanese and English cards the hub shows (issue #547)."""
+    provenance = manifest.get("provenance") or {}
+    base = manifest.get("model") or provenance.get("source")
+    base_card = read_base_card(base, provenance.get("revision")) if read_base_card else None
+    named = hub_card.license_from_card(base_card)
+    if not license.get("written_on_card") and named:
+        # The run named no license, and the base's own card does: that is the license the derived model inherits
+        # (issue #547).
+        license = {"license": named, "read_from": "the base's README.md", "inherits_from": base,
+                   "written_on_card": True}
+    common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
+              "arm": arm, "refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
+              "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json"),
+              "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card}
+    ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
+    ja.write_text(hub_card.render("ja", **common), encoding="utf-8")
+    en.write_text(hub_card.render("en", **common), encoding="utf-8")
+    base_read = {"read": base_card is not None, "base": base, "revision": provenance.get("revision")}
+    return ja, en, base_read, license
+
+
 def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
            hub: Callable[..., dict], existing: list[str] | None = None,
-           arm: str | None = None, agreement_floor: float | None = None) -> dict[str, Any]:
-    """Write the card, hand the files to the hub, and record what this call put where (issue #148).
+           arm: str | None = None, agreement_floor: float | None = None,
+           read_base_card: hub_card.BaseCardReader | None = None) -> dict[str, Any]:
+    """Write the cards and the records, hand them to the hub with the weights, and record what this call put where
+    (issue #148, #547).
 
     A repo whose content the listing read is refused before anything is written. A repo the run could not list
-    is named as not read, and the upload goes ahead on the reading the record can support.
+    is named as not read, and the upload goes ahead on the reading the record can support. `read_base_card` reads
+    the base's README.md for the card to carry; a call that names none carries no base card.
     """
     if existing:
         return {"refused": True,
@@ -611,23 +688,30 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         # the reason, instead of a FileNotFoundError traceback after it (issue #193).
         return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
                                            "nothing to publish"}
-    card, license = build_card(run_dir, manifest, arm, agreement_floor)
-    out = run_dir / CARD_NAME
-    out.write_text(card, encoding="utf-8")
     # A card the artifacts carry (a base's README.md an earlier export copied along) would go up under the name
     # the card this call writes takes, and the repo page would show it instead. The artifact gate has already
     # read it against the record, so it stays on disk and is left out of the upload rather than refusing a run
     # whose recorded files are what they should be (issue #391, PR #430 review round 2).
-    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir()
-                      if p.is_file() and p.name in (CARD_NAME, REPO_CARD_NAME))
+    taken_names = (CARD_NAME, CARD_NAME_EN, REPO_CARD_NAME, hub_card.README_EN, hub_card.RECORDS_DIR)
+    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name in taken_names)
     files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
-    handed = [out, *files]
+    artifact_hashes = {p.name: hash_file(p) for p in files}
+    # The full report is the card the run wrote before issue #547. It goes up as a record file, so the short card
+    # can leave the detail to it.
+    report, license = build_card(run_dir, manifest, arm, agreement_floor)
+    records, masked = stage_records(run_dir, manifest, report)
+    ja, en, base_read, license = write_cards(run_dir, manifest, repo, arm, license, artifact_hashes,
+                                    [rel for _, rel in records], read_base_card)
+    handed: list[Path | tuple[Path, str]] = [ja, en, *files, *records]
     result = hub(repo, handed, public=public)
     # Keyed by the path each file takes in the repo, so the card is named as the README.md the hub shows.
-    hashes = {repo_path(p): hash_file(p) for p in handed}
+    hashes = {repo_path(p): artifact_hashes.get(local_path(p).name) if local_path(p) in files
+              else hash_file(local_path(p)) for p in handed}
     out_record = {"repo": repo, "listing_read": (existing is not None),
                   "files_written_by_this_call": sorted(repo_path(p) for p in handed),
-                  "sha256": hashes, "card_written_to": str(out), "card_put_in_the_repo_as": REPO_CARD_NAME,
+                  "sha256": hashes, "card_written_to": str(ja), "card_put_in_the_repo_as": REPO_CARD_NAME,
+                  "english_card_written_to": str(en), "english_card_put_in_the_repo_as": hub_card.README_EN,
+                  "records_masked": masked, "base_card": base_read,
                   "artifact_cards_left_out_of_the_upload": clashing,
                   "license": license}
     if result.get("refused"):
@@ -646,6 +730,10 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     return {**out_record, "refused": False, "hub": result, "uploaded": uploaded,
             "read_as": ("the hub took the files this call wrote" if uploaded == sorted(hashes)
                         else "the hub took fewer files than this call handed over")}
+
+
+# The reader the command hands the upload; a test replaces it so no call reaches the hub (issue #547).
+read_base_card: hub_card.BaseCardReader = hub_card.base_card_from_hub
 
 
 def list_repo(repo: str, api: Any | None = None) -> list[str] | None:
