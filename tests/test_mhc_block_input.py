@@ -2132,17 +2132,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     assert "bias" in versions["mixer"][0] and "offset" in versions["mixer"][1], entry
     assert entry["path_read_at_the_probe"]["read_as_linear"] is True, entry
 
-    # The write itself moves the numbers the record read, so the same record does not authorize a second write.
-    written = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
-    assert written["written"], read
-    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
-    assert got["written"] == [], got
-    weight_read = versions["mixer"][0]["weight"]
-    assert int(block.mixer.weight._version) > weight_read, block.mixer.weight._version
-    assert f"the block's mixer parameter weight at version {weight_read} and this call carries it at version " \
-        f"{int(block.mixer.weight._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
-
-    # A buffer the mixer puts into its own answer is one of the numbers the run read.
+    # The buffer the mixer puts into its own answer is one of the numbers the run read.
     with torch.no_grad():
         block.mixer.offset.copy_(torch.ones(8))
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
@@ -2151,17 +2141,24 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     assert f"the block's mixer buffer offset at version {offset_read} and this call carries it at version " \
         f"{int(block.mixer.offset._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
 
-    # A record collected after the move names the numbers this call puts, so it authorizes the write.
-    fresh = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)["written"], fresh
-
     # The parameter the run read is part of the same path.
-    read_versions = {name: (params, buffers) for name, module, params, buffers in
-                     fresh["mixing_named_by"][0]["path_state_read_at"]}
     with torch.no_grad():
         block.mixer.bias.copy_(torch.ones(8))
-    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
-    bias_read = read_versions["mixer"][0]["bias"]
+    bias_read = versions["mixer"][0]["bias"]
     assert f"the block's mixer parameter bias at version {bias_read} and this call carries it at version " \
         f"{int(block.mixer.bias._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+    # A record collected after the moves names the numbers this call puts, so it authorizes the write; and the
+    # write itself moves the numbers that record read, so the same record does not authorize a second write.
+    fresh = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)["written"], fresh
+    fresh_versions = {name: (params, buffers) for name, module, params, buffers in
+                      fresh["mixing_named_by"][0]["path_state_read_at"]}
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)
+    assert got["written"] == [], got
+    weight_read = fresh_versions["mixer"][0]["weight"]
+    assert int(block.mixer.weight._version) > weight_read, block.mixer.weight._version
+    assert f"the block's mixer parameter weight at version {weight_read} and this call carries it at version " \
+        f"{int(block.mixer.weight._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
