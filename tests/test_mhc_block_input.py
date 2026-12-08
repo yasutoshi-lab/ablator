@@ -808,7 +808,11 @@ def test_the_match_is_read_at_the_precision_the_mixing_was_computed_in(tiny_mode
     model = TinyMHCModel(layers=1).half()
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
-    assert str(observed["read_as"]).endswith("read at the rounding of torch.float16"), observed
+    assert "read at the rounding of torch.float16" in str(observed["read_as"]), observed
+    # The match is read at every position the block answered, so the record names the positions it read and the
+    # one that put the worst (issue #200, review round 12, review round 31).
+    assert observed["positions_read"] > 1, observed
+    assert all(position is not None for position in observed["decided_by_position"]), observed
     assert observed["matched"] is True, observed
     assert observed["residual"] > 1e-6, observed
     assert observed["tolerance_named"] > 1e-6, observed
@@ -1511,9 +1515,17 @@ def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_
                                     PromptSet("p", ["the item the run read with more tokens than the first"]),
                                     batch_size=2, keep_positions=True)
     entry = read["mixing_named_by"][0]
-    # At the position the collector read, the sampled values answer as the mean, so the observation alone would
-    # have named this block as a mixing.
-    assert entry["observed_at_the_forward"]["all_one"] is True, entry
+    # The observation reads the row at every position the block answered, not at the final token alone: at the
+    # position the collector put in `rows` the sampled values answer as the mean, and at the positions before it
+    # the term the projection cannot write puts other numbers, so the block is not read as a mean there (issue
+    # #200, review round 12, review round 31).
+    observed = entry["observed_at_the_forward"]
+    assert observed["matched"] is False and observed["all_one"] is False, observed
+    assert observed["positions_read"] > 1, observed
+    assert "the row is the mean at the position the collector read, but not at positions" in observed["read_as"], \
+        observed
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "the row the norm was handed is not a mean of the outputs this module put" in entry["mean"]["read_as"], entry
     probe = entry["path_read_at_the_probe"]
     assert probe["positions_read"] > 1, probe
     parts = probe["read_at_each_batch"][0]["read_at_each_perturbation"]
@@ -2458,3 +2470,109 @@ def test_a_mixer_the_block_never_ran_leaves_the_equivalence_undecided(tiny_model
         assert list(hook.unit_rows) == [0], hook.unit_rows
     finally:
         hook.remove()
+
+
+class EarlierPositionsTermBlock(nn.Module):
+    """A block that puts an additive term on the streams at the positions before the one the collector reads, and
+    nothing at the position it reads. The term is not a number the rank-1 change on the weight writes, so the mean
+    cannot be read from the final token alone (issue #200, review round 12, review round 31)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        out = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        term = torch.tanh(out) - out
+        term[:, -1:, :] = 0.0
+        row = (out + term).mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_an_additive_term_that_is_zero_at_the_position_the_collector_read_is_read_at_the_positions_before_it(
+        tiny_model_and_tokenizer):
+    """The forward observation read only the final token, so a term that is nothing there and nonzero at the
+    positions before it let the record authorize a weight edit that the hook does not put at those positions. The
+    run reads the mean at every position the block answered and names the positions that put no match (issue #200,
+    review round 12, review round 31)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = EarlierPositionsTermBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    observed = entry["observed_at_the_forward"]
+    assert observed["matched"] is False and observed["all_one"] is False, observed
+    assert observed["positions_read"] > 1, observed
+    assert all(position is not None for position in observed["decided_by_position"]), observed
+    # The term is nothing at the position the collector reads, so that position answers as the mean and the
+    # positions before it do not (issue #200, review round 12, review round 31).
+    assert "the row is the mean at the position the collector read, but not at positions 0" in observed["read_as"], \
+        observed
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "the row the norm was handed is not a mean of the outputs this module put" in entry["mean"]["read_as"], \
+        entry
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert got["unwritten_requested_blocks"] == ["model.layers.0.input_layernorm"], got
+
+
+class SeparateStreamEmbedding(nn.Module):
+    """The module the model names its embedding by, answering with the streams separate. It puts no single row of
+    the model's width, so the run keeps no embedding row (issue #200, review round 18, review round 31)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.base = nn.Embedding(32000, hidden)
+        self.proj = nn.Linear(hidden, streams * hidden, bias=False)
+
+    def forward(self, input_ids):
+        # The module hands each position the streams separate, so it puts no single row of the model's width.
+        return self.proj(self.base(input_ids)).unflatten(-1, (self.streams, self.hidden))
+
+
+class SeparateStreamEmbeddingModel(TinyMHCModel):
+    def __init__(self, layers: int, streams: int = 2, hidden: int = 4):
+        super().__init__(layers, streams, hidden)
+        self.embed = SeparateStreamEmbedding(streams, hidden)
+
+    def forward(self, input_ids=None, **kwargs):
+        x = self.embed(input_ids)
+        for block in self.model.layers:
+            x = block(x)
+        return x.mean(dim=-2)
+
+
+def test_an_embedding_that_answers_with_separate_streams_puts_no_embedding_row(tiny_model_and_tokenizer):
+    """The hook kept the extra dimension this embedding puts, so concatenating it with the block rows failed. The
+    run detects the shape, puts no embedding row, and names the count as the blocks the hook reached (issue #200,
+    review round 18, review round 31)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = SeparateStreamEmbeddingModel(layers=2)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    blocks = len(read["mixing_named_by"])
+    assert blocks == 2, read
+    assert read["embedding_row_put"] is False, read
+    assert int(read["rows"].shape[0]) == blocks, read["rows"]
+    assert "put no single row of the model's width" in read["rows_read_on"][0], read["rows_read_on"]
+    assert "answered at the shape" in read["embedding_row_named_by"], read["embedding_row_named_by"]
+    assert "not read as a layer count plus an embedding row" in read["shape_read_as"], read["shape_read_as"]
+
+    # One row per block is read at the blocks the record names; the extra row is not read as an embedding row the
+    # run never put (issue #200, review round 2, review round 31).
+    basis = torch.stack([_row(4) for _ in range(blocks)])
+    hook = mhc.block_input_hook(model, basis, {0: 0.5, 1: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0, 1], hook.unit_rows
+    finally:
+        hook.remove()
+
+    wider = torch.stack([_row(4) for _ in range(blocks + 1)])
+    try:
+        mhc.block_input_hook(model, wider, {0: 0.5}, record=read)
+    except ValueError as error:
+        assert "put no row from it, because that module answered with the streams separate" in str(error), error
+    else:
+        raise AssertionError("the run read row 0 as an embedding row it never put")
