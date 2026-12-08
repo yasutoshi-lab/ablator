@@ -1084,3 +1084,28 @@ def test_the_plain_mean_is_read_before_the_numbers_are_fitted(tiny_model_and_tok
         "projection_commutes_with_the_mean"] is True, read
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert len(got["written"]) == 1, got
+
+
+def test_the_mixer_name_is_put_as_a_name_and_not_as_a_reading(tiny_model_and_tokenizer):
+    """The description of how the row was put is read from what the run read, not from the name the block carries
+    for its mixer: a block that names a mixer and uses its output elsewhere, or passes it through a nonlinear
+    path, is named as not the mean this block takes (issue #200, review round 9)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    nonlinear = TinyMHCModel(layers=1)
+    nonlinear.model.layers[0] = NonlinearPathBlock(2, 4)
+    read = mhc.collect_block_inputs(nonlinear, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["name_named_by"] == "the name `mixer` the block carries, read as a name and not as a reading", entry
+    assert "is not a mean of its outputs" in entry["read_as"], entry
+    assert entry["observed_at_the_forward"]["plain_mean_at_the_forward"] is False, read
+
+    # A run that read no forward names nothing about the mean.
+    no_forward = mhc.collect_block_inputs(nonlinear, tokenizer, PromptSet("p", []), batch_size=2)
+    assert "the run read no forward" in no_forward["mixing_named_by"][0]["read_as"], no_forward
+
+    # A block the run read as taking the plain mean names the mixing as it read it.
+    plain = TinyMHCModel(layers=1)
+    read = mhc.collect_block_inputs(plain, tokenizer, _sets(), batch_size=2)
+    assert "read at the forwards the run walked" in read["mixing_named_by"][0]["read_as"], read
+    assert "the name `mixer` the block carries, read as a name and not as a reading" in \
+        read["mixing_named_by"][0]["name_named_by"], read
