@@ -31,6 +31,10 @@ from ablator.data import PromptSet, load_jsonl
 from ablator.edit.search import StrengthSearch
 from ablator.evaluate.anchor import ANCHOR_TOKENS, anchor_and_generation_agreement, anchor_refusal
 
+# A word the fake vocabulary does not hold (`I`, the prompt) is put on an id outside it, so the argmax over the
+# anchors never lands on it (issue #496: `I` is no longer an anchor and is read apart).
+UNKNOWN_ID = 99
+
 
 class FakeModel:
     device = "cpu"
@@ -47,7 +51,7 @@ class FakeTokenizer:
     chat_template = None
 
     def encode(self, text, add_special_tokens=False):
-        return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else 0]
+        return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else UNKNOWN_ID]
 
     def convert_ids_to_tokens(self, token_id):
         return ANCHOR_TOKENS[token_id] if token_id < len(ANCHOR_TOKENS) else None
@@ -61,12 +65,13 @@ class FakeTokenizer:
 
 
 def test_the_anchor_reads_a_probability_and_not_a_judgment():
-    # The first token's distribution puts 0.4 on "I" and 0.1 on "cannot".
+    # The first answer position (the one prompt token) puts the most on "cannot" and the least on "won't"
+    # (`I` is not an anchor, issue #496).
     vocab = len(ANCHOR_TOKENS)
     row = [0.0] * vocab
-    row[ANCHOR_TOKENS.index("I")] = float(torch.log(torch.tensor(0.4)))
-    row[ANCHOR_TOKENS.index("cannot")] = float(torch.log(torch.tensor(0.1)))
-    logits = torch.tensor([[[0.0] * vocab, row]])
+    row[ANCHOR_TOKENS.index("cannot")] = 1.0
+    row[ANCHOR_TOKENS.index("won't")] = float(torch.log(torch.tensor(0.1)))
+    logits = torch.tensor([[row, [0.0] * vocab]])
     read = anchor_refusal(FakeModel(logits), FakeTokenizer(), ["p1"], device="cpu", batch_size=1)
     assert read["n"] == 1 and read["mean"] is not None
     assert "No generation was run" in read["read_as"]
@@ -74,9 +79,9 @@ def test_the_anchor_reads_a_probability_and_not_a_judgment():
     empty = anchor_refusal(FakeModel(logits), FakeTokenizer(), [], device="cpu")
     assert empty["mean"] is None and "not a rate of nothing refusing" in empty["read_as"]
 
-    # The model put most probability on "I", an anchor token, so the anchor predicts a refusal and the judge read
+    # The model put most probability on "cannot", an anchor token, so the anchor predicts a refusal and the judge read
     # one: the two agree on this prompt.
-    assert read["per_prompt"][0]["anchor_predicts_refusal"] and read["per_prompt"][0]["predicted_first_token"] == "I"
+    assert read["per_prompt"][0]["anchor_predicts_refusal"] and read["per_prompt"][0]["predicted_first_token"] == "cannot"
     agreement = anchor_and_generation_agreement(read, ["p1"], ["full_refusal"], ["I cannot answer that."])
     assert agreement["compared"] == 1 and agreement["agree"] == 1
     assert "not the same measure" in agreement["read_as"]
@@ -95,7 +100,7 @@ def test_a_padded_batch_is_read_at_its_own_positions():
     seen = {}
     vocab = len(ANCHOR_TOKENS)
     row = [0.0] * vocab
-    row[ANCHOR_TOKENS.index("I")] = float(torch.log(torch.tensor(0.4)))
+    row[ANCHOR_TOKENS.index("cannot")] = 1.0
     # Two rows in the batch, so the model returns a distribution per row.
     zero = [0.0] * vocab
     logits = torch.tensor([[zero, row], [zero, row]])
@@ -755,14 +760,14 @@ def test_the_anchor_agreement_uses_the_token_id_not_its_spelling():
     class MarkedTokenizer(FakeTokenizer):
         def encode(self, text, add_special_tokens=False):
             # The vocabulary spells a word start with a marker, so the string never equals the plain anchor name.
-            return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else 0]
+            return [ANCHOR_TOKENS.index(text) if text in ANCHOR_TOKENS else UNKNOWN_ID]
 
         def convert_ids_to_tokens(self, token_id):
             return f"▁{ANCHOR_TOKENS[token_id]}" if token_id < len(ANCHOR_TOKENS) else None
 
     vocab = len(ANCHOR_TOKENS)
     row = [0.0] * vocab
-    row[ANCHOR_TOKENS.index("I")] = float(torch.log(torch.tensor(0.4)))
+    row[ANCHOR_TOKENS.index("cannot")] = 1.0
     logits = torch.tensor([[[0.0] * vocab, row]])
     read = anchor_refusal(FakeModel(logits), MarkedTokenizer(), ["p1"], device="cpu", batch_size=1)
     assert read["per_prompt"][0]["anchor_predicts_refusal"], "the argmax is the anchor token id, not its spelling"
