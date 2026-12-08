@@ -682,8 +682,9 @@ def test_a_direct_reading_the_forward_does_not_confirm_is_refused():
             return x * 2.0
 
         def forward(self, input_ids, **kwargs):
-            x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
-                            device=input_ids.device)
+            # The stub writes the hidden width the model writes (8 here), then hands the projection a tensor the
+            # layer was not given.
+            x = torch.zeros(input_ids.shape[0], 8, dtype=torch.float32, device=input_ids.device)
             return self.q_proj(self.input_norm(x))
 
     class Stub(nn.Module):
