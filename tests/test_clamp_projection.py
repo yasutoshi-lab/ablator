@@ -766,3 +766,48 @@ def test_the_change_on_a_flattened_module_is_the_change_on_its_items():
     # Rows that are not a multiple of the items are not read as the batch's tokens.
     assert flattened_items(torch.zeros(7, 4), reading) is None
     assert flattened_items(torch.zeros(10, 4), None) is None
+
+
+def test_a_routed_expert_is_named_as_not_read_and_left_as_it_answered():
+    """A routed expert reads only the tokens its router picked, so its rows are not items: the clamp names it as
+    not read and leaves it as it answered, rather than reading a token count that is a multiple of the batch as the
+    batch's tokens (PR #516 review round 1). A one-layer model of width 4 that keeps one Linear per expert, on the
+    CPU."""
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.hooks import AblationHook
+
+    torch.manual_seed(0)
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="qwen3_moe", num_experts=2, hidden_size=4, num_hidden_layers=1)
+    layer, attn, mlp, experts = nn.Module(), nn.Module(), nn.Module(), nn.Module()
+    attn.o_proj = nn.Linear(4, 4)
+    layer.self_attn = attn
+    for i in range(2):
+        one = nn.Module()
+        one.down_proj = nn.Linear(4, 4)
+        setattr(experts, str(i), one)
+    mlp.experts = experts
+    layer.mlp = mlp
+    model.layers = nn.ModuleList([layer])
+
+    reading = ClampReading(fire_above=0.0)
+    hook = AblationHook(model, [0], torch.randn(4), {0: 1.0}, clamp=reading, moe_experts="all")
+    hook.attach()
+    try:
+        reading.reset("harmful", ["p1", "p2"])
+        reading.open_batch(2)
+        picked = torch.randn(4, 4)  # four tokens the router put on expert 0: a multiple of the two items
+        expert = model.layers[0].mlp.experts.get_submodule("0").down_proj
+        with torch.no_grad():
+            plain = torch.nn.functional.linear(picked, expert.weight, expert.bias)
+            for _ in range(2):
+                answered = expert(picked)
+    finally:
+        hook.remove()
+    assert torch.equal(answered, plain)
+    named = [e for e in reading.not_read if e.get("module") == "layers.0.mlp.experts.0.down_proj"]
+    assert len(named) == 1 and "routed expert" in named[0]["read_as"]
+    assert reading.state == {}

@@ -380,6 +380,18 @@ class AblationHook:
                 # and Qwen3.5-MoE) answers one row per token, not per item. The clamp reads items and positions, so
                 # the rows are put back as `(B, T, H)` for the reading and the change is put back on the shape the
                 # module answered (issue #470).
+                if self.clamp is not None and (self.clamp.projection_form == "clamped" or self.clamp.fires()) \
+                        and classify_expert(str(module_name)) == "routed":
+                    # A routed expert receives only the tokens its router picked, laid out with no batch or position
+                    # axis, so its rows cannot be read as items: the clamp and the decision are named as not read on
+                    # it and the module answers as it came (PR #516 review round 1).
+                    if not any(e.get("module") == str(module_name) for e in self.clamp.not_read):
+                        self.clamp.not_read.append({
+                            "layer": int(layer), "module": str(module_name),
+                            "read_as": "a routed expert reads only the tokens its router picked, so its rows cannot "
+                                       "be read as items and positions; neither the clamp level nor the firing "
+                                       "level is read on it, and it is left as it answered (issue #470)"})
+                    return torch.zeros_like(y_eff)
                 flat = flattened_items(y_eff, self.clamp)
                 if flat is not None:
                     return project_out(y_eff.reshape(flat, -1, y_eff.shape[-1])).reshape(y_eff.shape)
