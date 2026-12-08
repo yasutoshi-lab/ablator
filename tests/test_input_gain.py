@@ -217,8 +217,47 @@ def test_the_path_check_runs_one_forward_for_every_module_it_named():
     finally:
         input_gain.read_paths_on = original
     assert seen["calls"] == 1 and seen["checks"] == sorted(names), seen
-    assert all(entries[n]["reading"] == "rms_gain" and "the one CPU forward" in entries[n]["path_read_as"]
+    assert all(entries[n]["reading"] == "rms_gain" and "the one forward the check ran on cpu" in
+               entries[n]["path_read_as"]
                for n in names)
+
+
+def test_the_path_check_runs_the_probe_on_the_device_the_model_names():
+    """A model resident on a card cannot be forwarded with a token tensor on CPU, so the probe is put on the device
+    the model names, and the record says which device the forward ran on (issue #508, review round 3). The stub
+    records the device the ids it was handed."""
+    from torch import nn
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(8, eps=1e-6)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+
+        def forward(self, x):
+            return self.self_attn.q_proj(self.input_layernorm(x))
+
+    seen = {}
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="llama", hidden_size=8)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+
+        def forward(self, input_ids, **kwargs):
+            seen["device"] = input_ids.device
+            return self.model.layers[0](input_ids.float())
+
+    stub = Stub()
+    entry = classify_input_paths(stub, ["model.layers.0.self_attn.q_proj"], 8)["model.layers.0.self_attn.q_proj"]
+    assert seen["device"] == stub.device
+    assert entry["path_read_as"].startswith(f"the one forward the check ran on {seen['device']}")
+    assert entry["reading"] == "rms_gain" and "not read" not in entry["path_read_as"]
+    assert input_gain_record(stub, ["model.layers.0.self_attn.q_proj"], 8)["path_check"].startswith(
+        "the one forward the check ran on")
 
 
 def test_the_gain_projection_empties_the_component_the_norm_reads():

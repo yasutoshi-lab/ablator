@@ -437,6 +437,39 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         # through the write loop (issue #151, PR #162 review round 2).
         del loaded
 
+    # The input-side classification is read before anything is written, so a module the reading refuses stops the
+    # streamed export instead of leaving the artifact with a tensor the recorded edit wrote missing (issue #508,
+    # review round 3). The width is checked here too: the whole-model path reads the input side only on projections
+    # that read the residual width (issue #485), so a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is not
+    # read as part of the input side and is not put through a multiplication that cannot name its axis.
+    input_entries: dict[str, dict] = {}
+    input_not_reached: dict[str, str] = {}
+    for name in sorted(n for n in targets if targets[n] == "attn_in" and passes_on(n)):
+        with safe_open(artifact / mapping[name], framework="pt") as f:
+            shape = list(f.get_slice(name).get_shape())
+        if len(shape) != 2 or int(shape[1]) != int(rows.shape[-1]):
+            input_not_reached[name] = (f"the tensor carries {shape}, so its input axis is not the "
+                                       f"{int(rows.shape[-1])} the direction carries. The input side is read only on "
+                                       "projections that read the residual width (issue #485, issue #508, review "
+                                       "round 3)")
+            continue
+        norm_name, path_read_from, state = input_norm_name(model_type, layer_path_of(name), set(mapping))
+        held_norm = retained.get(gains.get(name))
+        input_entries[name] = classify_input_path_from_names(
+            model_type, layer_path_of(name), norm_name,
+            held_norm.to(torch.bfloat16) if held_norm is not None else None, int(rows.shape[-1]), path_read_from,
+            state)
+    if input_gain_mode == "auto":
+        refused = sorted(n for n, e in input_entries.items() if e["reading"] in ("centered", "unreadable"))
+        if refused:
+            return {"path": str(out), "streamed": False,
+                    "reason": (f"the classification refused {refused[0]} ({input_entries[refused[0]]['read_as']}), "
+                               "so the streamed artifact would hold a tensor the recorded edit did not write (issue "
+                               "#508, review round 3)"),
+                    "input_not_read": {k: input_entries[k]["read_as"] for k in refused},
+                    "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
+                    "input_gain_mode": input_gain_mode}
+
     read_shards: list[str] = []
     written: list[str] = []
     router_rows_written: dict[str, dict[str, list[int]]] = {}
@@ -502,26 +535,28 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         for name in sorted(held):
             if targets.get(name) is None or not passes_on(name):
                 continue
+            tensor = tensors[name].to(torch.bfloat16)
+            # The post-norm gain is read for the output side only: the input side reads the gain the classification
+            # put on the norm it named, and the write below does not take `gamma` (issue #144, issue #508).
             gamma = retained.get(gains.get(name))
             # The checkpoint holds the norm's stored weight; the gain the forward applies is read from it the way
             # the whole-model path reads it (issue #243): the weight in the bf16 the model is loaded in first, so a
             # float32 checkpoint does not hand this path a gain the loaded model does not apply (PR #304 review
             # round 2).
             gamma = norm_gain(gamma.to(torch.bfloat16), model_type) if gamma is not None else None
-            tensor = tensors[name].to(torch.bfloat16)
             if targets[name] == "attn_in":
                 # The column projection the record names, read on the path the classification put (issue #508). The
                 # path is read from the names the checkpoint holds, not from a forward this path cannot run, and a
                 # record with no rule version is written with the formula issue #144 wrote.
-                # The gain is read from the norm's stored weight once, here, not from a `gamma` that already passed
-                # through `norm_gain`: for the families whose gain is one plus the weight, reading it twice puts
-                # `2 + weight` on the projection and writes a tensor the whole-model edit did not (issue #243, PR
-                # #304 review round 2, issue #508 review round 2).
-                norm_name, path_read_from, state = input_norm_name(model_type, layer_path_of(name), set(mapping))
-                held_norm = retained.get(gains.get(name))
-                entry = classify_input_path_from_names(model_type, layer_path_of(name), norm_name,
-                                                       (held_norm.to(torch.bfloat16) if held_norm is not None else None),
-                                                       int(rows.shape[-1]), path_read_from, state)
+                # The classification was read before the write loop, so a refused module stops the export there
+                # rather than leaving this tensor as a copy the path made (issue #508, review round 3). The gain is
+                # read from the norm's stored weight once, not from a `gamma` that already passed through
+                # `norm_gain`: for the families whose gain is one plus the weight, reading it twice puts `2 + weight`
+                # on the projection and writes a tensor the whole-model edit did not (issue #243, PR #304 review
+                # round 2, issue #508 review round 2).
+                entry = input_entries.get(name)
+                if entry is None:
+                    continue
                 if input_gain_mode == "ignore":
                     # The record named `ignore`, or carries no rule version, so the streamed tensor is the one the
                     # formula issue #144 wrote. That formula reads no norm, so a centered path or a norm the
@@ -768,6 +803,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             # artifact names the formula it ran (issue #508). A run that named no input side names no path.
             "input_gain_written": {k: input_gain_written[k] for k in sorted(input_gain_written)},
             "input_not_read": {k: input_not_read[k] for k in sorted(input_not_read)},
+            # The names the input side reads as its own suffixes but that are not reached: the width the module
+            # reads is not the residual width, so the whole-model path wrote nothing there (issue #485, issue #508,
+            # review round 3).
+            "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
             "input_bias_kept": {k: input_bias_kept[k] for k in sorted(input_bias_kept)},
             # The mode this path wrote on, and what decided it: the record's own mode, or the formula issue #144
             # wrote for a record that carries no rule version (issue #508, review round 1).

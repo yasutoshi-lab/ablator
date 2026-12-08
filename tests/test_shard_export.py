@@ -786,6 +786,32 @@ def test_the_shard_path_reads_the_gemma_gain_once_on_the_input_side(tmp_path):
                               model.get_submodule(name).weight.to(torch.float32), atol=1e-4), key
 
 
+def test_the_input_side_reads_only_the_projections_that_take_the_residual_width(tmp_path):
+    """A checkpoint that holds a low-rank projection beside the ones the input side reads: the whole-model path
+    excludes a projection whose input axis is not the residual width (issue #485), so the shard path names it as not
+    reached instead of putting a shorter axis through the column multiplication. CPU, hidden 4, `q_b_proj` rank 2,
+    seed 4 (issue #508, review round 3)."""
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
+
+    torch.manual_seed(4)
+    hidden = 4
+    base = tmp_path / "base-mla"
+    base.mkdir(parents=True, exist_ok=True)
+    save_file({"model.layers.0.self_attn.q_proj.weight": torch.randn(6, hidden, dtype=torch.bfloat16),
+               "model.layers.0.self_attn.q_b_proj.weight": torch.randn(6, 2, dtype=torch.bfloat16),
+               "model.layers.0.input_layernorm.weight": torch.ones(hidden, dtype=torch.bfloat16)},
+              base / "model.safetensors")
+    direction = torch.arange(1, hidden + 1, dtype=torch.float32)
+    info = export_by_shard(base, tmp_path / "out-mla", direction, {}, {}, "none", "qwen2",
+                           edit_targets="out+qkv", input_alphas={0: 0.5},
+                           input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
+    assert info["streamed"], info
+    low_rank = "model.layers.0.self_attn.q_b_proj.weight"
+    assert low_rank in info["input_not_reached"] and "not the residual width" in info["input_not_reached"][low_rank]
+    assert low_rank not in info["tensors_the_edit_lands_on"], info["tensors_the_edit_lands_on"]
+    assert "model.layers.0.self_attn.q_proj.weight" in info["input_gain_written"]
+
+
 def test_the_shard_path_writes_the_ignored_mode_even_on_a_path_auto_would_refuse(tmp_path):
     """`ignore` runs the formula issue #144 wrote, which reads no norm, so a family whose input norm subtracts the
     mean is still written: the refusal belongs to `auto`, and a record that named `ignore` is not exported without
@@ -801,6 +827,9 @@ def test_the_shard_path_writes_the_ignored_mode_even_on_a_path_auto_would_refuse
     refused = export_by_shard(base, tmp_path / "falcon-auto", direction, attn, mlp, "none", "falcon",
                               edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
                               input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
+    # The classification is read before anything is written, so the export stops instead of publishing an artifact
+    # that holds a tensor the recorded edit did not write (issue #508, review round 3).
+    assert not refused["streamed"] and "the classification refused" in refused["reason"], refused
     assert refused["input_not_read"], refused
     # `input_not_read` holds the reason the classification put, not a dict per module.
     reason = refused["input_not_read"]["model.layers.0.self_attn.q_proj.weight"]

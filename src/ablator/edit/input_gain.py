@@ -285,11 +285,15 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
                 for module_name in named:
                     out[module_name] = (None, reason)
                 return out
+            # The probe is put on the device the model holds its parameters on, so a model resident on a card is not
+            # run with a CPU token tensor that the embedding rejects. For a CPU-resident model this is the CPU forward
+            # the issue names (issue #508, review round 3).
+            device = getattr(model, "device", torch.device("cpu"))
             with torch.no_grad():
-                model(torch.zeros(1, 1, dtype=torch.long))
+                model(torch.zeros(1, 1, dtype=torch.long, device=device))
         except Exception as exc:  # a forward this check cannot run is named, not read as a mismatch
-            reason = (f"the one CPU forward the check ran could not be run ({type(exc).__name__}), so the path is "
-                      "not named")
+            reason = (f"the one forward the check ran on {device} could not be run ({type(exc).__name__}), so the "
+                      "path is not named")
             for module_name in named:
                 out[module_name] = (None, reason)
         finally:
@@ -306,10 +310,10 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
                                            f"{int(module_in.shape[-1])}, so the two are not the same axis"))
                 continue
             matched = bool(norm_out is module_in)
-            out[module_name] = (matched, (f"the one CPU forward the check ran, and the module's input is the same "
-                                          f"tensor the norm {key} answered" if matched else
-                                          f"the one CPU forward the check ran, and the module's input is not the "
-                                          f"tensor the norm {key} answered"))
+            out[module_name] = (matched, (f"the one forward the check ran on {device}, and the module's input is "
+                                          f"the same tensor the norm {key} answered" if matched else
+                                          f"the one forward the check ran on {device}, and the module's input is "
+                                          f"not the tensor the norm {key} answered"))
     return out
 
 
@@ -672,12 +676,14 @@ def input_gain_record(model, names: list[str], hidden: int, mode: str = "auto",
     """
     per_module = classify_input_paths(model, names, hidden, mode=mode, verify=verify)
     refused = refuse_input_gain(per_module, mode)
+    device = getattr(model, "device", torch.device("cpu"))
     return {
         "rule": INPUT_GAIN_RULE,
         "mode": mode,
         "mode_named_by": ("the flag the run named" if mode != "auto" else
                           "the default this code puts, named as the default"),
-        "path_check": ("the one CPU forward the check ran" if verify else "not read: the run named no check"),
+        "path_check": (f"the one forward the check ran on the device the model holds its parameters on ({device})"
+                       if verify else "not read: the run named no check"),
         "per_module": {name: record_view(per_module[name]) for name in sorted(per_module)},
         "refused": {name: refused[name] for name in sorted(refused)},
         "refused_named_by": ("the classification this code put for each module" if refused
