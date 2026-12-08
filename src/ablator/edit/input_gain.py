@@ -265,8 +265,11 @@ def path_was_read_on(model, norm_name: str | None, module_name: str) -> tuple[bo
     if int(norm_out.shape[-1]) != int(module_in.shape[-1]):
         return None, (f"the norm answered {int(norm_out.shape[-1])} and the module reads {int(module_in.shape[-1])}, "
                       "so the two are not the same axis")
-    return bool(norm_out is module_in), (f"the one CPU forward the check ran: the module's input is the tensor the "
-                                          f"norm {norm_name} answered, or it is not")
+    matched = bool(norm_out is module_in)
+    return matched, (f"the one CPU forward the check ran, and the module's input is the same tensor the norm "
+                     f"{norm_name} answered" if matched else
+                     f"the one CPU forward the check ran, and the module's input is not the tensor the norm "
+                     f"{norm_name} answered")
 
 
 def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto",

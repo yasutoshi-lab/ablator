@@ -90,7 +90,9 @@ def test_the_path_is_classified_per_family():
     assert q["reading"] == "rms_gain"
     assert "the family table this code puts for qwen2" in q["read_from"]
     assert "run on a vector of ones" in q["gain_read_from"]
-    assert q["path_read_as"] and "the module's input is the tensor the norm" in q["path_read_as"]
+    # The check's record names the answer it got, not just the check it ran.
+    assert q["path_read_as"] and "the module's input is the same tensor the norm input_layernorm answered" in \
+        q["path_read_as"]
 
     model = gemma1()
     g = classify_input_paths(model, [name], 8)[name]
