@@ -809,7 +809,7 @@ def test_a_routed_expert_is_named_as_not_read_and_left_as_it_answered():
         hook.remove()
     assert torch.equal(answered, plain)
     named = [e for e in reading.not_read if e.get("module") == "layers.0.mlp.experts.0.down_proj"]
-    assert len(named) == 1 and "routed expert" in named[0]["read_as"]
+    assert len(named) == 1 and "routed expert" in named[0]["read_as"] and named[0]["control"] == "routed_expert"
     assert reading.state == {}
 
 

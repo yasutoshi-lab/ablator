@@ -387,9 +387,10 @@ class AblationHook:
                     # A routed expert receives only the tokens its router picked, laid out with no batch or position
                     # axis, so its rows cannot be read as items: the clamp and the decision are named as not read on
                     # it and the module answers as it came (PR #516 review round 1).
-                    if not any(e.get("module") == str(module_name) for e in self.clamp.not_read):
+                    if not any(e.get("module") == str(module_name) and e.get("control") == "routed_expert"
+                               for e in self.clamp.not_read):
                         self.clamp.not_read.append({
-                            "layer": int(layer), "module": str(module_name),
+                            "layer": int(layer), "module": str(module_name), "control": "routed_expert",
                             "read_as": "a routed expert reads only the tokens its router picked, so its rows cannot "
                                        "be read as items and positions; neither the clamp level nor the firing "
                                        "level is read on it, and it is left as it answered (issue #470)"})
