@@ -79,3 +79,20 @@ def test_the_record_keeps_the_entry_and_its_environment():
            "entry_point_named_by": "e", "device_named_by": "d"}
     fields = adapter_record.run_fields(run)
     assert fields["entry_point"]["env"]["HERETIC_CONFIG_FILE"] == "c.toml" and fields["device_named_by"] == "d"
+
+
+def test_an_invalid_entry_ends_the_inherited_card_list():
+    """CUDA stops at the first entry that is not a card, so `0,-1,2` exposes card 0 only (review round 2)."""
+    assert adapter_record.cuda_visible_list("0,-1,2") == ["0"]
+    assert adapter_record.cuda_visible_list("GPU-abc,3") == ["GPU-abc", "3"]
+    with pytest.raises(ValueError, match="issue #486"):
+        adapter_record.device_env("cuda:2", "0,-1,2")
+
+
+def test_the_record_names_the_mask_the_tool_inherited(tmp_path, monkeypatch):
+    """`--device cuda` puts no mask of its own, so the record names the one the child inherited (review round 2)."""
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    monkeypatch.setattr(adapter_record.subprocess, "run",
+                        lambda cmd, **kw: adapter_record.subprocess.CompletedProcess(cmd, 1, "", ""))
+    run = adapter_record.run_tool("abliterix", tmp_path, tmp_path / "c.toml", tmp_path, 10, "cuda")
+    assert run["entry_point"]["env"]["CUDA_VISIBLE_DEVICES"] == "3"

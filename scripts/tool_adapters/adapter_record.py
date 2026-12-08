@@ -133,6 +133,23 @@ def entry_point(tool: str, config_path: Path) -> dict[str, Any]:
                             f"the arguments {argv}") + " (issue #486)")}
 
 
+def cuda_visible_list(mask: str | None) -> list[str] | None:
+    """The cards a `CUDA_VISIBLE_DEVICES` mask exposes, in order, or None when no mask is set (issue #486).
+
+    CUDA stops enumerating at the first entry that is not a card (`0,-1,2` exposes card 0 only), so the list stops
+    there too (review round 2). A card is a non-negative ordinal or a `GPU-` / `MIG-` UUID.
+    """
+    if mask is None:
+        return None
+    visible = []
+    for entry in (part.strip() for part in mask.split(",")):
+        if entry.isdigit() or entry.startswith(("GPU-", "MIG-")):
+            visible.append(entry)
+        else:
+            break
+    return visible
+
+
 def device_env(device: str, inherited: str | None = None) -> tuple[dict[str, str], str]:
     """The card the tool can see, set through the environment rather than an argument no tool reads (issue #486).
 
@@ -144,7 +161,7 @@ def device_env(device: str, inherited: str | None = None) -> tuple[dict[str, str
         return {"CUDA_VISIBLE_DEVICES": ""}, "the run named the CPU, so the tool sees no card"
     if device.startswith("cuda:"):
         index = device.split(":", 1)[1]
-        visible = [v.strip() for v in inherited.split(",") if v.strip()] if inherited else None
+        visible = cuda_visible_list(inherited)
         if visible is None:
             return {"CUDA_VISIBLE_DEVICES": index}, f"the run named card {index}, so the tool sees only that card"
         if not index.isdigit() or int(index) >= len(visible):
@@ -272,8 +289,12 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             "trials_named_by": trials_named_by,
             "code_ran_on": resolve_named_by(clone, resolved),
             "command": [sys.executable, "-c", launcher_code(tool, clone, entry)],
+            # The mask the child actually received: the one this call put, or the one it inherited (review round 2).
             "entry_point": {"module": entry["module"], "function": entry["function"], "argv": entry["argv"],
-                            "env": {**entry["env"], **card_env}},
+                            "env": {**entry["env"],
+                                    **({"CUDA_VISIBLE_DEVICES": os.environ["CUDA_VISIBLE_DEVICES"]}
+                                       if "CUDA_VISIBLE_DEVICES" in os.environ else {}),
+                                    **card_env}},
             "entry_point_named_by": entry["named_by"],
             "device_named_by": device_named_by,
             "cwd_named_by": "run from outside the clone, so a planted module in the clone cannot shadow an import",
