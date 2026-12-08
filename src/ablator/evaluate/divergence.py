@@ -170,8 +170,11 @@ def first_token_kl_with_hook(
     # Hooked pass.
     from ..hooks import AblationHook
 
+    # The gains the function is handed have to reach the hook, or the KL is read on a hook that runs the formula
+    # issue #144 wrote while the record names the path the classification read (issue #508).
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
-                        moe_experts=moe_experts).attach()
+                        moe_experts=moe_experts,
+                        input_gains=input_gains, input_gain_by_name=input_gain_by_name).attach()
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
             batch = prompt_set.prompts[start : start + batch_size]

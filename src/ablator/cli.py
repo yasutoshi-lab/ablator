@@ -5076,6 +5076,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
             names_by_kind = {"attn": reached.get("attn") or [], "mlp": reached.get("mlp") or [],
                              "attn_in": reached.get("attn_in") or []}
 
+            # The gain the record's classification put for each input-side module the hook reaches (issue #508). The
+            # clamp reads the input-side component on the divided side, so a hook that runs without the gain the
+            # record named is a different intervention from the edit the record compares. A record with no rule
+            # version, or one that named `ignore`, puts nothing here, and the hook runs the formula issue #144 wrote.
+            clamp_gains = input_gain.gains_from_record(base_model, edit_cfg, names_by_kind["attn_in"])
+            clamp_gain_by_name = ((edit_cfg.get("input_gain") or {}).get("per_module") or {})
+
             def strengths_for(a_attn: float, a_mlp: float, a_in: float | None) -> tuple[dict, dict]:
                 """The per-module strengths the hook runs at for one stage (issue #152, review round 7)."""
                 return clamp_module_strengths(names_by_kind, kernel, a_attn, a_mlp, a_in)
