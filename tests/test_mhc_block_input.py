@@ -172,9 +172,9 @@ def test_a_block_that_weights_each_stream_is_not_read_as_the_same_intervention(t
     model, same = TinyMHCModel(layers=1, per_stream_weight=True), TinyMHCModel(layers=1, per_stream_weight=True)
     # The weights the two blocks put are put so they differ, because a run that reads equal weights cannot tell the
     # weighted mean apart from the mean the projection commutes through (issue #200).
-    for holder in (model, same):
-        block = holder.model.layers[0]
-        block.stream_weights.weight.copy_(torch.tensor([[0.0], [3.0]]))
+    with torch.no_grad():
+        for holder in (model, same):
+            holder.model.layers[0].stream_weights.weight.copy_(torch.tensor([[0.0], [3.0]]))
     record = mhc.block_input_edit_targets(model)
     entry = record["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is False, entry
