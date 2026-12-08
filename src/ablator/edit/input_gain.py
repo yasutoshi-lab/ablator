@@ -239,12 +239,14 @@ def decoder_layer_path(name: str) -> str | None:
 def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[bool | None, str]]:
     """The answer for each path, read by running the model once on CPU with a hook on each side (issue #508).
 
-    `checks` maps a module name to the layer path and the norm name the classification named. One forward answers
-    every path in the dict, so a model with N layers is not run once per projection just to read the paths (issue
-    #508, review round 1). The check is what tells a norm from a norm with something else between it and the
-    module: a layer that scales or reshapes the norm's output before the projection reads a path this code cannot
-    name as the norm's gain. None is returned for a path the forward could not answer, and the reason names that, so
-    an unread path is not read as a path that matched.
+    `checks` maps a module name to the layer path and the norm name the classification named, or None for a path it
+    read as direct. One forward answers every path in the dict, so a model with N layers is not run once per
+    projection just to read the paths (issue #508, review round 1). The check is what tells a norm from a norm with
+    something else between it and the module: a layer that scales or reshapes the norm's output before the
+    projection reads a path this code cannot name as the norm's gain. For a path read as direct the other side of the
+    comparison is the tensor the layer was handed, so a layer that calls the projection with something built before
+    the call is not read as a direct path (issue #508, review round 6). None is returned for a path the forward
+    could not answer, and the reason names that, so an unread path is not read as a path that matched.
 
     The probe is a short sequence of token ids, not a sequence as long as the hidden width: `hidden` is the width
     the embedding writes, not the length a causal model needs, so a two-token forward compares the norm's answer
@@ -252,13 +254,20 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
     """
     out: dict[str, tuple[bool | None, str]] = {}
     seen_norm: dict[str, Any] = {}
+    seen_layer: dict[str, Any] = {}
     seen_input: dict[str, Any] = {}
     handles: list[Any] = []
     named: dict[str, str] = {}
+    side: dict[str, str] = {}
 
     def catch_norm(key: str):
         def hook(_m, _i, output):
             seen_norm[key] = output if isinstance(output, torch.Tensor) else None
+        return hook
+
+    def catch_layer_input(layer_path: str):
+        def hook(_m, inputs):
+            seen_layer[layer_path] = inputs[0] if inputs else None
         return hook
 
     def catch_input(module_name: str):
@@ -269,16 +278,26 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
     for module_name, (layer_path, norm_name) in checks.items():
         try:
             layer = model.get_submodule(layer_path)
-            norm = getattr(layer, norm_name, None)
             module = model.get_submodule(module_name)
         except AttributeError:
             out[module_name] = (None, "the module or its norm could not be read under the names the record puts")
             continue
-        if norm is None or module is None:
+        if module is None:
+            out[module_name] = (None, f"the name {module_name} puts no module the run can read")
+            continue
+        if norm_name is None:
+            named[module_name] = f"layer:{layer_path}"
+            side[module_name] = f"the layer {layer_path} was handed"
+            handles.append(layer.register_forward_pre_hook(catch_layer_input(layer_path)))
+            handles.append(module.register_forward_pre_hook(catch_input(module_name)))
+            continue
+        norm = getattr(layer, norm_name, None)
+        if norm is None:
             out[module_name] = (None, f"the layer {layer_path} holds no {norm_name} the run can read")
             continue
         key = f"{layer_path}.{norm_name}"
         named[module_name] = key
+        side[module_name] = f"the norm {key} answered"
         handles.append(norm.register_forward_hook(catch_norm(key)))
         handles.append(module.register_forward_pre_hook(catch_input(module_name)))
 
@@ -305,20 +324,22 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             if module_name in out:
                 # The path was already named as not read, so the comparison does not put a second reason over it.
                 continue
-            norm_out, module_in = seen_norm.get(key), seen_input.get(module_name)
-            if norm_out is None or module_in is None:
+            key = named[module_name]
+            other = seen_layer.get(key[6:]) if key.startswith("layer:") else seen_norm.get(key)
+            module_in = seen_input.get(module_name)
+            if other is None or module_in is None:
                 out[module_name] = (None, "the forward answered no tensor on one side of the path, so the path is "
                                           "not named")
                 continue
-            if int(norm_out.shape[-1]) != int(module_in.shape[-1]):
-                out[module_name] = (None, (f"the norm answered {int(norm_out.shape[-1])} and the module reads "
+            if int(other.shape[-1]) != int(module_in.shape[-1]):
+                out[module_name] = (None, (f"the {side[module_name]} {int(other.shape[-1])} and the module reads "
                                            f"{int(module_in.shape[-1])}, so the two are not the same axis"))
                 continue
-            matched = bool(norm_out is module_in)
+            matched = bool(other is module_in)
             out[module_name] = (matched, (f"the one forward the check ran on {device}, and the module's input is "
-                                          f"the same tensor the norm {key} answered" if matched else
+                                          f"the same tensor {side[module_name]}" if matched else
                                           f"the one forward the check ran on {device}, and the module's input is "
-                                          f"not the tensor the norm {key} answered"))
+                                          f"not the tensor {side[module_name]}"))
     return out
 
 
@@ -366,11 +387,20 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
             out[name] = entry
             continue
         if norm_name is None:
+            # A direct path is a reading the source gave, not a path the forward confirmed: a layer that builds the
+            # tensor before the call, or calls the projection through a function this code cannot read, is not read
+            # as direct until the one forward answers it (issue #508, review round 6).
             entry["reading"] = "residual_direct"
             entry["applied"] = False
-            entry["read_as"] = (f"the module {name} reads the residual with no norm named between it and the "
-                                f"residual ({named_by}), so the projection runs as issue #144 wrote it. No gain was "
-                                "read here, so no gain is named as applied (issue #508)")
+            base = (f"the module {name} reads the residual with no norm named between it and the residual "
+                    f"({named_by})")
+            if verify:
+                checks[name] = (layer_path, None)
+                entry["pending_read_as"] = base
+            else:
+                entry["read_as"] = (f"{base}, and the path was not checked because the run named no check. The "
+                                    "projection runs as issue #144 wrote it, and no gain is named as applied (issue "
+                                    "#508)")
             out[name] = entry
             continue
 
@@ -434,9 +464,17 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
         if matched is False:
             entry["reading"] = "unreadable"
             entry["applied"] = False
-            entry["read_as"] = (f"{base}, and the forward read a tensor between the norm {entry['norm_name']} and "
-                                f"the module {name}, so the module does not read the norm's answer as the projection "
-                                "reads it and the edit is refused (issue #508)")
+            if entry["norm_name"] is None:
+                # The path was read as direct from the source, and the forward answers a different tensor on the
+                # module's input, so the reading is not the residual the layer was handed (issue #508, review
+                # round 6).
+                entry["read_as"] = (f"{base}, and the forward read a tensor between the layer the name puts and the "
+                                    f"module {name}, so the module does not read the residual directly and the edit "
+                                    "is refused (issue #508, review round 6)")
+            else:
+                entry["read_as"] = (f"{base}, and the forward read a tensor between the norm {entry['norm_name']} "
+                                    f"and the module {name}, so the module does not read the norm's answer as the "
+                                    "projection reads it and the edit is refused (issue #508)")
         elif matched is None:
             # A check the run asked for but could not run leaves the path unread, so `auto` does not put the gain on
             # the formula: the edit runs the formula issue #144 wrote only when the run named no check, which is the
@@ -450,7 +488,9 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
             else:
                 entry["read_as"] = f"{base}, and the path between them was not read ({path_read}) (issue #508)"
         else:
-            entry["read_as"] = f"{base}, and {path_read} (issue #508)"
+            tail = (", so the projection runs as issue #144 wrote it and no gain is named as applied"
+                    if entry["norm_name"] is None else "")
+            entry["read_as"] = f"{base}, and {path_read}{tail} (issue #508)"
         if mode == "ignore":
             entry["read_as"] += (". The run named `ignore`, so the projection runs the formula issue #144 wrote "
                                  "without the gain, and that choice is named here (issue #508)")
