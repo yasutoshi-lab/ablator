@@ -525,7 +525,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 # hook does; the module's own output is left as the forward put it (issue #200, review round 8).
                 row_value = args[0]
                 if not on_module:
-                    row_value = row_value + change.mean(dim=-2).to(row_value.dtype)
+                    # The change is read on the side the norm runs on, not only in its dtype (issue #118, issue
+                    # #200, review round 9).
+                    row_value = row_value + change.mean(dim=-2).to(device=row_value.device, dtype=row_value.dtype)
                 row[key] = row_value[:, -1, :].to(torch.float32).cpu()
                 if not on_module:
                     return (row_value,) + tuple(args[1:])
@@ -643,11 +645,24 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             "observed_at_the_forward": summary,
             "path_read_at_the_probe": topology[entry["index"]],
             "mean": mean_reading(entry, summary, hidden, topology[entry["index"]]),
-            "read_as": (f"the row is the mean the block takes of the output `{entry['mixer_name']}` put. The run "
-                        "read the streams as the model mixed them, not as a mean of the streams the model keeps "
-                        "(issue #200)" if entry["mixer_name"] else
-                        "the block names no mixer module the run can read, so the row is named as the point the "
-                        "hook saw and not as a mixing (issue #200, issue #135)"),
+            # The name the block carries for its mixer is not a reading that the row is a mean of that module's
+            # outputs, so the description is put from what the run read, not from the name (issue #200, review
+            # round 9).
+            "read_as": ("the block names no mixer module the run can read as the side that put the row, so the "
+                        "position is named as the point the hook saw and not as a mixing (issue #200, issue #135)"
+                        if entry["mixer_name"] is None else
+                        ("the block names `" + str(entry["mixer_name"]) + "` as its mixer, but the run read no "
+                         "forward, so nothing here names the row as a mean of that module's outputs (issue #200, "
+                         "review round 9)" if summary is None else
+                         (f"the row is the mean the block takes of the output `{entry['mixer_name']}` put, read at "
+                          "the forwards the run walked. The run read the streams as the model mixed them, not as a "
+                          "mean of the streams the model keeps (issue #200)"
+                          if summary["plain_mean_at_the_forward"] else
+                          f"the block names `{entry['mixer_name']}` as its mixer, but at the forwards the run read "
+                          f"the row is not a mean of its outputs ({summary['read_as']}); the position is named as "
+                          "the point the hook saw (issue #200, review round 9)"))),
+            "name_named_by": (f"the name `{entry['mixer_name']}` the block carries, read as a name and not as a "
+                               "reading" if entry["mixer_name"] else None),
         })
 
     return {
