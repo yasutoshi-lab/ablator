@@ -582,7 +582,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 per_item = {}
                 for item in range(saved.shape[0]):
                     if name == "sign_flip":
-                        per_item[item] = -2.0 * saved[item].mean(dim=0)
+                        # The flip is scaled too: a change that is smaller than the rounding the answer is read at
+                        # names no consumer, so the run cannot say the block has no other consumer there
+                        # (issue #200, review round 16).
+                        per_item[item] = -2.0 * saved[item].mean(dim=0) * scale
                     elif name == "all_positive":
                         per_item[item] = base.reshape(-1).abs() * scale
                     elif name == "doubled":
