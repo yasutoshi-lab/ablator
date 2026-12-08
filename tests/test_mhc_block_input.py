@@ -1687,19 +1687,27 @@ def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_token
     model = TinyMHCModel(layers=1)
     model.model.layers[0] = block
     model.train()
-    start = [(module, name, value.clone()) for module, name, value in block.named_buffers()]
+    def buffers_of(holder):
+        return [(module, name, value) for module in holder.modules() for name, value in module._buffers.items()
+                if isinstance(value, torch.Tensor)]
+
+    start = [(module, name, value.clone()) for module, name, value in buffers_of(block)]
 
     torch.manual_seed(4)
     for module, name, value in start:
         module._buffers[name] = value
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
-    after_collection = {id(module) + name: value.clone() for module, name, value in block.named_buffers()}
+    after_collection = {(id(module), name): value.clone() for module, name, value in buffers_of(block)}
     for module, name, value in start:
         module._buffers[name] = value
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    kept = {id(module) + name: value for module, name, value in block.named_buffers()}
+    kept = {(id(module), name): value for module, name, value in buffers_of(block)}
     assert len(kept) == len(after_collection) and all(torch.allclose(kept[key], after_collection[key])
                                                        for key in kept), (kept, after_collection)
+    # The collection forward itself moved the running statistics, so the reading is not "the buffers did not
+    # change": the probe put back what the collection left.
+    assert any(not torch.allclose(value, start_value) for (module, name, value), (_, _, start_value) in
+              zip(buffers_of(block), start)), buffers_of(block)
     # The probe read its own draws from the state the collection left, so the record names the state it put back.
     assert "the same buffers the collection left" in read["probe_named_by"], read["probe_named_by"]
 
