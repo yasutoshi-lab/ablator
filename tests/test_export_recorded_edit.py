@@ -109,3 +109,68 @@ def test_the_replay_writes_no_strength_on_the_layers_the_record_named_as_exclude
     # The strengths the replay puts cover the layers the record read, and no layer it named as excluded (issue
     # #144, review round 12).
     assert all(2 not in (k.get("input_alphas") or {}) for k in applied.kwargs), applied.kwargs
+
+
+BLENDED = {"rank": 2, "rank_trials": [{"rank": 1}, {"rank": 2}],
+           "transplant_arm": {"blended": True, "layers": {"0": {"blended": True, "layer": 0,
+                                                                "tensors_written": {"1": [0.0]}}}}}
+
+
+def test_the_merged_export_puts_back_the_tensors_the_transplant_wrote(tmp_path, applied, monkeypatch):
+    """The strengths cannot produce a blended tensor, so the merged export puts the recorded tensors back the way
+    the evaluation's reconstruction does, and the event names what it put back (issue #467)."""
+    put_back = []
+    monkeypatch.setattr(cli.transplant_arm, "replay_recorded_transplant",
+                        lambda model, edit_cfg: (put_back.append(edit_cfg["transplant_arm"]),
+                                                 {"replayed": [{"layer": 0, "expert": 1}], "not_replayed": [],
+                                                  "read_as": "put back"})[1])
+    run_dir, status, event = _run(tmp_path, BLENDED)
+    assert status == 0
+    assert put_back == [BLENDED["transplant_arm"]]
+    assert event["details"]["reproduced_recorded_edit"] is True
+    assert event["details"]["transplant_arm_replayed"]["replayed"] == [{"layer": 0, "expert": 1}]
+
+
+def test_the_merged_export_writes_nothing_when_a_blended_tensor_was_not_put_back(tmp_path, applied, monkeypatch):
+    """A record that blended a tensor this call could not put back is not the edit the artifact would carry, so
+    nothing is written and the event says so (issue #467)."""
+    monkeypatch.setattr(cli.transplant_arm, "replay_recorded_transplant",
+                        lambda model, edit_cfg: {"replayed": [], "not_replayed": [{"layer": 0, "expert": 1}],
+                                                 "read_as": "not put back"})
+    run_dir, status, event = _run(tmp_path, BLENDED)
+    assert status == 1
+    assert not (run_dir / "artifacts").exists()
+    assert event["status"] == "refused" and event["details"]["reproduced_recorded_edit"] is False
+    assert event["details"]["transplant_arm_replayed"]["not_replayed"] == [{"layer": 0, "expert": 1}]
+
+
+def test_the_adapter_names_a_blended_record_as_not_reproduced(tmp_path, tiny_model_and_tokenizer):
+    """A pair is a low-rank delta on a projection, so it cannot hold a blended expert tensor: the adapter event
+    reads the record as not reproduced and names the tensors the adapter leaves out (issue #467). Run on the CPU
+    with the tiny model the fixture builds."""
+    from safetensors.torch import save_file
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    base = tmp_path / "base"
+    model.save_pretrained(base)
+    AutoTokenizer.from_pretrained(tiny_model_and_tokenizer).save_pretrained(base)
+    hidden = int(model.config.hidden_size)
+    run_dir = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run_dir, model=str(base), config="export", seed=0)
+    edit = {"arm": "test", "kernel": {}, "norm_mode": "none", "alpha_attn": 1.0, "alpha_mlp": 0.0, "rank": 1,
+            "rank_trials": [{"rank": 1}],
+            "transplant_arm": {"blended": True, "layers": {"0": {"blended": True, "layer": 0,
+                                                                 "tensors_written": {"3": [0.0], "1": [0.0]}}}}}
+    manifest_mod.update(manifest, provenance={"source": str(base), "revision": "local"}, edit=edit)
+    manifest_mod.write(run_dir, manifest)
+    (run_dir / "direction").mkdir()
+    r = torch.zeros(hidden, dtype=torch.float32)
+    r[0] = 1.0
+    save_file({"direction": r}, run_dir / "direction" / "direction.safetensors")
+
+    assert main(["export", "--run-dir", str(run_dir), "--model", str(base), "--format", "adapter"]) == 0
+    event = manifest_mod.load(run_dir)["events"][-1]
+    assert event["event"] == "export" and event["details"]["format"] == "adapter"
+    assert event["details"]["reproduced_recorded_edit"] is False
+    assert event["details"]["transplant_tensors_not_in_adapter"] == {"0": [1, 3]}
