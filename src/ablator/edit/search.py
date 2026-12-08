@@ -2043,6 +2043,10 @@ class StrengthSearch:
                 # measured them (issue #142, review round 3).
                 "rescored": result.get("rescored"),
                 "good_part_read_on": result.get("good_part_read_on") or good_part,
+                # The good part the shape sampler proposed this point from, kept apart from the strength search's
+                # own: the inner TPE puts its alpha sample's good part above, and the shape proposal is read on the
+                # shapes this run measured (issue #474, PR #520 review round 1).
+                "shape_good_part": good_part,
                 "choice_read_on": result.get("choice_read_on"),
                 "edit_applied": bool(result.get("edit_applied", True)),
                 "trials": [dict(t) for t in self.trace.trials],

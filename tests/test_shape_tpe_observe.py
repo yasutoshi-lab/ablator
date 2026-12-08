@@ -83,6 +83,9 @@ def test_each_measured_shape_is_observed_before_the_next_proposal(monkeypatch):
     later = result["shape_trials"][space["density_proposed_trials"][-1]]
     assert later["point_named_by"]["position"].startswith("the good density proposed it")
     assert "density_proposed_trials" in space["chose_by"]
+    # The shape sampler's good part is kept on the trial under its own name (PR #520 review round 1).
+    assert later["shape_good_part"]["part"] is not None
+    assert later["shape_good_part"]["n_good"] >= 1
 
 
 def test_a_run_whose_sample_held_no_feasible_point_is_not_named_as_density_chosen(monkeypatch):
