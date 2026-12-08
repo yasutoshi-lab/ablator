@@ -300,6 +300,9 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             for handle in handles:
                 handle.remove()
         for module_name, key in named.items():
+            if module_name in out:
+                # The path was already named as not read, so the comparison does not put a second reason over it.
+                continue
             norm_out, module_in = seen_norm.get(key), seen_input.get(module_name)
             if norm_out is None or module_in is None:
                 out[module_name] = (None, "the forward answered no tensor on one side of the path, so the path is "

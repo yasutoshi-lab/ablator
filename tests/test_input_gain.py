@@ -236,7 +236,8 @@ def test_the_path_check_runs_the_probe_on_the_device_the_model_names():
             self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
 
         def forward(self, x):
-            return self.self_attn.q_proj(self.input_layernorm(x))
+            # The stub reads the hidden width, so the norm takes a row of it and the path can be compared.
+            return self.self_attn.q_proj(self.input_layernorm(x.reshape(1, 8)))
 
     seen = {}
 
