@@ -2166,8 +2166,9 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     # A tensor put in at the same name is another tensor, even when its counter reads the same as the one the run
     # read: the counter belongs to the tensor, not to the name (issue #200, review round 26).
     same_version = nn.Parameter(torch.zeros(8))
-    for _ in range(bias_read):
-        same_version.copy_(same_version)
+    with torch.no_grad():
+        for _ in range(bias_read):
+            same_version.copy_(same_version)
     assert int(same_version._version) == bias_read, same_version._version
     block.mixer.bias = same_version
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
