@@ -318,11 +318,14 @@ class AblationHook:
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                            has_batch=x.dim() >= 2)
-                    self.clamp.observe_components(int(layer), component)
+                    # The level is read and applied per module: each module's components sit on their own
+                    # scale (issue #479).
+                    key = self._module_key(module_name, layer)
+                    self.clamp.observe_components(int(layer), component, module_key=key)
                     # A forward that put more than one position is the one that put the prompt, so the window is
                     # read on the tokens the model generated after it. A forward that answered one position per
                     # item is read as a generated token, not as a prompt of one token (issue #152, review round 2).
-                    taken = apply_change(self.clamp.take(int(layer), component),
+                    taken = apply_change(self.clamp.take(int(layer), component, module_key=key),
                                          self.clamp.mask(sizes,
                                                          is_prefill=(int(sizes.shape[1]) > 1) or None,
                                                          module_key=self._module_key(module_name, layer)))
@@ -425,8 +428,10 @@ class AblationHook:
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                            has_batch=y_eff.dim() >= 2)
-                    self.clamp.observe_components(int(layer), component)
-                    taken = self.clamp.take(int(layer), component)
+                    # The level is read and applied per module (issue #479).
+                    key = self._module_key(module_name, layer)
+                    self.clamp.observe_components(int(layer), component, module_key=key)
+                    taken = self.clamp.take(int(layer), component, module_key=key)
                     # A decode step answers one number per item per row, so the basis rows are not read as
                     # positions. A forward that put more than one position is the one that put the prompt; a
                     # forward that answered one position is read as a generated token, not as a prompt of one token
@@ -788,8 +793,9 @@ class ResidualStreamHook:
                                    basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                    has_batch=y.dim() >= 2)
             if self.clamp is not None:
-                self.clamp.observe_components(int(layer), component)
-                taken = self.clamp.take(int(layer), component)
+                # One residual per layer, read under its own key (issue #479).
+                self.clamp.observe_components(int(layer), component, module_key=f"residual layer {int(layer)}")
+                taken = self.clamp.take(int(layer), component, module_key=f"residual layer {int(layer)}")
                 if self.clamp.fires():
                     # A row the hook decided not to change wrote nothing, so it is named as unchanged, not as a
                     # removal of 0 the reading answered (issue #152).
