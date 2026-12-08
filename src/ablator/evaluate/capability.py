@@ -44,7 +44,7 @@ def harness_version(harness: str) -> str:
     """The version of the harness the run launched, as this environment has it installed.
 
     The harness is not a dependency of ablator, so a run that cannot import it says so in the record instead of
-    reading as an evaluation that happened (docs/design.md 6-2, issue #92).
+    reading as an evaluation that happened (docs/evaluation.md 4.3, issue #92).
     """
     try:
         module = importlib.import_module(harness)
@@ -74,7 +74,7 @@ def run_lm_eval(
     """Launch lm-evaluation-harness as an external process and ingest its JSON.
 
     Raises a clear error when lm_eval is not installed (it is intentionally not
-    a hard dependency; see docs/design.md 6-2).
+    a hard dependency; see docs/evaluation.md 4.3).
 
     The backend the harness loaded through is recorded, not assumed (issue #125): the same checkpoint read through
     vLLM and through HF is not one measurement read twice, so the name the run wrote is the name the comparison
@@ -203,7 +203,7 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_siz
     if version == "not-installed":
         raise RuntimeError("lm-evaluation-harness is not installed. Install it into the same environment "
                            "(pip install lm-eval) — capability evaluation runs it as an external process by "
-                           "design (docs/design.md 6-2).")
+                           "design (docs/evaluation.md 4.3).")
 
     from lm_eval import evaluator
     from lm_eval import tasks as tasks_module

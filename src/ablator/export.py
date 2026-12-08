@@ -59,7 +59,7 @@ def resolve_llama_cpp(path: str | None = None) -> Path:
     raise RuntimeError(
         "llama.cpp repository not found. Set ABULATOR_LLAMA_CPP to a checkout "
         "containing convert_hf_to_gguf.py, or clone it into ./llama.cpp "
-        "(GGUF conversion runs as an external process by design, docs/design.md 6-2)."
+        "(GGUF conversion runs as an external process by design, docs/pipeline.md 4.2 [5])."
     )
 
 

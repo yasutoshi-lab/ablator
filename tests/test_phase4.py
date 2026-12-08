@@ -1,5 +1,5 @@
 """Phase-4 tests: post-norm correction, MoE shared experts, layer selection,
-paired audit, and the multi-seed sweep (docs/design.md 5)."""
+paired audit, and the multi-seed sweep."""
 
 from __future__ import annotations
 

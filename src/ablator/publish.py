@@ -487,7 +487,7 @@ def gates(run_dir: Path, manifest: dict, arm: str | None = None,
 
 
 def license_line(manifest: dict) -> dict[str, Any]:
-    """The license the card inherits, read from the record the run wrote (docs/design.md 6-3, issue #148).
+    """The license the card inherits, read from the record the run wrote (issue #148).
 
     A card that writes a license the run did not read would state a term the record cannot support. The base
     model's license is the one that carries onto a derived model, so the card names the source it read it from.
@@ -505,8 +505,8 @@ def build_card(run_dir: Path, manifest: dict, arm: str | None = None,
     """The card body, with the license line the record can support (issue #148)."""
     body = render_model_card(run_dir, arm=arm, agreement_floor=agreement_floor)
     license = license_line(manifest)
-    line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model "
-            f"(docs/design.md 6-3).\n" if license.get("written_on_card")
+    line = (f"## License\n\nThe base model's license ({license['license']}) is inherited by this derived model.\n"
+            if license.get("written_on_card")
             else f"## License\n\n{license['read_as']}. The card writes no license term the run did not read.\n")
     return f"{card_metadata(manifest, license)}{body}\n{line}", license
 

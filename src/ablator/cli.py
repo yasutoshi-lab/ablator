@@ -6013,7 +6013,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
                              no_timestamp=args.no_timestamp)
     except RuntimeError as exc:
-        # A harness that is not installed is an error, not a silent skip (docs/design.md 6-2). The
+        # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
         manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=str(exc), **record)
         print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)

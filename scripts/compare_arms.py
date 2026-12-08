@@ -337,7 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "record names the count it was measured on")
     parser.add_argument("--llama-cpp", default=None,
                         help="path to a llama.cpp checkout the recheck runs through. GGUF conversion and "
-                             "generation run as an external process by design (docs/design.md 6-2)")
+                             "generation run as an external process by design (docs/pipeline.md 4.2 [5])")
     parser.add_argument("--quant-gpu-layers", type=int, default=None,
                         help="layers llama.cpp keeps on a card. On a box that already holds base and arm there "
                              "is no card left for a resident 27 B gguf, so the level runs offloaded, and the "
