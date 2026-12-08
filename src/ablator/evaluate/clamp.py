@@ -112,6 +112,8 @@ class ClampReading:
         # The positions of the forward the model is in that the reading measures: the ones the attention mask put,
         # on a row that is still generating. None when the forward named no ids to read them from (issue #479).
         self.valid_positions: torch.Tensor | None = None
+        self.positions_started = False
+        self.finished_rows: torch.Tensor | None = None
         self.observations_not_masked = 0
         self.observe = False
         # The level pass measures the components and writes nothing, so it cannot apply a level it has not read
@@ -168,6 +170,9 @@ class ClampReading:
         self.batch_prompt_named_by = None
         # No forward of this batch has put a generated token yet (issue #471).
         self.generated_forward = False
+        # The next forward is this batch's prompt, so no row of it has stopped (issue #479).
+        self.positions_started = False
+        self.finished_rows = None
         if self.mapping_named_by is None:
             self.mapping_named_by = ("the batch the reading opened before the forward ran, in the order the run put "
                                      "this set's items (issue #152, review round 7)")
@@ -396,13 +401,17 @@ class ClampReading:
         self.batch_started = False
         self.batch_prompt_named_by = None
         self.generated_forward = False
+        self.positions_started = False
+        self.finished_rows = None
 
-    def read_positions(self, input_ids, attention_mask, pad_id: int | None) -> None:
+    def read_positions(self, input_ids, attention_mask, eos_ids=None) -> None:
         """Name the positions of this forward the level is read on (issue #479).
 
         A left-padded prompt puts positions the attention mask names as not read, and a row that stopped keeps
-        going through the forward on the pad id until the batch ends. Neither is a token the set put, so neither
-        enters the percentile.
+        going through the forward until the batch ends: first on the end token it generated, then on the pad id.
+        Neither is a token the set put, so neither enters the percentile. A row is read as stopped from the forward
+        that fed it an end token, not from the pad id, because a model can generate the pad id as a real token
+        (PR #525 review round 1). The first forward after `open_batch` is the batch's prompt.
         """
         if not torch.is_tensor(input_ids) or input_ids.dim() != 2:
             self.valid_positions = None
@@ -411,9 +420,18 @@ class ClampReading:
         valid = torch.ones(input_ids.shape, dtype=torch.bool, device=input_ids.device)
         if torch.is_tensor(attention_mask) and attention_mask.dim() == 2 and int(attention_mask.shape[1]) >= width:
             valid &= attention_mask[:, -width:].to(device=input_ids.device).bool()
-        if pad_id is not None and width == 1:
-            # A decode step feeds a stopped row the pad id; a prompt's pad sits where the mask is 0 already.
-            valid &= input_ids != int(pad_id)
+        rows = int(input_ids.shape[0])
+        if not self.positions_started or self.finished_rows is None or int(self.finished_rows.shape[0]) != rows:
+            # The prompt's forward: no row has stopped yet.
+            self.positions_started = True
+            self.finished_rows = torch.zeros(rows, dtype=torch.bool, device=input_ids.device)
+        else:
+            ends = [int(e) for e in (eos_ids or [])]
+            if ends:
+                fed = input_ids[:, -1]
+                self.finished_rows = self.finished_rows.to(fed.device) | torch.isin(
+                    fed, torch.tensor(ends, dtype=fed.dtype, device=fed.device))
+            valid &= ~self.finished_rows.unsqueeze(-1)
         self.valid_positions = valid
 
     def observe_components(self, layer: int, component: torch.Tensor, module_key: str | None = None) -> None:
@@ -626,13 +644,17 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     # the tokens the set put and not on a left pad or a stopped row's pad steps (issue #479).
     position_handle = None
     if model is not None and hasattr(model, "register_forward_pre_hook"):
-        from ..generation import pad_id_for
-
-        pad_id = pad_id_for(tokenizer) if tokenizer is not None else None
+        # The end tokens a row stops on: the tokenizer's and the generation config's, which can name several.
+        eos_ids: set[int] = set()
+        for source in (getattr(tokenizer, "eos_token_id", None),
+                       getattr(getattr(model, "generation_config", None), "eos_token_id", None)):
+            for value in (source if isinstance(source, (list, tuple)) else [source]):
+                if value is not None:
+                    eos_ids.add(int(value))
 
         def read_positions(_module, args, kwargs):
             ids = kwargs.get("input_ids", args[0] if args else None)
-            clamp.read_positions(ids, kwargs.get("attention_mask"), pad_id)
+            clamp.read_positions(ids, kwargs.get("attention_mask"), sorted(eos_ids))
 
         position_handle = model.register_forward_pre_hook(read_positions, with_kwargs=True)
     per_set: dict[str, dict] = {}

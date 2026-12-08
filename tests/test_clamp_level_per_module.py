@@ -48,12 +48,18 @@ def test_each_module_reads_its_own_level_on_the_positions_the_set_put():
     seen: dict[str, list[float]] = {}
     forward_valid: list[torch.Tensor] = []
 
+    stopped: list[torch.Tensor] = []
+
     def positions(_m, args, kwargs):
         ids, mask = kwargs.get("input_ids"), kwargs.get("attention_mask")
         valid = (mask[:, -ids.shape[1]:].bool() if mask is not None
                  else torch.ones(ids.shape, dtype=torch.bool))
-        if ids.shape[1] == 1:
-            valid &= ids != pad
+        if ids.shape[1] == 1 and stopped and stopped[-1].shape[0] == ids.shape[0]:
+            # A row stops from the forward that fed it the end token on.
+            stopped[-1] = stopped[-1] | (ids[:, -1] == tok.eos_token_id)
+            valid &= ~stopped[-1].unsqueeze(-1)
+        else:
+            stopped.append(torch.zeros(ids.shape[0], dtype=torch.bool))
         forward_valid.append(valid)
 
     def keep(name, use_input):
@@ -94,3 +100,21 @@ def test_each_module_reads_its_own_level_on_the_positions_the_set_put():
         out["level"]["model.layers.0.self_attn.q_proj"]["value"]
     assert 0 not in clamp.reference and "0" not in out["level"]
     assert out["level_positions"]["reads_not_masked"] == 0
+
+
+def test_a_row_that_generates_the_pad_id_is_still_read_until_it_feeds_an_end_token():
+    """The pad id a model generates is a token it put; a row is read as stopped only from the forward that fed it
+    an end token (PR #525 review round 1). CPU, the reading driven by hand: 2 rows, pad id 0, end id 2."""
+    clamp = ClampReading(projection_form="clamped", percentile=0.5)
+    clamp.open_batch(2)
+    clamp.read_positions(torch.tensor([[0, 5, 6], [7, 8, 9]]), torch.tensor([[0, 1, 1], [1, 1, 1]]), [2])
+    assert clamp.valid_positions.tolist() == [[False, True, True], [True, True, True]]
+    clamp.read_positions(torch.tensor([[0], [2]]), torch.ones(2, 4, dtype=torch.long), [2])
+    assert clamp.valid_positions.tolist() == [[True], [False]]
+    clamp.read_positions(torch.tensor([[11], [0]]), torch.ones(2, 5, dtype=torch.long), [2])
+    assert clamp.valid_positions.tolist() == [[True], [False]]
+    # The next batch's prompt starts with no row stopped.
+    clamp.open_batch(2)
+    clamp.read_positions(torch.tensor([[3], [4]]), None, [2])
+    assert clamp.valid_positions.tolist() == [[True], [True]]
+
