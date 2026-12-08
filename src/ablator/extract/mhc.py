@@ -122,13 +122,6 @@ def block_inputs(model) -> list[dict[str, Any]]:
             # round 21, review round 23).
             "path_modules": [(name, module, ("training" if module.training else "eval"))
                              for name, module in block.named_modules()],
-            # The numbers the path was built from are read at the tensors the run walked. A parameter or a buffer
-            # moved in place after the collection can make the same path answer differently, so the record keeps
-            # the version each tensor was read at (issue #200, review round 25).
-            "path_state_read_at": [(name, module, {param_name: int(param._version)
-                                                   for param_name, param in module.named_parameters(recurse=False)},
-                                   {buffer_name: int(buffer._version) for buffer_name, buffer in module._buffers.items()})
-                                   for name, module in block.named_modules()],
             "stream_norm_name": stream_norm[0] if stream_norm else None,
             "stream_norm": stream_norm[1] if stream_norm else None,
             "injection_name": injection[0] if injection else None,
@@ -1084,6 +1077,16 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # record names the path it read and not the path this call runs (issue #200, review round 21, review
             # round 23).
             "path_modes_read_at": entry["path_modules"],
+            # The numbers the path was built from are the tensors the run walked, so a parameter or a buffer moved
+            # in place after the collection leaves the same modules at the same modes on different numbers. The
+            # versions are read at the point the record is put — after the probe put back the contents it borrowed —
+            # so the record names the numbers this call can use, not the versions the probe's own put-back moved
+            # (issue #200, review round 25).
+            "path_state_read_at": [(name, module,
+                                    {param_name: int(param._version)
+                                     for param_name, param in module.named_parameters(recurse=False)},
+                                    {buffer_name: int(buffer._version) for buffer_name, buffer in module._buffers.items()})
+                                   for name, module, _ in entry["path_modules"]],
             "path_state_read_at": entry["path_state_read_at"],
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
