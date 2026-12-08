@@ -1257,3 +1257,86 @@ def test_the_alpha_key_is_read_as_the_block_index_the_record_carries(tiny_model_
     assert got["alphas_read_on"] == {2: "model.layers.2.input_layernorm", 0: None}, got
     assert got["alphas_named_no_block"] == [0], got
     assert [entry["block"] for entry in got["written"]] == ["model.layers.2.input_layernorm"], got
+
+class PositionDependentPathBlock(nn.Module):
+    """A path that answers as the mean at the token position the collector read, and as a nonlinear function of
+    its outputs at the positions before it (issue #200, review round 12). The weight edit reaches the module's
+    output at every position, so the equivalence cannot be named from the final token alone."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        out = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        contributions = out.clone()
+        contributions[:, :-1, :] = contributions[:, :-1, :] + 0.3 * (torch.tanh(out[:, :-1, :]) - out[:, :-1, :])
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+def test_a_record_put_on_another_model_does_not_authorize_a_write(tiny_model_and_tokenizer):
+    """A path name is not the module that put the row. A record collected on one model cannot authorize a write on
+    another model that carries the same path name, because the path the record read is the path that model put
+    (issue #200, review round 12)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    plain, other = TinyMHCModel(layers=1), TinyMHCModel(layers=1)
+    other.model.layers[0] = NonlinearPathBlock(2, 4)
+    read = mhc.collect_block_inputs(plain, tokenizer, _sets(), batch_size=2)
+    assert read["collected_on"] is plain, read
+    record = mhc.block_input_edit_targets(other, record=read)
+    entry = record["by_block"][0]
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "another model" in entry["mean"]["record_named_by"], entry
+    got = mhc.apply_block_input_edit(other, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert other.model.layers[0].mixer.weight.abs().sum() > 0, other.model.layers[0].mixer.weight
+    assert "another model" in got["by_block"][0]["mean"]["record_named_by"], got
+
+    # The same model, but a different module at the same path name: the record read the outputs of the module it
+    # named, not the module the block carries now.
+    same = TinyMHCModel(layers=1)
+    read2 = mhc.collect_block_inputs(same, tokenizer, _sets(), batch_size=2)
+    same.model.layers[0].mixer = nn.Linear(8, 8, bias=False)
+    entry2 = mhc.block_input_edit_targets(same, record=read2)["by_block"][0]
+    assert entry2["mean"]["projection_commutes_with_the_mean"] is None, entry2
+    assert "another mixer module" in entry2["mean"]["record_named_by"], entry2
+
+
+def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_and_tokenizer):
+    """The weight edit writes the module's output at every token position, and the hook projects at every position
+    it is handed, so the equivalence is not named from the final token alone. A block whose path answers as the
+    mean at the final position and differently at an earlier one is left undecided (issue #200, review round 12)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = PositionDependentPathBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer,
+                                    PromptSet("p", ["the item the run read with more tokens than the first"]),
+                                    batch_size=2)
+    entry = read["mixing_named_by"][0]
+    # At the position the collector read, the sampled values answer as the mean, so the observation alone would
+    # have named this block as a mixing.
+    assert entry["observed_at_the_forward"]["all_one"] is True, entry
+    probe = entry["path_read_at_the_probe"]
+    assert probe["positions_read"] > 1, probe
+    positions = probe["read_at_each_batch"][0]["read_at_each_position"]
+    last = max(positions, key=lambda value: value["position"])
+    earlier = [value for value in positions if value["position"] < last["position"]]
+    assert last["transmits_the_change"] is True, positions
+    assert all(not value["transmits_the_change"] for value in earlier), positions
+    assert probe["read_as_linear"] is False, probe
+    assert "at every token position of every batch" in probe["read_as"], probe
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
+def test_the_probe_keeps_no_input_on_the_side_the_forward_ran_on(tiny_model_and_tokenizer):
+    """The batches the probe re-runs are kept on the CPU, and only when the run probes: kept where the forward ran,
+    every batch of the prompt set would be held until collection finishes (issue #200, review round 12)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    # The row is put on the CPU at the batch that read it, so nothing here carries the forward's activation.
+    assert read["rows"].device.type == "cpu", read["rows"].device
+    assert read["probe_forwards_read"] == 2, read
+    no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
+    assert no_probe["probe_forwards_read"] == 0, no_probe
+    assert all(entry["path_read_at_the_probe"] is None for entry in no_probe["mixing_named_by"]), no_probe
