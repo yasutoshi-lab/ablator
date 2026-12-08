@@ -178,7 +178,12 @@ def test_the_hook_at_the_row_and_the_weight_edit_write_the_same_number(tiny_mode
     # call that read no forward leaves the block undecided (issue #200, review round 2).
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     assert read["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, read["mixing_named_by"]
-    assert read["mixing_named_by"][0]["observed_at_the_forward"]["numbers_read"] == [1.0, 1.0], read
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    # The numbers are read as the mean this block takes, so every one of them is one; the run reads them on the
+    # solve, and the record names the plain mean instead of a weighted mean it did not see (issue #200, review
+    # round 2).
+    assert all(abs(number - 1.0) <= 1e-6 for number in observed["numbers_read"]), observed
+    assert "plain mean" in observed["read_as"], observed
     assert mhc.block_input_edit_targets(model)["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is None
     record = mhc.block_input_edit_targets(model, record=read)
     assert record["same_intervention_as_the_hook_at_the_block_input"] is True, record

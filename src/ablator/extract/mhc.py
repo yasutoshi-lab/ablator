@@ -295,7 +295,7 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
     """
     if not observed:
         return None
-    residuals = [float(value) for value in observed if value.get("residual") is not None]
+    residuals = [float(entry["residual"]) for entry in observed if entry.get("residual") is not None]
     return {"matched": all(entry["matched"] for entry in observed),
             "residual": max(residuals) if residuals else None,
             "numbers_read": observed[0]["numbers_read"],
