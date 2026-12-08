@@ -75,3 +75,22 @@ def test_an_ended_row_neither_advances_the_window_nor_fires():
     assert after > real, "the fixture has to put a larger component on a step after the answer"
     _, _, fired = run(model, tok, direction, (real + after) / 2)
     assert fired["decisions"][0]["fired"] is False
+
+
+def test_a_refused_hook_leaves_no_position_watcher_on_the_model():
+    """A configuration the hook refuses (the MLP gain of layer 0 named as not exact, at strength 1) raises before
+    anything is registered, so the model keeps no position watcher and the same clamp can be attached again."""
+    import pytest
+
+    model, _tok = tiny(27)
+    direction = torch.nn.functional.normalize(torch.randn(1, 16), dim=-1)
+    clamp = ClampReading(fire_above=0.1)
+    gammas = {"mlp_not_exact": {0: "the test names the MLP gain of layer 0 as not exact"}}
+    with pytest.raises(ValueError, match="issue #380"):
+        AblationHook(model, [0, 1], direction, {0: 1.0, 1: 1.0}, gammas=gammas, clamp=clamp).attach()
+    assert not model._forward_pre_hooks
+    assert not getattr(clamp, "positions_watched", False)
+    hook = AblationHook(model, [0, 1], direction, {0: 1.0, 1: 1.0}, clamp=clamp).attach()
+    assert len(model._forward_pre_hooks) == 1
+    hook.remove()
+    assert not model._forward_pre_hooks
