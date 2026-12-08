@@ -1969,13 +1969,16 @@ def test_the_record_names_the_mode_of_every_module_on_the_path_it_read(tiny_mode
     entry2 = read2["mixing_named_by"][0]
     assert {name: mode for name, module, mode in entry2["path_modes_read_at"]}.get("stream_gate") == "training", entry2
     assert entry2["path_read_at_the_probe"]["read_as_linear"] is True, entry2
-    assert mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)["written"], read2
-
+    # The mode the path was read at is named before the numbers it read, so this refusal is read as the gate's
+    # mode and not as a write that moved the path.
     model2.model.layers[0].stream_gate.eval()
     got2 = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
     assert got2["written"] == [], got2
     assert "read the block's stream_gate at training mode and this call runs it at eval mode" in \
         got2["left_unwritten"][0]["mean"]["record_named_by"], got2
+
+    model2.model.layers[0].stream_gate.train()
+    assert mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)["written"], read2
 
 
 class PerTokenStackedBlock(nn.Module):
@@ -2115,8 +2118,13 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     entry = read["mixing_named_by"][0]
     versions = {name: (params, buffers) for name, module, params, buffers in entry["path_state_read_at"]}
-    assert "stream_shift" in versions[""] and "answer_shift" in versions[""], entry
+    assert "stream_shift" in versions[""][0] and "answer_shift" in versions[""][1], entry
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
+    # The write itself moved the numbers the record read, so the same record does not authorize a second write.
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "the block's mixer parameter weight at version 0 and this call carries it at version 1" in \
+        got["left_unwritten"][0]["mean"]["record_named_by"], got
 
     with torch.no_grad():
         block.stream_shift.copy_(torch.ones(2, 4))
