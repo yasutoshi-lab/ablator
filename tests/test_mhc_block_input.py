@@ -794,3 +794,94 @@ def test_the_numbers_are_checked_at_every_item_the_run_collected():
     assert mhc.mean_reading({"stream_norm": None, "mixer_name": "mixer", "mixer": nn.Linear(8, 8, bias=False),
                              "weight_path_name": None, "stream_weight_name": None}, only_first, 4)[
         "projection_commutes_with_the_mean"] is True, only_first
+
+
+class NonlinearPathBlock(nn.Module):
+    """A block whose mixer name is linear but whose row is put through a nonlinear function of its outputs
+    (issue #200, review round 5)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = torch.tanh(self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class TupleOutputBlock(nn.Module):
+    """A block whose mixer name hands back a tuple the run cannot read as the streams stacked (issue #200, review
+    round 5)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        out = self.mixer(x.flatten(-2))
+        contributions = out.unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+    def put(self, x):
+        return (self.mixer(x.flatten(-2)),)
+
+
+def test_the_probe_reads_the_path_and_not_only_the_sampled_values(tiny_model_and_tokenizer):
+    """Equality at the items the run collected does not establish that the block takes the mean this mode reads: a
+    path that is nonlinear at other inputs can answer the mean at every collected item. The run reads the path by
+    putting a change on each stream's output and reading what reaches the norm (issue #200, review round 5)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+
+    plain = TinyMHCModel(layers=1)
+    read = mhc.collect_block_inputs(plain, tokenizer, _sets(), batch_size=2)
+    assert read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as_linear"] is True, read
+    assert mhc.block_input_edit_targets(plain, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is True
+
+    nonlinear = TinyMHCModel(layers=1)
+    nonlinear.model.layers[0] = NonlinearPathBlock(2, 4)
+    read = mhc.collect_block_inputs(nonlinear, tokenizer, _sets(), batch_size=2)
+    probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert probe["read_as_linear"] is False, probe
+    assert "not the mean of it" in probe["read_as"], probe
+    entry = mhc.block_input_edit_targets(nonlinear, record=read)["by_block"][0]
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    got = mhc.apply_block_input_edit(nonlinear, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [] and got["left_unwritten"], got
+    assert nonlinear.model.layers[0].mixer.weight.abs().sum() > 0, nonlinear.model.layers[0].mixer.weight
+
+    # A requested block that was left unwritten does not stand for the edit the hook makes, so the aggregate names
+    # nothing while a block the run asked for is undecided (issue #200, review round 5).
+    mixed = TinyMHCModel(layers=2)
+    mixed.model.layers[1] = NonlinearPathBlock(2, 4)
+    read = mhc.collect_block_inputs(mixed, tokenizer, _sets(), batch_size=2)
+    got = mhc.apply_block_input_edit(mixed, _row(4), {0: 0.5, 1: 0.5}, record=read)
+    assert len(got["written"]) == 1 and len(got["left_unwritten"]) == 1, got
+    assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
+
+
+def test_a_run_that_collected_no_prompt_names_no_rows(tiny_model_and_tokenizer):
+    """An empty prompt set is read as an empty collection with the shapes the mode resolved, not as a failure on
+    the concatenation (issue #200, review round 5)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    read = mhc.collect_block_inputs(model, tokenizer, PromptSet("p", []), batch_size=2)
+    assert read["rows"].shape == (2, 0, 4), read["rows"].shape
+    assert read["mixing_named_by"][0]["observed_at_the_forward"] is None, read
+    assert read["mixing_named_by"][0]["path_read_at_the_probe"] is None, read
+    assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is None
+
+    # A mixer that hands back a tuple is named as an output the run cannot read, instead of failing on the dtype.
+    tupled = TinyMHCModel(layers=1)
+    tupled.model.layers[0] = TupleOutputBlock(2, 4)
+    read = mhc.collect_block_inputs(tupled, tokenizer, _sets(), batch_size=2)
+    assert read["rows"].shape == (2, 1, 4), read["rows"].shape
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert observed is not None and observed["matched"] is True, read

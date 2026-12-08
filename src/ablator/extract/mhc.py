@@ -156,7 +156,7 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     """
     # The row and the output are read for one item at a time, so the module's output is read as the
     # streams stacked at the row width (issue #200, review round 2).
-    if int(out.shape[-1]) != int(streams) * int(hidden):
+    if int(out.numel()) != int(streams) * int(hidden):
         return {"matched": False, "residual": None, "numbers_read": None,
                 "read_as": (f"the module named as the mixer put an output of width {int(out.shape[-1])}, which is "
                             f"not the stream count ({int(streams)}) times the row width ({int(hidden)}), so the run "
@@ -189,7 +189,7 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
 
 
 def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = None,
-                 hidden: int | None = None) -> dict[str, Any]:
+                 hidden: int | None = None, topology: dict[str, Any] | None = None) -> dict[str, Any]:
     """How the row this mode reads was put, and whether the projection is read as the same intervention on the
     weight that put it (issue #200, review round 2).
 
@@ -272,6 +272,18 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
                         "output of the module the edit writes, so writing the weight writes them too. The path the "
                         f"block names ({path}) is named, and editing that path is a different intervention and is "
                         "not read as this one (issue #200, review round 3, review round 4)"),
+        }
+    if topology is None or not topology.get("read_as_linear"):
+        return {
+            "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "read_as": ("the row is the mean this block takes at the forwards the run read, but the run cannot "
+                        f"read the path between the module and the mean as the mean itself ({(topology or {}).get('read_as', 'the run put no probe')}). "
+                        "Sampled equality does not establish it, so the equivalence is not named here (issue #200, "
+                        "review round 5)"),
         }
     return {
         "put_by": block_entry["mixer_name"],
@@ -395,9 +407,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             def mixed(module, args, out, key=entry["index"]):
                 # The precision the mixing was computed in is named at the module, not at the copy the run reads:
                 # a genuine mean is rounded in the model's dtype before the norm sees it (issue #204, issue #200,
-                # review round 4).
-                precisions[key] = out.dtype
-                outputs[key].append(out[:, -1, :].to(torch.float32).cpu() if out.dim() >= 3 else None)
+                # review round 4). A mixer can hand back a tuple, or a tensor that puts no token position; the run
+                # cannot read those as the streams stacked, so it names the block as undecided instead of failing
+                # on the attribute (issue #200, review round 5).
+                value = out[0] if isinstance(out, tuple) else out
+                if not isinstance(value, torch.Tensor) or value.dim() < 3:
+                    outputs[key].append(None)
+                    return
+                precisions[key] = value.dtype
+                outputs[key].append(value[:, -1, :].to(torch.float32).cpu())
 
             handles.append(entry["mixer"].register_forward_hook(mixed))
     if embedding is not None:
@@ -449,12 +467,72 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         for handle in handles:
             handle.remove()
 
-    # The captures are read per batch, so the rows are put in the order the prompts came in, and every side is read
-    # on the CPU after its own batch, so no batch is held against the card it ran on (issue #200, review round 1,
-    # review round 2, issue #118).
-    block_rows = torch.stack([torch.cat(per_block[entry["index"]]) for entry in blocks])
-    embedding_rows = (torch.cat(per_block["embedding"]).unsqueeze(0) if embedding is not None else None)
+    # Sampled equality is not the path: a block that reads its numbers from the input, or that puts a nonlinear
+    # function between the module and the mean, can answer the mean at every item the run collected. The run reads
+    # the path by putting a small change on each stream's output and reading what reaches the norm: a row that
+    # answers as the mean of that change is read as a mean taken of the module's outputs, and a row that answers
+    # otherwise is not (issue #200, review round 5).
+    topology: dict[int, dict[str, Any] | None] = {entry["index"]: None for entry in blocks}
+    if prompt_set.prompts and streams and hidden:
+        generator = torch.Generator().manual_seed(7)
+        first_batch = prompt_set.prompts[:min(batch_size, len(prompt_set.prompts))]
+        perturb: dict[int, torch.Tensor] = {}
+        probe_rows: dict[int, torch.Tensor] = {}
+        probe_handles = []
+        for entry in blocks:
+            if entry["mixer"] is None:
+                continue
+            perturb[entry["index"]] = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
+
+            def shift(module, args, out, key=entry["index"]):
+                value = out[0] if isinstance(out, tuple) else out
+                if not isinstance(value, torch.Tensor):
+                    return out
+                change = perturb[key].to(value.dtype)
+                return value + (change.reshape(1, 1, -1) if value.dim() == 3 else change)
+
+            probe_handles.append(entry["mixer"].register_forward_hook(shift))
+
+            def keep_probe(module, args, key=entry["index"]):
+                if args:
+                    probe_rows[key] = args[0][:, -1, :].to(torch.float32).cpu()
+
+            probe_handles.append(entry["norm"].register_forward_pre_hook(keep_probe))
+        try:
+            inputs = _build_inputs(tokenizer, first_batch, device)
+            model(**inputs)
+        finally:
+            for handle in probe_handles:
+                handle.remove()
+        for entry in blocks:
+            key = entry["index"]
+            if entry["mixer"] is None or key not in probe_rows or not per_block[key]:
+                continue
+            base = per_block[key][0]
+            eps = torch.finfo(precisions.get(key, torch.float32)).eps
+            tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
+            expected = perturb[key].mean(dim=1).reshape(1, -1).to(torch.float32)
+            residual = max(float((probe_rows[key][item] - base[item] - expected).norm().detach())
+                           for item in range(base.shape[0]))
+            topology[key] = {"read_as_linear": residual <= tol, "residual": residual, "tolerance_named": tol,
+                             "read_as": ("the change the run put on the streams reached the norm as the mean of "
+                                          "that change, so the row is read as the mean this block takes of the "
+                                          "module's outputs, not only as equal to it at the items the run "
+                                          "collected" if residual <= tol else
+                                          f"the change the run put on the streams reached the norm as another "
+                                          f"reading, not the mean of it (residual {residual}, tolerance {tol})")}
+
+    # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
+    # instead of failing on the concatenation (issue #200, review round 5).
+    if not prompt_set.prompts:
+        width = int(hidden) if hidden else 0
+        block_rows = torch.zeros((len(blocks), 0, width), dtype=torch.float32)
+        embedding_rows = torch.zeros((1, 0, width), dtype=torch.float32) if embedding is not None else None
+    else:
+        block_rows = torch.stack([torch.cat(per_block[entry["index"]]) for entry in blocks])
+        embedding_rows = (torch.cat(per_block["embedding"]).unsqueeze(0) if embedding is not None else None)
     rows = torch.cat([embedding_rows, block_rows]) if embedding_rows is not None else block_rows
+
     # The equivalence is named from what the run read at the forward, not from the name the block carries. A block
     # the run read at several forwards is named by the worst match it saw, so a block that matched on one batch and
     # not on another is not read as a mixing (issue #200, review round 2).
@@ -466,6 +544,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             "mixer": entry["mixer_name"],
             "stream_slices": _stream_slices(entry, hidden),
             "observed_at_the_forward": summary,
+            "path_read_at_the_probe": topology[entry["index"]],
             "mean": mean_reading(entry, summary, hidden),
             "read_as": (f"the row is the mean the block takes of the output `{entry['mixer_name']}` put. The run "
                         "read the streams as the model mixed them, not as a mean of the streams the model keeps "
@@ -504,16 +583,23 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     }
 
 
-def _observation_for(record: dict[str, Any] | None, block_path: str) -> dict[str, Any] | None:
-    """The reading the collector put for one block (issue #200, review round 2). A call that names no record names
-    no reading, so the equivalence is left undecided there instead of read from the name the block carries.
+def _mean_for(block_entry: dict[str, Any], record: dict[str, Any] | None, hidden: int | None) -> dict[str, Any]:
+    """`mean_reading` read with the record the run named (issue #200, review round 5)."""
+    observed, topology = _record_for(record, block_entry["norm_path"])
+    return mean_reading(block_entry, observed, hidden, topology)
+
+
+def _record_for(record: dict[str, Any] | None, block_path: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """The reading the collector put for one block: the numbers it read at the forwards it walked, and the path the
+    probe read (issue #200, review round 2, review round 5). A call that names no record names no reading, so the
+    equivalence is left undecided there instead of read from the name the block carries.
     """
     if not record:
-        return None
+        return None, None
     for entry in record.get("mixing_named_by") or []:
         if entry.get("block") == block_path:
-            return entry.get("observed_at_the_forward")
-    return None
+            return entry.get("observed_at_the_forward"), entry.get("path_read_at_the_probe")
+    return None, None
 
 
 def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor,
@@ -603,7 +689,7 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
         def record(self) -> dict[str, Any]:
             per_block = [{"block": entry["norm_path"],
                           "alpha_named": float(alphas.get(entry["index"], 0.0)),
-                          "mean": mean_reading(entry, _observation_for(record, entry["norm_path"]), hidden),
+                          "mean": _mean_for(entry, record, hidden),
                           "injection": injection_reading(entry)} for entry in blocks]
             undecided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is None]
             decided = [entry for entry in per_block if entry["mean"]["projection_commutes_with_the_mean"] is not None]
@@ -667,7 +753,7 @@ def block_input_edit_targets(model, moe_experts: str = "shared", *,
                                 "read (issue #200)" if module_name else
                                 "no module the run can name: the block put the row without a module the edit can "
                                 "write (issue #200)"),
-            "mean": mean_reading(entry, _observation_for(record, entry["norm_path"]), hidden),
+            "mean": _mean_for(entry, record, hidden),
             "injection": injection_reading(entry),
         })
     # A block whose equivalence cannot be established is not read as an equivalence the model has, so the
@@ -721,7 +807,7 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
         module_name = (f"{decoder_path}.{entry['index']}.{entry['mixer_name']}"
                        if decoder_path and entry["mixer_name"] else None)
         slices = _stream_slices(entry, hidden)
-        mean = mean_reading(entry, _observation_for(record, entry["norm_path"]), hidden)
+        mean = _mean_for(entry, record, hidden)
         if not isinstance(entry["mixer"], nn.Linear) or not slices:
             left.append({"block": entry["norm_path"],
                          "module": module_name,
@@ -765,8 +851,12 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                         "alpha_named": float(alpha),
                         "bias_written": bias_written,
                         "mean": mean})
-    undecided = [entry for entry in written if entry["mean"]["projection_commutes_with_the_mean"] is None]
-    decided = [entry for entry in written if entry["mean"]["projection_commutes_with_the_mean"] is not None]
+    # The aggregate is read over the blocks the run asked for, not over the blocks this call wrote: a requested
+    # block that was left unwritten does not stand for the edit the hook makes, so an edit that skipped it is not
+    # read as the same intervention (issue #200, review round 5).
+    requested = written + left
+    undecided = [entry for entry in requested if entry["mean"]["projection_commutes_with_the_mean"] is None]
+    decided = [entry for entry in requested if entry["mean"]["projection_commutes_with_the_mean"] is not None]
     return {
         "read_at": "the row each block's input norm reads, written on the module that put it (issue #200)",
         "weights_written": bool(written),
