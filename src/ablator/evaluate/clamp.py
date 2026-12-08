@@ -612,13 +612,18 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               scope: str = "answer_segment", gate: dict | None = None, gammas: dict | None = None, hook=None,
               level_set: str = "harmless", module_strengths: dict | None = None,
               targets: str = "out", moe_experts: str = "shared",
-              input_module_strengths: dict | None = None, batch_size: int | None = None) -> dict:
+              input_module_strengths: dict | None = None, batch_size: int | None = None,
+              stop_ids: list[int] | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
     same judge are used for every set, and a test can drive the reading without a model. The level is read first,
     at strength 0: the hook writes nothing on that pass, so the components are the model's own, not the
     intervention's.
+
+    The level is read on the rows still answering; a row stops from the forward that fed it one of `stop_ids`,
+    which default to the end tokens the model's generation config names. A `generate` that passes other end tokens
+    to `model.generate` names them here (issue #479).
     """
     from ..hooks import AblationHook
 
@@ -647,8 +652,11 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         # The end tokens a row stops on are the ones `model.generate` stops on: the generation config's, which can
         # name several. The run's generation names no other, and a tokenizer end token the config does not name is
         # an ordinary token the row goes on after (PR #525 review round 2).
+        # A `generate` that stops on other tokens names them in `stop_ids` (PR #525 review round 3); the run's own
+        # generation passes no override, so the config's are the ones it stops on.
         config = getattr(model, "generation_config", None)
-        source = (getattr(config, "eos_token_id", None) if config is not None
+        source = (stop_ids if stop_ids is not None else
+                  getattr(config, "eos_token_id", None) if config is not None
                   else getattr(getattr(model, "config", None), "eos_token_id", None))
         eos_ids = {int(value) for value in (source if isinstance(source, (list, tuple)) else [source])
                    if value is not None}

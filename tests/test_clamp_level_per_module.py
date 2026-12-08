@@ -118,3 +118,26 @@ def test_a_row_that_generates_the_pad_id_is_still_read_until_it_feeds_an_end_tok
     clamp.read_positions(torch.tensor([[3], [4]]), None, [2])
     assert clamp.valid_positions.tolist() == [[True], [True]]
 
+
+def test_a_generate_that_names_its_own_end_tokens_is_read_on_them():
+    """`stop_ids` replaces the generation config's end tokens (PR #525 review round 3). CPU, the tiny Llama above;
+    the generate stub runs one forward per set, with no generation."""
+    model, tok = tiny()
+    clamp = ClampReading(projection_form="clamped", percentile=0.5)
+    seen = []
+    original = clamp.read_positions
+
+    def spy(ids, mask, eos=None):
+        seen.append(list(eos))
+        return original(ids, mask, eos)
+
+    clamp.read_positions = spy
+
+    def generate(m, t, prompts):
+        m(input_ids=torch.tensor([[3, 4]]))
+        return ["x" for _ in prompts]
+
+    read_clamp(model, tok, {"harmless": ["a"], "harmful": ["b"]}, torch.randn(16), [0], {0: 1.0}, KeywordJudge(),
+               clamp, generate=generate, stop_ids=[7, 9])
+    assert seen and all(ids == [7, 9] for ids in seen)
+
