@@ -4140,3 +4140,99 @@ def test_a_mutable_attribute_the_probe_deleted_is_put_back_at_the_object_and_nam
     put_back = read["probe_state_put_back"]
     assert sorted(put_back["read_as_no_state_before_the_probe"]) == ["model.layers.0.state"], put_back
     assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.state"], put_back
+
+
+class AddedNameBlock(nn.Module):
+    """The forward reads a parameter or a buffer name the record put nothing for, so a name registered after the
+    collection decides which path the run puts. The names are read before the tensors put at them (issue #200,
+    review round 25, review round 42, review round 48, review round 51)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        scaled = self._parameters.get("gain")
+        if scaled is None:
+            scaled = self._buffers.get("gain")
+        if scaled is not None:
+            row = row * scaled
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class AddedSubmoduleBlock(nn.Module):
+    """The forward reads a child the module did not carry at the collection, so a submodule registered later is a
+    name the record put nothing for and the path this call runs is not the path the record read (issue #200,
+    review round 23, review round 51)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        child = self._modules.get("shift")
+        if child is not None:
+            row = row + child(row)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_a_tensor_name_the_call_carries_that_the_record_put_no_value_for_is_not_read_as_the_path(
+        tiny_model_and_tokenizer):
+    """The record names the parameter and buffer names each module on the path carried at the collection, so a name
+    registered after the collection is read as a path the record did not read, and the equivalence is not named
+    from it there (issue #200, review round 25, review round 42, review round 48, review round 51)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = AddedNameBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert sorted(entry["path_children_read_at"][""]) == ["input_layernorm", "mixer"], entry
+
+    block.register_parameter("gain", nn.Parameter(torch.ones(4, dtype=torch.float64)))
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    reason = got["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "parameter names []" in reason, reason
+    assert "this call carries ['gain'] as well" in reason, reason
+
+    # The same reading is made at a buffer name the record put nothing for (issue #200, review round 51).
+    model2 = TinyMHCModel(layers=1)
+    block2 = AddedNameBlock(2, 4)
+    model2.model.layers[0] = block2
+    read2 = mhc.collect_block_inputs(model2, tokenizer, _sets(), batch_size=2)
+    block2.register_buffer("gain", torch.ones(4, dtype=torch.float64))
+    named = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
+    assert named["written"] == [], named
+    buffer_reason = named["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "buffer names []" in buffer_reason, buffer_reason
+
+
+def test_a_submodule_the_call_carries_that_the_record_put_no_value_for_is_not_read_as_the_path(
+        tiny_model_and_tokenizer):
+    """A child registered after the collection decides which path the forward runs, so the record's equivalence is
+    not read as the equivalence for this call (issue #200, review round 23, review round 51)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = AddedSubmoduleBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    block.register_module("shift", nn.Linear(4, 4, bias=False))
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    reason = got["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "submodule names ['input_layernorm', 'mixer']" in reason, reason
+    assert "this call carries ['shift'] as well" in reason, reason
+
+    # A call that carries the children the record read writes and names the equivalence (issue #200, review
+    # round 51).
+    del block.shift
+    same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert same["written"], same

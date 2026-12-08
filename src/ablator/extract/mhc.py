@@ -1849,6 +1849,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                     {buffer_name: (buffer, int(buffer._version) if isinstance(buffer, torch.Tensor) else None)
                                      for buffer_name, buffer in module._buffers.items()})
                                    for name, module, _ in entry["path_modules"]],
+            # The names each module on the path carries are read at the point the record is put, so a child, a
+            # parameter or a buffer registered after the collection is a name the record put nothing for and the
+            # path this call runs is not read as the path the record read (issue #200, review round 23, review
+            # round 42, review round 48, review round 51).
+            "path_children_read_at": {name: sorted(module._modules) for name, module, _ in entry["path_modules"]},
             # A Python attribute can decide which path the forward runs, so the state the run read at the path is
             # not only the modules, the modes, the parameters and the buffers. The values are read as copies at the
             # point the record is put, so a change inside a container after the collection is named (issue #200,
@@ -2179,7 +2184,7 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
             if now is None or now is not module:
                 continue
             shown = name or "block itself"
-            for kind, read_in, holder in (("parameter", params_read, lambda m: m.named_parameters(recurse=False)),
+            for kind, read_in, holder in (("parameter", params_read, lambda m: m._parameters),
                                           ("buffer", buffers_read, lambda m: m._buffers)):
                 for tensor_name, (tensor_read, version_read) in read_in.items():
                     current = getattr(now, tensor_name, None) if kind == "parameter" else holder(now).get(tensor_name)
@@ -2204,6 +2209,29 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                                             f"{current_version}, so the numbers the path was built from are not "
                                             "the numbers this run puts and the equivalence is not named from it "
                                             "here (issue #200, review round 25, review round 26)")
+                # The names the module carries at the collection are read before the tensors put at them: a
+                # parameter or a buffer registered after the collection can decide which path the forward runs, so
+                # a name the record put nothing for is not read as the path the record read (issue #200, review
+                # round 25, review round 42, review round 48, review round 51).
+                carried = sorted(key for key, value in holder(now).items()
+                                 if key not in read_in and value is not None)
+                if carried:
+                    return None, None, (f"the run read the block's {shown} {kind} names {sorted(read_in)}, and "
+                                        f"this call carries {carried} as well, so a name the record put no value "
+                                        "for can decide which path the forward runs, and the equivalence is not "
+                                        "named from the record here (issue #200, review round 25, review round 42, "
+                                        "review round 48, review round 51)")
+            # The same reading is made at the submodules the module carries: a child registered after the
+            # collection is a name the record put nothing for, so the path this call runs is not the path the
+            # record read (issue #200, review round 23, review round 51).
+            children_read = (entry.get("path_children_read_at") or {}).get(name)
+            if children_read is not None:
+                carried = sorted(key for key in now._modules if key not in children_read)
+                if carried:
+                    return None, None, (f"the run read the block's {shown} submodule names {children_read}, and "
+                                        f"this call carries {carried} as well, so a name the record put no value "
+                                        "for can decide which path the forward runs, and the equivalence is not "
+                                        "named from the record here (issue #200, review round 23, review round 51)")
         # A Python attribute can decide which path the forward runs, so the state the record read at the path is
         # not only the modules, the modes, the parameters and the buffers: a flag the model moved after the
         # collection can make the same path answer as a nonlinear operation, and the equivalence is not read from
