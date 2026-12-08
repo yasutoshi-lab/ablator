@@ -875,6 +875,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                         if pos["answer_residual"] is not None), default=None),
                 "tolerance_named": worst_tolerance,
                 "rounding_named": max(pos["rounding_named"] for pos in named),
+                # The rounding the answer is read at, put as nothing when the block's answer cannot be put at all
+                # (issue #200, review round 17).
+                "answer_rounding_named": (None if all(pos["answer_rounding_named"] is None for pos in named)
+                                          else max(pos["answer_rounding_named"] for pos in named
+                                                   if pos["answer_rounding_named"] is not None)),
                 "signal_named": min(pos["signal_named"] for pos in named),
                 "probe_can_name": all(pos["probe_can_name"] for pos in named),
                 # A position where the two sides did not hand the norm the same row names no consumer, so the
