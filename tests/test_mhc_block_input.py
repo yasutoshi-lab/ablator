@@ -2576,3 +2576,50 @@ def test_an_embedding_that_answers_with_separate_streams_puts_no_embedding_row(t
         assert "put no row from it, because that module answered with the streams separate" in str(error), error
     else:
         raise AssertionError("the run read row 0 as an embedding row it never put")
+
+
+class FlattenedStreamEmbedding(nn.Module):
+    """The module hands each position the streams flattened into one wider dim, so its last dim is not the row
+    width the run named (issue #200, review round 18, review round 32)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.weight = nn.Parameter(torch.randn(32000, hidden))
+        self.proj = nn.Linear(hidden, streams * hidden, bias=False)
+
+    def forward(self, input_ids):
+        return self.proj(self.weight[input_ids])
+
+
+class FlattenedStreamBlock(nn.Module):
+    """A block that reads the streams stacked per token, so the model hands it the embedding's flattened shape
+    (issue #200, review round 32)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = x.unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return contributions + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_an_embedding_that_answers_with_flattened_streams_is_not_read_as_a_row(tiny_model_and_tokenizer):
+    """A three-dimensional embedding output is read as the row at the final position only when its last dim is the
+    row width the model names. A wider last dim carries the streams flattened, so the run puts no embedding row
+    instead of failing on the concatenation (issue #200, review round 18, review round 32)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = SeparateStreamEmbeddingModel(layers=1)
+    model.embed = FlattenedStreamEmbedding(2, 4)
+    model.model.layers[0] = FlattenedStreamBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["embedding_row_put"] is False, read
+    assert int(read["rows"].shape[0]) == 1, read["rows"]
+    assert "which puts a last dim of 8, which is not the row width the model names (4)" in \
+        read["embedding_row_named_by"], read["embedding_row_named_by"]
+    assert "not read as a layer count plus an embedding row" in read["shape_read_as"], read["shape_read_as"]
+    assert list(mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read).unit_rows) == [0]

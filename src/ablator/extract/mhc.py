@@ -553,10 +553,21 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             sequence = None
             if args and isinstance(args[0], torch.Tensor) and int(args[0].dim()) >= 2:
                 sequence = int(args[0].shape[1])
-            if int(out.dim()) >= 4 or (int(out.dim()) == 3 and sequence is not None
-                                       and int(out.shape[1]) != sequence):
-                embedding_no_row.append((int(out.shape[0]), int(out.shape[-1]),
-                                         tuple(int(size) for size in out.shape[1:-1])))
+            if int(out.dim()) >= 4 or hidden is None or int(out.shape[-1]) != int(hidden) or (
+                    int(out.dim()) == 3 and sequence is not None and int(out.shape[1]) != sequence):
+                # The shape is named with the reason the run cannot put it as a row: an extra dim between the item
+                # and the row width, or a last dim that is not the row width the model names (issue #200, review
+                # round 18, review round 31, review round 32).
+                dims = tuple(int(size) for size in out.shape)
+                if int(out.dim()) >= 4:
+                    reason = f"carries the streams between the item and the row width at {dims[1:-1]}"
+                elif hidden is None:
+                    reason = (f"puts a last dim of {int(out.shape[-1])}, and the run named no row width to "
+                              "compare it against")
+                else:
+                    reason = (f"puts a last dim of {int(out.shape[-1])}, which is not the row width the model "
+                              f"names ({int(hidden)})")
+                embedding_no_row.append((int(out.shape[0]), dims, reason))
                 return
             captured["embedding"].append(out[:, -1, :].to(torch.float32).cpu())
 
@@ -1282,9 +1293,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "and is not what this record puts (issue #200, issue #135)"),
         "rows_read_on": ([f"{_embedding_path(model, embedding)} (the row the model put the streams from, "
                           "before any block ran)" if embedding_rows is not None else
-                          f"{_embedding_path(model, embedding)} (the module answered with separate streams, so it "
-                          "put no single row of the model's width and the record puts no row from it; the count is "
-                          "the blocks the hook reached)"]
+                          f"{_embedding_path(model, embedding)} (the module answered at the shape "
+                          f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which "
+                          f"{embedding_no_row[0][2]}, so it put no single row of the model's width and the record "
+                          "puts no row from it; the count is the blocks the hook reached)"]
                          if embedding is not None else []) + [entry["norm_path"] for entry in blocks],
         "embedding_row_named_by": (
             "the module the model names its embedding by. The row is the embedding the module put, read as the "
@@ -1292,10 +1304,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             "single row here, and this record cannot tell the streams apart at that point (issue #200)"
             if embedding_rows is not None else
             ("the module the model names its embedding by answered at the shape "
-             f"{embedding_no_row[0][2]} over {embedding_no_row[0][0]} items, which carries the streams separate "
-             "instead of one row of the model's width. The run put no embedding row, so the record's rows are the "
+             f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which {embedding_no_row[0][2]}, so it "
+             "put no single row of the model's width. The run put no embedding row, so the record's rows are the "
              "blocks the hook reached and that is not read as a layer count plus an embedding row (issue #200, "
-             "review round 31)") if embedding is not None else
+             "review round 18, review round 31, review round 32)") if embedding is not None else
             "no embedding module the run could read, so there is no row before the blocks. The row count is the "
             "blocks this mode read, and that is not read as a layer count plus an embedding row (issue #200, "
             "issue #66)"),
@@ -1310,8 +1322,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            f"the model carries here ({int(rows.shape[0])} rows: the embedding row and the "
                            f"{len(blocks)} rows the hook reached.")
                           if embedding_rows is not None else
-                          ("the embedding module the model names answered with the streams separate "
-                           f"({embedding_no_row[0][2]} per item), so it put no row of the model's width and the "
+                          ("the embedding module the model names answered at the shape "
+                           f"{embedding_no_row[0][1]} per call, which {embedding_no_row[0][2]}, so it put no row of "
+                           f"the model's width and the "
                            "run kept no row from it. The rows are one per block the hook reached, and the count is "
                            "not read as a layer count plus an embedding row (issue #200, review round 31). "
                            f"{int(rows.shape[0])} rows for {len(blocks)} blocks.")
