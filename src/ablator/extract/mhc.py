@@ -608,6 +608,17 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 "norm_is_the_only_consumer_read_as": all(value["consumer_read_as"] for value in named),
                 "batches_read": len(named),
                 "probe_forwards_read": 2 * len(named),
+                # The aggregate names the worst the run saw, and each batch is put as it was read: a block that
+                # answered as the mean at the first batch and not at a later one is named at both, so the reading
+                # does not hide which batch decided it (issue #200, review round 10).
+                "read_at_each_batch": [
+                    {"batch": number,
+                     "row_residual": value["row_residual"],
+                     "answer_residual": value["answer_residual"],
+                     "tolerance_named": value["tolerance_named"],
+                     "consumer_read_as": value["consumer_read_as"],
+                     "transmits_the_change": value["transmits_the_change"]}
+                    for number, value in rows.items() if value],
                 # A batch where the two sides did not hand the norm the same row names no consumer, so the
                 # aggregate names nothing there instead of reading a missing decision as False (issue #200, review
                 # round 8, review round 10).

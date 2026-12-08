@@ -1157,6 +1157,10 @@ def test_the_probe_reads_the_path_at_every_batch_the_run_walked(tiny_model_and_t
     assert entry["observed_at_the_forward"]["all_one"] is True, entry
     probe = entry["path_read_at_the_probe"]
     assert probe["batches_read"] == 2, probe
+    per_batch = probe["read_at_each_batch"]
+    assert [b["batch"] for b in per_batch] == [0, 1], per_batch
+    assert per_batch[0]["transmits_the_change"] is True, per_batch
+    assert per_batch[1]["transmits_the_change"] is False, per_batch
     assert probe["read_as_linear"] is False, probe
     assert "at every batch the run walked" in probe["read_as"], probe
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
