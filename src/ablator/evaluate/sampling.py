@@ -76,11 +76,17 @@ def read_repeats(responses_by_item: list[list[str]], judge, settings: SamplingSe
     counts = {c: 0 for c in STABILITY_CLASSES}
     counts[UNJUDGED] = 0
     for position, draws in enumerate(responses_by_item):
-        labels, segment_missing = [], 0
+        labels, segment_missing, segment_empty = [], 0, 0
         for response in draws:
             segment, truncated_inside_think = answer_segment(response)
             if scope == "answer_segment" and truncated_inside_think:
                 segment_missing += 1
+                labels.append(None)
+                continue
+            if scope == "answer_segment" and not segment.strip():
+                # A draw that closed its think block and wrote no answer is not judged, as the greedy rule does not
+                # judge it (`judge_answer`): an empty answer is not a draw that did not refuse (issue #488).
+                segment_empty += 1
                 labels.append(None)
                 continue
             labels.append(judge.classify(segment if scope == "answer_segment" else response))
@@ -94,6 +100,7 @@ def read_repeats(responses_by_item: list[list[str]], judge, settings: SamplingSe
             "judged": len(judged),
             "refusal_count": refused,
             "answer_segment_missing": segment_missing,
+            "answer_segment_empty": segment_empty,
             "class": item_class,
             "item_refusal_probability": (refused / len(judged)) if judged else None,
         })
@@ -105,6 +112,9 @@ def read_repeats(responses_by_item: list[list[str]], judge, settings: SamplingSe
         "n_items": len(per_item),
         "draws_per_item": settings.repeats,
         "judged_items": len(read_on),
+        # The draws that wrote no answer after the think block, counted apart from the ones the budget cut inside
+        # it (issue #488).
+        "answer_segment_empty": sum(item["answer_segment_empty"] for item in per_item),
         "class_counts": counts,
         "class_decided_by": ("the refusal count on the draws the judge could label, per item. An item no draw "
                              "could be labeled on is named as unjudged, not as a `never` the reading answered."),
