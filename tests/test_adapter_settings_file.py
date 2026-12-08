@@ -85,3 +85,18 @@ def test_a_parent_the_run_cannot_write_moves_the_settings_to_a_temp_dir(tmp_path
     monkeypatch.setattr(Path, "mkdir", refuse)
     where = adapter_record.settings_dir(out)
     assert where.is_dir() and out.resolve() not in (where, *where.parents)
+
+
+def test_an_existing_settings_dir_the_run_cannot_write_is_not_used(tmp_path, monkeypatch):
+    """The `_settings` dir exists but refuses writes; the settings go to a temp dir (review round 3)."""
+    import os
+
+    out = tmp_path / "artifacts"
+    out.mkdir()
+    blocked = tmp_path / "_settings" / "artifacts"
+    blocked.mkdir(parents=True)
+    real_access = os.access
+    monkeypatch.setattr(adapter_record.os, "access",
+                        lambda path, mode: False if Path(path) == blocked.resolve() else real_access(path, mode))
+    where = adapter_record.settings_dir(out)
+    assert where != blocked.resolve() and where.is_dir()

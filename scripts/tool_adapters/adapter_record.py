@@ -357,7 +357,11 @@ def settings_dir(out: Path) -> Path:
     preferred = out.parent / "_settings" / out.name
     try:
         preferred.mkdir(parents=True, exist_ok=True)
-        return preferred
+        # A dir that already exists but this user cannot write to is not one the settings can go to either
+        # (review round 3).
+        if os.access(preferred, os.W_OK | os.X_OK):
+            return preferred
+        raise PermissionError(f"{preferred} is not writable")
     except OSError:
         # The output dir can be writable while its parent is not. The settings then go to a temp dir of this run's
         # own, still apart from the artifact dir; the record names the file it wrote (review round 2).
