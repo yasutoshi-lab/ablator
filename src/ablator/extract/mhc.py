@@ -451,72 +451,6 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         handles.append(embedding.register_forward_hook(lambda module, args, out: captured["embedding"].append(
             out[:, -1, :].to(torch.float32).cpu()) if not probing else None))
 
-    try:
-        for start in range(0, len(prompt_set.prompts), batch_size):
-            batch = prompt_set.prompts[start:start + batch_size]
-            inputs = _build_inputs(tokenizer, batch, device)
-            # The probe reads the path at the batch the collection just walked, so the inputs are not kept for
-            # every batch of the prompt set (issue #200, review round 12, review round 14).
-            model(**inputs)
-            for key in captured:
-                if len(captured[key]) != 1:
-                    raise ValueError(f"the part the hook read ({key}) ran {len(captured[key])} times in one "
-                                     "forward, so its row cannot be read as the one row this mode reads (issue "
-                                     "#200, issue #382)")
-                per_block[key] = per_block.get(key, [])
-                per_block[key].append(captured[key][0])
-                captured[key].clear()
-            for entry in blocks:
-                if entry["mixer"] is None:
-                    continue
-                key = entry["index"]
-                if len(outputs[key]) != 1:
-                    raise ValueError(f"the mixer the block names ({entry['mixer_name']}) ran "
-                                     f"{len(outputs[key])} times in one forward, so the run cannot say which "
-                                     "output the row was put from (issue #200, issue #382)")
-                out = outputs[key][0]
-                outputs[key].clear()
-                if out is None:
-                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
-                                              "read_as": ("the module the block names as its mixer put an output "
-                                                          "the run cannot read at a token position, so the row is not "
-                                                          "read as a mean of it here (issue #200, review round 2)")})
-                    continue
-                if not streams or not hidden:
-                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
-                                              "read_as": ("the config put no stream count or no row width, so the "
-                                                          "run cannot read the outputs as the streams stacked (issue "
-                                                          "#209, issue #200, review round 2)")})
-                    continue
-                row = per_block[key][-1]
-                for item in range(row.shape[0]):
-                    observations[key].append(_mixing_observation(row[item], out[item], streams, hidden,
-                                                                  precisions.get(key, torch.float32)))
-            if probe and streams and hidden:
-                for entry in blocks:
-                    if entry["mixer"] is None:
-                        continue
-                    key = entry["index"]
-                    # An output the run could not read at the items it collected is not read as the streams
-                    # stacked at the probe either: the run names the block as undecided instead of putting a
-                    # change it cannot interpret (issue #144, issue #200, review round 5).
-                    if any(o.get("numbers_read") is None for o in observations[key]):
-                        probe_undecided[key] = ("the output this module put could not be read as the streams "
-                                                 "stacked at the items the run collected, so the change the probe "
-                                                 "puts cannot be read as the mean of it (issue #200, review round 5)")
-                        continue
-                    saved = batch_outputs[key]
-                    if saved is None:
-                        continue
-                    read = probe_at_batch(entry, inputs, saved, start // int(batch_size))
-                    if read:
-                        probe_results[key].append(read)
-            if progress is not None:
-                progress(min(start + batch_size, len(prompt_set.prompts)), len(prompt_set.prompts))
-    finally:
-        for handle in handles:
-            handle.remove()
-
     # Sampled equality is not the path: a block that reads its numbers from the input, or that puts a nonlinear
     # function between the module and the mean, can answer the mean at every item the run collected. The run reads
     # the path by putting a change on each stream's output and reading what reaches the norm: a row that answers as
@@ -736,6 +670,72 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 "read_at_each_batch": [batch for batch in named],
                 "read_as": read_as_text,
             }
+
+    try:
+        for start in range(0, len(prompt_set.prompts), batch_size):
+            batch = prompt_set.prompts[start:start + batch_size]
+            inputs = _build_inputs(tokenizer, batch, device)
+            # The probe reads the path at the batch the collection just walked, so the inputs are not kept for
+            # every batch of the prompt set (issue #200, review round 12, review round 14).
+            model(**inputs)
+            for key in captured:
+                if len(captured[key]) != 1:
+                    raise ValueError(f"the part the hook read ({key}) ran {len(captured[key])} times in one "
+                                     "forward, so its row cannot be read as the one row this mode reads (issue "
+                                     "#200, issue #382)")
+                per_block[key] = per_block.get(key, [])
+                per_block[key].append(captured[key][0])
+                captured[key].clear()
+            for entry in blocks:
+                if entry["mixer"] is None:
+                    continue
+                key = entry["index"]
+                if len(outputs[key]) != 1:
+                    raise ValueError(f"the mixer the block names ({entry['mixer_name']}) ran "
+                                     f"{len(outputs[key])} times in one forward, so the run cannot say which "
+                                     "output the row was put from (issue #200, issue #382)")
+                out = outputs[key][0]
+                outputs[key].clear()
+                if out is None:
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": ("the module the block names as its mixer put an output "
+                                                          "the run cannot read at a token position, so the row is not "
+                                                          "read as a mean of it here (issue #200, review round 2)")})
+                    continue
+                if not streams or not hidden:
+                    observations[key].append({"matched": False, "residual": None, "numbers_read": None,
+                                              "read_as": ("the config put no stream count or no row width, so the "
+                                                          "run cannot read the outputs as the streams stacked (issue "
+                                                          "#209, issue #200, review round 2)")})
+                    continue
+                row = per_block[key][-1]
+                for item in range(row.shape[0]):
+                    observations[key].append(_mixing_observation(row[item], out[item], streams, hidden,
+                                                                  precisions.get(key, torch.float32)))
+            if probe and streams and hidden:
+                for entry in blocks:
+                    if entry["mixer"] is None:
+                        continue
+                    key = entry["index"]
+                    # An output the run could not read at the items it collected is not read as the streams
+                    # stacked at the probe either: the run names the block as undecided instead of putting a
+                    # change it cannot interpret (issue #144, issue #200, review round 5).
+                    if any(o.get("numbers_read") is None for o in observations[key]):
+                        probe_undecided[key] = ("the output this module put could not be read as the streams "
+                                                 "stacked at the items the run collected, so the change the probe "
+                                                 "puts cannot be read as the mean of it (issue #200, review round 5)")
+                        continue
+                    saved = batch_outputs[key]
+                    if saved is None:
+                        continue
+                    read = probe_at_batch(entry, inputs, saved, start // int(batch_size))
+                    if read:
+                        probe_results[key].append(read)
+            if progress is not None:
+                progress(min(start + batch_size, len(prompt_set.prompts)), len(prompt_set.prompts))
+    finally:
+        for handle in handles:
+            handle.remove()
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
     # instead of failing on the concatenation (issue #200, review round 5).
