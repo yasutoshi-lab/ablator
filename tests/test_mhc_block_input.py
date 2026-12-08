@@ -639,3 +639,99 @@ def test_the_direction_is_mapped_in_the_order_the_blocks_were_read(tiny_model_an
         assert "cannot read which row each block projects" in str(error), str(error)
     else:
         raise AssertionError("the extra row was read as the embedding row without the record that put it")
+
+
+class WeightsFromItsOwnOutputBlock(nn.Module):
+    """A block that reads its per-stream numbers from the module the edit writes (issue #200, review round 3)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        weights = torch.sigmoid(contributions.mean(dim=-1)).unsqueeze(-1)
+        row = (contributions * weights).mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_numbers_read_from_the_module_the_edit_writes_are_not_read_as_fixed(tiny_model_and_tokenizer):
+    """A forward match does not say the numbers stay the same under the edit. A block that reads them from the
+    module the edit writes is left undecided, and its weights are not mutated by this mode (issue #200, review
+    round 3)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = WeightsFromItsOwnOutputBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert observed["matched"] is True, read
+    assert not all(abs(number - 1.0) <= 1e-6 for number in observed["numbers_read"]), observed
+
+    entry = mhc.block_input_edit_targets(model, record=read)["by_block"][0]
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "cannot name where the numbers came from" in entry["mean"]["read_as"], entry
+
+    row = _row(4)
+    before = model.model.layers[0].mixer.weight.clone()
+    got = mhc.apply_block_input_edit(model, row, {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert len(got["left_unwritten"]) == 1, got
+    assert torch.equal(before, model.model.layers[0].mixer.weight), "an undecided block was written"
+
+
+def test_the_bias_of_the_module_that_put_the_row_is_projected_with_it(tiny_model_and_tokenizer):
+    """The bias is part of the module's output, so the weight edit has to take the same component out of it per
+    stream. Writing the weight alone leaves a component the hook does not take out (issue #200, review round 3)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model, same = TinyMHCModel(layers=1), TinyMHCModel(layers=1)
+    model.model.layers[0].mixer = nn.Linear(8, 8, bias=True)
+    same.model.layers[0].mixer = nn.Linear(8, 8, bias=True)
+    same.model.layers[0].mixer.weight.data = model.model.layers[0].mixer.weight.data.clone()
+    same.model.layers[0].mixer.bias.data = model.model.layers[0].mixer.bias.data.clone()
+
+    row, alpha = _row(4), 0.5
+    ids = torch.tensor([[1, 2]])
+    base = _row_at_the_norm(model.model.layers[0], model, ids)
+    hook = mhc.block_input_hook(model, row, {0: alpha})
+    hooked = _row_at_the_norm(model.model.layers[0], model, ids)
+    hook.remove()
+
+    record = mhc.collect_block_inputs(same, tokenizer, _sets(), batch_size=2)
+    written = mhc.apply_block_input_edit(same, row, {0: alpha}, record=record)
+    assert written["written"][0]["bias_written"] is True, written
+    after = _row_at_the_norm(same.model.layers[0], same, ids)
+    assert torch.allclose(hooked - base, after - base, atol=1e-6), (hooked, base, after)
+
+    # A run that wrote only the weight would answer another row: the bias carries its own component along the row.
+    weight_only = TinyMHCModel(layers=1)
+    weight_only.model.layers[0].mixer = nn.Linear(8, 8, bias=True)
+    weight_only.model.layers[0].mixer.weight.data = model.model.layers[0].mixer.weight.data.clone()
+    weight_only.model.layers[0].mixer.bias.data = model.model.layers[0].mixer.bias.data.clone()
+    r = row.to(torch.float32)
+    sub = weight_only.model.layers[0].mixer.weight
+    with torch.no_grad():
+        for stream in range(2):
+            block = sub[stream * 4:(stream + 1) * 4, :]
+            block.copy_(block - alpha * torch.outer(r, block.T @ r))
+    assert not torch.allclose(hooked - base, _row_at_the_norm(weight_only.model.layers[0], weight_only, ids) - base,
+                              atol=1e-6), (hooked, base)
+
+
+def test_a_mixer_output_the_run_cannot_read_as_the_streams_stacked_is_left_undecided(tiny_model_and_tokenizer):
+    """A named mixer can put an output the run cannot read as the streams stacked. The collection keeps the rows it
+    read and names that block as undecided instead of failing on the reshape (issue #144, issue #200, review
+    round 3)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = TinyMHCBlock(2, 4)
+    block.mixer = nn.Linear(8, 12, bias=False)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert observed["matched"] is False, read
+    assert "not the stream count" in observed["read_as"], observed
+    assert read["rows"].shape == (2, 2, 4), read["rows"].shape
+    assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is None

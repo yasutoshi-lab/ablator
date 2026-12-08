@@ -144,6 +144,10 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     """What the run read at the forward: whether the row the norm was handed is a mean of the outputs this module
     put, read per stream (issue #200, review round 2).
 
+    The output is read as the streams stacked only when its own width is the stream count times the row width. A
+    wrapper, or a module used somewhere else in the block, can put another width, and the run names that block as
+    undecided instead of failing on the reshape (issue #144, issue #200, review round 3).
+
     The numbers a block puts on the streams are read here as scalars, so a weighted mean is the same shape a
     projection commutes through; a plain mean is the case where every number is one. A block that uses the module
     somewhere else, or that passes its output through a nonlinear path before the mean, does not match, and the
@@ -151,6 +155,11 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     """
     # The row and the output are read for one item at a time, so the module's output is read as the
     # streams stacked at the row width (issue #200, review round 2).
+    if int(out.shape[-1]) != int(streams) * int(hidden):
+        return {"matched": False, "residual": None, "numbers_read": None,
+                "read_as": (f"the module named as the mixer put an output of width {int(out.shape[-1])}, which is "
+                            f"not the stream count ({int(streams)}) times the row width ({int(hidden)}), so the run "
+                            "cannot read it as the streams stacked (issue #144, issue #200, review round 3)")}
     contributions = out.reshape(int(streams), int(hidden)).to(torch.float64)
     matrix = torch.stack([contributions[stream] / int(streams) for stream in range(int(streams))], dim=-1)
     target = row.to(torch.float64)
@@ -233,9 +242,27 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
                         "module put, so the module is not read as the side that put the row and the equivalence is "
                         "not named here (issue #200, review round 2)"),
         }
+    path = block_entry["weight_path_name"] or block_entry["stream_weight_name"]
+    # A forward match does not say the numbers stay the same under the edit. If the block reads them from the
+    # module the edit writes, writing the weight writes the numbers too, so the two paths answer another change.
+    # The match is read as the same intervention only when every number is one, or when the run names a path that
+    # is not the module the edit writes (issue #200, review round 3).
+    numbers_are_fixed = all(abs(number - 1.0) <= 1e-6 for number in observed["numbers_read"]) or (
+        path is not None and path != block_entry["mixer_name"])
+    if not numbers_are_fixed:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "read_as": ("the row matched a weighted mean of this module's outputs at the forward the run read, but "
+                        "the run cannot name where the numbers came from. If the block reads them from the module "
+                        "the edit writes, the edit writes the numbers as well, so the weight edit is not read as "
+                        "the same intervention here (issue #200, review round 3)"),
+        }
     return {
         "put_by": block_entry["mixer_name"],
-        "weights_read_from": (block_entry["weight_path_name"] or block_entry["stream_weight_name"]),
+        "weights_read_from": path,
         "stream_slices": slices,
         "projection_commutes_with_the_mean": True,
         "read_at_the_forward": observed["read_as"],
@@ -664,6 +691,7 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
         module_name = (f"{decoder_path}.{entry['index']}.{entry['mixer_name']}"
                        if decoder_path and entry["mixer_name"] else None)
         slices = _stream_slices(entry, hidden)
+        mean = mean_reading(entry, _observation_for(record, entry["norm_path"]), hidden)
         if not isinstance(entry["mixer"], nn.Linear) or not slices:
             left.append({"block": entry["norm_path"],
                          "module": module_name,
@@ -673,16 +701,40 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                                       "read it as the intervention the hook makes (issue #144, issue #200, review "
                                       "round 2)")})
             continue
+        # Writing a block the run cannot read as the same intervention mutates weights the record does not name, so
+        # an undecided or a read-apart block is left as it is (issue #200, review round 3).
+        if mean["projection_commutes_with_the_mean"] is not True:
+            left.append({"block": entry["norm_path"],
+                         "module": module_name,
+                         "named_by": ("the run writes only a block whose mixing it read at a forward. This block's "
+                                      "equivalence is not named as the same intervention, so its weights were left "
+                                      "as they are and the record names the writing here as another intervention "
+                                      "(issue #200, review round 3)"),
+                         "mean": mean})
+            continue
+        bias_written = False
         for stream in range(slices):
             sub = entry["mixer"].weight[stream * int(hidden):(stream + 1) * int(hidden), :]
-            sub.copy_(project_out_rows(sub, unit_row, float(alpha)))
+            # The row the collector put is read on the CPU, while the weight can sit on a card, so the row is moved
+            # to the side the weight is on before the arithmetic (issue #118, issue #200, review round 3).
+            r = unit_row.to(sub.device)
+            sub.copy_(project_out_rows(sub, r, float(alpha)))
+            bias = getattr(entry["mixer"], "bias", None)
+            if bias is not None:
+                # The bias is part of the module's output, so the same projection is read on each stream's side of
+                # it; leaving it whole puts a component the hook does not take out (issue #200, review round 3).
+                part = bias[stream * int(hidden):(stream + 1) * int(hidden)]
+                br = r.to(part.dtype)
+                part.copy_(part - float(alpha) * float(br @ part) * br)
+                bias_written = True
         written.append({"block": entry["norm_path"],
                         "module": module_name,
                         "stream_slices": [[stream * int(hidden), (stream + 1) * int(hidden)]
                                           for stream in range(slices)],
                         "row_width_named_by": hidden_named_by,
                         "alpha_named": float(alpha),
-                        "mean": mean_reading(entry, _observation_for(record, entry["norm_path"]), hidden)})
+                        "bias_written": bias_written,
+                        "mean": mean})
     undecided = [entry for entry in written if entry["mean"]["projection_commutes_with_the_mean"] is None]
     decided = [entry for entry in written if entry["mean"]["projection_commutes_with_the_mean"] is not None]
     return {
