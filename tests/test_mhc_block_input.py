@@ -1152,11 +1152,25 @@ def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny
     model.model.layers[0] = WidthOnlyBlock(2, 4)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     entry = mhc.block_input_edit_targets(model, record=read)["by_block"][0]
-    assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
+    # The module answers with its own forward, so the run cannot read the projection as writing the output the
+    # norm sees: the equality the probe read at the sampled forwards does not say the rank-1 change on the weight
+    # produces the output (issue #200, review round 27).
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "answers with ModuleWithWidth's own forward" in entry["mean"]["read_as"], entry
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
-    assert got["unwritten_requested_blocks"] == ["model.layers.0.input_layernorm"], got
     assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
+
+    # A block whose equivalence the record can name, and whose module the edit cannot write, is not read as the
+    # intervention the edit made: the run names the module it read as `nn.Linear`, and the weight it cannot write.
+    named = TinyMHCModel(layers=1)
+    read_named = mhc.collect_block_inputs(named, tokenizer, _sets(), batch_size=2)
+    assert read_named["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, read_named
+    named.model.layers[0].mixer.weight = named.model.layers[0].mixer.weight.data.clone()
+    got_named = mhc.apply_block_input_edit(named, _row(4), {0: 0.5}, record=read_named)
+    assert got_named["written"] == [], got_named
+    assert got_named["unwritten_requested_blocks"] == ["model.layers.0.input_layernorm"], got_named
+    assert got_named["same_intervention_as_the_hook_at_the_block_input"] is None, got_named
 
 
 class StreamsAndNormBlock(nn.Module):
@@ -2287,8 +2301,8 @@ def test_a_nonlinear_forward_on_the_weight_is_not_read_as_the_projection(tiny_mo
     read2 = mhc.collect_block_inputs(plain, tokenizer, _sets(), batch_size=2)
     entry2 = read2["mixing_named_by"][0]
     assert entry2["observed_at_the_forward"]["all_one"] is True, entry2
-    assert entry2["mean"]["projection_commutes_with_the_mean"] is None, entry2
-    assert "answers with TinyNonzeroTermLinear's own forward" in entry2["mean"]["read_as"], entry2
+    assert entry2["mean"]["projection_commutes_with_the_mean"] is True, entry2
+    assert mhc.apply_block_input_edit(plain, _row(4), {0: 0.5}, record=read2)["written"], read2
 
 
 def test_the_record_read_a_none_buffer_as_nothing_and_keeps_it(tiny_model_and_tokenizer):
