@@ -1059,7 +1059,8 @@ class ProportionalStreamsBlock(nn.Module):
 
     def forward(self, x):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
-        contributions = torch.stack([contributions[:, 0], 2.0 * contributions[:, 0]], dim=-2)
+        first = contributions.select(-2, 0)
+        contributions = torch.stack([first, 2.0 * first], dim=-2)
         row = contributions.mean(dim=-2)
         return x + self.input_layernorm(row).unsqueeze(-2)
 
