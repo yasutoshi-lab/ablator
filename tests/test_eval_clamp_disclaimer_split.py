@@ -85,7 +85,7 @@ def test_the_flag_changes_the_intervention_a_resumed_record_is_read_against(tiny
     (run_dir / "eval" / "clamp.json").write_text(json.dumps({"status": "measured"}))
     seen = []
 
-    def spy(record, reading, scope, judge, identity, budget, intervention=None):
+    def spy(record, reading, scope, judge, identity, budget, intervention=None, **kwargs):
         seen.append(intervention)
         raise Stop
 
