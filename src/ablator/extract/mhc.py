@@ -142,9 +142,9 @@ def mean_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
         return {
             "put_by": None,
             "projection_commutes_with_the_mean": None,
-            "read_as": ("the block names no module the run can read as the side that put the row. The position is "
-                        "named as the point the hook saw, and the weight edit is not read as the same intervention "
-                        "here (issue #200, issue #135)"),
+            "read_as": ("the block names no mixer module the run can read as the side that put the row. The "
+                        "position is named as the point the hook saw, and the weight edit is not read as the same "
+                        "intervention here (issue #200, issue #135)"),
         }
     return {
         "put_by": block_entry["mixer_name"],
