@@ -455,13 +455,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         for start in range(0, len(prompt_set.prompts), batch_size):
             batch = prompt_set.prompts[start:start + batch_size]
             inputs = _build_inputs(tokenizer, batch, device)
-            # The probe re-runs the batches the collection walked, so the inputs are kept on the CPU and moved
-            # back per batch: kept where the forward ran, they would grow memory with the whole prompt set instead
-            # of the batch. A run that names `probe=False` never reads them back, so it keeps none of them
-            # (issue #200, review round 12).
-            if probe:
-                walked.append({key: (value.cpu() if isinstance(value, torch.Tensor) else value)
-                               for key, value in inputs.items()})
+            # The probe reads the path at the batch the collection just walked, so the inputs are not kept for
+            # every batch of the prompt set (issue #200, review round 12, review round 14).
             model(**inputs)
             for key in captured:
                 if len(captured[key]) != 1:
