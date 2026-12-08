@@ -802,8 +802,9 @@ def test_the_shard_path_writes_the_ignored_mode_even_on_a_path_auto_would_refuse
                               edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
                               input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
     assert refused["input_not_read"], refused
-    entry = refused["input_not_read"]["model.layers.0.self_attn.q_proj.weight"]
-    assert entry["reading"] == "centered" and "subtracts the mean" in entry
+    # `input_not_read` holds the reason the classification put, not a dict per module.
+    reason = refused["input_not_read"]["model.layers.0.self_attn.q_proj.weight"]
+    assert "subtracts the mean" in reason, reason
 
     wrote = export_by_shard(base, tmp_path / "falcon-ignore", direction, attn, mlp, "none", "falcon",
                             edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
