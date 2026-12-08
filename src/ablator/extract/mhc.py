@@ -744,7 +744,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             if flat:
                 readings_by_block[key] = flat
         own_reading = {key: all(reading["probe_can_name"] and reading["transmits_the_change"]
-                                and reading["norm_is_the_only_consumer_read_as"] for reading in flat)
+                                and reading["consumer_read_as"] for reading in flat)
                        for key, flat in readings_by_block.items()}
         # The change is put at every block at once, so a block that answers differently cannot be read as its own
         # path: the difference can have come through a block the run walked before it. A block is read as its own
@@ -768,7 +768,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                          batch["read_at_each_perturbation"]})
             failed_before = [k for k in walked_before if not own_reading.get(k, True)]
             attributed = own_reading[key] and prefix_ok
-            consumers = [reading["norm_is_the_only_consumer_read_as"] for reading in named]
+            consumers = [reading["consumer_read_as"] for reading in named]
             worst_residual = max(pos["row_residual"] for pos in named)
             worst_tolerance = min(pos["tolerance_named"] for pos in named)
             if attributed:
