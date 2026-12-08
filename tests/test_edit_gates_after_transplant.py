@@ -65,7 +65,12 @@ def test_the_recheck_reads_the_model_after_the_blend(tiny_moe, tmp_path, monkeyp
     assert record["blended"], record
     assert seen and seen[-1] is True, seen
     assert record["gates_rechecked"]["measured_after"] == ["the transplant"], record["gates_rechecked"]
-    assert "measured again on the model this call saves" in record["gates_read_before_the_blend"]
+    assert "measured again on the model after them" in record["gates_read_before_the_blend"]
+    assert record["gates_rechecked"]["measured_on_a_saved_artifact"] is False
+    assert "edited in memory" in record["gates_rechecked"]["read_as"]
+    manifest = yaml.safe_load((tmp_path / "run" / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e.get("event") == "edit"][-1]
+    assert event["details"]["gates_rechecked"]["kl_after_the_arm"] == record["gates_rechecked"]["kl_after_the_arm"]
 
 
 def test_a_transplant_without_the_recheck_names_its_gates_as_read_before_the_blend(tiny_moe, tmp_path):

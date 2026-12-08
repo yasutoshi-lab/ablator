@@ -2810,13 +2810,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # stages the record names. The recheck reads the model as this call left it, which is the model it saves
         # (issue #134, review round 12, issue #484).
         kl_after = first_token_kl(base_model, model, tokenizer, harmless, batch_size=search.batch_size)
+        # The model measured is the one this call holds. It is the artifact only when the call saves it: without
+        # --save an artifact an earlier call left in artifacts/ is not the model this KL was read on (review round 1).
+        measured_on = ("the model this call saves" if getattr(args, "save", False) else
+                       "the model this call edited in memory. The call saved no artifact, so an artifact an earlier "
+                       "call left is not the model this KL was read on")
         gates_rechecked = {
             "kl_before_the_arm": result.get("chosen", {}).get("kl"),
             "kl_after_the_arm": kl_after,
             "budget": result["kl_budget"],
             "holds_after_the_arm": kl_after <= result["kl_budget"],
             "measured_after": wrote_after,
-            "read_as": ("the KL was measured on the model this call saves: the strength the search chose, then "
+            "measured_on_a_saved_artifact": bool(getattr(args, "save", False)),
+            "read_as": (f"the KL was measured on {measured_on}: the strength the search chose, then "
                         f"{' and '.join(wrote_after)} on top of it. The choice the search reported is not read as a "
                         "choice that holds on the combined edit unless this block says it does (issue #484)"),
         }
@@ -2825,11 +2831,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     if gates_rechecked is not None:
         gates_read = (f"the strength search judged its gates before {' and '.join(wrote_after)} wrote, and the KL "
-                      "was measured again on the model this call saves (gates_rechecked). The refusal target was not "
-                      "measured again (issue #484)")
+                      "was measured again on the model after them (gates_rechecked names whether it was saved). The "
+                      "refusal target was not measured again (issue #484)")
     elif wrote_after:
         gates_read = (f"the strength search judged its gates on the edit before {' and '.join(wrote_after)} wrote, "
-                      "so the KL budget and the refusal target are not read on the model this call saves. A run that "
+                      "so the KL budget and the refusal target are not read on the model after them. A run that "
                       "names an arm or a transplant has to name --router-recheck-gates, or re-evaluate the combined "
                       "edit, to say the gates hold on it (issue #134, issue #484)")
     else:
@@ -3043,6 +3049,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
         artifact_left_from_an_earlier_call=artifact_left,
+        # The gates measured again after the router arm and the transplant, kept per call: a later edit replaces the
+        # `edit` block, and the KL this call measured belongs to this call (issue #484, review round 1).
+        gates_rechecked=gates_rechecked,
+        gates_read_before_the_interventions=gates_read,
         # The cap the call named on the rank search, apart from the rank the search chose: a reproduce run puts the
         # cap back as an input, so `--rank 1` replays as a search at rank 1 (issue #256, PR #323 review round 1).
         rank_cap_requested=args.rank,
