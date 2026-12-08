@@ -680,7 +680,7 @@ def artifact_commit(manifest: dict) -> str | None:
     return commit if isinstance(commit, str) and commit else None
 
 
-def card_evidence(manifest: dict, arm: str | None) -> dict[str, dict[str, Any]]:
+def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
     The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
@@ -710,6 +710,11 @@ def card_evidence(manifest: dict, arm: str | None) -> dict[str, dict[str, Any]]:
         capability = {"matched": False, "read_as": "no capability event wrote the record"}
     elif details.get("edited_weights_attributed"):
         capability = {"matched": False, "read_as": details["edited_weights_attributed"]}
+    elif not details.get("record_id") or (capability_record or {}).get("record_id") != details["record_id"]:
+        # A later call can write the record and stop before its event, so the record has to name the event that
+        # wrote it (PR #556 review round 13).
+        capability = {"matched": False, "read_as": "the capability record is not the one the last capability event "
+                                                    "wrote"}
     elif written is None or scored < written:
         capability = {"matched": False,
                       "read_as": "the capability run came before the save or export that wrote the artifact"}
@@ -753,9 +758,14 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     elif license.get("written_on_card") and named.get("license") == str(license.get("license")):
         # The same license, with the name and the link to the terms the base's card gives (PR #556 review round 6).
         license = {**license, **named}
-    evidence = card_evidence(manifest, arm)
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
             "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
+    evidence = card_evidence(manifest, arm, read["capability"])
+    if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
+        # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
+        # comparison out and shows this model's rate alone (PR #556 review round 13).
+        read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
+        evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
     shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
     unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,

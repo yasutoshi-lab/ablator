@@ -28,14 +28,15 @@ def recorded(*names: str, capability_details: dict | None = None) -> list[dict]:
              "eval": {"event": "eval", "status": "ok", "time": "t3",
                       "details": {"sections": ["refusal"], "weights_source": "artifact"}},
              "capability": {"event": "capability", "status": "ok", "time": "t4",
-                            "details": capability_details or {}}}
+                            "details": {"record_id": "r1"} if capability_details is None else capability_details}}
     return [steps[name] for name in names]
 
 
 EVENTS = recorded("edit", "save", "eval", "capability")
 
 
-def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0", events=None, model=None):
+def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0", events=None, model=None,
+        verified_base=True):
     m = manifest({"rank": 1, "alpha_attn": 1.0, "alpha_mlp": 0.5, "norm_mode": "none", "kl_budget": 0.1},
                  events=EVENTS if events is None else events, license=license)
     if model is not None:
@@ -48,7 +49,12 @@ def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0",
     (artifacts / "config.json").write_text("{}", encoding="utf-8")
     (artifacts / "model.safetensors").write_bytes(b"weights")
     write_eval(tmp_path, "refusal", {"refusal_rate": 0.05, "judged_n": 100,
-                                     "base": {"refusal_rate": 0.97, "judged_n": 100}})
+                                     "base": {"refusal_rate": 0.97, "judged_n": 100},
+                                     # The record a real eval writes names its position and its weights.
+                                     "measured_by": {"verified_base": verified_base, "weights_source": "artifact",
+                                                     "events_before": next(
+                                                         (i for i, e in enumerate(m["events"])
+                                                          if e.get("event") == "eval"), len(m["events"]))}})
     if capability:
         cap = tmp_path / "eval" / "capability"
         (cap / "base" / "__home__someone__model").mkdir(parents=True)
@@ -58,7 +64,7 @@ def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0",
         (cap / "edited" / "runs__x" / "results_2.json").write_text("{}", encoding="utf-8")
         (cap / "base" / "__home__someone__model" / "samples_gsm8k.jsonl").write_text("{}\n", encoding="utf-8")
         (cap / "capability.json").write_text(json.dumps(
-            {"limit": None, "deltas": {"gsm8k_cot": {"before": 0.5, "after": 0.48, "delta_pp": -2.0}}}),
+            {"record_id": "r1", "limit": None, "deltas": {"gsm8k_cot": {"before": 0.5, "after": 0.48, "delta_pp": -2.0}}}),
             encoding="utf-8")
     api = FakeApi()
     result = publish.upload(tmp_path, "org/derived-model", public=False, manifest=m, hub=hub_for(api, False),
@@ -419,3 +425,18 @@ def test_the_account_is_the_one_the_token_names():
 
     assert publish.hub_account(Api({"name": "someone"})) == "someone"
     assert publish.hub_account(Api(OSError("no token"))) is None
+
+
+def test_a_refusal_base_the_record_cannot_verify_is_left_out(tmp_path):
+    """PR #556 review round 13: a base side read from another model is not shown next to this model's rate."""
+    run(tmp_path, verified_base=False)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "| 拒否率 | 未測定 | 5.0%（n=100） |" in ja and "97.0%" not in ja
+
+
+def test_a_capability_record_another_call_wrote_is_left_off(tmp_path):
+    """PR #556 review round 13: a later call can write the record and stop before its event."""
+    events = recorded("edit", "save", "eval") + recorded("capability", capability_details={"record_id": "older"})
+    result, _, _ = run(tmp_path, events=events)
+    assert "ベンチマークの記録はありますが" in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert result["base_card"]["evidence"]["capability"]["matched"] is False

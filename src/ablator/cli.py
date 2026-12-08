@@ -6876,7 +6876,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
     comparison = compare(base_results, edited_results,
                          base_dir=eval_dir / "base", edited_dir=eval_dir / "edited",
                          seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"])
+    # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
+    # record an event for is not read as the earlier event's (PR #556 review round 13).
+    record_id = os.urandom(8).hex()
     payload = {
+        "record_id": record_id,
         "lm_eval_version": base_results["lm_eval_version"],
         "tasks": tasks,
         "limit": args.limit,
@@ -6904,7 +6908,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     (eval_dir / "capability.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    manifest_mod.append_event(run_dir, manifest, "capability",
+    manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
                               gen_kwargs=gen_kwargs, generation_budget=budget, **loaded)
