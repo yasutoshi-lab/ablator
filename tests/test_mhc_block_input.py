@@ -2704,3 +2704,138 @@ def test_an_embedding_the_model_names_but_never_ran_is_named_as_no_row_read(tiny
         read["embedding_row_named_by"], read["embedding_row_named_by"]
     assert "ran no times at the forwards the run walked" in read["shape_read_as"], read["shape_read_as"]
     assert "ran no times at the forwards the run walked" in read["rows_read_on"][0], read["rows_read_on"]
+
+
+class NormRunsAtSomeForwardsBlock(nn.Module):
+    """A block that calls its named input norm at the first forward the collection walked and not at the next, so
+    it put rows for fewer items than the blocks it read at every forward (issue #200, review round 34)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.forwards_read = 0
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        self.forwards_read += 1
+        row = (self.input_layernorm(contributions.mean(dim=-2)) if self.forwards_read == 1
+               else contributions.mean(dim=-2))
+        return x + row.unsqueeze(-2)
+
+
+def test_a_block_that_ran_its_norm_at_some_forwards_is_named_as_read_incompletely(tiny_model_and_tokenizer):
+    """A conditional block can run its input norm at some batches and not at others, so the blocks put rows for
+    different item counts. The record puts the item dimension it read at every block it reads as complete and names
+    the block that put fewer rows, instead of failing on the stack (issue #200, review round 34)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    conditional = NormRunsAtSomeForwardsBlock(2, 4)
+    model.model.layers[1] = conditional
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=1)
+    assert int(read["rows"].shape[0]) == 2, read["rows"]            # the embedding row plus the block read at both
+    assert read["rows_put_by"] == [(0, "model.layers.0.input_layernorm")], read["rows_put_by"]
+    assert read["blocks_read_incompletely"] == [{"block": "model.layers.1.input_layernorm",
+                                                 "forwards_read": 1, "block_index": 1}], read
+    assert "of the 2 forwards the run walked" in read["rows_read_on"][2], read["rows_read_on"]
+    assert "the block is named as read incompletely" in read["shape_read_as"] or \
+        "not read as a layer count plus an embedding row" in read["shape_read_as"], read["shape_read_as"]
+    # The block that put rows at every forward is read at its own row; the one that put rows at fewer forwards is
+    # not put in the record's rows, so it is named as not read and the edit leaves it unwritten (issue #200,
+    # review round 8, review round 34).
+    hook = mhc.block_input_hook(model, torch.stack([_row(4)]), {0: 0.5, 1: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+        assert hook.requested_blocks_the_record_put_no_row_from == ["model.layers.1.input_layernorm"], hook
+        got = mhc.apply_block_input_edit(model, torch.stack([_row(4)]), {0: 0.5, 1: 0.5}, record=read)
+        assert [entry["block"] for entry in got["written"]] == ["model.layers.0.input_layernorm"], got
+        assert got["unwritten_requested_blocks"] == ["model.layers.1.input_layernorm"], got
+    finally:
+        hook.remove()
+
+
+def test_a_requested_block_the_record_put_no_row_from_is_named_as_unwritten(tiny_model_and_tokenizer):
+    """A per-block direction carries one row for the blocks the record read. A requested block that put no row has
+    no reading at this position, so the edit names it as unwritten and the hook puts no projection on its norm
+    (issue #200, review round 8, review round 34)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[1] = NormNotRunBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    basis = torch.stack([_row(4)])
+    got = mhc.apply_block_input_edit(model, basis, {0: 0.5, 1: 0.5}, record=read)
+    assert [entry["block"] for entry in got["written"]] == ["model.layers.0.input_layernorm"], got
+    assert got["unwritten_requested_blocks"] == ["model.layers.1.input_layernorm"], got
+    assert "the record put no row from this block, because its named input norm ran no times" in \
+        got["left_unwritten"][0]["named_by"], got
+    assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
+
+    hook = mhc.block_input_hook(model, basis, {0: 0.5, 1: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+        assert hook.requested_blocks_the_record_put_no_row_from == ["model.layers.1.input_layernorm"], hook
+        assert hook.record()["requested_blocks_the_record_put_no_row_from"] == \
+            ["model.layers.1.input_layernorm"], hook.record()
+        # The block that put no row has no hook on its norm, so a later input that runs it cannot fail on the
+        # mapping (issue #200, review round 34).
+        model(torch.tensor([[1, 2, 3, 4]]))
+    finally:
+        hook.remove()
+
+
+class NormRunsLaterBlock(nn.Module):
+    """A block that answers without its named input norm at the forward the collection walked, and runs it on a
+    later input (issue #200, review round 34)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.runs_later = False
+
+    def forward(self, x):
+        out = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = out.mean(dim=-2)
+        if self.runs_later:
+            row = self.input_layernorm(row)
+        return x + row.unsqueeze(-2)
+
+
+def test_a_block_that_ran_no_row_at_collection_gets_no_hook_and_is_named(tiny_model_and_tokenizer):
+    """A block the record put no row from has no reading at this position, so no projection is put on its norm: a
+    later input that runs that norm fails on the mapping pre-fix (KeyError). The run names the block as not read
+    and puts the hook only on the blocks the record read (issue #200, review round 34)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    block = NormRunsLaterBlock(2, 4)
+    model.model.layers[1] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    # A per-block basis carries one row for the block the record read, so the mapping has no row for the block that
+    # put none (issue #200, review round 34).
+    hook = mhc.block_input_hook(model, torch.stack([_row(4)]), {0: 0.5, 1: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [0], hook.unit_rows
+        assert hook.requested_blocks_the_record_put_no_row_from == ["model.layers.1.input_layernorm"], hook
+        block.runs_later = True
+        model(torch.tensor([[1, 2, 3, 4]]))
+        assert hook.record()["requested_blocks_the_record_put_no_row_from"] == \
+            ["model.layers.1.input_layernorm"], hook.record()
+    finally:
+        hook.remove()
+
+
+def test_the_item_dimension_the_record_puts_is_the_one_the_run_read_at_every_block(tiny_model_and_tokenizer):
+    """When no block put a row but the embedding did, the zero item dimension the empty fallback puts cannot be
+    concatenated with the embedding's items: the record aligns the row on the item count the run read and names the
+    blocks it put no row from (issue #200, review round 33, review round 34)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = NormNotRunBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert tuple(read["rows"].shape) == (1, 2, 4), read["rows"]
+    assert read["rows_put_by"] == [], read["rows_put_by"]
+    assert "ran no times at the forwards the run walked, so the run put no row from it here" in read["rows_read_on"][1], \
+        read["rows_read_on"]
+    assert "the embedding row and the 0 rows the hook reached" in read["shape_read_as"], read["shape_read_as"]
