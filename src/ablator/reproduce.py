@@ -171,14 +171,29 @@ def _named_by_the_flag(sentence: Any) -> bool:
     return isinstance(sentence, str) and sentence.startswith(NAMED_BY_THE_FLAG)
 
 
+def last_event_status(manifest: dict[str, Any], step: str) -> str | None:
+    """The status of the event `last_event` reads, or None."""
+    for event in reversed(manifest.get("events") or []):
+        if event.get("event") == step and event.get("status") not in NO_READING_STATUSES:
+            return event.get("status")
+    return None
+
+
 def legacy_edit_field(manifest: dict[str, Any], details: dict[str, Any], field: str) -> tuple[Any, str, str] | None:
     """The flag an edit record made before issue #473 names, read from the name and the shape it put, or None.
 
     `kind` is `input` for a value the record put as the flag's, `measurement` for a value the search chose,
     `default` for a flag the record names as not given, and `not_readable` for a flag the record names as given
     without its value: a reproduction that ran the parser's default there would be another run.
+
+    The edit block is written only by an edit that applied, so an event whose search chose nothing (`not
+    applied`) is read from its own details alone: the block there is an earlier call's (PR #519 review round 1).
     """
     block = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    if last_event_status(manifest, "edit") != "ok":
+        block = {}
+    # A name the event put is the event's own, so it is read before the block.
+    block = {**block, **{key: value for key, value in details.items() if key != "kernel"}}
     if field == "edit_targets" and "targets" in block:
         return block["targets"], "the edit block's targets", "input"
     if field == "exclude_layers" and isinstance(block.get("layers_excluded"), dict):

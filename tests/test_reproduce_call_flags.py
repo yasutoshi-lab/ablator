@@ -147,7 +147,24 @@ def test_a_reproduce_run_does_not_run_an_edit_whose_flag_value_the_record_does_n
     assert main(["reproduce", "--run-dir", str(tmp_path / "original"), "--into", str(tmp_path / "second")]) == 1
     event = manifest_mod.load(tmp_path / "second")["events"][-1]
     steps = {s["step"]: s for s in event["details"]["steps"]}
-    assert steps["edit"]["status"] == "not_run"
+    assert steps["edit"]["status"] == "stopped"
     assert "prune_kl_factor" in steps["edit"]["not_restorable"]
-    assert event["status"] == "not_run"
-    assert "edit" not in ran
+    assert event["status"] == "stopped" and event["details"]["stopped_at"] == "edit"
+    # The eval and the export read the edit's record, so they are not run after it (PR #519 review round 1).
+    assert "edit" not in ran and "eval" not in ran and "export" not in ran
+
+
+def test_an_old_edit_that_chose_nothing_is_read_from_its_own_event_not_an_earlier_block():
+    """The edit block belongs to the last edit that applied; a later `not applied` edit puts its own exclusions in
+    its event, and those are the ones put back (PR #519 review round 1)."""
+    manifest = {"model": "m",
+                "edit": {"targets": "out+qkv", "layers_excluded": {"excluded": [5]},
+                         "prune_kl_factor_named_by": "the multiple the call named"},
+                "events": [{"event": "edit", "status": "ok", "details": {}},
+                           {"event": "edit", "status": "not applied",
+                            "details": {"layers_excluded": {"excluded": [1]}}}]}
+    plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"}, used_by("edit"))
+    assert plan["values"]["exclude_layers"]["value"] == "1"
+    # The earlier call's side and cost rule are not this event's.
+    assert "edit_targets" not in plan["values"]
+    assert not plan["not_restorable"]

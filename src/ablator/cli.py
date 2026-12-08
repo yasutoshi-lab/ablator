@@ -6927,11 +6927,13 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             continue
         if plan["not_restorable"]:
             # The record names a flag as given without its value, so running the parser's default there is another
-            # run, not this record read again (issue #473).
-            steps.append({**entry, "status": "not_run", "not_restorable": plan["not_restorable"],
+            # run, not this record read again (issue #473). The steps after it read its record, so the run stops
+            # there, as it does on a rule this code cannot read (PR #519 review round 1).
+            steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
                           "reason": "the record does not put the value of "
                                     + ", ".join(sorted(plan["not_restorable"]))})
-            continue
+            stopped = step
+            break
         # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
         # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
         unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
