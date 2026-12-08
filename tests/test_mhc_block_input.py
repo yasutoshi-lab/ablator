@@ -3100,6 +3100,16 @@ class MutableCell:
         self.value = 0
 
 
+class SlotCell:
+    """An object whose state is not an instance dict, so the run cannot read its contents at the object and cannot
+    put them back (issue #200, review round 44)."""
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: int):
+        self.value = value
+
+
 class CellStateBlock(AttributeStateBlock):
     def __init__(self, streams: int, hidden: int, cell: MutableCell):
         super().__init__(streams, hidden)
@@ -3291,6 +3301,44 @@ class NestedStateBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class TupleStateBlock(nn.Module):
+    """The forward moves a part inside a tuple the module carries. The tuple has no state the run can write at
+    itself, so a part inside it is read at the object the model carries (issue #200, review round 44)."""
+
+    def __init__(self, streams: int, hidden: int, cache: tuple):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.cache = cache
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        part = self.cache[0]
+        if isinstance(part, list):
+            part.append(len(part))
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class TupleBindingBlock(nn.Module):
+    """A tuple whose parts cannot move has no contents the run can put back at an object, so the run reads it as a
+    binding and puts back the name (issue #200, review round 43, review round 44)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.cache = (0, "left")
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        # The tuple the forward puts is a new object each time, so the name is read as a binding the run moved
+        # (issue #200, review round 44).
+        self.cache = (self.cache[0] + 1, "moved")
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
 class PathFlagBlock(nn.Module):
     """A Python attribute decides whether the block puts a nonlinear operation after the mixer, so the path the
     record read is not the path the model runs when the attribute is moved after the collection (issue #200,
@@ -3354,6 +3402,70 @@ def test_a_nested_object_read_at_two_names_keeps_the_probe_move_and_is_named(tin
     assert all(entry["also_read_at"] for entry in put_back["nested_contents_read_at_two_names"]), put_back
     assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.store",
                                                                     "model.layers.1.counts"], put_back
+
+
+def test_a_tuple_that_carries_a_mutable_part_is_read_at_the_objects_inside_it(tiny_model_and_tokenizer):
+    """A tuple has no state the run can write at itself, so a forward that moves a part inside it leaves the change
+    at the part's own object while the reading holds the same reference. The run reads the tuple at its parts and
+    puts the parts back at the objects the model carries, so the caller's reference sees the state the collection
+    left (issue #200, review round 42, review round 44)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    inner: list = [0]
+    block = TupleStateBlock(2, 4, (inner,))
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward put one entry at the part inside the tuple, and the probe's eight forwards put more
+    # there: the part is put back at the object the model carries, and the tuple name still carries it (issue
+    # #200, review round 44).
+    assert block.cache[0] is inner and inner == [0, 1], (inner, block.cache)
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.cache"], put_back
+    assert put_back["read_as_not_put_back"] == [], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is True, put_back
+    assert put_back["state_put_before_each_side"] == 8, put_back
+
+
+def test_a_tuple_that_carries_nothing_movable_is_read_as_a_binding(tiny_model_and_tokenizer):
+    """A tuple whose parts cannot move has no contents the run can put back at an object, so it is read as the
+    binding the name carries: a forward that puts another tuple at the name is put back at the name, and nothing
+    is read as put back at an object (issue #200, review round 43, review round 44)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = TupleBindingBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward put the first moved tuple, so that is the binding the run reads as the state the
+    # collection left; the probe's eight forwards put nine more at the name and the run puts the first back
+    # (issue #200, review round 44).
+    assert block.cache == (1, "moved"), block.cache
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["bindings_put_back"]) == ["model.layers.0.cache"], put_back
+    assert put_back["contents_put_back_at_the_object"] == [], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is True, put_back
+
+
+def test_a_tuple_that_carries_a_part_the_run_cannot_put_back_is_not_probed_and_is_named(tiny_model_and_tokenizer):
+    """A tuple that carries a part whose state the run cannot read — an object with no instance dict — has no part
+    it can put back, so the name is read as state the run cannot put back and the pair is not run: the block is
+    named as left undecided (issue #200, review round 39, review round 40, review round 44)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    cell = SlotCell(1)
+    block = TupleStateBlock(2, 4, (cell,))
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["read_as_not_put_back"]) == ["model.layers.0.cache"], put_back
+    assert put_back["probe_skipped_at_batches"] == [0], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is False, put_back
+    assert put_back["state_put_before_each_side"] == 0, put_back
+    assert block.cache == (cell,) and cell is block.cache[0], block.cache
+    assert "the probe was not run at this batch" in \
+        read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as"], read
 
 
 def test_the_equivalence_is_not_read_when_a_python_path_attribute_changed_after_the_collection(

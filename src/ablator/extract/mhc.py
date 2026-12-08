@@ -110,11 +110,51 @@ def contents_differ(original, snapshot) -> bool:
             return any(contents_differ(original[key], snapshot[key]) for key in original)
         if isinstance(original, set):
             return original != snapshot
+        if isinstance(original, tuple):
+            # A tuple cannot be written at itself, so the parts are read one by one: a part the run can put back at
+            # its own object is read as a change, and comparing a tuple that holds a tensor with `!=` would put one
+            # answer for the whole tuple (issue #200, review round 42, review round 44).
+            return len(original) != len(snapshot) or any(contents_differ(one, other)
+                                                         for one, other in zip(original, snapshot))
         if hasattr(original, "__dict__") and hasattr(snapshot, "__dict__"):
             # An object whose state is its instance dict is read at that state, not at the copy's identity
             # (issue #200, review round 42, review round 43).
             return contents_differ(original.__dict__, snapshot.__dict__)
         return original is not snapshot and original != snapshot
+
+
+def mutable_part(value) -> bool:
+    """Whether the run can put this part back at the object the model carries (issue #200, review round 44).
+
+    A tuple itself has no state the run can write at, so it is read at its parts; a submodule has its state at the
+    parameters and buffers the run reads separately, and an object with no instance dict has no contents to put
+    back, so neither is read as a part the run can put back here.
+    """
+    if isinstance(value, torch.Tensor) or isinstance(value, (list, dict, set)):
+        return True
+    if isinstance(value, tuple):
+        return any(mutable_part(part) for part in value)
+    return hasattr(value, "__dict__") and not isinstance(value, nn.Module)
+
+
+def put_contents_at_the_object(obj, copies) -> None:
+    """The contents are put at the object the model carries, not at the name, so a model that reads the same object
+    under another name keeps it (issue #200, review round 24, review round 42). A tuple is put back at the objects
+    inside it, because the run cannot write the tuple itself (issue #200, review round 44)."""
+    if isinstance(obj, torch.Tensor):
+        obj.copy_(copies)
+    elif isinstance(obj, list):
+        obj[:] = copies
+    elif isinstance(obj, (dict, set)):
+        obj.clear()
+        obj.update(copies)
+    elif isinstance(obj, tuple):
+        for part, part_copies in zip(obj, copies):
+            if mutable_part(part):
+                put_contents_at_the_object(part, part_copies)
+    else:
+        obj.__dict__.clear()
+        obj.__dict__.update(copies.__dict__)
 
 
 def block_inputs(model) -> list[dict[str, Any]]:
@@ -767,7 +807,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if current is not original:
                     non_buffer_state["bindings_put_back"].add(name)
                     module.__dict__[key] = original
-                    continue
+                    # Re-binding a tuple does not put back a part inside it, because the run cannot write the tuple
+                    # itself: the part the model still carries is read at its own object (issue #200, review round
+                    # 24, review round 44).
+                    if kind != "contents" or not isinstance(original, tuple):
+                        continue
                 if kind == "contents":
                     groups.setdefault(id(original), []).append((name, original, snapshot))
 
@@ -783,16 +827,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # reading, and a later forward would move the reading instead of the model (issue #200, review round
             # 42).
             copies = copy.deepcopy(snapshot)
-            if isinstance(original, torch.Tensor):
-                original.copy_(copies)
-            elif isinstance(original, list):
-                original[:] = copies
-            elif isinstance(original, (dict, set)):
-                original.clear()
-                original.update(copies)
-            else:
-                original.__dict__.clear()
-                original.__dict__.update(copies.__dict__)
+            put_contents_at_the_object(original, copies)
             for name, _, _ in names:
                 non_buffer_state["contents_put_back_at_the_object"].add(name)
             if len(names) > 1:
@@ -958,6 +993,33 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         if isinstance(part, (torch.Tensor, list, dict, set)):
                             nested_state.setdefault(id(part), set()).add(name)
                     named[key] = (value, snapshot, "contents")
+                elif isinstance(value, tuple):
+                    # A tuple has no state the run can write at itself, so it is read as a binding unless a part
+                    # inside it is a state the run can put back at that part's own object. A part the run cannot put
+                    # back — a submodule, or an object with no instance dict — makes the name read as not put back,
+                    # as the same kind of state does at a module's own attribute (issue #200, review round 39,
+                    # review round 40, review round 44).
+                    name = f"{path}.{key}"
+                    movable = [part for part in value if mutable_part(part)]
+                    # A part that is itself immutable has no state to put back, so it is read at the name. A part
+                    # whose state the run cannot read — a submodule, or an object with no instance dict and no
+                    # immutable value — is the same kind of state as at a module's own attribute (issue #200,
+                    # review round 39, review round 40, review round 44).
+                    blocked = [part for part in value if isinstance(part, nn.Module)
+                               or (not isinstance(part, IMMUTABLE_STATE) and not mutable_part(part)
+                                   and not hasattr(part, "__dict__"))]
+                    if blocked:
+                        non_buffer_state["read_as_not_put_back"].add(name)
+                        named[key] = (value, value, "not_put_back")
+                    elif movable:
+                        snapshot = tuple(part.clone() if isinstance(part, torch.Tensor) else copy.deepcopy(part)
+                                         for part in value)
+                        nested_state.setdefault(id(value), set()).add(name)
+                        for part in movable:
+                            nested_state.setdefault(id(part), set()).add(name)
+                        named[key] = (value, snapshot, "contents")
+                    else:
+                        named[key] = (value, value, "binding")
                 elif isinstance(value, IMMUTABLE_STATE):
                     named[key] = (value, value, "binding")
                 elif isinstance(value, nn.Module) or not hasattr(value, "__dict__"):
