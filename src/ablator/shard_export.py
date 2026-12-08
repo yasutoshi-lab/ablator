@@ -370,6 +370,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     from .edit.input_gain import rebuild_mode
 
     input_gain_mode = rebuild_mode({"input_gain": input_gain_block, "input_gain_rule": input_gain_rule})
+    input_bias_kept: dict[str, str] = {}
     # The input-side biases this path copied, named apart from the weights it wrote (issue #262, issue #508, review
     # round 1). A name the run read as the input side but that carries no strength is not read as edited.
     for name in sorted(mapping):
@@ -451,10 +452,6 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # module that reading refuses is named as not written rather than read as a projection that ran (issue #508).
     input_gain_written: dict[str, dict] = {}
     input_not_read: dict[str, str] = {}
-    # A bias under an input-side name is not read as part of the input side: the projection acts on the columns of
-    # the weight, and the bias term passes unchanged, so the path copied it as it is stored (issue #262, issue #508,
-    # review round 1).
-    input_bias_kept: dict[str, str] = {}
     for shard in sorted(set(mapping.values())):
         held = by_shard[shard]
         # A router row the record names lives on a shard this path would otherwise copy, because the strengths do

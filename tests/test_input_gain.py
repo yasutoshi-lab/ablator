@@ -81,18 +81,20 @@ def olmo2():
 
 
 def test_the_path_is_classified_per_family():
-    """Qwen2 reads through an RMSNorm, Gemma1 through the same form with a `1 + weight` gain, and Gemma3 and OLMo2
-    put their norm after the sublayer, so the attention reads the residual directly. The classification names which
-    evidence decided each (issue #508, issue #243, issue #380)."""
+    """Qwen2 reads through an RMSNorm, Gemma1 through the same form with a `1 + weight` gain, and Gemma3 puts a
+    norm before its attention as well as after the sublayer. OLMo2 hands the residual straight to the projection.
+    The classification names which evidence decided each (issue #508, issue #243, issue #380, issue #508 review
+    round 1)."""
     name = "model.layers.0.self_attn.q_proj"
 
     q = classify_input_paths(qwen(), [name], 8)[name]
     assert q["reading"] == "rms_gain"
     assert "the family table this code puts for qwen2" in q["read_from"]
     assert "run on a vector of ones" in q["gain_read_from"]
-    # The check's record names the answer it got, not just the check it ran.
-    assert q["path_read_as"] and "the module's input is the same tensor the norm input_layernorm answered" in \
-        q["path_read_as"]
+    # The check's record names the answer it got, not just the check it ran, and names the norm by the path the
+    # model holds it under.
+    assert q["path_read_as"] and "the module's input is the same tensor the norm model.layers.0.input_layernorm " \
+        "answered" in q["path_read_as"]
 
     model = gemma1()
     g = classify_input_paths(model, [name], 8)[name]
@@ -205,7 +207,7 @@ def test_the_path_check_runs_one_forward_for_every_module_it_named():
         entries = classify_input_paths(qwen(), names, 8)
     finally:
         input_gain.read_paths_on = original
-    assert seen["calls"] == 1 and seen["checks"] == names, seen
+    assert seen["calls"] == 1 and seen["checks"] == sorted(names), seen
     assert all(entries[n]["reading"] == "rms_gain" and "the one CPU forward" in entries[n]["path_read_as"]
                for n in names)
 
