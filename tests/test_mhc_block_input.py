@@ -2278,7 +2278,7 @@ def test_a_nonlinear_forward_on_the_weight_is_not_read_as_the_projection(tiny_mo
     assert entry["observed_at_the_forward"]["all_one"] is True, entry
     assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
     assert "TinyNonzeroTermLinear" in entry["mean"]["read_as"], entry
-    assert "read its forward as the linear operation the projection assumes" in entry["mean"]["read_as"], entry
+    assert "not the linear operation the projection assumes" in entry["mean"]["read_as"], entry
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
 
@@ -2288,7 +2288,7 @@ def test_a_nonlinear_forward_on_the_weight_is_not_read_as_the_projection(tiny_mo
     entry2 = read2["mixing_named_by"][0]
     assert entry2["observed_at_the_forward"]["all_one"] is True, entry2
     assert entry2["mean"]["projection_commutes_with_the_mean"] is None, entry2
-    assert "TinyNonzeroTermLinear" in entry2["mean"]["read_as"], entry2
+    assert "answers with TinyNonzeroTermLinear's own forward" in entry2["mean"]["read_as"], entry2
 
 
 def test_the_record_read_a_none_buffer_as_nothing_and_keeps_it(tiny_model_and_tokenizer):
@@ -2302,7 +2302,7 @@ def test_the_record_read_a_none_buffer_as_nothing_and_keeps_it(tiny_model_and_to
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     entry = read["mixing_named_by"][0]
     state = {name: (params, buffers) for name, module, params, buffers in entry["path_state_read_at"]}
-    assert all(version is None for version in state["stream_stat"][1].values()), state
+    assert all(read[1] is None for read in state["stream_stat"][1].values()), state
     assert state["stream_stat"][1], state
     assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read

@@ -314,7 +314,11 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
     # something else than `F.linear` on its weight — a subclass that puts a nonlinear operation in its own forward —
     # is not read as the same intervention: the probe perturbs the module's output, which establishes the path
     # after the output, not that the rank-1 change on the weight produces that output (issue #200, review round 27).
-    if type(block_entry["mixer"]) is not nn.Linear:
+    # The projection assumes the module answers with `nn.Linear`'s own operation on its weight. A module that
+    # answers with anything else — a subclass that puts a nonlinear term in its forward — is not read as the same
+    # intervention: the probe perturbs the module's output, which establishes the path after the output, not that
+    # the rank-1 change on the weight produces the output the norm sees (issue #200, review round 27).
+    if getattr(block_entry["mixer"].forward, "__func__", None) is not nn.Linear.forward:
         return {
             "put_by": block_entry["mixer_name"],
             "weights_read_from": path,
@@ -322,10 +326,10 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
             "projection_commutes_with_the_mean": None,
             "read_at_the_forward": observed["read_as"],
             "read_as": ("the row matched the mean of this module's outputs at the forwards the run read, but the "
-                        f"module named as the mixer is a {type(block_entry['mixer']).__name__}, and the run cannot "
-                        "read its forward as the linear operation the projection assumes, so writing the rows of "
-                        "its weight is not read as writing the output the norm sees. The equivalence is not named "
-                        "here (issue #200, review round 27)"),
+                        f"module named as the mixer answers with {type(block_entry['mixer']).__name__}'s own "
+                        "forward, not the linear operation the projection assumes, so writing the rows of its "
+                        "weight is not read as writing the output the norm sees. The equivalence is not named here "
+                        "(issue #200, review round 27)"),
         }
     if topology is None or not topology.get("read_as_linear"):
         return {
