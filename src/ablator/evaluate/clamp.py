@@ -644,13 +644,14 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     # the tokens the set put and not on a left pad or a stopped row's pad steps (issue #479).
     position_handle = None
     if model is not None and hasattr(model, "register_forward_pre_hook"):
-        # The end tokens a row stops on: the tokenizer's and the generation config's, which can name several.
-        eos_ids: set[int] = set()
-        for source in (getattr(tokenizer, "eos_token_id", None),
-                       getattr(getattr(model, "generation_config", None), "eos_token_id", None)):
-            for value in (source if isinstance(source, (list, tuple)) else [source]):
-                if value is not None:
-                    eos_ids.add(int(value))
+        # The end tokens a row stops on are the ones `model.generate` stops on: the generation config's, which can
+        # name several. The run's generation names no other, and a tokenizer end token the config does not name is
+        # an ordinary token the row goes on after (PR #525 review round 2).
+        config = getattr(model, "generation_config", None)
+        source = (getattr(config, "eos_token_id", None) if config is not None
+                  else getattr(getattr(model, "config", None), "eos_token_id", None))
+        eos_ids = {int(value) for value in (source if isinstance(source, (list, tuple)) else [source])
+                   if value is not None}
 
         def read_positions(_module, args, kwargs):
             ids = kwargs.get("input_ids", args[0] if args else None)
