@@ -29,6 +29,17 @@ def language_of_set(set_name: str, named: str | None) -> str:
     code = set_name.rsplit("_", 1)[-1] if set_name else ""
     return code if code in KeywordJudge.PATTERNS_BY_LANGUAGE else (named or "en")
 
+
+def language_of_set_named_by(set_name: str, named: str | None) -> str:
+    """Which side decided the language `language_of_set` returns: the set name, the flag, or the default (issue #498)."""
+    code = set_name.rsplit("_", 1)[-1] if set_name else ""
+    if code in KeywordJudge.PATTERNS_BY_LANGUAGE:
+        return f"the language the set name carries ({code})"
+    if named:
+        return f"the flag the call named ({named}); the set name carries no language"
+    return ("the default (en): the set name carries no language and the call named none, the way every recorded "
+            "run did (issue #145)")
+
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 # The fixed 5-class schema (docs/evaluation.md 7-A-2). The order is the order the distribution is
 # printed in, so two arms' distributions line up row by row (issue #47).

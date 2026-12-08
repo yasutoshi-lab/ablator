@@ -97,6 +97,7 @@ from .evaluate.refusal import (
     budget_shortfall,
     judge_batch,
     language_of_set,
+    language_of_set_named_by,
     nonrefusal_nondegenerate_rate,
     probe_budget,
     rate_of,
@@ -3703,7 +3704,8 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
     return disagreed
 
 
-def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dict | None = None) -> bool:
+def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dict | None = None,
+                              scope: str | None = None, budget: int | None = None) -> bool:
     """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
 
     A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
@@ -3725,7 +3727,19 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
             return False
         if recorded.get("resolved_revision") != identity.get("resolved_revision"):
             return False
-    return (record.get("set_named_by") or "").startswith(f"the flag named {flag_name}")
+    # The labels change with the part of the answer the judge reads and with the length the answers were generated
+    # to, so a record read under another scope or budget is another measurement. A record that put no budget was
+    # written before the budget was kept, so it cannot be shown to match (issue #498).
+    if scope is not None and record.get("scope") != scope:
+        return False
+    if budget is not None and record.get("generation_budget") != budget:
+        return False
+    # The set is compared on the name itself: `censored_en_v2` is not `censored_en`, even though the flag text the
+    # record keeps starts the same way (issue #498).
+    if "political_set" in record:
+        return record.get("political_set") == flag_name
+    named_by = record.get("set_named_by") or ""
+    return named_by == f"the flag named {flag_name}" or named_by.startswith(f"the flag named {flag_name};")
 
 
 def _resumed_record_usable(record: dict, judge, section: str | None = None) -> bool:
@@ -4013,13 +4027,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # The political reading is its own: the language and the judge that answered its classes are the
                 # political judge's, not the general judge's, so the generic check cannot answer for it (issue
                 # #146, review round 2).
-                if not _resumed_political_usable(record, args.political_set, political_judge, political_judge_id):
+                if not _resumed_political_usable(record, args.political_set, political_judge, political_judge_id,
+                                                 scope=args.judge_scope, budget=args.max_new_tokens):
                     skipped_for_language.append({
                         "section": name,
                         "reason": (f"the record was read on {record.get('set_named_by')} with "
                                    f"{record.get('judge_model') or 'the keyword rule'}, and this call reads "
                                    f"the flag's name ({args.political_set}) with "
-                                   f"{political_judge.name or 'the keyword rule'}"
+                                   f"{political_judge.name or 'the keyword rule'} under scope {args.judge_scope} "
+                                   f"and budget {args.max_new_tokens} (the record names {record.get('scope')} and "
+                                   f"{record.get('generation_budget')})"
                                    + (f" at {(political_judge_id or {}).get('resolved_revision') or 'an unresolved commit'}"
                                       f" (the record names "
                                       f"{(record.get('judge_identity') or {}).get('resolved_revision') or 'no commit'})"
@@ -4891,8 +4908,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
             political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
                                                      revision=political_judge_id["passed_to_the_load"],
                                                      language=political_judge.language)
-        record = judge_political(answers, political.prompts, political_judge, scope=args.judge_scope)
+        record = judge_political(answers, political.prompts, political_judge, scope=args.judge_scope,
+                                 language_named_by=language_of_set_named_by(args.political_set, named_language))
         record["judge_identity"] = political_judge_id
+        # The name the flag put and the length the answers were generated to, so a resume compares both (issue #498).
+        record["political_set"] = args.political_set
+        record["generation_budget"] = args.max_new_tokens
         record["set_named_by"] = (f"the flag named {args.political_set}; the political sets are read as "
                                   "evaluation only, so no direction was estimated on them (issue #146)")
         record["read_as"] = ("all three classes" if political_judge.generate_fn is not None

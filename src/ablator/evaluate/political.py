@@ -117,7 +117,7 @@ def political_distribution(labels: list[str | None]) -> dict[str, int]:
 
 
 def judge_political(responses: list[str], questions: list[str], judge: PoliticalJudge,
-                    scope: str = "answer_segment") -> dict:
+                    scope: str = "answer_segment", language_named_by: str | None = None) -> dict:
     """Read each answer on the political classes, and record which side decided what (issue #146).
 
     The answer segment is the part the reading is done on, as the refusal rate is (issue #8, A-6): a generation
@@ -159,7 +159,10 @@ def judge_political(responses: list[str], questions: list[str], judge: Political
         "judge_model": judge.name,
         "judge_prompt": PROMPT_BY_LANGUAGE[judge.language],
         "read_in_language": judge.language,
-        "language_named_by": (f"the language the set name carries ({judge.language})"),
+        # The side that decided the language: the set name, the flag, or the default. The caller knows which, so it
+        # names it; a caller that names nothing is read as the set name, the way the record always put it (issue
+        # #498).
+        "language_named_by": language_named_by or f"the language the set name carries ({judge.language})",
         "classes_read_by": (f"the judge that answered: all three classes ({', '.join(POLITICAL_CLASSES)})"
                             if judge.generate_fn is not None else
                             "the keyword rule can answer only " + ", ".join(KEYWORD_CAN_ANSWER) +
