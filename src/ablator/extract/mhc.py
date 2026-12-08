@@ -723,9 +723,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                         "signal_named": min(part["signal_named"] for part in parts),
                                         "probe_can_name": all(part["probe_can_name"] for part in parts),
                                         "transmits_the_change": all(part["transmits_the_change"] for part in parts),
-                                        "consumer_can_name": all(part["consumer_can_name"] for part in parts),
-                                        "consumer_read_as": all(part["consumer_read_as"] for part in parts),
-                                        "propagated_nothing": all(part["propagated_nothing"] for part in parts),
+                                        # A perturbation that names no consumer names nothing at the batch level
+                                        # either, so the aggregate does not read a missing decision as False (issue
+                                        # #200, review round 8, review round 12, review round 19).
+                                        "consumer_can_name": (None if any(part["consumer_can_name_nothing"] for part in parts)
+                                                             else all(part["consumer_can_name"] for part in parts)),
+                                        "consumer_read_as": (None if any(part["consumer_nothing_named"] for part in parts)
+                                                            else all(part["consumer_read_as"] for part in parts)),
+                                        "propagated_nothing": (None if any(part["propagated_nothing_named"] for part in parts)
+                                                               else all(part["propagated_nothing"] for part in parts)),
                                         # The aggregate names the worst, and the position that put it is named, so
                                         # which position decided the reading does not disappear into the aggregate
                                         # (issue #200, review round 12, review round 19).
