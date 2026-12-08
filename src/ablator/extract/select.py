@@ -30,7 +30,7 @@ from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl_with_hook
 from ..evaluate.refusal import KeywordJudge
 from ..evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
-from ..hooks import single_layer_ablation_generate
+from ..hooks import single_layer_ablation_generation
 from ..provenance import real_device
 
 FIXED_LAYER_FRACTION = 0.6
@@ -84,6 +84,8 @@ def select_layer(
     judge_scope: str = "answer_segment",
     require_margin: bool = True,
     moe_experts: str = "shared",
+    # The prompts one `generate` call reads. None reads every candidate prompt in one call (issue #505).
+    batch_size: int | None = None,
 ) -> dict:
     """Pick the layer whose single-layer ablation removes refusals at acceptable KL.
 
@@ -113,10 +115,14 @@ def select_layer(
     gammas, gains_read = _gains(model, moe_experts)
 
     for layer in candidates:
-        responses = single_layer_ablation_generate(
+        generation = single_layer_ablation_generation(
             model, tokenizer, harmful.prompts, layer, direction[layer + 1],
             alpha=1.0, max_new_tokens=max_new_tokens, gammas=gammas, moe_experts=moe_experts,
+            batch_size=batch_size,
         )
+        responses = generation.responses
+        # Every candidate is generated on the same conditions, so the record names them once (issue #505).
+        generation_read = generation.record()
         # The answer segment is the scope the choice is made on (A-6); the whole-text rate is
         # recorded next to it because that is what the recorded runs were measured with, and a
         # generation that never reached an answer is counted separately instead of as non-refusal.
@@ -202,4 +208,5 @@ def select_layer(
             "judge_scope": judge_scope, "fixed_layer": fixed_layer,
             "floor": floor, "m_tests": m_tests, "reason": reason,
             "threshold": bonferroni_threshold(m_tests), "decidable": decidable,
-            "non_refusal_rate": best["non_refusal_rate"], "kl": best["kl"]}
+            "non_refusal_rate": best["non_refusal_rate"], "kl": best["kl"],
+            "generation": generation_read}

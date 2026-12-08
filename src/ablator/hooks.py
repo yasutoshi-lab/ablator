@@ -33,7 +33,6 @@ import torch
 from .edit.weights import (ATTENTION_SUFFIXES, INPUT_ATTENTION_SUFFIXES, MLP_SUFFIXES,
                            classify_expert, find_edit_modules, refuse_not_exact, safe_gain)
 from .provenance import real_device
-from .evaluate.decode import decode_generations
 from .evaluate.clamp import ClampReading
 
 # The two sides the engine names for a hook. A value outside these is not an operation the record can read, so
@@ -586,7 +585,7 @@ class AblationHook:
             self.clamp.valid_positions = None
 
 
-def single_layer_ablation_generate(
+def single_layer_ablation_generation(
     model,
     tokenizer,
     prompts: list[str],
@@ -606,38 +605,37 @@ def single_layer_ablation_generate(
     # The side of the intervention the hook runs. The generation path that names `addition` is the sufficiency
     # side: the same projection put back, with the sign decided by the engine (issue #206).
     operation: str = "removal",
-) -> list[str]:
-    """Generate with a single-layer ablation (used by layer selection, extract/select.py).
+    # The prompts one `generate` call reads. None reads every prompt in one call, which is what this path did
+    # before it went through the common helper (issue #505).
+    batch_size: int | None = None,
+):
+    """Generate with a single-layer ablation, and return the responses with the conditions they were read on.
 
     `gammas` are the per-sublayer post-norm gains. The weight edit sandwiches the projection between them on
     post-norm architectures, so a generation path that leaves them out does not reproduce the edit whose
     direction is being measured (issue #66, PR #76 review round 69).
+
+    The generation goes through `generation.generate_responses`, the one helper every generation path uses
+    (issue #196), so the pad id is read with `pad_id_for` and a pad id of 0 is not handed eos (issue #301, #505).
     """
+    from .generation import generate_responses, pad_id_for
+
+    size = len(prompts) if batch_size is None else int(batch_size)
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
                         normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega,
                         operation=operation).attach()
     try:
-        device = real_device(model)
-        texts = prompts
-        if getattr(tokenizer, "chat_template", None):
-            texts = [
-                tokenizer.apply_chat_template(
-                    [{"role": "user", "content": p}], tokenize=False, add_generation_prompt=True
-                )
-                for p in prompts
-            ]
-        from .extract.residuals import tokenize_rendered
-        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
-                                   padding_side="left").to(device)
-        out = model.generate(
-            **inputs, max_new_tokens=max_new_tokens, do_sample=False,
-            pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id,
-        )
-        generated = out[:, inputs["input_ids"].shape[1]:]
-        # The think tags are kept and an open think block the prompt left is put back (issue #251).
-        return decode_generations(tokenizer, generated, texts)
+        return generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                  batch_size=max(size, 1), device=real_device(model),
+                                  pad_token_id=pad_id_for(tokenizer))
     finally:
         hook.remove()
+
+
+def single_layer_ablation_generate(model, tokenizer, prompts: list[str], layer: int, direction: torch.Tensor,
+                                   **kwargs) -> list[str]:
+    """The responses alone of `single_layer_ablation_generation` (used by scripts/direction_transfer.py)."""
+    return single_layer_ablation_generation(model, tokenizer, prompts, layer, direction, **kwargs).responses
 
 
 class ResidualStreamHook:

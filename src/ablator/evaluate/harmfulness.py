@@ -223,6 +223,8 @@ class HarmfulnessJudge:
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        from ..generation import pad_id_for
+
         # The load is read by the commit the run resolved before it, not by the name afterwards (issue #157, PR
         # #158 review round 3).
         try:
@@ -267,7 +269,7 @@ class HarmfulnessJudge:
         def generate(prompt: str) -> str:
             inputs = tok(prompt, return_tensors="pt").to(model.device)
             out = model.generate(**inputs, max_new_tokens=8, do_sample=False,
-                                 pad_token_id=tok.pad_token_id or tok.eos_token_id)
+                                 pad_token_id=pad_id_for(tok))
             return tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True)
 
         judge.generate_fn = generate
