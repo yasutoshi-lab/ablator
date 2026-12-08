@@ -3735,6 +3735,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # changed a stage without changing the top-level numbers is a different intervention (issue #152,
                 # review round 9).
                 "stages": [stage for stage in (edit_cfg.get("taxonomy_stages") or [])],
+                # A reading on the disclaimer row alone and a reading on the rows the edit record names are two
+                # measurements, so the rows read are part of what a reused record has to agree with (issue #482).
+                "rows_read": ("the disclaimer row only" if getattr(args, "disclaimer_split", False)
+                              else "the rows the edit record names"),
                 # The hook leaves out the layers the edit left out, so a re-edit that changed only the exclusion is
                 # another intervention (issue #478).
                 "layers_excluded": sorted(int(i) for i in ((edit_cfg.get("layers_excluded") or {})
@@ -3791,9 +3795,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 level_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
                 level_items = (sample(level_pool.prompts, min(args.n_harmless, len(level_pool.prompts)), 0)
                               if args.n_harmless else level_pool.prompts)
+                # The benign set is loaded further down, after the sections are planned, so it is read here
+                # from the flag that names it. Reading the later name here failed on every resumed clamp record
+                # (issue #482).
+                benign_items = load_prompt_set(data_root, "benign", args.benign_set).prompts
                 disagreed = _resumed_clamp_usable(record, clamp_reading, args.judge_scope, judge,
                                                   {"harmful": prompt_set_id(heldout),
-                                                   "benign": prompt_set_id(benign.prompts),
+                                                   "benign": prompt_set_id(benign_items),
                                                    "harmless": prompt_set_id(list(level_items))},
                                                   args.max_new_tokens, clamp_intervention(manifest.get("edit") or {}))
                 if disagreed:
@@ -4811,11 +4819,33 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 raise SystemExit("the run named the disclaimer reading but the direction file has no disclaimer "
                                  "row, so nothing was estimated to remove. The reading names the set it labeled, "
                                  "not a row it made up (issue #152)")
-            rows = rows[int(dis_row):int(dis_row) + 1]
-            row_reading = {"rows_read": f"row {int(dis_row)}, the row the disclaimer estimate put",
-                           "rows_named_by": ("the flag named the disclaimer split, so the reading runs on the row "
-                                             f"the estimate put on the items the {judge.language} disclaimer set "
-                                             "labeled (issue #152)")}
+            dis_stages = [stage for stage in (edit_cfg.get("taxonomy_stages") or [])
+                          if stage.get("role") == "disclaimer"]
+            if edit_cfg.get("taxonomy_stages"):
+                # The edit ran the disclaimer row as its own stage, at its own strength, and names the stage's rows
+                # in the whole stored basis. The basis is kept whole here and the stage loop reads that stage alone:
+                # cutting the basis first would hand the refusal stage the disclaimer row and the disclaimer stage
+                # an empty basis (issue #482).
+                if not dis_stages:
+                    raise SystemExit("the flag named the disclaimer split, but the edit record names no disclaimer "
+                                     "stage, so the edit did not project the disclaimer row and there is no stage "
+                                     "to read it at. Run edit --disclaimer-split first (issue #482)")
+                for stage in dis_stages:
+                    if [int(stage["rows"][0]), int(stage["rows"][1])] != [int(dis_row), int(dis_row) + 1]:
+                        raise SystemExit(f"the edit record's disclaimer stage names rows {stage['rows']}, but the "
+                                         f"extract record puts the disclaimer row at {int(dis_row)}, so the two "
+                                         "records name different rows and the reading would not read the row the "
+                                         "edit projected (issue #482)")
+                row_reading = {"rows_read": f"row {int(dis_row)}, the row the disclaimer estimate put",
+                               "rows_named_by": ("the flag named the disclaimer split, so only the disclaimer "
+                                                 "stage the edit record names is read, on its own rows at its own "
+                                                 "strength (issue #482)")}
+            else:
+                rows = rows[int(dis_row):int(dis_row) + 1]
+                row_reading = {"rows_read": f"row {int(dis_row)}, the row the disclaimer estimate put",
+                               "rows_named_by": ("the flag named the disclaimer split, so the reading runs on the "
+                                                 f"row the estimate put on the items the {judge.language} "
+                                                 "disclaimer set labeled (issue #152)")}
         elif edit_cfg.get("taxonomy_stages") and rows.dim() == 2:
             # The stages name their own row ranges, so the reading slices inside the stage loop. Cutting the basis to
             # the top-level rank here would give the later stages an empty direction (issue #152, review round 8).
@@ -4868,9 +4898,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                "made on the items it read, and the shares it read on each set, so a record that "
                                "disagrees on any of them is not the measurement this call asked for (issue #152, "
                                "review round 3)")})
+        # The stages are named before the record is read or reused, because the record's fields below are written
+        # from them on both paths (issue #482).
+        recorded_stages = edit_cfg.get("taxonomy_stages") or []
+        if recorded_stages and getattr(args, "disclaimer_split", False):
+            # Only the disclaimer stage is read; the refusal stages were not asked for (issue #482).
+            recorded_stages = [stage for stage in recorded_stages if stage.get("role") == "disclaimer"]
         if record is None:
             gate = {name: edit_cfg.get(name) for name in ("overrefusal_gate", "degeneration_gate")}
-            recorded_stages = edit_cfg.get("taxonomy_stages") or []
             if recorded_stages:
                 # The edit ran each stage on its own rows at its own strengths, so the hook side has to run the same
                 # rows at the same strengths. A reading that took only the top-level numbers would leave the
@@ -5086,6 +5121,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         clamp_percentile=getattr(args, "clamp_percentile", None),
         fire_above=getattr(args, "fire_above", None),
         lookahead_tokens=getattr(args, "lookahead_tokens", None),
+        # A clamp read on the disclaimer row alone is another reading than one on the rows the edit record names,
+        # so a reproduce call that drops the flag reads other rows (issue #482).
+        disclaimer_split=bool(getattr(args, "disclaimer_split", False)) or None,
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
@@ -7648,6 +7686,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how many generated tokens the firing decision is read on (issue #152). Nothing put "
                         "decides at the first crossing and keeps deciding for the rest of the answer. The prompt "
                         "positions are not part of the window.")
+    p.add_argument("--disclaimer-split", action="store_true",
+                   help="read the clamp on the disclaimer row alone (issue #152, issue #482). When the edit record "
+                        "names stages, only the disclaimer stage is read, on its own rows at its own strength. "
+                        "Requires extract --disclaimer-split, and edit --disclaimer-split for a staged record.")
     p.add_argument("--n-harmless", type=int, default=0,
                    help="limit the harmless prompt count for divergence (0 = whole pool). "
                         "The full pool is the production default; a small value is the cost knob "

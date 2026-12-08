@@ -126,6 +126,8 @@ INPUTS: dict[str, set[str]] = {
             # A reproduce call that drops the clamp conditions reads different rows and a different level, so the
             # share it writes is not the one the record holds (issue #152).
             "clamp_percentile", "fire_above", "lookahead_tokens",
+            # The clamp read on the disclaimer row alone reads other rows than the edit record names (issue #482).
+            "disclaimer_split",
             "data_root", "device", "edited_device",
             # The eval event puts these under the flag's own name. A name outside this set is no longer restored
             # (issue #473), so the ones a run read its sets and its model through are named here.

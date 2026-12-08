@@ -545,6 +545,13 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
     """
     from ..hooks import AblationHook
 
+    if direction.dim() == 2 and int(direction.shape[0]) == 0:
+        # A basis with no row has no direction to project onto, so the hook would fail on its first forward. It is
+        # refused by name before any hook is put on the model (issue #482).
+        raise ValueError("the clamp reading was given a basis with no row, so there is no direction to read the "
+                         "component on. The rows a stage names are cut from the whole stored basis, so an empty "
+                         "slice means the rows were cut twice or the record names rows the file does not hold "
+                         "(issue #482)")
     layers = [int(layer) for layer in layers]
     if hook is None:
         # The strength the record names for each module is put on the hook, so the reading runs the intervention
