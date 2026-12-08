@@ -93,8 +93,18 @@ def ablator_commit() -> str:
     A run is made from main, and the card names this commit as the version the weights were made with. The
     package version alone does not name the code, since it is not bumped on every merge. An install that is not a
     git checkout names no commit.
+
+    git finds the repository by walking up from the package, so an install inside another project's checkout
+    would find that project. The commit is named only when that repository is ablator's own: it tracks this
+    package at `src/ablator` (PR #556 review round 8).
     """
-    return _run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"]) or "unknown"
+    package = Path(__file__).resolve().parent
+    top = _run(["git", "-C", str(package), "rev-parse", "--show-toplevel"])
+    if not top or Path(top).resolve() / "src" / "ablator" != package:
+        return "unknown"
+    if not _run(["git", "-C", str(package), "ls-files", "--error-unmatch", "__init__.py"]):
+        return "unknown"
+    return _run(["git", "-C", str(package), "rev-parse", "HEAD"]) or "unknown"
 
 
 def os_name(release: Path = Path("/etc/os-release")) -> str:

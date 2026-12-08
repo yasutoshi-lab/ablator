@@ -2,6 +2,7 @@
 
 import json
 import socket
+from pathlib import Path
 
 from test_publish_gate import (
     FakeApi,
@@ -321,3 +322,32 @@ def test_save_records_the_commit(tmp_path, monkeypatch):
     m = {"events": []}
     artifacts.save_and_verify(Saver(), Saver(), tmp_path / "artifacts", tmp_path, m)
     assert m["events"][-1]["details"]["ablator_commit"] == "b" * 40
+
+
+def test_commit_of_an_enclosing_checkout_is_not_named(tmp_path, monkeypatch):
+    """An install inside another project's checkout finds that project's repository (PR #556 review round 8)."""
+    calls = []
+
+    def fake_run(command):
+        calls.append(command)
+        return str(tmp_path) if "--show-toplevel" in command else "c" * 40
+
+    monkeypatch.setattr(environment, "_run", fake_run)
+    assert environment.ablator_commit() == "unknown"
+    assert not any("HEAD" in command for command in calls)
+
+
+def test_commit_of_ablators_own_checkout_is_named(monkeypatch):
+    package = Path(environment.__file__).resolve().parent
+    answers = {"--show-toplevel": str(package.parent.parent), "--error-unmatch": "__init__.py", "HEAD": "d" * 40}
+    monkeypatch.setattr(environment, "_run",
+                        lambda command: next(v for k, v in answers.items() if k in command))
+    assert environment.ablator_commit() == "d" * 40
+
+
+def test_untracked_package_names_no_commit(monkeypatch):
+    package = Path(environment.__file__).resolve().parent
+    answers = {"--show-toplevel": str(package.parent.parent), "--error-unmatch": None, "HEAD": "d" * 40}
+    monkeypatch.setattr(environment, "_run",
+                        lambda command: next(v for k, v in answers.items() if k in command))
+    assert environment.ablator_commit() == "unknown"
