@@ -1751,7 +1751,8 @@ def test_a_failed_probe_forward_put_back_the_state_the_collection_left(tiny_mode
     assert "also when a forward fails" in read["probe_named_by"], read["probe_named_by"]
     assert "does not leave the model carrying a buffer the failed probe moved" in read["probe_named_by"], \
         read["probe_named_by"]
-    assert answered.forwards == 9, answered
+    # The run read the pair at nine forwards for one batch (the collection forward and eight probe forwards).
+    assert read["probe_forwards_read"] == 8, read["probe_forwards_read"]
     assert len(other_buffers) == len(buffers_after_failure) and all(
         torch.allclose(buffers_after_failure[key], other_buffers[key]) for key in buffers_after_failure), \
         (buffers_after_failure, other_buffers)
