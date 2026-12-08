@@ -735,6 +735,8 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         license = {"read_as": "the run's license names another base than the artifact's", "written_on_card": False}
     base_card = read_base_card(base, revision) if read_base_card and base is not None else None
     named = hub_card.license_from_card(base_card)
+    if named:
+        named = hub_card.resolve_license_link(named, base, revision)
     if not license.get("written_on_card") and named:
         # The run named no license, and the base's own card does: that is the license the derived model inherits
         # (issue #547).

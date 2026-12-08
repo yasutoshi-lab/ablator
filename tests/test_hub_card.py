@@ -351,3 +351,19 @@ def test_untracked_package_names_no_commit(monkeypatch):
     monkeypatch.setattr(environment, "_run",
                         lambda command: next(v for k, v in answers.items() if k in command))
     assert environment.ablator_commit() == "unknown"
+
+
+def test_a_relative_license_link_opens_the_base_repository(tmp_path):
+    """PR #556 review round 9: `LICENSE` on the derived page would open the derived repository's file."""
+    card = "---\nlicense: other\nlicense_name: fixture-license\nlicense_link: LICENSE\n---\n\n# Fixture base\n"
+    _, _, m = run(tmp_path, license=None, base_card=card)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    link = f"https://huggingface.co/{m['model']}/blob/{'f' * 40}/LICENSE"
+    assert f"license_link: {link}" in ja.split("---")[1]
+    assert f"({link})" in ja
+
+
+def test_file_urls_are_masked():
+    """PR #556 review round 9: the path inside a file URL is a local path too."""
+    text, count = hub_card.redact("source: file:///home/user/model and https://example.org/a/b")
+    assert "/home/user" not in text and "https://example.org/a/b" in text and count == 1

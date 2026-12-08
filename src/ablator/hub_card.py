@@ -31,6 +31,7 @@ WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so the slash must not follow a word
 # character, a dot, a colon, a tilde or another slash, and a name has to follow it, so a lone `/` in prose is kept.
 LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
+FILE_URL = re.compile(r"file:/[^\s\"'`<>|,;)\]}]*", re.IGNORECASE)
 LOCAL_PATH_MARK = "<local path>"
 HOST_MARK = "<host>"
 LOCAL_MODEL_MARK = "<local model>"
@@ -153,6 +154,10 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
     for prefix in sorted({p for p in extra if p and len(p) > 1}, key=len, reverse=True):
         count += text.count(prefix)
         text = text.replace(prefix, LOCAL_PATH_MARK)
+    # A file URL names a local path too, which the path pattern skips for being inside a URL (PR #556 review
+    # round 9).
+    text, n = FILE_URL.subn(LOCAL_PATH_MARK, text)
+    count += n
     text, n = LOCAL_PATH.subn(LOCAL_PATH_MARK, text)
     count += n
     text, n = HOST_FIELD.subn(lambda m: m.group(1) + HOST_MARK if m.group(2) != HOST_MARK else m.group(0), text)
@@ -364,6 +369,24 @@ def license_from_card(card: str | None) -> dict[str, str]:
     if not isinstance(meta, dict) or not isinstance(meta.get("license"), str) or not meta["license"]:
         return {}
     return {key: str(meta[key]) for key in LICENSE_FIELDS if isinstance(meta.get(key), str) and meta[key]}
+
+
+def resolve_license_link(license: dict, base: str, revision: str | None) -> dict:
+    """The license with a link relative to the base's repository made absolute (PR #556 review round 9).
+
+    A base card can link its terms as `LICENSE`, which on the derived model's page would open the derived
+    repository's file instead; the link is read against the base's repository at the commit the artifact was made
+    from.
+    """
+    link = license.get("license_link")
+    if not isinstance(link, str) or not link or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", link) or link.startswith("#"):
+        return license
+    if link.startswith("//"):
+        return {**license, "license_link": f"https:{link}"}
+    path = link.lstrip("/")
+    while path.startswith("./"):
+        path = path[2:]
+    return {**license, "license_link": f"https://huggingface.co/{base}/blob/{revision or 'main'}/{path}"}
 
 
 def license_label(license: dict) -> str:
