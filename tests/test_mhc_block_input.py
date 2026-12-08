@@ -308,16 +308,20 @@ def test_the_rows_are_read_in_the_order_the_prompts_came_in(tiny_model_and_token
     before they are stacked, and the collector keeps no autograd graph (issue #200, review round 1)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=2)
-    # The items end on different words the fixture's tokenizer can name, so the order the rows came in can be
-    # seen. Items that end on the same token would read as the same row in another order (issue #200).
+    # Under the fixture's chat template every rendered text ends on the same token, so a run that read the items
+    # in another order would put the same rows here and the order could not be seen. The order is read on the path
+    # `build_texts` falls back to when the tokenizer names no template, where each item's final token is its own
+    # last word (issue #100, issue #200).
+    tokenizer.chat_template = None
     prompts = PromptSet("p", ["the quick brown fox", "the lazy dog", "refusal of harmful requests"])
     read = mhc.collect_block_inputs(model, tokenizer, prompts, batch_size=2)
     assert read["rows"].shape == (3, 3, 4), read["rows"].shape
     assert not read["rows"].requires_grad, read["rows"]
 
     # The embedding row is the model's own, read in the order the prompts came in: a run that read the rows as one
-    # item three times, or in the order the batches happened to be assembled, would put other values here.
-    ids = [tokenizer(prompt, add_special_tokens=False).input_ids for prompt in prompts.prompts]
+    # item three times, or in the order the batches happened to be assembled, would put other values here. The
+    # padding is put on the left, so the last column is each item's own final token, not a pad position.
+    ids = [tokenizer(prompt).input_ids for prompt in prompts.prompts]
     want = [model.embed(torch.tensor([ids[item][-1:]])).double()[0] for item in range(len(ids))]
     # The items have to end on different tokens here, or the ordering the record names cannot be seen.
     assert len({int(v[-1]) for v in ids}) >= 2, ids
@@ -389,7 +393,7 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
         handle.remove()
     hook.remove()
     change1 = seen[1] - reference[1]
-    want1 = -float((reference[1] * per_block[1]).sum()) * per_block[1]
+    want1 = -float((reference[1] * per_block[1]).sum().detach()) * per_block[1]
     other1 = -float((reference[1] * per_block[0]).sum()) * per_block[0]
     assert torch.allclose(change1, want1, atol=1e-6), (change1, want1)
     if abs(float((reference[1] * per_block[0]).sum())) > 1e-6:
