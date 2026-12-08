@@ -371,7 +371,7 @@ def test_the_edit_the_hook_and_the_pair_run_the_same_reading():
 
     model = Stub()
     name = "model.layers.0.self_attn.q_proj"
-    hook = AblationHook(model, [0], r, {0: 0.0}, input_alphas={0: alpha}, targets="in", input_gains={name: gain},
+    hook = AblationHook(model, [0], r, {0: 0.0}, input_alphas={0: alpha}, targets="out+qkv", input_gains={name: gain},
                         input_gain_by_name={"model.layers.0.self_attn.q_proj": {"reading": "rms_gain"}})
     x = torch.ones(1, 3, hidden, dtype=torch.float32)
     z = x * gain.unsqueeze(0) / (x.pow(2).mean(dim=-1, keepdim=True) ** 0.5)
@@ -524,7 +524,7 @@ def test_the_hook_record_names_the_path_it_ran_its_projection_on():
     model = Stub()
     name = "model.layers.0.self_attn.q_proj"
     gain = torch.full((8,), 0.5)
-    hook = AblationHook(model, [0], unit(torch.ones(8)), {0: 0.5}, targets="in", input_alphas={0: 0.5},
+    hook = AblationHook(model, [0], unit(torch.ones(8)), {0: 0.5}, targets="out+qkv", input_alphas={0: 0.5},
                         input_gains={name: gain},
                         input_gain_by_name={name: {"reading": "rms_gain", "read_from": "the norm read on a vector "
                                                          "of ones", "gain_min": 0.5, "gain_max": 0.5,
@@ -536,7 +536,7 @@ def test_the_hook_record_names_the_path_it_ran_its_projection_on():
     assert entry["applied"] is True and entry["reading"] == "rms_gain"
     assert "ran its projection through it" in entry["read_as"]
 
-    direct = AblationHook(model, [0], unit(torch.ones(8)), {0: 0.5}, targets="in", input_alphas={0: 0.5},
+    direct = AblationHook(model, [0], unit(torch.ones(8)), {0: 0.5}, targets="out+qkv", input_alphas={0: 0.5},
                           input_gain_by_name={name: {"reading": "residual_direct", "read_from": "the family table",
                                                      "gain_min": None, "gain_max": None, "condition": None,
                                                      "applied": False, "read_as": "no gain was read here"}})
@@ -563,14 +563,16 @@ def test_a_check_the_run_asked_for_but_could_not_run_refuses_the_gain_on_auto():
 
     # The run that named no check is the opt-out: the path is named as not read, and the mode the flag put is named
     # on the same line.
+    # The opt-out keeps the gain it read; what changes is that the path was not verified, and the mode the flag put
+    # is named on the same line.
     opted_out = classify_input_paths(model, [name], 8, mode="ignore")[name]
-    assert opted_out["reading"] == "unreadable"
+    assert opted_out["reading"] == "rms_gain" and opted_out["applied"] is False
     assert "the path between them was not read" in opted_out["read_as"] and "named `ignore`" in opted_out["read_as"]
 
     # The direct read never ran the check, so it is not the reading the search should take: on the same model it
     # still names a gain, and the classification that ran the check names nothing.
     assert name in input_gains_for(model, [name], 8, "auto")
-    modules = find_edit_modules(model, "shared", targets="in", input_gain_mode="auto", path_check=True)
+    modules = find_edit_modules(model, "shared", targets="out+qkv", input_gain_mode="auto", path_check=True)
     assert gains_from_record(model, modules, modules.get("attn_in") or []) == {}
     refused = (modules.get("input_gain") or {}).get("refused") or {}
     assert name in refused and "meta parameter" in refused[name]
@@ -590,7 +592,7 @@ def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check()
     def new_search(m, **kw):
         base = dict(kernel_weights=torch.ones(1), harmful_dev=PromptSet("h", ["p1"]),
                     harmless=PromptSet("l", ["p1"]), benign=PromptSet("b", ["p1"]),
-                    targets="in", max_new_tokens=4, batch_size=1)
+                    targets="out+qkv", max_new_tokens=4, batch_size=1)
         base.update(kw)
         return StrengthSearch(m, None, **base)
 
@@ -606,7 +608,8 @@ def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check()
     # trial runs the formula issue #144 wrote.
     search = new_search(model, input_gain_mode="ignore")
     assert search.input_gains == {}
-    assert search.input_gain_by_name[name]["reading"] == "unreadable"
+    assert search.input_gain_by_name[name]["reading"] == "rms_gain" and \
+           "not read" in search.input_gain_by_name[name]["read_as"]
 
     # On a model the check can answer, the search's gains are the classification's applied ones.
     plain = qwen()
