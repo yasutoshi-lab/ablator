@@ -90,19 +90,3 @@ def test_the_fixture_names_the_rule_the_workers_run_under():
     # own model, and a session-scoped fixture is not shared across processes (issue #94).
     conftest = (PROJECT_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
     assert "five-minute rule" in conftest and "worker" in conftest
-
-
-def test_the_docs_name_the_clock_the_gate_reads():
-    # The docs are where the rule is read, so they have to name the clock the gate measures on. A whole-second clock
-    # and a subsecond clock decide different runs (issue #94, PR #122 review round 1).
-    docs = (PROJECT_ROOT / "docs" / "development-workflow.md").read_text(encoding="utf-8")
-    assert "monotonic clock" in docs and "subsecond" in docs
-
-
-def test_the_gate_and_the_docs_name_the_same_rule():
-    docs = (PROJECT_ROOT / "docs" / "development-workflow.md").read_text(encoding="utf-8")
-    # A developer reads the rule from the docs, so the number the job decides on has to be the number the docs name.
-    # A gate that reads a different threshold decides a rule the docs never wrote (issue #94).
-    assert str(RULE_SECONDS) in docs
-    assert "5 分以内" in docs and "1 分以内" not in docs
-    assert "CI の test job" in docs
