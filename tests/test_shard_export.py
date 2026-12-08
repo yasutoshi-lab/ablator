@@ -816,12 +816,12 @@ def test_the_shard_path_writes_the_ignored_mode_even_on_a_path_auto_would_refuse
     # The write is the term issue #144 wrote, read on the same function the whole-model path uses.
     from ablator.edit.weights import project_out_columns
 
-    row = direction
+    # The path normalizes the direction and applies the strength the record put on the pass (0.5).
+    row = direction / direction.norm()
     expected = project_out_columns(load_file(base / "model.safetensors")[
-        "model.layers.0.self_attn.q_proj.weight"].to(torch.float32), row, 1.0)
-    got = load_file(tmp_path / "falcon-ignore" / "model.safetensors")[
-        "model.layers.0.self_attn.q_proj.weight"].to(torch.float32)
-    assert torch.allclose(got, expected, atol=1e-4), float((got - expected).abs().max())
+        "model.layers.0.self_attn.q_proj.weight"].to(torch.float32), row, 0.5)
+    got = load_file(tmp_path / "falcon-ignore" / "model.safetensors")["model.layers.0.self_attn.q_proj.weight"]
+    assert torch.equal(got, expected.to(torch.bfloat16)), float((got - expected.to(torch.bfloat16)).abs().max())
 
 
 def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path):
