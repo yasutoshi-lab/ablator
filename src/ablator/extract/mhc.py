@@ -612,7 +612,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                           else None})
                 if not positions:
                     continue
-                probe_pairs[key].setdefault(f"batch {number}", {})[name] = {
+                probe_pairs[key].setdefault(number, {})[name] = {
                     "perturbation": name,
                     "signal_named": min(value["signal_named"] for value in positions),
                     "positions_read": len(positions),
