@@ -51,14 +51,21 @@ GAIN_CONDITION_LIMIT = 100.0
 # layer. A family not listed here is read from the layer's own forward, not guessed (issue #380's rule that a norm
 # name is not read across families). A family the table names as `None` puts no norm before its attention, so the
 # module reads the residual directly.
+#
+# The entries are the ones the decoder layer's own forward puts in front of the attention, read on this
+# transformers (5.26.0) on local-server. A post-norm family can still put a norm before its attention: Gemma 2,
+# Gemma 3 and Gemma 4 apply `input_layernorm` there and only the sublayer's *output* side is read as post-norm, so
+# the input side reads through that norm (issue #508, issue #380). `stablelm` and `ln2` are left out because this
+# code cannot read their form from the source, and `falcon` names only the branch its forward falls back to.
 ATTENTION_INPUT_NORMS: dict[str, str | None] = {
     "llama": "input_layernorm", "mistral": "input_layernorm", "qwen2": "input_layernorm",
     "qwen2_moe": "input_layernorm", "qwen3": "input_layernorm", "qwen3_moe": "input_layernorm",
-    "gemma": "input_layernorm", "phi3": "input_layernorm", "phi": "input_layernorm",
-    "starcoder2": "input_layernorm", "stablelm": "input_layernorm", "ln2": "input_layernorm",
-    # Post-norm families: the attention reads the residual, and the norm it names is the one after the sublayer.
-    "gemma2": None, "gemma3": None, "gemma3_text": None, "gemma4": None, "gemma4_text": None,
-    "olmo2": None, "olmo3": None, "exaone4": None, "glm4": None,
+    "gemma": "input_layernorm", "gemma2": "input_layernorm", "gemma3": "input_layernorm",
+    "gemma3_text": "input_layernorm", "gemma4": "input_layernorm", "gemma4_text": "input_layernorm",
+    "glm4": "input_layernorm", "phi3": "input_layernorm", "phi": "input_layernorm",
+    "starcoder2": "input_layernorm",
+    # Families whose decoder layer hands the residual straight to the attention (read from their forward).
+    "olmo2": None, "olmo3": None, "exaone4": None,
     # A pre-norm family whose norm subtracts the mean: the name is known, the reading is not a diagonal gain.
     "olmo": "input_layernorm", "falcon": "input_layernorm",
 }
@@ -69,8 +76,9 @@ ATTENTION_INPUT_NORMS: dict[str, str | None] = {
 # the edit is refused with the reason (issue #508, issue #380's rule that a norm name is not read across families).
 ATTENTION_INPUT_NORM_FORMS = {
     "llama": "rmsnorm", "mistral": "rmsnorm", "qwen2": "rmsnorm", "qwen2_moe": "rmsnorm",
-    "qwen3": "rmsnorm", "qwen3_moe": "rmsnorm", "gemma": "rmsnorm", "phi3": "rmsnorm",
-    "starcoder2": "rmsnorm", "stablelm": "rmsnorm",
+    "qwen3": "rmsnorm", "qwen3_moe": "rmsnorm", "gemma": "rmsnorm", "gemma2": "rmsnorm",
+    "gemma3": "rmsnorm", "gemma3_text": "rmsnorm", "gemma4": "rmsnorm", "gemma4_text": "rmsnorm",
+    "glm4": "rmsnorm", "phi3": "rmsnorm", "starcoder2": "rmsnorm",
     "olmo": "layernorm", "falcon": "layernorm",
 }
 
@@ -122,7 +130,9 @@ def read_norm_gain(model, norm_name: str, norm, hidden: int) -> tuple[torch.Tens
         return None, f"the norm {norm_name} holds no weight the run can read as a gain"
     gain = _applied_rms_gain(norm, weight)
     if gain is None and weight.device.type == "meta":
-        held = held_tensor(model, norm_name, weight)
+        # The offload hook keeps the value under the name the checkpoint holds, which is the weight's own path, not
+        # the module's (issue #395, PR #434 review round 1).
+        held = held_tensor(model, f"{norm_name}.weight", weight)
         gain = _offloaded_rms_gain(norm, held)
         if gain is not None:
             return gain.detach().to(torch.float32), (f"the norm {norm_name} holds a meta placeholder, and the gain "
@@ -147,18 +157,21 @@ def subtracts_the_mean(norm, weight: torch.Tensor) -> bool:
     return out.numel() == width and bool(torch.allclose(out, torch.zeros_like(out), atol=1e-6))
 
 
-def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str]:
-    """The norm the layer's own forward puts in front of the module, read from the source the class carries, or
-    None and the reason (issue #508).
+def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str, bool]:
+    """The norm the layer's own forward puts in front of the module, the evidence that named it, and whether the
+    reading decided the path (issue #508).
 
     A name is not guessed here: the forward is read for a norm call whose result reaches the module, so a layer
     that calls `input_layernorm` and hands the answer to `q_proj` names that norm, and a layer that hands the
-    residual straight to the projection names none.
+    residual straight to the projection names none with `decided` as True. A reading that could not see the call at
+    all — a forward this code cannot read, or a layer that reaches the projection through an enclosing attention
+    module rather than calling it itself — names nothing and is `decided` as False, so the caller refuses it instead
+    of reading an unknown path as a direct one.
     """
     try:
         source = inspect.getsource(type(layer_module).forward)
     except (TypeError, OSError):
-        return None, "the layer's forward could not be read, so the path is not named"
+        return None, "the layer's forward could not be read, so the path is not named", False
     lines = [line.strip() for line in source.splitlines()]
 
     def resolve(attr_path: str):
@@ -181,7 +194,7 @@ def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str]:
     target = next((c for c in calls if c[2].split(".")[-1] == leaf), None)
     if target is None:
         return None, (f"the layer's forward does not call {leaf}, so the path the module reads is not named from "
-                      "the source")
+                      "the source"), False
     # A norm call that sits inside the module call's arguments is evaluated before the module runs, so it is the
     # input the module reads; a norm call on an earlier line names the same reading through the variable the module
     # is handed. A norm call after the module's own call is not in front of it (issue #508).
@@ -200,11 +213,12 @@ def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str]:
     earlier = [c for c in calls if c[3] == "norm" and c[0] < target[0]]
     feeding = inside or earlier
     if not feeding:
+        # The reading saw the module's own call and saw no norm in front of it: that is a decided direct path.
         return None, (f"the layer's forward calls {leaf} with no norm call before it or in its arguments, so the "
-                      "module reads the residual directly")
+                      "module reads the residual directly"), True
     first = feeding[0] if inside else earlier[0]
     return first[2].split(".")[-1], (f"the layer's own forward, read as a norm call ({first[2]}) that feeds {leaf}"
-                                     f"{', inside its arguments' if inside else ' on an earlier line'}")
+                                     f"{', inside its arguments' if inside else ' on an earlier line'}"), True
 
 
 def decoder_layer_path(name: str) -> str | None:
@@ -222,60 +236,81 @@ def decoder_layer_path(name: str) -> str | None:
     return None
 
 
-def path_was_read_on(model, norm_name: str | None, module_name: str) -> tuple[bool | None, str]:
-    """Whether the module's input is the tensor the norm answered, read by running the model once on CPU with a
-    hook on each side (issue #508).
+def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[bool | None, str]]:
+    """The answer for each path, read by running the model ONCE on CPU with a hook on each side (issue #508).
 
-    The check is what tells a norm from a norm with something else between it and the module: a layer that scales or
-    reshapes the norm's output before the projection reads a path this code cannot name as the norm's gain. None is
-    returned when the model cannot be run here, and the reason names that, so an unread path is not read as a path
-    that matched.
+    `checks` maps a module name to the layer path and the norm name the classification named. One forward answers
+    every path in the dict, so a model with N layers is not run once per projection just to read the paths (issue
+    #508, review round 1). The check is what tells a norm from a norm with something else between it and the
+    module: a layer that scales or reshapes the norm's output before the projection reads a path this code cannot
+    name as the norm's gain. None is returned for a path the forward could not answer, and the reason names that, so
+    an unread path is not read as a path that matched.
     """
-    if norm_name is None:
-        return None, "no norm was named for this module, so there is nothing to compare the input against"
-    layer_path = decoder_layer_path(module_name)
-    if layer_path is None:
-        return None, f"the name {module_name} puts no decoder layer, so the norm it reads through is not read"
-    try:
-        layer = model.get_submodule(layer_path)
-        norm = getattr(layer, norm_name, None)
-        module = model.get_submodule(module_name)
-    except AttributeError:
-        return None, "the module or its norm could not be read under the names the record puts"
-    if norm is None or module is None:
-        return None, f"the layer {layer_path} holds no {norm_name} the run can read"
-    seen: dict[str, Any] = {}
+    out: dict[str, tuple[bool | None, str]] = {}
+    seen_norm: dict[str, Any] = {}
+    seen_input: dict[str, Any] = {}
+    handles: list[Any] = []
+    named: dict[str, str] = {}
 
-    def catch_norm(_m, _i, output):
-        seen["norm_output"] = output if isinstance(output, torch.Tensor) else None
+    def catch_norm(key: str):
+        def hook(_m, _i, output):
+            seen_norm[key] = output if isinstance(output, torch.Tensor) else None
+        return hook
 
-    def catch_input(_m, inputs):
-        seen["module_input"] = inputs[0] if inputs else None
+    def catch_input(module_name: str):
+        def hook(_m, inputs):
+            seen_input[module_name] = inputs[0] if inputs else None
+        return hook
 
-    handles = [norm.register_forward_hook(catch_norm), module.register_forward_pre_hook(catch_input)]
-    try:
-        ids = torch.zeros(1, 1, dtype=torch.long)
-        for param in model.parameters():
-            if param.device.type == "meta":
-                return None, "the model holds a meta parameter, so a forward here answers nothing"
-        with torch.no_grad():
-            model(ids)
-    except Exception as exc:  # a forward this check cannot run is named, not read as a mismatch
-        return None, f"the forward could not be run for the path check ({type(exc).__name__}), so the path is not named"
-    finally:
-        for handle in handles:
-            handle.remove()
-    norm_out, module_in = seen.get("norm_output"), seen.get("module_input")
-    if norm_out is None or module_in is None:
-        return None, "the forward answered no tensor on one side of the path, so the path is not named"
-    if int(norm_out.shape[-1]) != int(module_in.shape[-1]):
-        return None, (f"the norm answered {int(norm_out.shape[-1])} and the module reads {int(module_in.shape[-1])}, "
-                      "so the two are not the same axis")
-    matched = bool(norm_out is module_in)
-    return matched, (f"the one CPU forward the check ran, and the module's input is the same tensor the norm "
-                     f"{norm_name} answered" if matched else
-                     f"the one CPU forward the check ran, and the module's input is not the tensor the norm "
-                     f"{norm_name} answered")
+    for module_name, (layer_path, norm_name) in checks.items():
+        try:
+            layer = model.get_submodule(layer_path)
+            norm = getattr(layer, norm_name, None)
+            module = model.get_submodule(module_name)
+        except AttributeError:
+            out[module_name] = (None, "the module or its norm could not be read under the names the record puts")
+            continue
+        if norm is None or module is None:
+            out[module_name] = (None, f"the layer {layer_path} holds no {norm_name} the run can read")
+            continue
+        key = f"{layer_path}.{norm_name}"
+        named[module_name] = key
+        handles.append(norm.register_forward_hook(catch_norm(key)))
+        handles.append(module.register_forward_pre_hook(catch_input(module_name)))
+
+    if handles:
+        try:
+            if any(param.device.type == "meta" for param in model.parameters()):
+                reason = "the model holds a meta parameter, so a forward here answers nothing"
+                for module_name in named:
+                    out[module_name] = (None, reason)
+                return out
+            with torch.no_grad():
+                model(torch.zeros(1, 1, dtype=torch.long))
+        except Exception as exc:  # a forward this check cannot run is named, not read as a mismatch
+            reason = (f"the one CPU forward the check ran could not be run ({type(exc).__name__}), so the path is "
+                      "not named")
+            for module_name in named:
+                out[module_name] = (None, reason)
+        finally:
+            for handle in handles:
+                handle.remove()
+        for module_name, key in named.items():
+            norm_out, module_in = seen_norm.get(key), seen_input.get(module_name)
+            if norm_out is None or module_in is None:
+                out[module_name] = (None, "the forward answered no tensor on one side of the path, so the path is "
+                                          "not named")
+                continue
+            if int(norm_out.shape[-1]) != int(module_in.shape[-1]):
+                out[module_name] = (None, (f"the norm answered {int(norm_out.shape[-1])} and the module reads "
+                                           f"{int(module_in.shape[-1])}, so the two are not the same axis"))
+                continue
+            matched = bool(norm_out is module_in)
+            out[module_name] = (matched, (f"the one CPU forward the check ran, and the module's input is the same "
+                                          f"tensor the norm {key} answered" if matched else
+                                          f"the one CPU forward the check ran, and the module's input is not the "
+                                          f"tensor the norm {key} answered"))
+    return out
 
 
 def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto",
@@ -290,6 +325,7 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
                          "read as named by the run (issue #508)")
     model_type = (getattr(getattr(model, "config", None), "model_type", None) or "").lower()
     out: dict[str, dict] = {}
+    checks: dict[str, tuple[str, str]] = {}
     for name in names:
         leaf = name.split(".")[-1]
         layer_path = decoder_layer_path(name)
@@ -297,19 +333,29 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
             layer = model.get_submodule(layer_path) if layer_path else None
         except AttributeError:
             layer = None
-        table_name = ATTENTION_INPUT_NORMS.get(model_type, "__not_in_table__")
-        if table_name == "__not_in_table__":
-            norm_name, read_from = norm_before_the_module(layer, leaf) if layer is not None else (None, "")
-            named_by = f"the layer's forward, read by this code ({read_from})" if norm_name else read_from
+        if layer_path is None or layer is None:
+            norm_name, read_from, decided = None, (f"the name {name} puts no decoder layer this code can read, so "
+                                                   "the norm it reads through is not named"), False
+        elif model_type in ATTENTION_INPUT_NORMS:
+            norm_name = ATTENTION_INPUT_NORMS[model_type]
+            read_from = (f"the family table this code puts for {model_type}" if norm_name
+                         else f"the family table this code puts for {model_type}, which names no norm before the "
+                              "attention")
+            decided = True
         else:
-            norm_name = table_name
-            named_by = (f"the family table this code puts for {model_type}" if norm_name
-                        else f"the family table this code puts for {model_type}, which names no norm before the "
-                             "attention")
+            norm_name, read_from, decided = norm_before_the_module(layer, leaf)
+        named_by = f"the layer's forward, read by this code ({read_from})" if (decided and norm_name
+                                                                              and model_type not in
+                                                                              ATTENTION_INPUT_NORMS) else read_from
         entry: dict[str, Any] = {"reading": "unreadable", "read_from": named_by, "gain_read_from": None,
                                  "norm_name": norm_name,
                                  "gain_min": None, "gain_max": None, "condition": None,
                                  "applied": False, "path_read_as": None, "gain": None}
+        if not decided:
+            entry["read_as"] = (f"{named_by}, so the path is named as not decided and the edit is refused (issue "
+                                "#508)")
+            out[name] = entry
+            continue
         if norm_name is None:
             entry["reading"] = "residual_direct"
             entry["applied"] = False
@@ -359,35 +405,36 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
             out[name] = entry
             continue
 
-        if verify:
-            matched, path_read = path_was_read_on(model, norm_name, name)
-            entry["path_read_as"] = path_read
-            if matched is False:
-                entry["reading"] = "unreadable"
-                entry["applied"] = False
-                entry["read_as"] = (f"the path check read a tensor between the norm {norm_name} and the module {name}, "
-                                    "so the module does not read the norm's answer as the projection reads it, and "
-                                    "the edit is refused (issue #508)")
-                out[name] = entry
-                continue
-            if matched is None:
-                entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
-                                    f"{entry['gain_read_from']}, and the path between them was not read "
-                                    f"({path_read}); the gain is applied on the reading the path named (issue #508)")
-            else:
-                entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
-                                    f"{entry['gain_read_from']}, and the path check read the module's input as the "
-                                    f"same tensor the norm answered ({path_read}) (issue #508)")
-        else:
-            entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
-                                f"{entry['gain_read_from']}, and the path between them was not checked because the "
-                                "run named no check (issue #508)")
-
         entry["applied"] = mode == "auto"
+        base_read_as = (f"the path was named by {entry['read_from']}, the gain was read at "
+                        f"{entry['gain_read_from']}")
+        if verify:
+            # The path is read in one forward for every module the classification named, not once per module (issue
+            # #508, review round 1).
+            checks[name] = (layer_path, norm_name)
+            entry["pending_read_as"] = base_read_as
+        else:
+            entry["read_as"] = (f"{base_read_as}, and the path between them was not checked because the run named "
+                                "no check (issue #508)")
+        out[name] = entry
+
+    for name, (matched, path_read) in read_paths_on(model, checks).items():
+        entry = out[name]
+        entry["path_read_as"] = path_read
+        base = entry.pop("pending_read_as")
+        if matched is False:
+            entry["reading"] = "unreadable"
+            entry["applied"] = False
+            entry["read_as"] = (f"{base}, and the forward read a tensor between the norm {entry['norm_name']} and "
+                                f"the module {name}, so the module does not read the norm's answer as the projection "
+                                "reads it and the edit is refused (issue #508)")
+        elif matched is None:
+            entry["read_as"] = f"{base}, and the path between them was not read ({path_read}) (issue #508)"
+        else:
+            entry["read_as"] = f"{base}, and {path_read} (issue #508)"
         if mode == "ignore":
             entry["read_as"] += (". The run named `ignore`, so the projection runs the formula issue #144 wrote "
                                  "without the gain, and that choice is named here (issue #508)")
-        out[name] = entry
     return out
 
 
@@ -579,19 +626,23 @@ def project_in_columns(W: torch.Tensor, r: torch.Tensor, alpha: float,
     rows = r.to(dtype).reshape(1, -1) if r.dim() == 1 else r.to(dtype)
     g = gain.to(dtype)
     inv = safe_gain(g)
+
+    # `W diag(g) R^T` sums over every column the module reads, so a block cannot be answered from its own columns:
+    # the left factor is read across the full width first, and only then is the divided gain put back on the right
+    # (issue #258, issue #508, review round 1). A hidden width over `GAIN_BLOCK` would otherwise write a partial
+    # term for each block.
+    left = torch.zeros((int(W.shape[0]), int(rows.shape[0])), dtype=dtype, device=W.device)
+    for start in range(0, W.shape[1], GAIN_BLOCK):
+        stop = min(start + GAIN_BLOCK, int(W.shape[1]))
+        left += (W[:, start:stop].to(dtype) * g[start:stop].unsqueeze(0)) @ rows[:, start:stop].T
+
     out = torch.empty(W.shape, dtype=dtype, device=W.device)
     for start in range(0, W.shape[1], GAIN_BLOCK):
-        stop = start + GAIN_BLOCK
-        row_block = rows[:, start:stop]
-        W_block = W[:, start:stop].to(dtype)
-        # The gain sits on the columns the module reads, so the block is scaled on that axis, not on the rows the
-        # output side sums over (issue #258, issue #508). The base stays the weight as it is: the term taken out of
-        # it is `W diag(g) R^T R diag(1/g)`, so `alpha = 1` empties the component the norm read through the gain.
-        gained = W_block * g[start:stop].unsqueeze(0)
-        right = row_block / inv[start:stop].unsqueeze(0)                     # R diag(1/g) on the same block
-        # `gained @ right.T` would read `W diag(g) diag(1/g) R^T` and put the projection back, so the left factor is
-        # read on the rows as they are and the divided gain stays on the right (issue #258, issue #508).
-        out[:, start:stop] = W_block - alpha * (gained @ row_block.T) @ right
+        stop = min(start + GAIN_BLOCK, int(W.shape[1]))
+        # The base stays the weight as it is: the term taken out of it is `W diag(g) R^T R diag(1/g)`, so `alpha = 1`
+        # empties the component the norm read through the gain.
+        right = rows[:, start:stop] / inv[start:stop].unsqueeze(0)           # R diag(1/g) on the same block
+        out[:, start:stop] = W[:, start:stop].to(dtype) - alpha * (left @ right)
     return out
 
 

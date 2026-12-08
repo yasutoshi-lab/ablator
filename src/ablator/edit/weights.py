@@ -1494,7 +1494,12 @@ def apply_edit(
             W_orig = W.detach().clone()
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
-            W_new, W_base, col_norms, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode, side=side)
+            # The input side's gain is `input_gain`, not the post-norm `gamma`: passing it in the position the output
+            # side uses would leave the input-side branch with no gain and write the formula issue #144 wrote while
+            # the record names the path the classification read (issue #508, review round 1).
+            W_new, W_base, col_norms, factor = edit_one_tensor(
+                W_orig, r_read, alpha, (None if side == "in" else gain), norm_mode, side=side,
+                input_gain=(gain if side == "in" else None))
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, at the precision the edit computes

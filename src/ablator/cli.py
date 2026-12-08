@@ -5237,6 +5237,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                                               stage.get("alpha_in")),
                                                    moe_experts=intervention["moe_experts"],
                                                    input_module_strengths=stage_in,
+                                                   # The gain the record's classification put, so the stage reads the
+                                                   # component on the side the recorded edit read it on (issue #508).
+                                                   input_gains=clamp_gains, input_gain_by_name=clamp_gain_by_name,
                                                    batch_size=gen_record["used"])
                     per_stage[label]["rows_named_by"] = (f"the rows this stage projected onto ({lo}..{hi}), as the "
                                                           "edit record names them (issue #152, review round 7)")
@@ -5268,6 +5271,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                     targets=clamp_hook_targets(intervention["targets"], edit_cfg.get("alpha_in")),
                                     moe_experts=intervention["moe_experts"],
                                     input_module_strengths=input_module_strengths,
+                                    # The same gain as the staged reading above: the hook that reads the level is the
+                                    # intervention the record names, and a hook without the gain reads a different
+                                    # component (issue #508, review round 1).
+                                    input_gains=clamp_gains, input_gain_by_name=clamp_gain_by_name,
                                     batch_size=gen_record["used"])
         # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
         # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
@@ -5913,7 +5920,11 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
                            # The strength on the input side is named so the path can refuse a record it cannot
                            # replay (issue #144, review round 3).
                            input_alphas=(by_layer(edit_cfg.get("alpha_in"))
-                                          if edit_cfg.get("targets") == "out+qkv" else None))
+                                          if edit_cfg.get("targets") == "out+qkv" else None),
+                           # The path the record read, so the streamed artifact writes the formula the record names
+                           # and not the one this call's table would put (issue #508, review round 1).
+                           input_gain_block=edit_cfg.get("input_gain"),
+                           input_gain_rule=edit_cfg.get("input_gain_rule"))
     if info.get("router_rows_written") or info.get("router_rows_not_put_back") or info.get("router_rows_skipped"):
         # The status the event carries is the one the shard path produced: a name it wrote is named by the shard,
         # and a name the record put that no shard carried is named as not put back (issue #134, review round 10).
