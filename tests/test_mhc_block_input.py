@@ -776,10 +776,10 @@ def test_the_numbers_are_checked_at_every_item_the_run_collected():
     """The summary is not read from the first item alone: an item that put unit numbers does not stand for an item
     that put other numbers, so the equivalence is not named as a plain mean from one item (issue #200, review
     round 4)."""
-    first = {"matched": True, "residual": 0.0, "tolerance_named": 1e-6, "number_tol": 1e-6,
-             "numbers_read": [1.0, 1.0], "read_as": "the first item the run collected"}
-    later = {"matched": True, "residual": 1e-5, "tolerance_named": 1e-4, "number_tol": 1e-4,
-             "numbers_read": [0.5, 0.8], "read_as": "the later item the run collected"}
+    first = {"matched": True, "residual": 0.0, "plain_mean_at_the_forward": True, "tolerance_named": 1e-6,
+             "number_tol": 1e-6, "numbers_read": [1.0, 1.0], "read_as": "the first item the run collected"}
+    later = {"matched": True, "residual": 1e-5, "plain_mean_at_the_forward": False, "tolerance_named": 1e-4,
+             "number_tol": 1e-4, "numbers_read": [0.5, 0.8], "read_as": "the later item the run collected"}
     summary = mhc._observation_summary([first, later])
     assert summary["all_one"] is False, summary
     assert summary["numbers_read"] == [[1.0, 1.0], [0.5, 0.8]], summary
@@ -794,7 +794,8 @@ def test_the_numbers_are_checked_at_every_item_the_run_collected():
     assert only_first["all_one"] is True, only_first
     entry = {"stream_norm": None, "mixer_name": "mixer", "mixer": nn.Linear(8, 8, bias=False),
              "weight_path_name": None, "stream_weight_name": None, "norm_path": "model.layers.0.input_layernorm"}
-    probe = {"read_as_linear": True, "read_as": "the probe read the path as the mean"}
+    probe = {"read_as_linear": True, "read_as": "the probe read the path as the mean",
+             "norm_is_the_only_consumer_read_as": True}
     assert mhc.mean_reading(entry, only_first, 4, probe)["projection_commutes_with_the_mean"] is True, only_first
     # The same numbers with no probe named are not read as the path: the run read only the sampled values.
     assert mhc.mean_reading(entry, only_first, 4)["projection_commutes_with_the_mean"] is None, only_first
@@ -945,7 +946,9 @@ def test_the_probe_costs_one_forward_per_block_it_can_read(tiny_model_and_tokeni
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=3)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    assert read["probe_forwards_read"] == 3, read["probe_forwards_read"]
+    # The probe reads the same change on the module side and on the row-only side, so it costs two forwards per
+    # block it can read: the block's answer is compared between them (issue #200, review round 8).
+    assert read["probe_forwards_read"] == 6, read["probe_forwards_read"]
     assert read["probe_named_by"].startswith("the path between the module and the mean is read by putting a change"), \
         read["probe_named_by"]
     assert all(entry["mean"]["projection_commutes_with_the_mean"] is True for entry in read["mixing_named_by"]), read

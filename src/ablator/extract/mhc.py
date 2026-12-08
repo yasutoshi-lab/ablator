@@ -523,6 +523,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if not on_module:
                     row_value = row_value + change.mean(dim=-2).to(row_value.dtype)
                 row[key] = row_value[:, -1, :].to(torch.float32).cpu()
+                if not on_module:
+                    return (row_value,) + tuple(args[1:])
 
             def read_answer(module, args, out, key=block_entry["index"]):
                 value = out[0] if isinstance(out, tuple) else out
