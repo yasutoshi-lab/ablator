@@ -1898,10 +1898,9 @@ def test_a_record_put_at_one_mode_does_not_authorize_a_write_at_another(tiny_mod
     assert "read the path at training mode" in got["left_unwritten"][0]["mean"]["record_named_by"], got
 
 
-class PathModuleModeBlock(nn.Module):
-    """A block whose path carries a module between its mixer and its answer, so the record has to name the mode
-    that module was read at, and not only the mixer's and the input norm's (issue #200, review round 21, review
-    round 23)."""
+class MixingPathGateBlock(nn.Module):
+    """A block whose mixing path carries a module the record did not name before: a gate between its mixer and the
+    mean, which is neither the mixer nor the input norm (issue #200, review round 21, review round 23)."""
 
     def __init__(self, streams: int, hidden: int):
         super().__init__()
@@ -1916,27 +1915,67 @@ class PathModuleModeBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class AnswerPathGateBlock(nn.Module):
+    """The same gate put after the input norm, so the path still answers as the mean at the draw the probe puts,
+    and a call at the mode the record read can write (issue #200, review round 23)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.o_proj = nn.Linear(hidden, hidden, bias=False)
+        self.stream_gate = nn.Dropout(0.5)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        out = self.stream_gate(self.o_proj(self.input_layernorm(row)))
+        return x + out.unsqueeze(-2)
+
+
 def test_the_record_names_the_mode_of_every_module_on_the_path_it_read(tiny_model_and_tokenizer):
     """A module between the mixer and the block's answer can behave differently at another mode, so a record that
     names only the model, the mixer and the input norm can authorize a write from a path this call no longer reads
     the same way (issue #200, review round 21, review round 23)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
-    model.model.layers[0] = PathModuleModeBlock(2, 4)
+    model.model.layers[0] = MixingPathGateBlock(2, 4)
     model.train()
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     entry = read["mixing_named_by"][0]
-    named = dict(entry["path_modes_read_at"])
-    assert named.get("stream_gate") == "training", entry
-    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
+    modes = {name: mode for name, module, mode in entry["path_modes_read_at"]}
+    assert modes.get("stream_gate") == "training", entry
 
     model.model.layers[0].stream_gate.eval()
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
     assert "read the block's stream_gate at training mode and this call runs it at eval mode" in \
         got["left_unwritten"][0]["mean"]["record_named_by"], got
-    # The modes the record read are put in the record, so the reading names which modules it was taken over.
-    assert any(name == "stream_gate" for name, _ in entry["path_modes_read_at"]), entry
+
+    # The module the record read is part of the path it read: a different module put at the same name is not that
+    # path either (issue #200, review round 12, review round 23).
+    model.model.layers[0].stream_gate = nn.Dropout(0.5)
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "read the block's stream_gate as another module" in got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+    # A path that answers as the mean at the mode the record read can write there, so the refusal below is read as
+    # the mode the record named and not as the path's own answer.
+    model2 = TinyMHCModel(layers=1)
+    model2.model.layers[0] = AnswerPathGateBlock(2, 4)
+    model2.train()
+    read2 = mhc.collect_block_inputs(model2, tokenizer, _sets(), batch_size=2)
+    entry2 = read2["mixing_named_by"][0]
+    assert {name: mode for name, module, mode in entry2["path_modes_read_at"]}.get("stream_gate") == "training", entry2
+    assert entry2["path_read_at_the_probe"]["read_as_linear"] is True, entry2
+    assert mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)["written"], read2
+
+    model2.model.layers[0].stream_gate.eval()
+    got2 = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
+    assert got2["written"] == [], got2
+    assert "read the block's stream_gate at training mode and this call runs it at eval mode" in \
+        got2["left_unwritten"][0]["mean"]["record_named_by"], got2
 
 
 class PerTokenStackedBlock(nn.Module):
