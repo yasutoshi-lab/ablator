@@ -252,6 +252,8 @@ def test_the_path_check_runs_the_probe_on_the_device_the_model_names():
             return self.model.layers[0](input_ids.float())
 
     stub = Stub()
+    # A model reads the device its parameters sit on; the stub names one so the check can be read without a card.
+    stub.device = torch.device("cpu")
     entry = classify_input_paths(stub, ["model.layers.0.self_attn.q_proj"], 8)["model.layers.0.self_attn.q_proj"]
     assert seen["device"] == stub.device
     assert entry["path_read_as"].startswith(f"the one forward the check ran on {seen['device']}")

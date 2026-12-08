@@ -442,6 +442,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # review round 3). The width is checked here too: the whole-model path reads the input side only on projections
     # that read the residual width (issue #485), so a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is not
     # read as part of the input side and is not put through a multiplication that cannot name its axis.
+    from safetensors import safe_open
     input_entries: dict[str, dict] = {}
     input_not_reached: dict[str, str] = {}
     for name in sorted(n for n in targets if targets[n] == "attn_in" and passes_on(n)):
