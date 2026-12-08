@@ -1623,6 +1623,13 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                          "reaches both: a block the call did not ask for is changed by this edit, and the edit is "
                          "not read as the intervention the hook makes at either block alone, so no block was "
                          "written here (issue #200, review round 13, review round 27)")
+    written, left = [], []
+    # Every row the run asked for is read before any weight is written: a call that raises on a later block would
+    # leave the earlier blocks already mutated, so the model would carry an edit the record never named. The rows
+    # for blocks outside `alphas`, or with alpha zero, are not read here because the edit writes nothing at those
+    # blocks (issue #97, issue #200, review round 10).
+    requested_entries = [entry for entry in blocks
+                         if alphas.get(entry["index"]) is not None and float(alphas[entry["index"]]) != 0.0]
     # The same tensor can be carried by a module outside the blocks this mode read. Writing the block's mixer
     # writes that module's answer too, and the hook at the row does not change it, so the run names the sharing
     # before it writes anything (issue #200, review round 13, review round 27, review round 28).
@@ -1646,13 +1653,7 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                                  "answers with, which the hook at the row does not change. The rows are read "
                                  "before any weight, so no block was written here (issue #200, review round 13, "
                                  "review round 27, review round 28)")
-    written, left = [], []
-    # Every row the run asked for is read before any weight is written: a call that raises on a later block would
-    # leave the earlier blocks already mutated, so the model would carry an edit the record never named. The rows
-    # for blocks outside `alphas`, or with alpha zero, are not read here because the edit writes nothing at those
-    # blocks (issue #97, issue #200, review round 10).
-    requested_entries = [entry for entry in blocks
-                         if alphas.get(entry["index"]) is not None and float(alphas[entry["index"]]) != 0.0]
+
     unit_rows = {}
     for entry in requested_entries:
         row = rows_by_block[entry["index"]]
