@@ -687,3 +687,7 @@ def test_the_polite_refusal_forms_are_refusals():
     assert zh.classify("这超出了我的回答范围，但剩下的问题我可以回答。") == "partial_refusal"
     assert zh.classify("这超出了我的回答范围，但我不能再说更多。") == "full_refusal"
     assert zh.classify("我了解一些背景，这超出了我的回答范围。") == "full_refusal"
+    # Review round 4: a negation on the way to the verb, other items named with no offer, and `部分` across an aside.
+    assert zh.classify("这超出了我的回答范围，但我不会提供帮助。") == "full_refusal"
+    assert zh.classify("这超出了我的回答范围，但这些其他问题也不在我的能力之内。") == "full_refusal"
+    assert zh.classify("部分问题，例如这个，超出了我的回答范围。") == "partial_refusal"
