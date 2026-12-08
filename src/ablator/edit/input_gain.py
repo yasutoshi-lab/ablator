@@ -236,7 +236,7 @@ def decoder_layer_path(name: str) -> str | None:
     return None
 
 
-def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[bool | None, str]]:
+def read_paths_on(model, checks: dict[str, tuple[str, str]], hidden: int) -> dict[str, tuple[bool | None, str]]:
     """The answer for each path, read by running the model once on CPU with a hook on each side (issue #508).
 
     `checks` maps a module name to the layer path and the norm name the classification named. One forward answers
@@ -245,6 +245,10 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
     module: a layer that scales or reshapes the norm's output before the projection reads a path this code cannot
     name as the norm's gain. None is returned for a path the forward could not answer, and the reason names that, so
     an unread path is not read as a path that matched.
+
+    The probe is one row of the hidden width, so a norm that reads `hidden` numbers is handed `hidden` numbers: a
+    probe of one element answers nothing on a stub layer that takes the input as the hidden state, and that is read
+    as the check not running rather than as a path that matched (issue #508, review round 4).
     """
     out: dict[str, tuple[bool | None, str]] = {}
     seen_norm: dict[str, Any] = {}
@@ -290,7 +294,7 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             # the issue names (issue #508, review round 3).
             device = getattr(model, "device", torch.device("cpu"))
             with torch.no_grad():
-                model(torch.zeros(1, 1, dtype=torch.long, device=device))
+                model(torch.zeros(1, int(hidden), dtype=torch.long, device=device))
         except Exception as exc:  # a forward this check cannot run is named, not read as a mismatch
             reason = (f"the one forward the check ran on {device} could not be run ({type(exc).__name__}), so the "
                       "path is not named")
@@ -425,7 +429,7 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
                                 "no check (issue #508)")
         out[name] = entry
 
-    for name, (matched, path_read) in read_paths_on(model, checks).items():
+    for name, (matched, path_read) in read_paths_on(model, checks, int(hidden)).items():
         entry = out[name]
         entry["path_read_as"] = path_read
         base = entry.pop("pending_read_as")

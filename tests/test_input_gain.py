@@ -206,7 +206,7 @@ def test_the_path_check_runs_one_forward_for_every_module_it_named():
     original = input_gain.read_paths_on
     seen = {"calls": 0, "checks": []}
 
-    def counted(model, checks):
+    def counted(model, checks, hidden):
         seen["calls"] += 1
         seen["checks"] = sorted(checks)
         return original(model, checks)
@@ -551,10 +551,9 @@ def test_a_check_the_run_asked_for_but_could_not_run_refuses_the_gain_on_auto():
     unread path is not read as a path that matched, so `auto` refuses the edit; the explicit opt-out is the run that
     named no check, and that run keeps its reading (issue #508, review round 4)."""
     model = qwen()
-    for pname, param in model.named_parameters():
-        if pname.endswith("embed_tokens.weight"):
-            param.data = param.data.to("meta")
-            break
+    # A disk-offloaded run leaves some tensors on the meta device while the norm this test reads holds its weight, so
+    # the gain can be read and the one forward cannot.
+    model.embed_tokens.weight = torch.nn.Parameter(torch.empty(32, 8, device="meta"), requires_grad=False)
     name = "model.layers.0.self_attn.q_proj"
 
     entry = classify_input_paths(model, [name], 8)[name]
@@ -583,11 +582,9 @@ def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check()
     from ablator.edit.search import StrengthSearch
 
     model = qwen()
-    for pname, param in model.named_parameters():
-        if pname.endswith("embed_tokens.weight"):
-            param.data = param.data.to("meta")
-            break
+    model.embed_tokens.weight = torch.nn.Parameter(torch.empty(32, 8, device="meta"), requires_grad=False)
     name = "model.layers.0.self_attn.q_proj"
+
     def new_search(m, **kw):
         base = dict(kernel_weights=torch.ones(1), harmful_dev=PromptSet("h", ["p1"]),
                     harmless=PromptSet("l", ["p1"]), benign=PromptSet("b", ["p1"]),
