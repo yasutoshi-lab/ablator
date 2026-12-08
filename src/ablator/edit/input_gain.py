@@ -580,7 +580,9 @@ def project_in_columns(W: torch.Tensor, r: torch.Tensor, alpha: float,
         # it is `W diag(g) R^T R diag(1/g)`, so `alpha = 1` empties the component the norm read through the gain.
         gained = W_block * g[start:stop].unsqueeze(0)
         right = row_block / inv[start:stop].unsqueeze(0)                     # R diag(1/g) on the same block
-        out[:, start:stop] = W_block - alpha * (gained @ right.T) @ right
+        # `gained @ right.T` would read `W diag(g) diag(1/g) R^T` and put the projection back, so the left factor is
+        # read on the rows as they are and the divided gain stays on the right (issue #258, issue #508).
+        out[:, start:stop] = W_block - alpha * (gained @ row_block.T) @ right
     return out
 
 
