@@ -1054,7 +1054,8 @@ class NoAnswerBlock(nn.Module):
     def forward(self, x):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
-        return self.input_layernorm(row)
+        # The answer puts no token position, so the probe has nothing to compare at this block.
+        return self.input_layernorm(row).squeeze(0)
 
 
 def test_a_block_the_run_could_not_read_still_decides_the_blocks_after_it(tiny_model_and_tokenizer):
@@ -1087,16 +1088,14 @@ def test_a_block_the_run_could_not_read_still_decides_the_blocks_after_it(tiny_m
     assert "could not be read at some position" in first["read_as"], first
     assert mhc.apply_block_input_edit(other, _row(4), {0: 0.5}, record=read)["written"] == [], read
 
-    # A block whose answer the run could not read does not establish the reading of the blocks after it, so the
-    # later block is named as undecided even though its own numbers answer as the mean.
-    three = TinyMHCModel(layers=3)
-    three.model.layers[1] = NoAnswerBlock(2, 4)
-    read = mhc.collect_block_inputs(three, tokenizer, _sets(), batch_size=2)
-    middle = read["mixing_named_by"][1]["path_read_at_the_probe"]
-    last = read["mixing_named_by"][2]["path_read_at_the_probe"]
-    assert middle["answer_rounding_named"] is None, middle
-    assert last["established_for_this_block_only"] is False, last
-    assert last["decided_by_earlier_block"] == ["1"], last
+    # A block the probe put no change on cannot move a later block's row, so a later reading is read as the later
+    # block's own: the run names the block it could not interpret as putting nothing (issue #200, review round 17).
+    quiet = TinyMHCModel(layers=2)
+    quiet.model.layers[1] = NoAnswerBlock(2, 4)
+    read = mhc.collect_block_inputs(quiet, tokenizer, _sets(), batch_size=2)
+    first = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert first["established_for_this_block_only"] is True, first
+    assert first["read_by_earlier_blocks_that_put_nothing"] == [], first
 
 
 def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny_model_and_tokenizer):
