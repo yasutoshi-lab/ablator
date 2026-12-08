@@ -2150,7 +2150,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
         block.mixer.offset.copy_(torch.arange(8, dtype=torch.float32) * 0.1)
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
-    offset_read = versions["mixer"][1]["offset"]
+    offset_read = versions["mixer"][1]["offset"][1]
     assert f"the block's mixer buffer offset at version {offset_read} and this call carries it at version " \
         f"{int(block.mixer.offset._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
 
@@ -2159,7 +2159,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
         block.mixer.bias.copy_(torch.arange(8, dtype=torch.float32) * 0.2)
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
-    bias_read = versions["mixer"][0]["bias"]
+    bias_read = versions["mixer"][0]["bias"][1]
     assert f"the block's mixer parameter bias at version {bias_read} and this call carries it at version " \
         f"{int(block.mixer.bias._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
 
@@ -2185,7 +2185,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     read2 = mhc.collect_block_inputs(model2, tokenizer, _sets(), batch_size=2)
     entry2 = read2["mixing_named_by"][0]
     versions2 = {name: (params, buffers) for name, module, params, buffers in entry2["path_state_read_at"]}
-    assert versions2["mixer"]["shift"] is None, versions2
+    assert versions2["mixer"]["shift"][1] is None, versions2
     with torch.no_grad():
         quiet.shift = torch.zeros(4)
     got2 = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
