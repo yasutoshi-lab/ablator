@@ -1087,7 +1087,6 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                      for param_name, param in module.named_parameters(recurse=False)},
                                     {buffer_name: int(buffer._version) for buffer_name, buffer in module._buffers.items()})
                                    for name, module, _ in entry["path_modules"]],
-            "path_state_read_at": entry["path_state_read_at"],
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
