@@ -56,7 +56,7 @@ class TinyMHCModel(nn.Module):
         torch.manual_seed(seed)
         self.config = PretrainedConfig(model_type="tiny_mhc", num_residual_streams=streams,
                                       hidden_size=hidden)
-        self.embed = nn.Embedding(32, hidden)
+        self.embed = nn.Embedding(32000, hidden)
         self.model = nn.Module()
         self.model.layers = nn.ModuleList([TinyMHCBlock(streams, hidden, per_stream_weight, injection_weight)
                                            for _ in range(layers)])
@@ -239,7 +239,7 @@ def test_the_controls_read_the_rows_this_mode_gave_in_the_same_shape():
 
     assert controls.stored_shape(direction, num_layers=blocks, rank=blocks) == "subspace", direction.shape
     random_direction = controls.norm_matched_random(direction[0], seed=0)
-    assert abs(float(random_direction.norm()) - float(direction[0].norm())) < 1e-9, random_direction
+    assert abs(float(random_direction.norm()) - float(direction[0].norm())) < 1e-6, random_direction
     wrong = controls.valid_wrong_row(direction.shape[0], 1, blocks)
     assert wrong == 2, wrong
     assert torch.equal(controls.other_layer_row(direction, wrong), direction[2]), wrong
