@@ -1589,13 +1589,15 @@ def test_the_probe_reads_the_pair_at_the_mode_the_caller_put_with_the_same_draw(
     assert read["probe_read_at_mode"] == "training", read
     assert "the mode the caller put on the model when the run collected: training" in read["probe_read_at_mode_named_by"], read
     assert "at the mode the caller put" in probe["linearity_read_as"], probe
-    # The pair puts the caller's random state back after it, so the run's randomness is not consumed by the probe.
-    before = torch.get_rng_state()
-    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    assert torch.equal(torch.get_rng_state(), before), (torch.get_rng_state(), before)
-    # A run that reads no path does consume the randomness of the forward it walked.
+    # The probe puts back the state the collection forward left, so the forwards it ran do not shift the run's
+    # randomness: the same seed and the same prompts leave the same state after a run that read the pair as after
+    # a run that read no path (issue #200, review round 21).
+    torch.manual_seed(11)
     mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
-    assert not torch.equal(torch.get_rng_state(), before), torch.get_rng_state()
+    after_collection = torch.get_rng_state()
+    torch.manual_seed(11)
+    mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert torch.equal(torch.get_rng_state(), after_collection), (torch.get_rng_state(), after_collection)
     # Without eval mode, the two sides answer different forwards and the pair is not read as the same change.
     seen: list[torch.Tensor] = []
     handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
@@ -1685,17 +1687,17 @@ def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_token
     model = TinyMHCModel(layers=1)
     model.model.layers[0] = block
     model.train()
-    start = {name: value.clone() for name, value in block.buffers()}
+    start = {name: value.clone() for name, value in block.named_buffers()}
 
     torch.manual_seed(4)
     for name, value in start.items():
-        getattr(block, "running_" + name).copy_(value) if name.startswith("running") else getattr(block, name).copy_(value)
+        getattr(block, name).copy_(value)
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
-    after_collection = {name: value.clone() for name, value in block.buffers()}
+    after_collection = {name: value.clone() for name, value in block.named_buffers()}
     for name, value in start.items():
         getattr(block, name).copy_(value)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    kept = {name: value for name, value in block.buffers()}
+    kept = {name: value for name, value in block.named_buffers()}
     assert all(torch.allclose(kept[name], after_collection[name]) for name in kept), (kept, after_collection)
     # The probe read its own draws from the state the collection left, so the record names the state it put back.
     assert "the same buffers the collection left" in read["probe_named_by"], read["probe_named_by"]
@@ -1721,8 +1723,9 @@ def test_the_probe_does_not_shift_the_random_sequence_the_collection_walks(tiny_
     no_probe = mhc.collect_block_inputs(model2, tokenizer, prompts, batch_size=1, probe=False)
     # The first batch answers the same draw, and the second batch continues from the state the first collection
     # forward left, so the rows the run read match.
-    assert torch.allclose(with_probe[0], no_probe[0], atol=1e-9), (with_probe[0], no_probe[0])
-    assert torch.allclose(with_probe[1], no_probe[1], atol=1e-9), (with_probe[1], no_probe[1])
+    no_probe_rows = no_probe["rows"]
+    assert torch.allclose(with_probe[0], no_probe_rows[0], atol=1e-9), (with_probe[0], no_probe_rows[0])
+    assert torch.allclose(with_probe[1], no_probe_rows[1], atol=1e-9), (with_probe[1], no_probe_rows[1])
     assert "the batches the run walks later continue from where the collection forward left them" in \
         read["probe_named_by"], read["probe_named_by"]
 
