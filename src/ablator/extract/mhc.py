@@ -542,7 +542,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 # hook does; the module's own output is left as the forward put it (issue #200, review round 8).
                 row_value = args[0]
                 if not on_module:
-                    parts = torch.stack([change.mean(dim=-2) for change in changes.values()])
+                    parts = torch.stack([change.reshape(int(streams), int(hidden)).mean(dim=0)
+                                         for change in changes.values()])
                     row_value = row_value + parts.to(device=row_value.device, dtype=row_value.dtype)
                 row[key] = row_value.to(torch.float32).cpu()
                 if not on_module:
@@ -610,7 +611,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     eps = torch.finfo(precision).eps
                     positions = []
                     for item in range(moved_row.shape[0]):
-                        signal = float(torch.stack([change.mean(dim=-2) for change in changes.values()])[item].norm())
+                        signal = float(change.reshape(int(streams), int(hidden)).mean(dim=0).norm())
                         for pos in range(moved_row.shape[1]):
                             row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
                             rounding = max(1e-9, 8.0 * float(eps) * max(1.0, float(moved_row[item, pos].norm())))
