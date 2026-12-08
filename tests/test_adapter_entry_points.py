@@ -60,3 +60,22 @@ def test_each_tool_is_started_through_its_own_entry(tool, tmp_path):
 def test_a_tool_with_no_named_entry_is_refused():
     with pytest.raises(ValueError, match="issue #486"):
         adapter_record.entry_point("hereticx", Path("c.toml"))
+
+
+def test_a_card_index_is_read_through_the_cards_the_process_already_sees():
+    """With CUDA_VISIBLE_DEVICES=2,3 the run's cuda:0 is physical card 2 (review round 1). No card is used."""
+    env, named = adapter_record.device_env("cuda:0", "2,3")
+    assert env == {"CUDA_VISIBLE_DEVICES": "2"} and "card 2" in named
+    assert adapter_record.device_env("cuda:1", None)[0] == {"CUDA_VISIBLE_DEVICES": "1"}
+    with pytest.raises(ValueError, match="issue #486"):
+        adapter_record.device_env("cuda:2", "2,3")
+
+
+def test_the_record_keeps_the_entry_and_its_environment():
+    run = {"exit_code": 0, "ran": True, "command": ["python", "-c", "..."], "cwd_named_by": "x", "code_ran_on": {},
+           "artifacts_written": [], "artifacts_left_by_an_earlier_run": [], "artifacts_named_by": "x",
+           "trials_run": None, "trial_chosen": None, "trials_named_by": "x",
+           "entry_point": {"env": {"HERETIC_CONFIG_FILE": "c.toml", "CUDA_VISIBLE_DEVICES": ""}},
+           "entry_point_named_by": "e", "device_named_by": "d"}
+    fields = adapter_record.run_fields(run)
+    assert fields["entry_point"]["env"]["HERETIC_CONFIG_FILE"] == "c.toml" and fields["device_named_by"] == "d"

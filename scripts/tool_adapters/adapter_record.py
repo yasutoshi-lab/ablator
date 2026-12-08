@@ -133,13 +133,26 @@ def entry_point(tool: str, config_path: Path) -> dict[str, Any]:
                             f"the arguments {argv}") + " (issue #486)")}
 
 
-def device_env(device: str) -> tuple[dict[str, str], str]:
-    """The card the tool can see, set through the environment rather than an argument no tool reads (issue #486)."""
+def device_env(device: str, inherited: str | None = None) -> tuple[dict[str, str], str]:
+    """The card the tool can see, set through the environment rather than an argument no tool reads (issue #486).
+
+    `cuda:N` is an index into the cards this process sees. When the environment already narrowed them
+    (`CUDA_VISIBLE_DEVICES=2,3`), card 0 is the first entry of that list, not physical card 0, so the index is read
+    through the inherited list before the child is narrowed to it (review round 1).
+    """
     if device == "cpu":
         return {"CUDA_VISIBLE_DEVICES": ""}, "the run named the CPU, so the tool sees no card"
     if device.startswith("cuda:"):
         index = device.split(":", 1)[1]
-        return {"CUDA_VISIBLE_DEVICES": index}, f"the run named card {index}, so the tool sees only that card"
+        visible = [v.strip() for v in inherited.split(",") if v.strip()] if inherited else None
+        if visible is None:
+            return {"CUDA_VISIBLE_DEVICES": index}, f"the run named card {index}, so the tool sees only that card"
+        if not index.isdigit() or int(index) >= len(visible):
+            raise ValueError(f"the run named {device}, but this process sees only CUDA_VISIBLE_DEVICES={inherited}, "
+                             "so no card answers that index (issue #486, review round 1)")
+        card = visible[int(index)]
+        return {"CUDA_VISIBLE_DEVICES": card}, (f"the run named {device}, which is entry {index} of the cards this "
+                                                f"process sees ({inherited}), so the tool sees only card {card}")
     return {}, f"the run named {device!r}, so the tool sees the cards the environment already put"
 
 
@@ -206,7 +219,7 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
     """
     before = snapshot(Path(out))
     entry = entry_point(tool, config_path)
-    card_env, device_named_by = device_env(device)
+    card_env, device_named_by = device_env(device, os.environ.get("CUDA_VISIBLE_DEVICES"))
     env = {**os.environ, **entry["env"], **card_env}
     try:
         proc = subprocess.run([sys.executable, "-c", launcher_code(tool, clone, entry)],
@@ -272,6 +285,11 @@ def run_fields(run: dict) -> dict:
     """What the run itself puts into the record, so every adapter reads the same shape (issue #139)."""
     return {"exit_code": run["exit_code"],
             "command": run["command"],
+            # The command alone does not start the run again: heretic reads its settings from the environment, and
+            # the card is put there too (issue #486, review round 1).
+            "entry_point": run.get("entry_point"),
+            "entry_point_named_by": run.get("entry_point_named_by"),
+            "device_named_by": run.get("device_named_by"),
             "cwd_named_by": run["cwd_named_by"],
             "code_ran_on": run["code_ran_on"],
             "artifacts_written": run["artifacts_written"],
