@@ -106,3 +106,31 @@ def test_the_edit_record_names_the_input_side_it_reached(tiny_model_and_tokenize
                      "--overrefusal-gate", "20", "--iterations", "1", "--edit-targets", "out+qkv"]) == 0
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]
     assert edit["layers_without_input_side"] == [] and edit["input_projections_left_out"] == [], edit
+
+
+def test_an_excluded_layer_is_not_named_as_missing_its_input_side(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    """The lookup is replaced so layer 0 reads as a layer with no input side; the run excludes layer 0, so the
+    record does not name it (issue #485, review round 2). Same tiny CPU Llama."""
+    import yaml
+
+    from ablator import cli
+    from ablator.edit import search as search_mod
+
+    real = search_mod.find_edit_modules
+
+    def lookup(model, moe_experts="shared", targets="out"):
+        out = real(model, moe_experts, targets=targets)
+        if targets == "out+qkv":
+            out["layers_without_input_side"] = [0]
+        return out
+
+    monkeypatch.setattr(search_mod, "find_edit_modules", lookup)
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"]) == 0
+    assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                     "--overrefusal-gate", "20", "--iterations", "1", "--edit-targets", "out+qkv",
+                     "--kernel-position", "0.5", "--kernel-half-width", "1.0", "--exclude-layers", "0"]) == 0
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]
+    assert edit["layers_without_input_side"] == [], edit["layers_without_input_side"]
