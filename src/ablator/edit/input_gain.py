@@ -142,15 +142,21 @@ def read_norm_gain(model, norm_name: str, norm, hidden: int) -> tuple[torch.Tens
     return gain.detach().to(torch.float32), f"the norm {norm_name}, run on a vector of ones"
 
 
-def subtracts_the_mean(norm, weight: torch.Tensor) -> bool:
+def subtracts_the_mean(norm, weight: torch.Tensor) -> tuple[bool | str, str | None]:
     """Whether the norm takes a constant vector to zero, which is the reading a mean-subtracting norm has (issue
     #508, issue #258's rule that a norm whose form the code cannot read is not guessed).
 
     A diagonal gain hands a vector of ones back as itself scaled; a norm that subtracts the mean has nothing left to
     scale, so every entry answers zero. The check runs on the norm itself, not on its name.
+
+    The first answer is the string `not_read` when the probe could not run, with the reason as the second, so a
+    rejected probe is named as a probe that answered nothing rather than as a norm that does not subtract the mean
+    (issue #508, review round 8).
     """
-    if not isinstance(norm, torch.nn.Module) or weight.device.type == "meta":
-        return False
+    if not isinstance(norm, torch.nn.Module):
+        return "not_read", "the norm is not a module this code can run the probe on"
+    if weight.device.type == "meta":
+        return "not_read", "the weight sits on the meta device, so the probe answers nothing"
     width = int(weight.shape[0])
     # The probe is put in the dtype the norm's own weight carries: a bf16 or fp16 norm rejects a float32 activation,
     # and that rejection is read as the probe answering nothing, not as a run that cannot classify (issue #508,
@@ -158,9 +164,13 @@ def subtracts_the_mean(norm, weight: torch.Tensor) -> bool:
     try:
         with torch.no_grad():
             out = norm(torch.ones(1, width, dtype=weight.dtype, device=weight.device))
-    except Exception:
-        return False
-    return out.numel() == width and bool(torch.allclose(out, torch.zeros_like(out), atol=1e-6))
+    except Exception as exc:
+        # A norm that rejects the probe answers nothing here, and that is named as not read: the run that named
+        # `ignore` writes the formula issue #144 wrote, so the probe does not abort it (issue #508, review round 8).
+        return "not_read", f"the norm {type(norm).__name__} rejected the probe in the dtype its weight carries "                             f"({type(exc).__name__})"
+    if out.numel() != width:
+        return "not_read", "the norm answered a different width than the row the probe carried"
+    return bool(torch.allclose(out, torch.zeros_like(out), atol=1e-6)), None
 
 
 def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str, bool]:
@@ -443,7 +453,13 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
         # the numbers the manifest carries are the ones the classification named, not a tensor the record cannot put.
         entry["gain"] = gain
         if gain is None:
-            entry["reading"] = "centered" if subtracts_the_mean(norm, weight) else "unreadable"
+            centered, why = subtracts_the_mean(norm, weight)
+            if centered == "not_read":
+                entry["read_as"] = (f"{why}, so the mean reading is not named here and the gain is named as not "
+                                    "read, and the edit is refused (issue #508, review round 8)")
+                out[name] = entry
+                continue
+            entry["reading"] = "centered" if centered else "unreadable"
             entry["read_as"] = (f"the norm {norm_name} takes a vector of ones to zero, so it subtracts the mean and "
                                 "the projection cannot be read against it (issue #508)" if entry["reading"] ==
                                 "centered" else f"the norm {norm_name} could not be read as a diagonal gain, so the "

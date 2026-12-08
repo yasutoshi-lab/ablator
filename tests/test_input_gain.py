@@ -828,8 +828,9 @@ def test_the_centered_probe_is_read_in_the_dtype_the_norm_carries():
 
     bf16 = nn.LayerNorm(8)
     bf16.weight = nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+    bf16.bias = nn.Parameter(torch.zeros(8, dtype=torch.bfloat16))
     model = stub(bf16)
-    assert subtracts_the_mean(bf16, bf16.weight) is True
+    assert subtracts_the_mean(bf16, bf16.weight) == (True, None)
     entry = classify_input_paths(model, ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
         "model.layers.0.self_attn.q_proj"]
     assert entry["reading"] == "centered"
@@ -846,7 +847,8 @@ def test_the_centered_probe_is_read_in_the_dtype_the_norm_carries():
             return x * 0.0
 
     rejects = RejectsFloat()
-    assert subtracts_the_mean(rejects, rejects.weight) is False
+    state, why = subtracts_the_mean(rejects, rejects.weight)
+    assert state == "not_read" and "rejected the probe" in why
     entry2 = classify_input_paths(stub(rejects), ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
         "model.layers.0.self_attn.q_proj"]
     assert entry2["reading"] == "unreadable" and "could not be read as a diagonal gain" in entry2["read_as"]
