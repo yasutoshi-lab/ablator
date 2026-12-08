@@ -2171,6 +2171,16 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
             if now is None:
                 continue
             shown = name or "the block itself"
+            # The names the module carries are read before the values it carries at them: an optional attribute the
+            # record put no value for can decide which path the forward runs, so a name that appeared after the
+            # collection is not read as the path the record read (issue #200, review round 42, review round 48).
+            carried = sorted(key for key in now.__dict__
+                             if key not in MODULE_INTERNAL_NAMES and key not in read_attributes)
+            if carried:
+                return None, None, (f"the run read {shown}'s attribute names {sorted(read_attributes)}, and this "
+                                    f"call carries {carried} as well, so a name the record put no value for can "
+                                    "decide which path the forward runs, and the equivalence is not named from the "
+                                    "record here (issue #200, review round 42, review round 48)")
             for attribute, value_read in read_attributes.items():
                 if value_read is CANNOT_BE_COPIED:
                     # The record put no value for this attribute, so there is nothing to compare (issue #200,

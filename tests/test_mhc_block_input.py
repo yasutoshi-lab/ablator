@@ -3442,6 +3442,23 @@ class TupleBindingBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class AddedFlagBlock(nn.Module):
+    """The forward reads an optional attribute the record put no value for, so a name the call carries after the
+    collection can decide which path the forward runs (issue #200, review round 42, review round 48)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        if getattr(self, "alternate_path", False):
+            row = row.clamp(min=0.0)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
 class PathFlagBlock(nn.Module):
     """A Python attribute decides whether the block puts a nonlinear operation after the mixer, so the path the
     record read is not the path the model runs when the attribute is moved after the collection (issue #200,
@@ -3724,6 +3741,34 @@ def test_the_equivalence_is_not_read_when_a_python_path_attribute_changed_after_
     # A call that reads the same path with the attribute as the record left it is read as the same intervention
     # (issue #200, review round 42).
     block.nonlinear_on = False
+    same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert same["written"], same
+
+
+def test_an_attribute_the_record_put_no_value_for_and_the_call_carries_is_not_read_as_the_path_the_record_read(
+        tiny_model_and_tokenizer):
+    """The record compares the values it put at the names the module carried, but a forward can read an optional
+    attribute through `getattr`, so a name the record put nothing for can decide which path the run puts. The names
+    the call carries are read before the values, and a name the record put no value for is not read as the path the
+    record read (issue #200, review round 42, review round 48)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = AddedFlagBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert sorted(entry["path_attributes_read_at"][""]) == ["hidden", "streams"], entry
+
+    block.alternate_path = True
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    reason = got["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "this call carries ['alternate_path'] as well" in reason, reason
+    assert "the equivalence is not named from the record here" in reason, reason
+
+    # A call that carries nothing the record put no value for reads the same path and writes (issue #200, review
+    # round 48).
+    del block.alternate_path
     same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert same["written"], same
 
