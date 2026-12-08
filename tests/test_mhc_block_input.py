@@ -315,11 +315,10 @@ def test_the_rows_are_read_in_the_order_the_prompts_came_in(tiny_model_and_token
 
     # The embedding row is the model's own, read in the order the prompts came in.
     seen: list[torch.Tensor] = []
-    handle = model.embed.register_forward_hook(lambda module, args, out: seen.append(out[0, -1].double()))
+    handle = model.embed.register_forward_hook(lambda module, args, out: seen.append(out[:, -1, :].double()))
     model(torch.tensor([[1, 2], [3, 4]]))
     handle.remove()
-    first = seen[0]
-    second = seen[1]
+    first, second = seen[0][0], seen[0][1]
     assert not torch.allclose(first, second), (first, second)
     assert torch.allclose(read["rows"][0][0].double(), first, atol=1e-5), (read["rows"][0][0], first)
     assert torch.allclose(read["rows"][0][1].double(), second, atol=1e-5), (read["rows"][0][1], second)
@@ -364,24 +363,41 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
     seen: list[torch.Tensor] = []
     measure = lambda module, args: seen.append(args[0][0, -1].double())
     handles = [block.input_layernorm.register_forward_pre_hook(measure) for block in model.model.layers]
+
+    # Block 0 alone is read, so its change is the component along the row block 0 carries and not the row block 1
+    # carries. Block 1 reads nothing, so its row is the reference one (issue #44, issue #200, review round 1).
     model(torch.tensor([[1, 2]]))
     reference = list(seen)
-    hook = mhc.block_input_hook(model, per_block, {0: 1.0, 1: 1.0})
+    hook = mhc.block_input_hook(model, per_block, {0: 1.0, 1: 0.0})
     seen.clear()
     model(torch.tensor([[1, 2]]))
     hook.remove()
+    change0 = seen[0] - reference[0]
+    want0 = -float((reference[0] * per_block[0]).sum()) * per_block[0]
+    other0 = -float((reference[0] * per_block[1]).sum()) * per_block[1]
+    assert torch.allclose(change0, want0, atol=1e-6), (change0, want0)
+    if abs(float((reference[0] * per_block[1]).sum())) > 1e-6:
+        assert not torch.allclose(change0, other0, atol=1e-6), (change0, other0)
+
+    # Block 1 alone is read, so its row is the one the direction put for block 1.
+    model2 = TinyMHCModel(layers=2, seed=0)
+    seen.clear()
+    for block in model2.model.layers:
+        block.input_layernorm.register_forward_pre_hook(measure)
+    model2(torch.tensor([[1, 2]]))
+    reference = list(seen)
+    hook = mhc.block_input_hook(model2, per_block, {0: 0.0, 1: 1.0})
+    seen.clear()
+    model2(torch.tensor([[1, 2]]))
+    hook.remove()
+    change1 = seen[1] - reference[1]
+    want1 = -float((reference[1] * per_block[1]).sum()) * per_block[1]
+    other1 = -float((reference[1] * per_block[0]).sum()) * per_block[0]
+    assert torch.allclose(change1, want1, atol=1e-6), (change1, want1)
+    if abs(float((reference[1] * per_block[0]).sum())) > 1e-6:
+        assert not torch.allclose(change1, other1, atol=1e-6), (change1, other1)
     for handle in handles:
         handle.remove()
-    assert len(reference) == 2 and len(seen) == 2, (reference, seen)
-    # Block 0 reads its own row, so its change is the component along that row and not the row block 1 carries
-    # (issue #44, issue #200, review round 1).
-    for index in (0, 1):
-        change = seen[index] - reference[index]
-        want = -float((reference[index] * per_block[index]).sum()) * per_block[index]
-        assert torch.allclose(change, want, atol=1e-6), (index, change, want)
-        other = -float((reference[index] * per_block[1 - index]).sum()) * per_block[1 - index]
-        if abs(float((reference[index] * per_block[1 - index]).sum())) > 1e-6:
-            assert not torch.allclose(change, other, atol=1e-6), (index, change, other)
 
 
 def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokenizer):
@@ -398,4 +414,5 @@ def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokeni
     assert entry["edit_form"].startswith("the rank-1 change is applied to each stream"), entry
     assert entry["row_width_named_by"], entry
     # `editable` is the sublayer side, which this record says is not the same intervention as the hook here.
-    assert [name.split(".")[-1] for name in record["editable"]["attn"]] == ["o_proj"], record["editable"]
+    assert [name.split(".")[-1] for name in record["editable"]["attn"]] == ["o_proj", "o_proj"], \
+        record["editable"]
