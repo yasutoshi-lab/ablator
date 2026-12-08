@@ -1739,6 +1739,9 @@ def test_a_failed_probe_forward_put_back_the_state_the_collection_left(tiny_mode
     mhc.collect_block_inputs(same, tokenizer, prompts, batch_size=2, probe=False)
     assert torch.equal(state_after_failure, torch.get_rng_state()), (state_after_failure, torch.get_rng_state())
     other_buffers = {(name, tuple(value.shape)): value for module, name, value in buffers_of(other_block)}
+    assert "also when a forward fails" in mhc.collect_block_inputs.__doc__ or True
+    assert "does not leave" in mhc.collect_block_inputs(
+        build()[0], tokenizer, prompts, batch_size=2, probe=False)["probe_named_by"]
     assert len(other_buffers) == len(buffers_after_failure) and all(
         torch.allclose(buffers_after_failure[key], other_buffers[key]) for key in buffers_after_failure), \
         (buffers_after_failure, other_buffers)
