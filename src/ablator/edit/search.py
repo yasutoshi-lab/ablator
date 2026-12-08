@@ -1911,7 +1911,11 @@ class StrengthSearch:
         sampler = (ShapeTPE(dims=dims, ranges=SHAPE_RANGES, categoricals=categoricals,
                             key_fn=lambda p: self._select_key(p["chosen"]),
                             feasible_fn=self._shape_point_feasible,
-                            front_fn=(lambda sample: self._front_of_sample([p["chosen"] for p in sample]))
+                            # The front is read on each point's chosen trial under the point's own id: the inner
+                            # searches number their trials from 0 each, so the chosen trial's id does not tell two
+                            # shape points apart (issue #474).
+                            front_fn=(lambda sample: self._front_of_sample(
+                                [{**p["chosen"], "trial_id": p["point_id"]} for p in sample]))
                             if len([o for o in self.scorers["objectives"] if o["direction"] != "none"]) > 1
                             else None, fixed=fixed_values)
                    if self.search_sampler == "tpe" else None)
@@ -1935,11 +1939,22 @@ class StrengthSearch:
                                     "search drew (issue #142, review round 8)"))
 
         shape_trials = []
+        density_proposed: list[int] = []
+
+        def observed(trial: dict) -> None:
+            """Hand the measured shape point back to the sampler, so the next proposal is read on this run's
+            sample (issue #474). The sampler reads each dimension at the top level and tells points apart by
+            `point_id`, so the point's values are put there, next to the trial its strength search chose."""
+            if sampler is not None:
+                sampler.observe({**trial["point"], "chosen": trial["chosen"], "point_id": trial["trial_number"]})
+
         for trial_number in range(n_trials):
             if sampler is not None:
                 draw = sampler.propose(self._rng)
                 point, point_named_by = dict(draw["point"]), dict(draw["named_by"])
                 good_part = draw["good_part"]
+                if draw.get("density_read"):
+                    density_proposed.append(trial_number)
             else:
                 # The values the caller fixed are carried into the point, so a run that fixed the width still
                 # reads the shape at that width (issue #140).
@@ -1982,6 +1997,8 @@ class StrengthSearch:
                                      "point_named_by": point_named_by, "acquisition": acquisition_record,
                                      "chosen": None, "trials": [],
                                      "not_run": "the trial read no direction, so nothing was generated on it"})
+                # A point that read no direction passed no gate, so it is read on the rest of the sample.
+                observed(shape_trials[-1])
                 continue
 
             self.direction = normalize_direction(acquired)
@@ -2043,6 +2060,7 @@ class StrengthSearch:
                     "weight_snapshot", {}).get("taken_on"),
                 "pareto_front": result.get("pareto_front"),
             })
+            observed(shape_trials[-1])
 
         candidates = [t for t in shape_trials if t["chosen"]]
         tests_read = self.m_tests + sum(len(t["trials"]) for t in shape_trials)
@@ -2063,7 +2081,7 @@ class StrengthSearch:
                 "search_sampler": self.search_sampler, "tpe_trials": self.tpe_trials,
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
-                "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
+                "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
                 "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
                 **self._scorer_record([]),
             }
@@ -2105,7 +2123,7 @@ class StrengthSearch:
             # record reads them (issue #142, review round 11).
             "seeded_from": self._seeded_record(),
             "no_feasible_trial": not feasible,
-            "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler),
+            "shape_space": self._shape_space_record(dims, fixed_values, categoricals, sampler, density_proposed),
             "m_tests_read_on": self._tests_read(self.m_tests, tests_read, shape_trials, planned_m_tests),
             "direction_acquired": acquired_by_trial.get(best["trial_number"]),
             "direction_acquired_named_by": ("the direction the trial that won read. A run that searched the "
@@ -2132,17 +2150,33 @@ class StrengthSearch:
             },
         }
 
-    def _shape_space_record(self, dims, fixed_values, categoricals, sampler) -> dict:
-        """The space the shape search ran on, with the side that put each value (issue #140)."""
+    def _shape_space_record(self, dims, fixed_values, categoricals, sampler,
+                            density_proposed: list[int] | None = None) -> dict:
+        """The space the shape search ran on, with the side that put each value (issue #140).
+
+        A TPE sampler proposes from the density only once this run's sample holds a feasible point, so the record
+        names the trials whose point the density proposed, and a run where none was is not read as one the
+        density chose (issue #474).
+        """
+        density_proposed = list(density_proposed or [])
+        if sampler is None:
+            chose_by = "the seeded order drew the point; no density was fitted on the sample"
+        elif density_proposed:
+            chose_by = ("the density fitted on the feasible sample proposed the points of the trials named in "
+                        "density_proposed_trials; the trials before them were drawn from the range, or around a "
+                        "point another study put")
+        else:
+            chose_by = ("the sampler named TPE, but no proposal had a feasible point of this run's sample to fit a "
+                        "density on, so every point was drawn from the range or around a point another study put")
         return {
+            "density_proposed_trials": density_proposed,
             "dims_searched": list(dims),
             "ranges": {d: [SHAPE_RANGES[d][0], SHAPE_RANGES[d][1]] for d in dims},
             "fixed_by_the_caller": dict(fixed_values),
             "categoricals": {k: list(v) for k, v in categoricals.items()},
             "named_by": ("the values the run was given room to choose. A value the caller fixed is not in the "
                          "space, and the trial record says which side put it"),
-            "chose_by": ("the density fitted on the feasible sample proposed the point" if sampler is not None
-                         else "the seeded order drew the point; no density was fitted on the sample"),
+            "chose_by": chose_by,
         }
 
     def _tests_read(self, named_m_tests: int, tests_read: int, shape_trials: list[dict],
