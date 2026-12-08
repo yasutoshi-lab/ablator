@@ -1061,7 +1061,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # The mode each module on the path was in at the forward the run read is kept with the module, so the
             # record names the path it read and not the path this call runs (issue #200, review round 21, review
             # round 23).
-            "path_modes_read_at": [(name, mode_read) for name, module, mode_read in entry["path_modules"]],
+            "path_modes_read_at": entry["path_modules"],
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
@@ -1224,11 +1224,26 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
             return None, None, (f"the run read the norm module at {norm_mode} mode and this call runs it at "
                                 f"{current_norm} mode, so the path the record read is not read as the path this run "
                                 "puts and the equivalence is not named from it here (issue #200, review round 21)")
-        for name, module, mode_read in block_entry.get("path_modules", []):
-            if mode_read != ("training" if module.training else "eval"):
+        # The record read the modes of every module on the path it walked, not only the mixer and the input norm:
+        # a dropout or a normalization module between the mixer and the block's answer can behave differently at
+        # another mode, so a reading taken there does not name the path this call runs (issue #200, review round
+        # 21, review round 23).
+        now = {name: module for name, module, _ in block_entry.get("path_modules", [])}
+        for name, module, mode_read in entry.get("path_modes_read_at", []):
+            current = now.get(name)
+            if current is None:
+                return None, None, (f"the run read the block's {name or 'block itself'} at {mode_read} mode, and "
+                                    "this call carries no module at that name on the path, so the path the record "
+                                    "read is not the path this run puts and the equivalence is not named from it "
+                                    "here (issue #200, review round 21, review round 23)")
+            if current is not module:
+                return None, None, (f"the run read the block's {name or 'block itself'} as another module, so the "
+                                    "path the record read is not the path this run puts and the equivalence is not "
+                                    "named from it here (issue #200, review round 21, review round 23)")
+            if mode_read != ("training" if current.training else "eval"):
                 return None, None, (f"the run read the block's {name or 'block itself'} at {mode_read} mode and "
-                                    f"this call runs it at {'training' if module.training else 'eval'} mode, so the "
-                                    "path the record read is not read as the path this run puts and the "
+                                    f"this call runs it at {'training' if current.training else 'eval'} mode, so "
+                                    "the path the record read is not read as the path this run puts and the "
                                     "equivalence is not named from it here (issue #200, review round 21, review "
                                     "round 23)")
         if mixer_mode is not None and mixer_mode != current_mixer:

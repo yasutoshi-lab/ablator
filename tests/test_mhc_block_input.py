@@ -1946,12 +1946,14 @@ class PerTokenStackedBlock(nn.Module):
     def __init__(self, streams: int, hidden: int):
         super().__init__()
         self.streams, self.hidden = streams, hidden
-        self.mixer = nn.Linear(hidden, streams * hidden, bias=False)
+        # The mixer answers each stream's row, so the block it hands is the streams stacked per token (issue #200,
+        # review round 23).
+        self.mixer = nn.Linear(hidden, hidden, bias=False)
         self.input_layernorm = nn.LayerNorm(hidden)
         self.o_proj = nn.Linear(hidden, hidden, bias=False)
 
     def forward(self, x):
-        contributions = self.mixer(x).unflatten(-1, (self.streams, self.hidden))
+        contributions = self.mixer(x)
         row = contributions.mean(dim=-2)
         out = self.o_proj(self.input_layernorm(row))
         return x + out.unsqueeze(-2)
@@ -1988,4 +1990,4 @@ def test_the_probe_shifts_a_mixer_that_hands_each_token_a_block_of_streams(tiny_
     assert all(part["transmits_the_change"] is True for part in parts), parts
     # The row the norm was handed is read at the final position, and the block's answer is read at every position
     # the change reaches, so the shape the module put is kept.
-    assert read["rows"].shape == (2, 1, 4), read["rows"].shape
+    assert read["rows"].shape == (1, 2, 4), read["rows"].shape
