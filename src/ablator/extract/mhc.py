@@ -186,6 +186,17 @@ def injection_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _embedding_path(model, module) -> str:
+    """The name the model carries the embedding module under, so the record can point at it (issue #200)."""
+    for holder_name, holder in (("model", getattr(model, "model", None)), (None, model)):
+        if holder is None:
+            continue
+        for name in EMBEDDING_NAMES:
+            if getattr(holder, name, None) is module:
+                return f"model.{name}" if holder_name else name
+    return "the embedding module the model names"
+
+
 def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size: int = 8,
                          device: str | None = None, progress: Callable[[int, int], None] | None = None
                          ) -> dict[str, Any]:
