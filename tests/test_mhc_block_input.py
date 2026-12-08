@@ -2082,3 +2082,57 @@ def test_the_perturbation_count_is_read_from_the_block_the_record_names(tiny_mod
     assert "perturbations_read" not in skipped, skipped
     assert any(part["perturbation"] in {"all_positive", "mixed_sign", "doubled", "sign_flip"}
                for batch in probed["read_at_each_batch"] for part in batch["read_at_each_perturbation"]), probed
+
+
+class PathTensorBlock(nn.Module):
+    """A block whose path carries a parameter and a buffer the run read as part of the mixing, so the same modules
+    at the same modes can put different numbers after the collection (issue #200, review round 25)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.stream_shift = nn.Parameter(torch.zeros(streams, hidden))
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.register_buffer("answer_shift", torch.zeros(hidden))
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)) + self.stream_shift
+        row = contributions.mean(dim=-2)
+        out = self.input_layernorm(row) + self.answer_shift
+        return x + out.unsqueeze(-2)
+
+
+def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_write(tiny_model_and_tokenizer):
+    """A path is not only its module names and their modes: the numbers it was read at are the tensors the run
+    walked. Moving a parameter or a buffer in place after the collection leaves the same modules at the same modes
+    on different numbers, so the record cannot authorize the write from the reading it put (issue #200, review
+    round 25)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    block = PathTensorBlock(2, 4)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    versions = {name: (params, buffers) for name, module, params, buffers in entry["path_state_read_at"]}
+    assert "stream_shift" in versions[""] and "answer_shift" in versions[""], entry
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
+
+    with torch.no_grad():
+        block.stream_shift.copy_(torch.ones(2, 4))
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "the block's block itself parameter stream_shift at version 0 and this call carries it at version 1" \
+        in got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+    # A record collected after the move names the numbers this call puts, so it authorizes the write.
+    fresh = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)["written"], fresh
+
+    # The buffer the run read is part of the same path.
+    with torch.no_grad():
+        block.answer_shift.copy_(torch.ones(4))
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)
+    assert got["written"] == [], got
+    assert "the block's block itself buffer answer_shift at version 0 and this call carries it at version 1" \
+        in got["left_unwritten"][0]["mean"]["record_named_by"], got

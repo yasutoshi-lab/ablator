@@ -122,6 +122,13 @@ def block_inputs(model) -> list[dict[str, Any]]:
             # round 21, review round 23).
             "path_modules": [(name, module, ("training" if module.training else "eval"))
                              for name, module in block.named_modules()],
+            # The numbers the path was built from are read at the tensors the run walked. A parameter or a buffer
+            # moved in place after the collection can make the same path answer differently, so the record keeps
+            # the version each tensor was read at (issue #200, review round 25).
+            "path_state_read_at": [(name, module, {param_name: int(param._version)
+                                                   for param_name, param in module.named_parameters(recurse=False)},
+                                   {buffer_name: int(buffer._version) for buffer_name, buffer in module._buffers.items()})
+                                   for name, module in block.named_modules()],
             "stream_norm_name": stream_norm[0] if stream_norm else None,
             "stream_norm": stream_norm[1] if stream_norm else None,
             "injection_name": injection[0] if injection else None,
@@ -1077,6 +1084,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # record names the path it read and not the path this call runs (issue #200, review round 21, review
             # round 23).
             "path_modes_read_at": entry["path_modules"],
+            "path_state_read_at": entry["path_state_read_at"],
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
@@ -1245,6 +1253,30 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
             return None, None, (f"the run read the mixer module at {mixer_mode} mode and this call runs it at "
                                 f"{current_mixer} mode, so the outputs the record read are not the outputs this run "
                                 "puts and the equivalence is not named from it here (issue #200, review round 21)")
+        # The tensors the path was built from are part of the path the record read: a parameter or a buffer moved
+        # in place after the collection can make the same path answer differently, so a record that names the same
+        # modules at the same modes does not name the numbers this call puts (issue #200, review round 25).
+        now_modules = {name: module for name, module, _ in block_entry.get("path_modules", [])}
+        for name, module, params_read, buffers_read in entry.get("path_state_read_at", []):
+            now = now_modules.get(name)
+            if now is None or now is not module:
+                continue
+            shown = name or "block itself"
+            for kind, read_in, holder in (("parameter", params_read, lambda m: m.named_parameters(recurse=False)),
+                                          ("buffer", buffers_read, lambda m: m._buffers)):
+                for tensor_name, version_read in read_in.items():
+                    current = getattr(now, tensor_name, None) if kind == "parameter" else holder(now).get(tensor_name)
+                    if current is None:
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
+                                            f"{version_read}, and this call carries no {kind} at that name, so the "
+                                            "numbers the path was built from are not the numbers this run puts and "
+                                            "the equivalence is not named from it here (issue #200, review round 25)")
+                    if int(current._version) != version_read:
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
+                                            f"{version_read} and this call carries it at version "
+                                            f"{int(current._version)}, so the numbers the path was built from are "
+                                            "not the numbers this run puts and the equivalence is not named from "
+                                            "it here (issue #200, review round 25)")
         # The record read the modes of every module on the path it walked, not only the mixer and the input norm:
         # a dropout or a normalization module between the mixer and the block's answer can behave differently at
         # another mode, so a reading taken there does not name the path this call runs (issue #200, review round
