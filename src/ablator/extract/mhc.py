@@ -326,6 +326,9 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
         "put_by": block_entry["mixer_name"],
         "weights_read_from": path,
         "stream_slices": slices,
+        # The numbers the module puts into its answer besides the ones this edit writes are named even when there
+        # are none, so the record says which side of the answer the reading covers (issue #200, review round 26).
+        "numbers_not_written_by_the_edit": extra,
         "projection_commutes_with_the_mean": True,
         "read_at_the_forward": observed["read_as"],
         "read_as": ("the row is the mean the block takes of the outputs the module the block names put, read per "
