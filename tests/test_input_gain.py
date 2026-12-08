@@ -705,3 +705,71 @@ def test_a_direct_reading_the_forward_does_not_confirm_is_refused():
     assert entry["reading"] == "unreadable" and entry["applied"] is False
     assert "does not read the residual directly" in entry["read_as"]
     assert "not the tensor the layer model.layers.0 was handed" in entry["path_read_as"]
+
+
+def test_the_check_reads_a_side_the_layer_hands_as_a_keyword_argument():
+    """A layer that takes `hidden_states` as a keyword argument gives the pre-hook an empty positional tuple, and a
+    side the check did not see was read as a path that answered nothing. The hook reads the keyword side too, so a
+    path that answered is named as answered (issue #508, review round 7)."""
+    from torch import nn
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(8, eps=1e-6)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+
+        def forward(self, hidden_states, **kwargs):
+            return self.self_attn.q_proj(hidden_states=self.input_layernorm(hidden_states))
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="llama", hidden_size=8)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+
+        def forward(self, input_ids, **kwargs):
+            x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
+                            device=input_ids.device)
+            return self.model.layers[0](hidden_states=x)
+
+    stub = Stub()
+    name = "model.layers.0.self_attn.q_proj"
+    entry = classify_input_paths(stub, [name], 8)[name]
+    assert entry["reading"] == "rms_gain" and entry["applied"] is True
+    assert "the same tensor the norm model.layers.0.input_layernorm answered" in entry["path_read_as"]
+
+
+def test_the_search_refuses_only_a_module_it_can_put_an_input_strength_on():
+    """A run that named the input side at zero writes nothing on it, and a module on a layer the caller took out of
+    the edit set writes nothing there, so a refused reading on such a module is named in the record without stopping
+    the run. A module the run can edit still stops it before any trial (issue #508, review round 7)."""
+    from ablator.data import PromptSet
+    from ablator.edit.search import StrengthSearch
+
+    model = qwen()
+    model.model.embed_tokens.weight = torch.nn.Parameter(torch.empty(32, 8, device="meta"),
+                                                       requires_grad=False)
+    name = "model.layers.0.self_attn.q_proj"
+    empty = PromptSet("e", [])
+    base = dict(kernel_weights=torch.ones(1), harmful_dev=empty, harmless=empty, benign=empty,
+                targets="out+qkv", max_new_tokens=4, batch_size=1)
+
+    # The input side at zero: the classification refused the module, and no strength would land on it.
+    search = StrengthSearch(model, None, alpha_in=0.0, **base)
+    assert search.input_gains == {}
+    assert name in (search.modules.get("input_gain") or {}).get("refused")
+
+    # The same module on a layer the caller took out of the edit set.
+    search = StrengthSearch(model, None, exclude_layers=[0], **base)
+    assert search.input_gains == {}
+
+    # A run that can put a strength on the module stops before any trial.
+    try:
+        StrengthSearch(model, None, **base)
+    except ValueError as exc:
+        assert "refused" in str(exc)
+    else:
+        raise AssertionError("a module the run can edit is read as uneditable")
