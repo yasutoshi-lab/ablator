@@ -263,6 +263,7 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
     if not observed["all_one"] or path is not None:
         return {
             "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
             "stream_slices": slices,
             "projection_commutes_with_the_mean": None,
             "read_at_the_forward": observed["read_as"],

@@ -83,7 +83,9 @@ class TinyMHCModel(nn.Module):
     def forward(self, input_ids=None, attention_mask=None, **kwargs):
         start = (self.embed(input_ids) if self.embed is not None
                  else torch.zeros(input_ids.shape + (self.config.hidden_size,), dtype=torch.float32))
-        x = start.unsqueeze(-2) * torch.ones(1, self.config.num_residual_streams, 1)
+        # The streams are put from the row the embedding module answered, in the dtype that module carries, so a
+        # run that reads the model in a low precision sees the rounding the model puts (issue #204, issue #200).
+        x = start.unsqueeze(-2) * torch.ones(1, self.config.num_residual_streams, 1, dtype=start.dtype)
         for block in self.model.layers:
             x = block(x)
         return x.mean(dim=-2)
