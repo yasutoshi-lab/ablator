@@ -63,6 +63,22 @@ def component_rows(t: torch.Tensor, basis_rows: int = 1, has_batch: bool = True)
     return decided
 
 
+def flattened_items(y: torch.Tensor, clamp: ClampReading | None) -> int | None:
+    """The item count to put back on a module output the forward flattened to `(B·T, H)`, or None (issue #470).
+
+    A clamp reading opens each batch with its item count, so an output of two dims whose rows are a multiple of
+    that count, and not the count itself, is read as the batch's tokens laid out item by item. An output with a
+    batch axis, a reading with no batch opened, or rows that are not a multiple are left as they came.
+    """
+    if clamp is None or y.dim() != 2 or not getattr(clamp, "batch_opened", False):
+        return None
+    items = len(getattr(clamp, "batch_items", None) or {})
+    rows = int(y.shape[0])
+    if items <= 0 or rows == items or rows % items != 0:
+        return None
+    return items
+
+
 def apply_change(taken: torch.Tensor, changed: torch.Tensor) -> torch.Tensor:
     """Put the decision on the rows it covers (issue #152).
 
@@ -360,6 +376,28 @@ class AblationHook:
             g_local = g.to(first.device) if g is not None else None
 
             def project_out(y_eff: torch.Tensor) -> torch.Tensor:
+                # A module that reads the batch flattened to `(B·T, H)` (the shared expert of Qwen2-MoE, Qwen3-Next
+                # and Qwen3.5-MoE) answers one row per token, not per item. The clamp reads items and positions, so
+                # the rows are put back as `(B, T, H)` for the reading and the change is put back on the shape the
+                # module answered (issue #470).
+                # The scalar control reads no direction, so it keeps its scaled-identity reading below whatever the
+                # module reads (PR #516 review round 2).
+                if self.clamp is not None and (self.clamp.projection_form == "clamped" or self.clamp.fires()) \
+                        and r_local.dim() != 0 and classify_expert(str(module_name)) == "routed":
+                    # A routed expert receives only the tokens its router picked, laid out with no batch or position
+                    # axis, so its rows cannot be read as items: the clamp and the decision are named as not read on
+                    # it and the module answers as it came (PR #516 review round 1).
+                    if not any(e.get("module") == str(module_name) and e.get("control") == "routed_expert"
+                               for e in self.clamp.not_read):
+                        self.clamp.not_read.append({
+                            "layer": int(layer), "module": str(module_name), "control": "routed_expert",
+                            "read_as": "a routed expert reads only the tokens its router picked, so its rows cannot "
+                                       "be read as items and positions; neither the clamp level nor the firing "
+                                       "level is read on it, and it is left as it answered (issue #470)"})
+                    return torch.zeros_like(y_eff)
+                flat = flattened_items(y_eff, self.clamp)
+                if flat is not None:
+                    return project_out(y_eff.reshape(flat, -1, y_eff.shape[-1])).reshape(y_eff.shape)
                 # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
                 if r_local.dim() == 0:
                     # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
@@ -369,11 +407,15 @@ class AblationHook:
                         # A level read on the components a set put cannot be applied to a scale: the control has
                         # no component on a direction, so the clamp and the decision are named as not read there
                         # rather than run on the scale (issue #152).
-                        self.clamp.not_read.append({
-                            "layer": int(layer), "read_as": "the scalar control is a scale, not a direction, so "
-                                                            "neither the clamp level nor the firing level can be "
-                                                            "read on it. The control keeps the scaled-identity "
-                                                            "reading (issue #152)"})
+                        # One entry per module: the forward runs once per token, and the reading is the same
+                        # each time (PR #516 review round 3).
+                        if not any(e.get("module") == str(module_name) and e.get("control") == "scalar"
+                                   for e in self.clamp.not_read):
+                            self.clamp.not_read.append({
+                                "layer": int(layer), "module": str(module_name), "control": "scalar",
+                                "read_as": "the scalar control is a scale, not a direction, so neither the clamp "
+                                           "level nor the firing level can be read on it. The control keeps the "
+                                           "scaled-identity reading (issue #152)"})
                     return alpha * (r_local * r_local) * y_eff
                 if self.clamp is None:
                     component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)

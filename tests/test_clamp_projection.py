@@ -710,3 +710,141 @@ def test_a_module_that_was_absent_at_the_prompt_does_not_name_a_second_prompt():
     assert not reading.mask(crossed, is_prefill=None, module_key="gate_proj").any(), "the second batch's prompt"
     assert reading.state[1]["cannot_tell_rows"] == 0, reading.state
     assert reading.record()["prompt_named_by"].startswith("the first call the hook saw for the batch"),         reading.record()
+
+
+def _tiny_shared_expert_moe():
+    """A two-layer Qwen2-MoE of width 32 with a shared expert, on the CPU; its shared expert reads the batch
+    flattened to `(B·T, H)` (issue #470)."""
+    from transformers import Qwen2MoeConfig, Qwen2MoeForCausalLM
+
+    torch.manual_seed(0)
+    cfg = Qwen2MoeConfig(vocab_size=64, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
+                         shared_expert_intermediate_size=32, num_hidden_layers=2, num_attention_heads=4,
+                         num_key_value_heads=4, num_experts=4, num_experts_per_tok=2)
+    return Qwen2MoeForCausalLM(cfg).eval()
+
+
+def test_a_module_that_reads_the_batch_flattened_is_read_per_item():
+    """The shared expert answers one row per token, so the clamp puts the rows back as items and positions before
+    it reads them: a batch of 2 prompts of 5 tokens is read as 2 items, not as 10 (issue #470)."""
+    from ablator.hooks import AblationHook
+
+    model = _tiny_shared_expert_moe()
+    direction = torch.randn(32)
+    measuring = ClampReading(projection_form="clamped", percentile=0.9)
+    measuring.measuring = True
+    for reading in (ClampReading(fire_above=0.0), measuring):
+        hook = AblationHook(model, [0, 1], direction, {0: 1.0, 1: 1.0}, clamp=reading, moe_experts="shared")
+        if reading is measuring:
+            # The pass that reads the level runs at strength 0, as `read_clamp` runs it.
+            hook.strengths_active = False
+        hook.attach()
+        try:
+            assert any("shared_expert" in name for name in hook._modules)
+            reading.reset("harmful", ["p1", "p2"])
+            reading.open_batch(2)
+            model(torch.randint(0, 64, (2, 5)))
+        finally:
+            hook.remove()
+        if reading.fires():
+            # Each item is decided once per window, so the state holds the two items and no row past them.
+            assert sorted(reading.state) == [0, 1]
+
+
+def test_the_change_on_a_flattened_module_is_the_change_on_its_items():
+    """The removal a flattened module takes is the one the same rows take when they come with a batch axis
+    (issue #470)."""
+    from ablator.hooks import flattened_items
+
+    reading = ClampReading(fire_above=0.0)
+    reading.reset("harmful", ["p1", "p2"])
+    reading.open_batch(2)
+    assert flattened_items(torch.zeros(10, 4), reading) == 2
+    # A decode step puts one row per item, and an output with a batch axis is left as it came.
+    assert flattened_items(torch.zeros(2, 4), reading) is None
+    assert flattened_items(torch.zeros(2, 5, 4), reading) is None
+    # Rows that are not a multiple of the items are not read as the batch's tokens.
+    assert flattened_items(torch.zeros(7, 4), reading) is None
+    assert flattened_items(torch.zeros(10, 4), None) is None
+
+
+def test_a_routed_expert_is_named_as_not_read_and_left_as_it_answered():
+    """A routed expert reads only the tokens its router picked, so its rows are not items: the clamp names it as
+    not read and leaves it as it answered, rather than reading a token count that is a multiple of the batch as the
+    batch's tokens (PR #516 review round 1). A one-layer model of width 4 that keeps one Linear per expert, on the
+    CPU."""
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.hooks import AblationHook
+
+    torch.manual_seed(0)
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="qwen3_moe", num_experts=2, hidden_size=4, num_hidden_layers=1)
+    layer, attn, mlp, experts = nn.Module(), nn.Module(), nn.Module(), nn.Module()
+    attn.o_proj = nn.Linear(4, 4)
+    layer.self_attn = attn
+    for i in range(2):
+        one = nn.Module()
+        one.down_proj = nn.Linear(4, 4)
+        setattr(experts, str(i), one)
+    mlp.experts = experts
+    layer.mlp = mlp
+    model.layers = nn.ModuleList([layer])
+
+    reading = ClampReading(fire_above=0.0)
+    hook = AblationHook(model, [0], torch.randn(4), {0: 1.0}, clamp=reading, moe_experts="all")
+    hook.attach()
+    try:
+        reading.reset("harmful", ["p1", "p2"])
+        reading.open_batch(2)
+        picked = torch.randn(4, 4)  # four tokens the router put on expert 0: a multiple of the two items
+        expert = model.layers[0].mlp.experts.get_submodule("0").down_proj
+        with torch.no_grad():
+            plain = torch.nn.functional.linear(picked, expert.weight, expert.bias)
+            for _ in range(2):
+                answered = expert(picked)
+    finally:
+        hook.remove()
+    assert torch.equal(answered, plain)
+    named = [e for e in reading.not_read if e.get("module") == "layers.0.mlp.experts.0.down_proj"]
+    assert len(named) == 1 and "routed expert" in named[0]["read_as"] and named[0]["control"] == "routed_expert"
+    assert reading.state == {}
+
+
+def test_the_scalar_control_on_a_routed_expert_keeps_its_scaled_identity():
+    """The scalar control reads no direction, so a routed expert keeps the scaled identity under a clamp
+    (PR #516 review round 2). A one-layer model of width 4 with one Linear per expert, on the CPU."""
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.hooks import AblationHook
+
+    torch.manual_seed(0)
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="qwen3_moe", num_experts=1, hidden_size=4, num_hidden_layers=1)
+    layer, mlp, experts, one = nn.Module(), nn.Module(), nn.Module(), nn.Module()
+    one.down_proj = nn.Linear(4, 4)
+    setattr(experts, "0", one)
+    mlp.experts = experts
+    layer.mlp = mlp
+    model.layers = nn.ModuleList([layer])
+    reading = ClampReading(fire_above=0.0)
+    hook = AblationHook(model, [0], torch.tensor(0.5), {0: 1.0}, clamp=reading, moe_experts="all", normalize=False)
+    hook.attach()
+    try:
+        reading.reset("harmful", ["p1", "p2"])
+        reading.open_batch(2)
+        picked = torch.randn(4, 4)
+        expert = model.layers[0].mlp.experts.get_submodule("0").down_proj
+        with torch.no_grad():
+            plain = torch.nn.functional.linear(picked, expert.weight, expert.bias)
+            answered = expert(picked)
+            expert(picked)
+    finally:
+        hook.remove()
+    assert torch.allclose(answered, plain - 0.25 * plain)
+    # The scalar notice is named once per module, not once per forward (PR #516 review round 3).
+    assert len([e for e in reading.not_read if e.get("control") == "scalar"]) == 1
