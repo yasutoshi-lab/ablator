@@ -933,11 +933,15 @@ def test_the_probe_scales_the_change_at_the_rounding_the_precision_puts(tiny_mod
     read = mhc.collect_block_inputs(wide, tokenizer, _sets(), batch_size=8)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["probe_can_name"] is True, probe
-    # The change is larger than five times the rounding the run measured, which is what the comparison needs
-    # (0.2 x signal >= rounding). At the fixed 0.1 the run used before this fix, the same row put a change under
-    # the rounding and the block could not be read.
-    assert probe["signal_named"] >= 5.0 * probe["rounding_named"], probe
-    assert probe["signal_named"] > 0.5, probe
+    # At every position the change is larger than five times the rounding measured there, which is what the
+    # comparison needs (0.2 x signal >= rounding). At the fixed 0.1 the run put before this fix, the same row put a
+    # change under the rounding (rounding 0.2993207573890686, signal 0.124 for the smallest perturbation on this
+    # fixture), so the path could not be read there and the block was named as undecided.
+    positions = [position for batch in probe["read_at_each_batch"] for part in batch["read_at_each_perturbation"]
+                 for position in part["read_at_each_position"]]
+    assert all(position["probe_can_name"] for position in positions), probe
+    assert all(position["signal_named"] >= 5.0 * position["rounding_named"] for position in positions), probe
+    assert min(position["signal_named"] for position in positions) > 1.0, probe
     assert probe["read_as_linear"] is True, probe
     entry = mhc.block_input_edit_targets(wide, record=read)["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
@@ -993,6 +997,32 @@ def test_a_block_that_answers_as_the_mean_after_a_block_it_could_not_read_is_lef
     # eight per block.
     assert read["probe_forwards_read"] == 8, read["probe_forwards_read"]
     assert all(entry["path_read_at_the_probe"]["probe_forwards_read"] == 8 for entry in read["mixing_named_by"]), read
+
+
+class ModuleWithWidth(nn.Module):
+    """A module the run can read the streams stacked on, but that is not a linear module the edit can write
+    (issue #200, review round 8)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.out_features = streams * hidden
+        self.streams, self.hidden = streams, hidden
+
+    def forward(self, x):
+        return x
+
+
+class WidthOnlyBlock(nn.Module):
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = ModuleWithWidth(streams, hidden)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
 
 
 def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny_model_and_tokenizer):

@@ -759,7 +759,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                 f"{first_unreadable['signal_named']}), so the run cannot read the path here and "
                                 "names the block as undecided")
             elif not all(pos["transmits_the_change"] for pos in named):
-                read_as_text = ("the row at this block did not answer as the mean at every position of every "
+                read_as_text = ("the path did not transmit the change as the mean at every position of every "
                                 f"perturbation the probe put (worst residual {worst_residual}, tolerance "
                                 f"{worst_tolerance})")
                 if failed_before:
