@@ -3383,3 +3383,131 @@ def test_the_equivalence_is_not_read_when_a_python_path_attribute_changed_after_
     block.nonlinear_on = False
     same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert same["written"], same
+
+
+class PrivateStateBlock(nn.Module):
+    """A model can keep forward state at a private name. The names the module itself carries are its machinery, but
+    a private counter or cache the forward moves is state the run has to put back (issue #200, review round 39,
+    review round 43)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self._counter = 0
+        self._cache = {"last": 0}
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self._counter += 1
+        self._cache["last"] = self._counter
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_the_probe_put_back_the_private_forward_state_it_moved(tiny_model_and_tokenizer):
+    """The run reads the state at the names each module carries, including the private names a forward moves. The
+    module's own machinery stays out, so the reading does not put back the parameters, buffers, submodules, hooks
+    or the mode (issue #200, review round 21, review round 23, review round 39, review round 43)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = PrivateStateBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    assert block._counter == 1, block._counter
+    assert block._cache == {"last": 1}, block._cache
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["bindings_put_back"]) == ["model.layers.0._counter"], put_back
+    assert put_back["contents_put_back_at_the_object"] == ["model.layers.0._cache"], put_back
+    # The block itself is read at the name the path carries, which is the empty name for the block; the private
+    # names the module carries are read as state the forward can move (issue #200, review round 43).
+    assert read["mixing_named_by"][0]["path_attributes_read_at"][""]["_counter"] == 1, read
+    assert read["mixing_named_by"][0]["path_attributes_read_at"][""]["_cache"] == {"last": 1}, read
+
+
+def test_a_replaced_dict_key_is_read_as_changed_state(tiny_model_and_tokenizer):
+    """A forward can put another value at a name the dict already carries without changing its length, so the run
+    reads the names before the values instead of failing on a key the snapshot no longer holds (issue #200, review
+    round 42, review round 43)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = KeyReplaceBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward put the state at the name `moved`, so that is the state the run reads back at the end
+    # of the probe; the probe's forwards moved the name again, and the run reads the names before the values
+    # instead of raising on a key the reading no longer holds (issue #200, review round 43).
+    assert block.store == {"moved": [0]}, block.store
+    put_back = read["probe_state_put_back"]
+    assert put_back["contents_put_back_at_the_object"] == ["model.layers.0.store"], put_back
+
+
+class KeyReplaceBlock(nn.Module):
+    """The forward puts another value at the same key, so the length the run reads does not name the change
+    (issue #200, review round 42, review round 43)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.store = {"kept": [0]}
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        # The name the dict carries changes while its length stays the same, so comparing the values without the
+        # names raises on a key the reading no longer holds (issue #200, review round 43).
+        if "kept" in self.store:
+            self.store["moved"] = self.store.pop("kept")
+        else:
+            self.store["kept"] = self.store.pop("moved")
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class StateHolder:
+    """An object whose equality is its identity: comparing the run's copy against the model's object by identity
+    would read any object as changed, so the run compares the state each carries (issue #200, review round 42,
+    review round 43)."""
+
+    def __init__(self):
+        self.step = 0
+
+
+def test_the_record_reads_a_custom_object_at_the_state_it_carries(tiny_model_and_tokenizer):
+    """A block that carries a custom object is read at that object's state, not at the copy's identity: a fresh
+    record with the model unchanged still names the equivalence (issue #200, review round 25, review round 43)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    holder = StateHolder()
+    block = HolderBlock(2, 4, holder)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The object is read at the state it carries, not at the copy's identity, so a call that changes nothing names
+    # the equivalence from the record (issue #200, review round 25, review round 43).
+    targets = mhc.block_input_edit_targets(model, record=read)
+    assert targets["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is True, targets
+
+    # A move inside the object is part of the path the record read, so it is named and the equivalence is not read
+    # from the record there (issue #200, review round 25, review round 43).
+    holder.step = 2
+    moved = mhc.block_input_edit_targets(model, record=read)
+    assert moved["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is None, moved
+    reason = moved["by_block"][0]["mean"]["record_named_by"]
+    assert "the run read the block itself's attribute holder at" in reason, reason
+
+
+class HolderBlock(nn.Module):
+    def __init__(self, streams: int, hidden: int, holder: StateHolder):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.holder = holder
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.holder.step += 1
+        return x + self.input_layernorm(row).unsqueeze(-2)

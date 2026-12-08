@@ -28,6 +28,11 @@ import torch.nn as nn
 # itself (issue #200, review round 39).
 IMMUTABLE_STATE = (int, float, bool, str, bytes, complex, tuple, frozenset, type(None))
 
+# The names an nn.Module instance carries from its own construction: the run reads forward state at the other
+# names, not at the machinery the module uses to hold parameters, buffers, submodules and hooks, and not the mode
+# that `path_modes_read_at` reads (issue #200, review round 21, review round 23, review round 43).
+MODULE_INTERNAL_NAMES = frozenset(nn.Module().__dict__)
+
 from ..data import PromptSet
 from ..edit.weights import (find_edit_modules, hidden_size_from, hyper_connection_streams, project_out_rows,
                            text_decoder_layers)
@@ -98,10 +103,17 @@ def contents_differ(original, snapshot) -> bool:
             return len(original) != len(snapshot) or any(contents_differ(one, other)
                                                           for one, other in zip(original, snapshot))
         if isinstance(original, dict):
-            return len(original) != len(snapshot) or any(contents_differ(original[key], snapshot[key])
-                                                         for key in original)
+            # A key can be replaced without changing the length, so the names are read before the values
+            # (issue #200, review round 42, review round 43).
+            if set(original) != set(snapshot):
+                return True
+            return any(contents_differ(original[key], snapshot[key]) for key in original)
         if isinstance(original, set):
             return original != snapshot
+        if hasattr(original, "__dict__") and hasattr(snapshot, "__dict__"):
+            # An object whose state is its instance dict is read at that state, not at the copy's identity
+            # (issue #200, review round 42, review round 43).
+            return contents_differ(original.__dict__, snapshot.__dict__)
         return original is not snapshot and original != snapshot
 
 
@@ -789,7 +801,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         name, set()).update(other for other, _, _ in names if other != name)
         for (path, module), named in attributes.items():
             for key in list(module.__dict__):
-                if key.startswith("_") or key in named:
+                # The names the module itself carries are not state the run read at the collection, so a name that
+                # is not in the reading is read as the probe's put only when it is the model's own name, not the
+                # module's machinery (issue #200, review round 43).
+                if key in MODULE_INTERNAL_NAMES or key in named:
                     continue
                 # The run read nothing at this name before the probe, so the probe's put is not the state the
                 # collection left: the run puts back nothing and names the reading (issue #200, review round 40,
@@ -921,7 +936,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 non_buffer_state["answered_through_getattr"].add(path or type(module).__name__)
             named = {}
             for key, value in module.__dict__.items():
-                if key.startswith("_"):
+                # A model can keep forward state at a private name, so the run reads it too; the names the module
+                # itself carries (its parameters, buffers, submodules and hooks) are not forward state the run can
+                # move (issue #200, review round 39, review round 43).
+                if key in MODULE_INTERNAL_NAMES:
                     continue
                 if isinstance(value, torch.Tensor) or isinstance(value, (list, dict, set)):
                     # A shallow copy keeps references to the contents, so an in-place change the probe made inside
@@ -1540,7 +1558,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # The mode a module carries is read by `path_modes_read_at`, so it is not read again here as Python
             # state the forward can move (issue #200, review round 21, review round 23, review round 42).
             "path_attributes_read_at": {name: {key: copy.deepcopy(value) for key, value in module.__dict__.items()
-                                                if not key.startswith("_") and key != "training"}
+                                                if key not in MODULE_INTERNAL_NAMES}
                                         for name, module, _ in entry["path_modules"]},
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
@@ -1873,10 +1891,10 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                                         f"{value_read}, and this call carries nothing at that name, so the path the "
                                         "record read is not read as the path this run puts and the equivalence is "
                                         "not named from it here (issue #200, review round 25, review round 42)")
-                if isinstance(value_read, (torch.Tensor, list, dict, set)):
+                if isinstance(value_read, (torch.Tensor, list, dict, set)) or hasattr(value_read, "__dict__"):
                     # The value the run read is compared part by part: a container that holds a tensor puts an
-                    # answer the run cannot read as one value, so the reading is taken at each part's own shape
-                    # (issue #200, review round 42).
+                    # answer the run cannot read as one value, and a custom object is read at the state its own
+                    # dict carries, not at the copy's identity (issue #200, review round 42, review round 43).
                     same = not contents_differ(current, value_read)
                 else:
                     same = current is value_read
