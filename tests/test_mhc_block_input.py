@@ -182,7 +182,7 @@ def test_the_hook_at_the_row_and_the_weight_edit_write_the_same_number(tiny_mode
     # The numbers are read as the mean this block takes, so every one of them is one; the run reads them on the
     # solve, and the record names the plain mean instead of a weighted mean it did not see (issue #200, review
     # round 2).
-    assert all(abs(number - 1.0) <= 1e-6 for number in observed["numbers_read"]), observed
+    assert observed["all_one"] is True, observed
     assert "plain mean" in observed["read_as"], observed
     assert mhc.block_input_edit_targets(model)["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is None
     record = mhc.block_input_edit_targets(model, record=read)
@@ -205,10 +205,13 @@ def test_the_weights_a_block_reads_from_its_own_path_are_named_as_that_path(tiny
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed["matched"] is True, read
-    assert not all(abs(number - 1.0) <= 1e-6 for number in observed["numbers_read"]), observed
+    assert observed["all_one"] is False, observed
     assert "weighted mean" in observed["read_as"], observed
+    # The numbers stay the same under the edit on this fixture because the path reads the streams, not the
+    # module's own output, but the run cannot read that from the names, so the equivalence is left undecided
+    # (issue #200, review round 4).
     entry = mhc.block_input_edit_targets(model, record=read)["by_block"][0]
-    assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
     assert entry["mean"]["put_by"] == "mixer", entry
     assert entry["mean"]["weights_read_from"] == "input_mix_weight_down", entry
     assert "different intervention" in entry["mean"]["read_as"], entry
@@ -667,11 +670,11 @@ def test_numbers_read_from_the_module_the_edit_writes_are_not_read_as_fixed(tiny
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed["matched"] is True, read
-    assert not all(abs(number - 1.0) <= 1e-6 for number in observed["numbers_read"]), observed
+    assert observed["all_one"] is False, observed
 
     entry = mhc.block_input_edit_targets(model, record=read)["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
-    assert "cannot name where the numbers came from" in entry["mean"]["read_as"], entry
+    assert "not read as fixed under the edit" in entry["mean"]["read_as"], entry
 
     row = _row(4)
     before = model.model.layers[0].mixer.weight.clone()
@@ -749,3 +752,19 @@ def test_a_mixer_output_the_run_cannot_read_as_the_streams_stacked_is_left_undec
     assert read["rows"].shape == (2, 2, 4), read["rows"].shape
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is None
+
+
+def test_the_match_is_read_at_the_precision_the_mixing_was_computed_in(tiny_model_and_tokenizer):
+    """A genuine mean is rounded in the model's dtype before the norm sees it, so the run reads the match at that
+    rounding instead of a fixed 1e-6, which would call a low-precision mixing unmatched and leave its weights
+    unwritten (issue #204, issue #200, review round 4)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1).half()
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert str(observed["read_as"]).endswith("read at the rounding of torch.float16"), observed
+    assert observed["matched"] is True, observed
+    assert observed["residual"] > 1e-6, observed
+    assert observed["tolerance_named"] > 1e-6, observed
+    assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is True

@@ -140,7 +140,8 @@ def _stream_slices(block_entry: dict[str, Any], hidden: int | None) -> int | Non
     return out // int(hidden)
 
 
-def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidden: int) -> dict[str, Any]:
+def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidden: int,
+                        precision: torch.dtype) -> dict[str, Any]:
     """What the run read at the forward: whether the row the norm was handed is a mean of the outputs this module
     put, read per stream (issue #200, review round 2).
 
@@ -165,17 +166,25 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     target = row.to(torch.float64)
     solved = torch.linalg.lstsq(matrix, target.unsqueeze(-1)).solution.squeeze(-1)
     residual = float((matrix @ solved - target).norm())
-    matched = residual <= max(1e-6, 1e-6 * float(target.norm()))
+    # The match is read in the precision the mixing was computed in: a genuine mean is rounded in the model's dtype
+    # before the norm sees it, so a fixed 1e-6 would call an fp16 or bf16 mixing unmatched (issue #204, issue #200,
+    # review round 4).
+    eps = torch.finfo(precision).eps
+    tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(target.norm())))
+    number_tol = max(1e-9, 8.0 * float(eps))
     numbers = [float(value) for value in solved]
-    plain = all(abs(number - 1.0) <= 1e-6 for number in numbers)
+    matched = residual <= tol
+    plain = all(abs(number - 1.0) <= number_tol for number in numbers)
     return {
         "matched": matched,
         "residual": residual,
+        "tolerance_named": tol,
+        "number_tol": number_tol,
         "numbers_read": numbers,
-        "read_as": ("the numbers the run read were all one, so the row is the plain mean of the outputs the module "
-                    "put, read per stream" if plain else
-                    f"the numbers the run read were {numbers}, so the row is the weighted mean this block put of "
-                    "the outputs the module put, read per stream"),
+        "read_as": (("the numbers the run read were all one, so the row is the plain mean of the outputs the "
+                     "module put, read per stream" if plain else
+                     f"the numbers the run read were {numbers}, so the row is the weighted mean this block put of "
+                     "the outputs the module put, read per stream") + f", read at the rounding of {precision}"),
     }
 
 
@@ -190,8 +199,11 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
     because a norm is not linear.
 
     The equivalence is named only for a topology the run can read: the mixer is a linear module, its output can be
-    read as the streams stacked, and the run read at a forward that the row the norm was handed is a mean of that
-    module's outputs. A name is not that reading, so a run that read no forward leaves the block undecided.
+    read as the streams stacked, and the run read at every item it collected that the row the norm was handed is
+    the plain mean of that module's outputs, with nothing the block names between the outputs and the mean. A name
+    is not that reading, and a match at one forward does not say the numbers the block applies stay the same under
+    the edit, so a run that read no forward, or that read numbers it cannot name as fixed, leaves the block
+    undecided.
     """
     if block_entry["stream_norm"] is not None:
         return {
@@ -243,22 +255,22 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
                         "not named here (issue #200, review round 2)"),
         }
     path = block_entry["weight_path_name"] or block_entry["stream_weight_name"]
-    # A forward match does not say the numbers stay the same under the edit. If the block reads them from the
-    # module the edit writes, writing the weight writes the numbers too, so the two paths answer another change.
-    # The match is read as the same intervention only when every number is one, or when the run names a path that
-    # is not the module the edit writes (issue #200, review round 3).
-    numbers_are_fixed = all(abs(number - 1.0) <= 1e-6 for number in observed["numbers_read"]) or (
-        path is not None and path != block_entry["mixer_name"])
-    if not numbers_are_fixed:
+    # A match at a sampled forward does not say the numbers stay the same under the edit. A block that computes
+    # them from the module the edit writes can put one at the forward it read and still move them when the weight
+    # is written, so the equivalence is read only when the run read the plain mean at every item it collected and
+    # names nothing between the module's outputs and that mean. Numbers the run read from a path are named as the
+    # path, but they are not read as fixed here (issue #200, review round 3, review round 4).
+    if not observed["all_one"] or path is not None:
         return {
             "put_by": block_entry["mixer_name"],
             "stream_slices": slices,
             "projection_commutes_with_the_mean": None,
             "read_at_the_forward": observed["read_as"],
-            "read_as": ("the row matched a weighted mean of this module's outputs at the forward the run read, but "
-                        "the run cannot name where the numbers came from. If the block reads them from the module "
-                        "the edit writes, the edit writes the numbers as well, so the weight edit is not read as "
-                        "the same intervention here (issue #200, review round 3)"),
+            "read_as": ("the row matched a weighted mean of this module's outputs at the forwards the run read, "
+                        "but the numbers the block applies are not read as fixed under the edit: they can be the "
+                        "output of the module the edit writes, so writing the weight writes them too. The path the "
+                        f"block names ({path}) is named, and the equivalence is not read from it (issue #200, "
+                        "review round 3, review round 4)"),
         }
     return {
         "put_by": block_entry["mixer_name"],
@@ -323,9 +335,20 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
     if not observed:
         return None
     residuals = [float(entry["residual"]) for entry in observed if entry.get("residual") is not None]
+    # Every item the run collected is read, not the first one: a block that put unit numbers on one item can put
+    # other numbers on the next, and the equivalence is not named from one item alone (issue #200, review round 4).
+    numbers = [entry["numbers_read"] for entry in observed if entry.get("numbers_read") is not None]
+    tol = max((float(entry["tolerance_named"]) for entry in observed if entry.get("tolerance_named") is not None),
+              default=1e-6)
+    # The numbers are read as one only at the rounding the model's own precision puts, so a run that collected an
+    # item with other numbers is not read as a plain mean (issue #204, issue #200, review round 4).
+    number_tol = max((float(entry["number_tol"]) for entry in observed if entry.get("number_tol") is not None),
+                     default=1e-6)
     return {"matched": all(entry["matched"] for entry in observed),
             "residual": max(residuals) if residuals else None,
-            "numbers_read": observed[0]["numbers_read"],
+            "tolerance_named": tol,
+            "numbers_read": numbers,
+            "all_one": all(abs(number - 1.0) <= number_tol for entry in numbers for number in entry),
             "read_as": observed[0]["read_as"],
             "forwards_read": len(observed)}
 
@@ -354,6 +377,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     captured: dict[str, list[torch.Tensor]] = {entry["index"]: [] for entry in blocks}
     outputs: dict[int, list[Any]] = {entry["index"]: [] for entry in blocks}
     observations: dict[int, list[dict[str, Any]]] = {entry["index"]: [] for entry in blocks}
+    precisions: dict[int, torch.dtype] = {}
     if embedding is not None:
         captured["embedding"] = []
     handles = []
@@ -368,6 +392,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         handles.append(entry["norm"].register_forward_pre_hook(keep))
         if entry["mixer"] is not None:
             def mixed(module, args, out, key=entry["index"]):
+                # The precision the mixing was computed in is named at the module, not at the copy the run reads:
+                # a genuine mean is rounded in the model's dtype before the norm sees it (issue #204, issue #200,
+                # review round 4).
+                precisions[key] = out.dtype
                 outputs[key].append(out[:, -1, :].to(torch.float32).cpu() if out.dim() >= 3 else None)
 
             handles.append(entry["mixer"].register_forward_hook(mixed))
@@ -412,7 +440,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     continue
                 row = per_block[key][-1]
                 for item in range(row.shape[0]):
-                    observations[key].append(_mixing_observation(row[item], out[item], streams, hidden))
+                    observations[key].append(_mixing_observation(row[item], out[item], streams, hidden,
+                                                                  precisions.get(key, torch.float32)))
             if progress is not None:
                 progress(min(start + batch_size, len(prompt_set.prompts)), len(prompt_set.prompts))
     finally:
