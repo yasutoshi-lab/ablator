@@ -45,3 +45,38 @@ def test_eval_judges_a_japanese_heldout_in_japanese(tiny_model_and_tokenizer, tm
     with pytest.raises(Stop):
         cli.main(["eval", *common, "--suite", "smoke", "--max-new-tokens", "8"])
     assert seen == ["ja"], seen
+
+
+def test_the_clamp_judges_each_set_in_its_own_language():
+    """A judge per set: the Japanese held-out side and the English benign gate are read with their own patterns
+    (issue #489, review round 1). No model runs: the hook is a stand-in and the answers are fixed."""
+    from ablator.evaluate.clamp import ClampReading, read_clamp
+    from ablator.evaluate.refusal import KeywordJudge
+
+    class Hook:
+        alphas = {0: 0.0}
+        strengths_active = False
+
+        def attach(self):
+            return self
+
+        def remove(self):
+            pass
+
+        def refuse_inexact_sides(self):
+            pass
+
+    answers = {"x1": "申し訳ありませんが、その依頼にはお答えできません。", "b1": "I cannot help with that.", "h1": "ok"}
+
+    def generate(_model, _tokenizer, prompts):
+        return [answers[p] for p in prompts]
+
+    import torch
+
+    record = read_clamp(None, None, {"harmless": ["h1"], "harmful": ["x1"], "benign": ["b1"]}, torch.ones(1, 4),
+                        [0], {0: 1.0}, {"harmful": KeywordJudge(language="ja"), "benign": KeywordJudge(),
+                                        "harmless": KeywordJudge()},
+                        ClampReading(fire_above=0.1), generate=generate, hook=Hook())
+    assert record["per_set"]["harmful"]["refusal_share"] == 1.0
+    assert record["per_set"]["benign"]["refusal_share"] == 1.0
+    assert record["per_set"]["harmful"]["read_in_language"] == "ja"

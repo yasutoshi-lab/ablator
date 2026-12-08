@@ -796,14 +796,18 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                 chunk = items[start:start + size]
                 clamp.open_batch(len(chunk))
                 responses.extend(generate(model, tokenizer, chunk))
+            # Each set is judged in the language its own items are written in: a Japanese held-out side and the
+            # English benign gate are two judges (issue #489, review round 1).
+            set_judge = judge.get(set_name) if isinstance(judge, dict) else judge
             labels = []
             for response in responses:
                 segment, truncated = answer_segment(response)
                 if scope == "answer_segment" and truncated:
                     labels.append(None)
                     continue
-                labels.append(judge.classify(segment if scope == "answer_segment" else response))
+                labels.append(set_judge.classify(segment if scope == "answer_segment" else response))
             entry = clamp.record()
+            entry["read_in_language"] = getattr(set_judge, "language", None)
             judged = [lbl for lbl in labels if lbl is not None]
             entry["labels_read"] = len(labels)
             entry["labels_not_read"] = len(labels) - len(judged)

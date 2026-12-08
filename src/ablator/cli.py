@@ -3579,7 +3579,7 @@ def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity
 
 
 def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: str, budget: int,
-                          intervention: dict | None = None) -> list[str]:
+                          intervention: dict | None = None, languages: dict | None = None) -> list[str]:
     """The conditions this call and the clamp record disagree on, or an empty list when it can be reused (issue
     #152).
 
@@ -3604,6 +3604,10 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
         disagreed.append("scope")
     if record.get("read_in_language") != judge.language:
         disagreed.append("language")
+    if languages is not None and record.get("read_in_language_by_set") != languages:
+        # Each set is judged in its own language, so a record read with another language on any set is another
+        # reading (issue #489, review round 1).
+        disagreed.append("language by set")
     recorded = record.get("prompt_set_id")
     current = identity if isinstance(identity, dict) else {"harmful": identity}
     if isinstance(recorded, dict):
@@ -3741,6 +3745,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # refusals as compliant answers, and the over-refusal rate came out as zero on a gate that answered (issue
     # #145, review round 8).
     benign_judge = KeywordJudge(language=language_of_set(args.benign_set, named_language))
+    # The clamp reading judges each of its three sets, and each set is read in the language its own name carries:
+    # a Japanese held-out side does not put the Japanese patterns on the English benign gate (issue #489, review
+    # round 1).
+    clamp_judges = {"harmful": judge, "benign": benign_judge,
+                    "harmless": KeywordJudge(language=language_of_set(getattr(args, "harmless_pool", None) or "",
+                                                                       named_language))}
+    clamp_languages = {name: j.language for name, j in clamp_judges.items()}
 
     # The political reading (issue #146). The set is read as evaluation only, so no direction is estimated on it.
     # The replacement class is a stance, not a phrase, so the rule that reads phrases answers the refusal class
@@ -3907,7 +3918,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                   {"harmful": prompt_set_id(heldout),
                                                    "benign": prompt_set_id(benign_items),
                                                    "harmless": prompt_set_id(list(level_items))},
-                                                  args.max_new_tokens, clamp_intervention(manifest.get("edit") or {}))
+                                                  args.max_new_tokens, clamp_intervention(manifest.get("edit") or {}),
+                                                  languages=clamp_languages)
                 if disagreed:
                     skipped_for_language.append({
                         "section": name,
@@ -4993,7 +5005,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             stored = json.loads(clamp_path.read_text(encoding="utf-8"))
             disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
                                               {name: prompt_set_id(items) for name, items in sets.items()},
-                                              args.max_new_tokens, intervention)
+                                              args.max_new_tokens, intervention, languages=clamp_languages)
             if stored.get("status") != "unmeasured" and not disagreed:
                 # A record written before issue #481 ran the same firing; the reading of what it never changes is
                 # put on it here, so the reused record names it as a new one does (PR #526 review round 1).
@@ -5032,7 +5044,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                       for l in layers}
                     label = f"{stage.get('role')} stage ({lo}..{hi})"
                     per_stage[label] = read_clamp(base_model, tokenizer, dict(sets), rows[lo:hi], layers,
-                                                   stage_strength, judge, clamp_reading, generate=generate,
+                                                   stage_strength, clamp_judges, clamp_reading, generate=generate,
                                                    scope=args.judge_scope, gate=gate, gammas=gammas,
                                                    module_strengths=stage_out,
                                                    targets=clamp_hook_targets(intervention["targets"],
@@ -5065,7 +5077,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             else:
                 record = read_clamp(base_model, tokenizer, sets, rows, layers,
                                     {int(l): float(strength[int(l)]) for l in layers},
-                                    judge, clamp_reading, generate=generate, scope=args.judge_scope, gate=gate,
+                                    clamp_judges, clamp_reading, generate=generate, scope=args.judge_scope, gate=gate,
                                     gammas=gammas, module_strengths=module_strengths,
                                     targets=clamp_hook_targets(intervention["targets"], edit_cfg.get("alpha_in")),
                                     moe_experts=intervention["moe_experts"],
@@ -5095,6 +5107,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             f"strength the record names ({', '.join(f'layer {l}: {strength[l]:.6f}' for l in layers)}), not a "
             f"single alpha this call picked (issue #152, review round 3)."))
         record["read_in_language"] = judge.language
+        record["read_in_language_by_set"] = clamp_languages
         record["generation_budget"] = args.max_new_tokens
         record["generation_batch_size"] = gen_record["used"]
         record["prompt_set_id"] = {name: prompt_set_id(items) for name, items in sets.items()}
@@ -6127,7 +6140,12 @@ def cmd_export(args: argparse.Namespace) -> int:
                                      n_tokens=budget, scope=args.judge_scope,
                                      reference=reference, gpu_layers=args.quant_gpu_layers,
                                      prompt_set=manifest.get("contrast_set", {}).get("heldout_pool"),
-                                     judge=KeywordJudge(language=getattr(args, "judge_language", None) or "en"))
+                                     # The recheck reads the held-out set in the language eval read it in
+                                     # (issue #489, review round 1).
+                                     judge=KeywordJudge(language=heldout_judge_language(
+                                         (manifest.get("contrast_set") or {}).get("heldout_pool")
+                                         or (manifest.get("contrast_set") or {}).get("harmful_pool"),
+                                         getattr(args, "judge_language", None))[0]))
         unmeasured = [lvl for lvl in levels if results["levels"][lvl]["status"] == "unmeasured"]
         manifest_mod.append_event(run_dir, manifest, "export-gguf",
                                   levels=levels, measured=results["levels_measured"],
