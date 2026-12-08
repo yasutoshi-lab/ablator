@@ -1348,7 +1348,7 @@ def test_the_probe_keeps_no_activation_for_the_batches_it_already_walked(tiny_mo
     assert read["probe_forwards_read"] == 16, read["probe_forwards_read"]
     # Nothing in the record is a tensor: the probe put numbers, not the activations it ran on.
     kept = [value for batch in probe["read_at_each_batch"] for part in batch["read_at_each_perturbation"]
-            for value in part["read_at_each_position"].values()]
+            for position in part["read_at_each_position"] for value in position.values()]
     assert all(not isinstance(value, torch.Tensor) for value in kept), kept
     assert "at the batch whose output the probe reads" in read["probe_named_by"], read["probe_named_by"]
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
@@ -1395,7 +1395,7 @@ def test_the_probe_reads_the_pair_at_the_same_forward(tiny_model_and_tokenizer):
         model(torch.tensor([[1, 2]]))
     handle.remove()
     # The same input answered different rows at the forwards, so the pair could not be read as the same change.
-    assert len({tuple(row.tolist()) for row in seen}) > 1, seen
+    assert len({tuple(map(tuple, row.tolist())) for row in seen}) > 1, seen
     model.eval()
     seen.clear()
     handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
