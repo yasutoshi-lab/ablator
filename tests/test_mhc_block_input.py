@@ -1030,7 +1030,7 @@ def test_the_probe_names_a_block_whose_module_reaches_more_than_the_norm(tiny_mo
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     # The path does not transmit the change, so the consumer is not read from the answer here.
     assert probe["norm_is_the_only_consumer_read_as"] is None, probe
-    assert "another reading, not the mean of it" in probe["read_as"], probe
+    assert "did not transmit the change as the mean at every batch the run walked" in probe["read_as"], probe
 
     both = TinyMHCModel(layers=1)
     both.model.layers[0] = StreamsAndNormBlock(2, 4)
