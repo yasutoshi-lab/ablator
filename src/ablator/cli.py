@@ -4858,7 +4858,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                               {name: prompt_set_id(items) for name, items in sets.items()},
                                               args.max_new_tokens, intervention)
             if stored.get("status") != "unmeasured" and not disagreed:
-                record = stored
+                # A record written before issue #481 ran the same firing; the reading of what it never changes is
+                # put on it here, so the reused record names it as a new one does (PR #526 review round 1).
+                from .evaluate.clamp import name_what_the_firing_never_changes
+
+                record = name_what_the_firing_never_changes(stored)
                 resumed.append("clamp")
             else:
                 skipped_for_language.append({

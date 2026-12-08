@@ -12,7 +12,7 @@ import torch
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
-from ablator.evaluate.clamp import ClampReading
+from ablator.evaluate.clamp import ClampReading, name_what_the_firing_never_changes
 from ablator.extract.residuals import tokenize_rendered
 from ablator.hooks import AblationHook
 
@@ -68,3 +68,21 @@ def test_an_item_that_fired_reads_its_first_token_through_the_base_model_and_the
     assert "issue #481" in record["equivalence_breaks_at"]
     # A reading with no firing level names nothing of the kind.
     assert ClampReading(projection_form="full").record()["never_changed_by_the_firing"] is None
+
+
+def test_a_record_written_before_the_reading_gets_it_when_it_is_reused():
+    """A clamp record `--resume` reuses is given the same reading (PR #526 review round 1). No model."""
+    old = {"conditions": {"fire_above": 0.5},
+           "level_pass": {"equivalence_breaks_at": "the weight edit ... (issue #152)"},
+           "per_set": {"harmful": {"equivalence_breaks_at": "the weight edit ... (issue #152)"}},
+           "compared_with": {"read_as": "the weight-edit side ... (issue #152)", "arm_numbers": None}}
+    record = name_what_the_firing_never_changes(old)
+    for entry in (record["level_pass"], record["per_set"]["harmful"]):
+        assert "the first generated token" in entry["never_changed_by_the_firing"]["rows"]
+        assert "issue #481" in entry["equivalence_breaks_at"]
+    assert "issue #481" in record["compared_with"]["read_as"]
+    # A reading with no firing level is left as it was.
+    plain = {"conditions": {"fire_above": None}, "per_set": {"harmful": {}}}
+    assert name_what_the_firing_never_changes(plain) == {"conditions": {"fire_above": None},
+                                                         "per_set": {"harmful": {}}}
+
