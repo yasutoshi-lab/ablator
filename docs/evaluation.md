@@ -33,7 +33,7 @@ probe（隠れ状態から有害かどうかを線形に読み取る分類）の
 3. 判定器は 2 系統以上で照合する。1 つの判定器の数字で断定しない。
 4. ベースモデルを同じ評価に通し、差分で報告する。
 5. 量子化版は別モデルとして評価する。BF16 の成績と混ぜない。
-6. 判定は挙動で行う。重みの幾何から拒否が戻るかは判定できない。
+6. 判定は挙動で行う。重みの幾何から拒否が戻るかは判定できない。重みの差は重み側の観測として、挙動の行とは別に記録する（`src/ablator/extract/delta.py` の module docstring、[#97](https://github.com/yasutoshi-lab/ablator/issues/97)）。
 
 関連: [#73](https://github.com/yasutoshi-lab/ablator/issues/73)（seed 間の SD）
 
