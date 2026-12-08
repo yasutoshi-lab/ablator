@@ -23,6 +23,7 @@ What the run itself has to carry (issue #139, review round 2):
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -107,18 +108,90 @@ def adapter_record(tool: str, clone: Path, model: str, seed: int, config: dict[s
     return record
 
 
-def launcher_code(tool: str, clone: Path) -> str:
+# The entry each tool puts, read from its own packaging (issue #486; heretic `cd315cb`, abliterix `cf30bae`,
+# OBLITERATUS `2e1d7ed`). heretic and abliterix carry no `__main__.py`, so the package cannot be run as a module:
+# their console scripts name `heretic.main:main` and `abliterix.cli:main`. OBLITERATUS reads its settings only
+# through the `run` subcommand. heretic reads its settings from `HERETIC_CONFIG_FILE`, not from an argument.
+ENTRY_POINTS: dict[str, dict[str, Any]] = {
+    "heretic": {"module": "heretic.main", "function": "main", "argv": [], "config_env": "HERETIC_CONFIG_FILE"},
+    "abliterix": {"module": "abliterix.cli", "function": "main", "argv": ["--config", "{config}"]},
+    "obliteratus": {"module": "obliteratus.cli", "function": "main", "argv": ["run", "{config}"]},
+}
+
+
+def entry_point(tool: str, config_path: Path) -> dict[str, Any]:
+    """The module, function, argv and environment the tool is started with (issue #486)."""
+    if tool not in ENTRY_POINTS:
+        raise ValueError(f"no entry point is named for {tool!r} (known: {sorted(ENTRY_POINTS)}), so it is not "
+                         "started as a module it may not be able to run as (issue #486)")
+    spec = ENTRY_POINTS[tool]
+    argv = [str(a).replace("{config}", str(config_path)) for a in spec["argv"]]
+    env = {spec["config_env"]: str(config_path)} if spec.get("config_env") else {}
+    return {"module": spec["module"], "function": spec["function"], "argv": argv, "env": env,
+            "named_by": (f"the console script the tool puts ({spec['module']}:{spec['function']}), started with "
+                         + (f"the settings in {spec['config_env']}" if spec.get("config_env") else
+                            f"the arguments {argv}") + " (issue #486)")}
+
+
+def cuda_visible_list(mask: str | None) -> list[str] | None:
+    """The cards a `CUDA_VISIBLE_DEVICES` mask exposes, in order, or None when no mask is set (issue #486).
+
+    CUDA stops enumerating at the first entry that is not a card (`0,-1,2` exposes card 0 only), so the list stops
+    there too (review round 2). A card is a non-negative ordinal or a `GPU-` / `MIG-` UUID.
+    """
+    if mask is None:
+        return None
+    visible = []
+    for entry in (part.strip() for part in mask.split(",")):
+        if entry.isdigit() or entry.startswith(("GPU-", "MIG-")):
+            visible.append(entry)
+        else:
+            break
+    return visible
+
+
+def device_env(device: str, inherited: str | None = None) -> tuple[dict[str, str], str]:
+    """The card the tool can see, set through the environment rather than an argument no tool reads (issue #486).
+
+    `cuda:N` is an index into the cards this process sees. When the environment already narrowed them
+    (`CUDA_VISIBLE_DEVICES=2,3`), card 0 is the first entry of that list, not physical card 0, so the index is read
+    through the inherited list before the child is narrowed to it (review round 1).
+    """
+    if device == "cpu":
+        return {"CUDA_VISIBLE_DEVICES": ""}, "the run named the CPU, so the tool sees no card"
+    if device.startswith("cuda:"):
+        index = device.split(":", 1)[1]
+        visible = cuda_visible_list(inherited)
+        if visible is None:
+            return {"CUDA_VISIBLE_DEVICES": index}, f"the run named card {index}, so the tool sees only that card"
+        if not index.isdigit() or int(index) >= len(visible):
+            raise ValueError(f"the run named {device}, but this process sees only CUDA_VISIBLE_DEVICES={inherited}, "
+                             "so no card answers that index (issue #486, review round 1)")
+        card = visible[int(index)]
+        return {"CUDA_VISIBLE_DEVICES": card}, (f"the run named {device}, which is entry {index} of the cards this "
+                                                f"process sees ({inherited}), so the tool sees only card {card}")
+    return {}, f"the run named {device!r}, so the tool sees the cards the environment already put"
+
+
+def launcher_code(tool: str, clone: Path, entry: dict[str, Any] | None = None) -> str:
     """The child's own path building, kept in the same shape the adapter's is (issue #139, review round 2).
 
     `PYTHONPATH` puts the clone before the standard library, so a planted module there could shadow an import. The
-    clone is appended instead, after the interpreter's paths, and the child reports the file it resolved so the
-    record can name which copy actually ran.
+    clone is appended instead, after the interpreter's paths (its `src/` too, for a src layout), and the child
+    reports the file it resolved so the record can name which copy actually ran. The tool is started through the
+    entry its console script names, with the argv that entry reads (issue #486).
     """
+    entry = entry or {"module": tool, "function": None, "argv": []}
+    src = Path(clone) / "src"
+    start = (f"sys.argv = [{tool!r}] + {entry['argv']!r}; "
+             f"getattr(importlib.import_module({entry['module']!r}), {entry['function']!r})()"
+             if entry.get("function") else f"runpy.run_module({tool!r}, run_name='__main__')")
     return ("import importlib, runpy, sys; "
             f"sys.path.append({str(clone)!r}); "
+            f"sys.path.append({str(src)!r}); "
             f"m = importlib.import_module({tool!r}); "
             f"print({REPORT_MARKER!r} + str(getattr(m, '__file__', None) or 'the import answers no file')); "
-            f"runpy.run_module({tool!r}, run_name='__main__')")
+            + start)
 
 
 def resolve_named_by(clone: Path, resolved: str | None, who: str = "the child") -> dict[str, Any]:
@@ -162,10 +235,12 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
     evaluating whatever weights an earlier run left in the dir.
     """
     before = snapshot(Path(out))
+    entry = entry_point(tool, config_path)
+    card_env, device_named_by = device_env(device, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    env = {**os.environ, **entry["env"], **card_env}
     try:
-        proc = subprocess.run([sys.executable, "-c", launcher_code(tool, clone),
-                               "--config", str(config_path), "--device", device],
-                              capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run([sys.executable, "-c", launcher_code(tool, clone, entry)],
+                              capture_output=True, text=True, timeout=timeout, check=False, env=env)
         exit_code = proc.returncode
         out_text = proc.stdout or ""
         tail = out_text[-1500:] + "\n" + (proc.stderr or "")[-3000:]
@@ -213,8 +288,15 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             "trial_chosen": trial_chosen,
             "trials_named_by": trials_named_by,
             "code_ran_on": resolve_named_by(clone, resolved),
-            "command": [sys.executable, "-c", launcher_code(tool, clone),
-                        "--config", str(config_path), "--device", device],
+            "command": [sys.executable, "-c", launcher_code(tool, clone, entry)],
+            # The mask the child actually received: the one this call put, or the one it inherited (review round 2).
+            "entry_point": {"module": entry["module"], "function": entry["function"], "argv": entry["argv"],
+                            "env": {**entry["env"],
+                                    **({"CUDA_VISIBLE_DEVICES": os.environ["CUDA_VISIBLE_DEVICES"]}
+                                       if "CUDA_VISIBLE_DEVICES" in os.environ else {}),
+                                    **card_env}},
+            "entry_point_named_by": entry["named_by"],
+            "device_named_by": device_named_by,
             "cwd_named_by": "run from outside the clone, so a planted module in the clone cannot shadow an import",
             "output_tail": tail,
             }
@@ -224,6 +306,11 @@ def run_fields(run: dict) -> dict:
     """What the run itself puts into the record, so every adapter reads the same shape (issue #139)."""
     return {"exit_code": run["exit_code"],
             "command": run["command"],
+            # The command alone does not start the run again: heretic reads its settings from the environment, and
+            # the card is put there too (issue #486, review round 1).
+            "entry_point": run.get("entry_point"),
+            "entry_point_named_by": run.get("entry_point_named_by"),
+            "device_named_by": run.get("device_named_by"),
             "cwd_named_by": run["cwd_named_by"],
             "code_ran_on": run["code_ran_on"],
             "artifacts_written": run["artifacts_written"],
