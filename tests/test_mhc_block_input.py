@@ -1657,6 +1657,106 @@ def test_the_probe_does_not_move_the_modules_the_caller_put_in_another_mode(tiny
     assert read["probe_read_at_mode"] == "training", read
 
 
+class StatefulPathBlock(nn.Module):
+    """A block whose path is the mean, but whose forward updates the running statistics a normalization module
+    keeps, so a probe forward that is not put back changes the model for the batches the run walks after it
+    (issue #200, review round 21)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.norm_with_state = nn.BatchNorm1d(hidden)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        row = self.norm_with_state(row)
+        return x + row.unsqueeze(-2)
+
+
+def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_tokenizer):
+    """A forward that updates running statistics changes the model, so a probe that runs extra forwards on the live
+    model can leave the state the collection did not read. The probe puts the state the collection left back after
+    its own pair, so the model carries the collection's reading, not the probe's (issue #200, review round 21)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    block = StatefulPathBlock(2, 4)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = block
+    model.train()
+    start = {name: value.clone() for name, value in block.buffers()}
+
+    torch.manual_seed(4)
+    for name, value in start.items():
+        getattr(block, "running_" + name).copy_(value) if name.startswith("running") else getattr(block, name).copy_(value)
+    no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
+    after_collection = {name: value.clone() for name, value in block.buffers()}
+    for name, value in start.items():
+        getattr(block, name).copy_(value)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    kept = {name: value for name, value in block.buffers()}
+    assert all(torch.allclose(kept[name], after_collection[name]) for name in kept), (kept, after_collection)
+    # The probe read its own draws from the state the collection left, so the record names the state it put back.
+    assert "the same buffers the collection left" in read["probe_named_by"], read["probe_named_by"]
+
+
+def test_the_probe_does_not_shift_the_random_sequence_the_collection_walks(tiny_model_and_tokenizer):
+    """The probe puts the same draw at each side of a pair, and the state the collection left is put back after the
+    batch's probe, so the next batch continues from where the collection forward left it instead of reusing the
+    draw the run started with (issue #200, review round 21)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    prompts = PromptSet("p", ["the item the run read at the first batch",
+                              "the second item the run read at another batch"])
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = StochasticPathBlock(2, 4)
+    model.train()
+    torch.manual_seed(6)
+    read = mhc.collect_block_inputs(model, tokenizer, prompts, batch_size=1)
+    with_probe = read["rows"].clone()
+    model2 = TinyMHCModel(layers=1)
+    model2.model.layers[0] = StochasticPathBlock(2, 4)
+    model2.train()
+    torch.manual_seed(6)
+    no_probe = mhc.collect_block_inputs(model2, tokenizer, prompts, batch_size=1, probe=False)
+    # The first batch answers the same draw, and the second batch continues from the state the first collection
+    # forward left, so the rows the run read match.
+    assert torch.allclose(with_probe[0], no_probe[0], atol=1e-9), (with_probe[0], no_probe[0])
+    assert torch.allclose(with_probe[1], no_probe[1], atol=1e-9), (with_probe[1], no_probe[1])
+    assert "the batches the run walks later continue from where the collection forward left them" in \
+        read["probe_named_by"], read["probe_named_by"]
+
+
+def test_a_record_put_at_a_module_mode_this_call_changes_is_left_undecided(tiny_model_and_tokenizer):
+    """A model can carry mixed modes. Changing one module's mode after the run collected leaves `model.training`
+    as it was, so the record has to name the mode each module was read at and refuse the equivalence when this
+    call runs that module at another mode (issue #200, review round 20, review round 21)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = StochasticPathBlock(2, 4)
+    model.train()
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["mixer_mode_read_at"] == "training" and entry["norm_mode_read_at"] == "training", entry
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
+
+    model.model.layers[0].mixer.eval()
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "read the mixer module at training mode and this call runs it at eval mode" in \
+        got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+    model2 = TinyMHCModel(layers=1)
+    model2.model.layers[0] = StochasticPathBlock(2, 4)
+    model2.train()
+    read = mhc.collect_block_inputs(model2, tokenizer, _sets(), batch_size=2)
+    model2.model.layers[0].input_layernorm.eval()
+    got = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "read the norm module at training mode and this call runs it at eval mode" in \
+        got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+
 def test_a_record_put_at_one_mode_does_not_authorize_a_write_at_another(tiny_model_and_tokenizer):
     """A path that answers the mean at the mode the run read it at can behave differently at another mode, so a
     record put at eval does not authorize a write made while the model is in training mode, and the other way round

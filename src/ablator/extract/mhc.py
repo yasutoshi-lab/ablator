@@ -511,7 +511,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # (issue #200, review round 7, review round 16).
         return max(1e-9, 8.0 * float(eps) * max(1.0, float(value.norm())) * (int(walked_before) + 1))
 
-    def probe_pair(block_entries, inputs, changes_by_block, on_module: bool):
+    def probe_pair(block_entries, inputs, changes_by_block, on_module: bool, state, buffers):
         rows: dict[int, torch.Tensor] = {}
         answers: dict[int, torch.Tensor] = {}
         puts: dict[int, torch.dtype] = {}
@@ -566,27 +566,33 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         try:
             nonlocal probe_forwards
             probe_forwards += 1
-            # The pair is read at the mode the caller put, with the same random state put before each side, so a
-            # stochastic layer answers the same draw on the two sides. The probe does not move the model to eval:
-            # an equivalence read at another mode than the run uses the model in cannot authorize the edit (issue
-            # #200, review round 14, review round 20).
-            torch.set_rng_state(rng_state)
+            # The pair is read at the mode the caller put, at the same random state and the same buffers the
+            # collection left, so a stochastic layer answers the same draw on the two sides and a forward that
+            # updates running statistics cannot run one side against the state the other side left (issue #200,
+            # review round 14, review round 20, review round 21).
+            for module, named in buffers.items():
+                for name, value in named.items():
+                    module._buffers[name] = value
+            torch.set_rng_state(state)
             if cuda_states is not None:
-                torch.cuda.set_rng_state_all(cuda_states)
+                torch.cuda.set_rng_state_all([cuda_state])
             model(**{key: (value.to(device) if isinstance(value, torch.Tensor) else value)
                      for key, value in inputs.items()})
         finally:
             for handle in handles:
                 handle.remove()
-            # The caller's state is put back after the pair, so the probe does not consume the run's randomness.
-            torch.set_rng_state(rng_state)
-            if cuda_states is not None:
-                torch.cuda.set_rng_state_all(cuda_states)
         return rows, answers, puts
 
     def probe_batch(block_entries, inputs, saved_by_block, number: int) -> None:
         nonlocal probing
         probing = True
+        # The state the collection left is put back after the probe: the probe reads its own draws and its own
+        # buffer updates, and the batches the run walks later continue from where the collection forward left them
+        # (issue #200, review round 21).
+        probe_state = torch.get_rng_state()
+        cuda_state = torch.cuda.get_rng_state() if cuda_states is not None else None
+        buffer_state = {module: {name: value.clone() for name, value in module.buffers()}
+                        for module in model.modules() if any(module.buffers())}
         base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
         base_mean = base.mean(dim=-2).to(torch.float32)
         names = ("all_positive", "mixed_sign", "doubled", "sign_flip")
@@ -617,8 +623,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     else:
                         per_item[item] = base.reshape(-1) * scale
                 changes_by_block[entry["index"]] = per_item
-            module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block, True)
-            row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False)
+            module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block, True,
+                                                                     probe_state, buffer_state)
+            row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False,
+                                                             probe_state, buffer_state)
             for place, entry in enumerate(block_entries):
                 key = entry["index"]
                 moved_row, moved_answer = module_side_rows.get(key), module_side_answers.get(key)
@@ -707,6 +715,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         read["propagated_nothing_named"] = read["propagated_nothing_named"] or (propagated is None)
                 if read["positions_read"]:
                     readings_at[key][name] = read
+        for module, named in buffer_state.items():
+            for name, value in named.items():
+                module._buffers[name] = value
+        torch.set_rng_state(probe_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all([cuda_state])
         for entry in block_entries:
             key = entry["index"]
             parts = [readings_at[key][name] for name in names if readings_at[key].get(name)]
@@ -999,6 +1013,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # on, and on the modules it read there (issue #200, review round 12).
             "norm_module": entry["norm"],
             "mixer_module": entry["mixer"],
+            # The mode each module was in at the forward the run read is part of the reading: a mixed-mode model
+            # can answer differently at the same path after a module's mode is changed, so the top-level flag
+            # alone does not name the behaviour the equivalence was read at (issue #200, review round 21).
+            "norm_mode_read_at": ("training" if entry["norm"].training else "eval"),
+            "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
+                                   if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
             "observed_at_the_forward": summary,
             "path_read_at_the_probe": topology[entry["index"]],
@@ -1074,8 +1094,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "output and reading what reaches the norm, at every token position of every batch the "
                            "run walked, at the batch whose output the probe reads, so no activation is held for "
                            "the batches already walked; the two sides of a pair are read at the mode the caller "
-                           "put, with the same random state put before each side so a stochastic layer answers the "
-                           "same draw on the two sides, and the caller's state is put back after the pair; the "
+                           "put, with the same random state and the same buffers the collection left put before "
+                           "each side so a stochastic layer answers the same draw on the two sides and a forward "
+                           "that updates running statistics cannot run one side against the state the other side "
+                           "left; the state and the buffers the collection left are put back after the batch's "
+                           "probe, so the batches the run walks later continue from where the collection forward "
+                           "left them; the "
                            "equivalence is read only at that mode, so a run that uses the model in another mode "
                            "cannot read this record as the path it puts there (issue #200, review round 20). The "
                            "change is put at every block the run can interpret at once, so the pair "
@@ -1135,12 +1159,28 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
         # The mode the run read the pair at is part of the reading: a stochastic path can answer differently at
         # another mode, so a record put at one mode does not authorize a write made at another (issue #200, review
         # round 20).
+        # The mode the run read the pair at is part of the reading: a stochastic path can answer differently at
+        # another mode, so a record put at one mode does not authorize a write made at another (issue #200, review
+        # round 20). The module's own mode is read too, because a model can carry mixed modes (issue #200, review
+        # round 21).
         mode = record.get("probe_read_at_mode")
         if mode is not None and mode != ("training" if getattr(model, "training", False) else "eval"):
             return None, None, (f"the record read the path at {mode} mode, and this call runs the model at "
                                 f"{'training' if getattr(model, 'training', False) else 'eval'} mode, so the "
                                 "equivalence is not read as the path this run puts and the write is not named from "
                                 "it here (issue #200, review round 20)")
+        norm_mode, mixer_mode = entry.get("norm_mode_read_at"), entry.get("mixer_mode_read_at")
+        current_norm = "training" if block_entry["norm"].training else "eval"
+        current_mixer = (("training" if block_entry["mixer"].training else "eval")
+                         if block_entry["mixer"] is not None else None)
+        if norm_mode is not None and norm_mode != current_norm:
+            return None, None, (f"the run read the norm module at {norm_mode} mode and this call runs it at "
+                                f"{current_norm} mode, so the path the record read is not read as the path this run "
+                                "puts and the equivalence is not named from it here (issue #200, review round 21)")
+        if mixer_mode is not None and mixer_mode != current_mixer:
+            return None, None, (f"the run read the mixer module at {mixer_mode} mode and this call runs it at "
+                                f"{current_mixer} mode, so the outputs the record read are not the outputs this run "
+                                "puts and the equivalence is not named from it here (issue #200, review round 21)")
         return entry.get("observed_at_the_forward"), entry.get("path_read_at_the_probe"), None
     return None, None, None
 
