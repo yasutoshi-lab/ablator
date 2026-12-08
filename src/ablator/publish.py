@@ -702,10 +702,16 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     base, revision = artifact_base(manifest)
     # The card names the base the artifact was made from, which a later edit or export can record apart from the
     # run's provenance (PR #556 review round 2).
-    manifest = {**manifest, "model": base}
+    recorded_base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+    # The card and its metadata read the base from the model and the provenance, so both name the artifact's base,
+    # and an unverified one is not filled in from the run's provenance (PR #556 review round 4).
+    manifest = {**manifest, "model": base, "provenance": {**(manifest.get("provenance") or {}), "source": base}}
     if base is None:
         # A base the record cannot verify has no license the card can say the model inherits.
         license = {"read_as": "the artifact names no verified base", "written_on_card": False}
+    elif base != recorded_base:
+        # The license the run recorded is its own base's. Another base's terms are read from that base's card.
+        license = {"read_as": "the run's license names another base than the artifact's", "written_on_card": False}
     base_card = read_base_card(base, revision) if read_base_card and base is not None else None
     named = hub_card.license_from_card(base_card)
     if not license.get("written_on_card") and named:

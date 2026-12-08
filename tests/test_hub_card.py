@@ -234,3 +234,34 @@ def test_a_streamed_export_names_no_base_and_no_license(tmp_path):
 def test_redact_masks_a_path_right_under_the_root():
     clean, _ = hub_card.redact('{"model": "/models", "w": "/weights"} 1.0 / 0.5')
     assert "/models" not in clean and "/weights" not in clean and "1.0 / 0.5" in clean
+
+
+def test_an_artifact_of_another_base_does_not_take_the_runs_license(tmp_path):
+    """PR #556 review round 4: the run's license and provenance name its own base, not the artifact's."""
+    events = recorded("edit", "save", "eval", "capability")
+    events[1]["details"] = {"model": "other/base", "resolved_revision": "b" * 40}
+    m = manifest(events=events, license="mit")
+    m.update(provenance={"source": "test/fixture-base", "revision": "f" * 40})
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"w")
+    result = publish.upload(tmp_path, "org/derived", public=False, manifest=m, hub=hub_for(FakeApi(), False),
+                            existing=[], read_base_card=lambda base, revision: BASE_CARD)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    meta = ja.split("---")[1]
+    assert "base_model: other/base" in meta and "license: apache-2.0" in meta and "mit" not in meta
+    assert "test/fixture-base" not in ja and result["license"]["license"] == "apache-2.0"
+
+
+def test_an_unverified_base_is_not_filled_in_from_the_provenance(tmp_path):
+    events = recorded("edit", "save", "eval", "capability")
+    events[1]["details"] = {"read_from": "/somewhere/shards"}
+    m = manifest(events=events)
+    m.update(model=None, provenance={"source": "test/fixture-base", "revision": "f" * 40})
+    write_manifest(tmp_path, m)
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "artifacts" / "model.safetensors").write_bytes(b"w")
+    publish.upload(tmp_path, "org/derived", public=False, manifest=m, hub=hub_for(FakeApi(), False), existing=[],
+                   read_base_card=lambda base, revision: BASE_CARD)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "test/fixture-base" not in ja and "base_model" not in ja.split("---")[1]
