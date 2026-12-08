@@ -1059,8 +1059,6 @@ class ProportionalStreamsBlock(nn.Module):
 
     def forward(self, x):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
-        first = contributions.select(-2, 0)
-        contributions = torch.stack([first, 2.0 * first], dim=-2)
         row = contributions.mean(dim=-2)
         return x + self.input_layernorm(row).unsqueeze(-2)
 
@@ -1071,7 +1069,12 @@ def test_the_plain_mean_is_read_before_the_numbers_are_fitted(tiny_model_and_tok
     unwritten by the fit alone (issue #144, issue #200, review round 8)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
-    model.model.layers[0] = ProportionalStreamsBlock(2, 4)
+    block = ProportionalStreamsBlock(2, 4)
+    # The second stream's output is a multiple of the first, so the fit that names the numbers is not unique
+    # (issue #144, issue #200, review round 8).
+    with torch.no_grad():
+        block.mixer.weight[4:8, :] = 2.0 * block.mixer.weight[0:4, :]
+    model.model.layers[0] = block
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed["plain_mean_at_the_forward"] is True, read
