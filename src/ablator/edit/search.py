@@ -126,6 +126,11 @@ def distinct_strength(trials: list[dict]) -> list[dict]:
     return out
 
 
+def _finite_strength(value) -> bool:
+    """A strength a sampler can draw around: a finite number, not None and not a flag (issue #493)."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value))
+
+
 def strength_seeds(points: list[dict]) -> list[dict]:
     """The points that carry the strength the strength sampler reads (issue #142, review round 10).
 
@@ -1115,6 +1120,8 @@ class StrengthSearch:
                                          "(issue #142, review round 10)")}
         if getattr(self, "_seeds_read_as", None):
             block["points_read_as"] = self._seeds_read_as
+        if getattr(self, "_seeds_left_out_by_stage", None):
+            block["left_out_by_stage"] = dict(self._seeds_left_out_by_stage)
         return block
 
     def _scorer_record(self, trials: list[dict], choice: dict | None = None,
@@ -2327,7 +2334,7 @@ class StrengthSearch:
             raise ValueError(f"tpe_trials must be at least 1, got {self.tpe_trials} (issue #5)")
         sampler = TPE(alpha_max, key_fn=self._select_key, feasible_fn=self._feasible,
                       value_fn=(lambda t: t["alpha_attn"] if stage == 1 else
-                      (t["alpha_mlp"] if stage == 2 else t["alpha_in"])),
+                      (t["alpha_mlp"] if stage == 2 else t.get("alpha_in"))),
                       front_fn=(self._front_of_sample if len([o for o in self.scorers["objectives"]
                                                               if o["direction"] != "none"]) > 1 else None))
         # The points an earlier run measured enter the density, but they are not trials this run measured, so the
@@ -2337,7 +2344,23 @@ class StrengthSearch:
         # measured under its own gates (issue #142, review rounds 4 and 5). Only the points that carry a strength
         # enter the strength sampler: a shape point carries the shape, not the strength, so scoring a density on it
         # would read a value the study never measured (issue #142, review round 10).
-        for point in strength_seeds(self.seed_from):
+        # A point carries a value on this stage's side only when its study searched that side: a study that edited
+        # the output side alone put no input-side strength, so stage 3 has nothing to draw around on that point and
+        # the sampler would add noise to None. Such a point is read by the stages it has a value on and left out
+        # here, and the record names how many and why (issue #493).
+        value_of = sampler.value_fn
+        seeds = strength_seeds(self.seed_from)
+        usable = [p for p in seeds if _finite_strength(value_of(p))]
+        if len(usable) < len(seeds):
+            if getattr(self, "_seeds_left_out_by_stage", None) is None:
+                self._seeds_left_out_by_stage = {}
+            self._seeds_left_out_by_stage[stage] = {
+                "n": len(seeds) - len(usable),
+                "named_by": ("the point carries no strength on the side this stage searches: the study it came "
+                             "from did not search that side, so the sampler has no value to draw around "
+                             "(issue #493)"),
+            }
+        for point in usable:
             sampler.observe(point)
             sampler.seeded_ids.add(id(point))
         for _ in range(self.tpe_trials):
