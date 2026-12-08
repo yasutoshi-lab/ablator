@@ -432,6 +432,14 @@ def test_the_energy_record_names_the_input_side_it_reached():
             self.model.layers = nn.ModuleList([Layer()])
             self.config = SimpleNamespace(num_hidden_layers=1, model_type="llama", hidden_size=8)
 
+        def forward(self, input_ids, **kwargs):
+            # The check runs one forward, so the stub answers the path it names: the norm's answer is the tensor the
+            # projection reads, and a stub with no forward is read as a check that could not run (issue #508, review
+            # round 4).
+            layer = self.model.layers[0]
+            x = input_ids.float().reshape(1, int(self.config.hidden_size))
+            return layer.self_attn.o_proj(layer.self_attn.q_proj(layer.input_layernorm(x)))
+
     empty = PromptSet("e", [])
     row = {"attn": [0.0], "mlp": [0.0], "input": [1.0]}
 
