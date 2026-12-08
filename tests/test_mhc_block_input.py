@@ -477,12 +477,11 @@ def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokeni
     # aggregate names the block it could not decide and not an equivalence the model does not have.
     mixed = TinyMHCModel(layers=2)
     mixed.model.layers[1] = UnnamedMixingBlock(2, 4)
-    read = mhc.collect_block_inputs(mixed, tokenizer, _sets(), batch_size=2)
-    assert read["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, read
-    assert mhc.block_input_edit_targets(mixed, record=read)["undecided_blocks"] == [
-        "model.layers.1.input_layernorm"], mhc.block_input_edit_targets(mixed, record=read)
-    assert mhc.block_input_edit_targets(mixed, record=read)["same_intervention_as_the_hook_at_the_block_input"] is \
-        None, mhc.block_input_edit_targets(mixed, record=read)
+    mixed_read = mhc.collect_block_inputs(mixed, tokenizer, _sets(), batch_size=2)
+    assert mixed_read["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, mixed_read
+    decided = mhc.block_input_edit_targets(mixed, record=mixed_read)
+    assert decided["undecided_blocks"] == ["model.layers.1.input_layernorm"], decided
+    assert decided["same_intervention_as_the_hook_at_the_block_input"] is None, decided
 
     # The block the run can read names the form the editor can apply: the change is per stream, not on the whole
     # matrix (issue #132, issue #200, review round 1).
@@ -494,6 +493,42 @@ def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokeni
     # block that names no mixer puts no sublayer the run can read, so the one block the run can name is read as one
     # entry, not as the model's layer count (issue #144, issue #200).
     assert [name.split(".")[-1] for name in decided["editable"]["attn"]] == ["o_proj"], decided["editable"]
+
+
+def test_a_mixer_name_the_block_does_not_use_for_the_row_is_left_undecided(tiny_model_and_tokenizer):
+    """The name a block carries for its mixer is not a reading that the row is the mean this block takes. The run
+    reads the mixing at a forward, and a block that does not put the row out of the named module's outputs is left
+    undecided instead of read as equivalent (issue #200, review round 2)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = MixerElsewhereBlock(2, 4)
+    entry = mhc.block_input_edit_targets(model)["by_block"][0]
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "read no forward" in entry["mean"]["read_as"], entry
+
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    observed = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert observed["matched"] is False, read
+    assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is None
+
+
+def test_a_mixer_that_puts_no_read_shape_is_not_read_as_a_mixing(tiny_model_and_tokenizer):
+    """A module the families name as a mixer can be a wrapper that puts no output width, so the streams stacked are
+    not a reading here. The run names the block as undecided instead of raising on the missing attribute (issue
+    #144, issue #200, review round 2)."""
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = WrapperMixerBlock(2, 4)
+    entry = mhc.block_input_edit_targets(model)["by_block"][0]
+    assert entry["stream_slices"] is None, entry
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "puts no output width" in entry["mean"]["read_as"], entry
+
+    read = mhc.collect_block_inputs(model, AutoTokenizer.from_pretrained(tiny_model_and_tokenizer), _sets(),
+                                    batch_size=2)
+    assert read["mixing_named_by"][0]["stream_slices"] is None, read
+
+
 class MixerElsewhereBlock(nn.Module):
     """A block that names a linear module as its mixer but does not put the row out of that module's outputs
     (issue #200, review round 2)."""
