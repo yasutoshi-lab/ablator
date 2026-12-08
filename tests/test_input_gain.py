@@ -707,21 +707,29 @@ def test_a_direct_reading_the_forward_does_not_confirm_is_refused():
     assert "not the tensor the layer model.layers.0 was handed" in entry["path_read_as"]
 
 
-def test_the_check_reads_a_side_the_layer_hands_as_a_keyword_argument():
-    """A layer that takes `hidden_states` as a keyword argument gives the pre-hook an empty positional tuple, and a
-    side the check did not see was read as a path that answered nothing. The hook reads the keyword side too, so a
-    path that answered is named as answered (issue #508, review round 7)."""
+def test_the_check_reads_a_side_the_model_hands_as_a_keyword_argument():
+    """A layer that takes `hidden_states` as a keyword argument, and a projection called with it, give the pre-hook an
+    empty positional tuple: a side the check did not see was read as a path that answered nothing. The hook reads the
+    keyword side too, so a path that answered is named as answered (issue #508, review round 7)."""
     from torch import nn
+
+    class ReadsKeyword(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_parameter("weight", torch.nn.Parameter(torch.eye(8)))
+
+        def forward(self, hidden_states):
+            return hidden_states @ self.weight
 
     class Layer(nn.Module):
         def __init__(self):
             super().__init__()
             self.input_layernorm = nn.RMSNorm(8, eps=1e-6)
-            self.self_attn = nn.Module()
-            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+            self.q_proj = ReadsKeyword()
 
         def forward(self, hidden_states, **kwargs):
-            return self.self_attn.q_proj(hidden_states=self.input_layernorm(hidden_states))
+            # The norm's answer is handed to the projection as a keyword, as a block that names its inputs does.
+            return self.q_proj(hidden_states=self.input_layernorm(hidden_states))
 
     class Stub(nn.Module):
         def __init__(self):
@@ -740,6 +748,34 @@ def test_the_check_reads_a_side_the_layer_hands_as_a_keyword_argument():
     entry = classify_input_paths(stub, [name], 8)[name]
     assert entry["reading"] == "rms_gain" and entry["applied"] is True
     assert "the same tensor the norm model.layers.0.input_layernorm answered" in entry["path_read_as"]
+
+    # The direct reading is confirmed through the keyword side as well: the projection reads the tensor the layer
+    # was handed.
+    plain_layer = Layer.__new__(Layer)
+    assert "the same tensor the layer model.layers.0 was handed" not in entry["path_read_as"]
+
+    class DirectLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = ReadsKeyword()
+
+        def forward(self, hidden_states, **kwargs):
+            return self.q_proj(hidden_states)
+
+    direct = nn.Module()
+    direct.config = SimpleNamespace(model_type="not_a_family_in_the_table", hidden_size=8)
+    direct.model = nn.Module()
+    direct.model.layers = nn.ModuleList([DirectLayer()])
+
+    def call(input_ids, **kwargs):
+        x = torch.zeros(input_ids.shape[0], int(direct.config.hidden_size), dtype=torch.float32,
+                        device=input_ids.device)
+        return direct.model.layers[0](hidden_states=x)
+
+    direct.forward = call
+    entry2 = classify_input_paths(direct, ["model.layers.0.q_proj"], 8)["model.layers.0.q_proj"]
+    assert entry2["reading"] == "residual_direct"
+    assert "the same tensor the layer model.layers.0 was handed" in entry2["path_read_as"]
 
 
 def test_the_search_refuses_only_a_module_it_can_put_an_input_strength_on():
