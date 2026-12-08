@@ -563,11 +563,19 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     # as it is, or transposed. The shape decides which, and a shape neither way is not put back
                     # (issue #515).
                     shape = [int(d) for d in block.get("slice_shape") or []]
+                    if len(shape) == 2 and shape[0] == shape[1]:
+                        # A square slice fits the key both ways, and the shape cannot tell which one the checkpoint
+                        # holds, so it is not put back rather than written in an orientation picked for it (issue
+                        # #515, review round 1).
+                        transplant_skipped.append({"parameter": name, "expert": number,
+                                                   "fused_parameter": block["fused_parameter"],
+                                                   "named_as": f"the slice the record names is square ({shape}), so "
+                                                              "the shape cannot tell whether the key holds it as "
+                                                              "the fused parameter does or transposed"})
+                        continue
                     if [int(d) for d in view.shape] == shape:
                         value = value.reshape(shape)
-                        orientation = ("the slice as the fused parameter holds it" if shape[::-1] != shape else
-                                       "the slice as the fused parameter holds it; the shape is square, so the "
-                                       "transposed orientation fits the key too and was not read")
+                        orientation = "the slice as the fused parameter holds it"
                     elif len(shape) == 2 and [int(d) for d in view.shape] == shape[::-1]:
                         value = value.reshape(shape).T
                         orientation = "the slice transposed, the orientation the key holds"

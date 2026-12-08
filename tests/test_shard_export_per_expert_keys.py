@@ -90,3 +90,22 @@ def test_a_key_that_holds_the_slice_transposed_takes_it_transposed(tmp_path):
     assert torch.equal(after["model.layers.1.mlp.experts.2.down_proj.weight"], fused[2].T)
     written = manifest_mod.load(run_dir)["events"][-1]["details"]["transplant_written"]
     assert written["model.layers.1.mlp.experts.2.down_proj.weight"]["orientation"].startswith("the slice transposed")
+
+
+def test_a_square_slice_is_not_put_back(tmp_path):
+    """review round 1: a square slice fits the per-expert key both ways, so the export names it as skipped."""
+    from ablator.shard_export import export_by_shard
+
+    name = "model.layers.0.mlp.experts.down_proj"
+    base = tmp_path / "base"
+    base.mkdir()
+    save_file({f"model.layers.0.mlp.experts.{e}.down_proj.weight": torch.zeros(2, 2, dtype=torch.bfloat16)
+               for e in range(2)}, base / "model.safetensors", metadata={"format": "pt"})
+    block = {"axis": 0, "axis_named_by": "the shape",
+             "experts": {e: torch.ones(4, dtype=torch.bfloat16) for e in range(2)},
+             "slice_shapes": {e: [2, 2] for e in range(2)}}
+    info = export_by_shard(base, tmp_path / "out", torch.ones(2), {}, {}, "none", "qwen2_moe",
+                           transplant_tensors={name: block})
+    assert not info.get("transplant_written")
+    assert {s["expert"] for s in info["transplant_skipped"]} == {0, 1}
+    assert all("square" in s["named_as"] for s in info["transplant_skipped"])
