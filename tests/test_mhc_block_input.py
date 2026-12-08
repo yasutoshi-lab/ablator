@@ -1344,7 +1344,8 @@ def test_the_probe_keeps_no_activation_for_the_batches_it_already_walked(tiny_mo
                                                     "the second item the run read at another batch"]), batch_size=1)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["batches_read"] == 2, probe
-    assert read["probe_forwards_read"] == 8, read["probe_forwards_read"]
+    # Two batches, four changes, two sides each.
+    assert read["probe_forwards_read"] == 16, read["probe_forwards_read"]
     # Nothing in the record is a tensor: the probe put numbers, not the activations it ran on.
     kept = [value for batch in probe["read_at_each_batch"] for part in batch["read_at_each_perturbation"]
             for value in part["read_at_each_position"].values()]
@@ -1390,12 +1391,11 @@ def test_the_probe_reads_the_pair_at_the_same_forward(tiny_model_and_tokenizer):
     handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
         lambda module, args: seen.append(args[0][0].double()))
     torch.manual_seed(3)
-    model(torch.tensor([[1, 2]]))
-    first = seen[0]
-    model(torch.tensor([[1, 2]]))
-    second = seen[0]
+    for _ in range(4):
+        model(torch.tensor([[1, 2]]))
     handle.remove()
-    assert not torch.allclose(first, second), (first, second)
+    # The same input answered different rows at the forwards, so the pair could not be read as the same change.
+    assert len({tuple(row.tolist()) for row in seen}) > 1, seen
     model.eval()
     seen.clear()
     handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
