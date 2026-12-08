@@ -291,6 +291,49 @@ def test_the_projection_here_is_read_as_the_edit_on_the_module_that_put_the_row(
     assert entry["injection"]["weight"] == 2.0, entry
     assert "the number 2.0" in entry["injection"]["read_as"], entry
 
+def test_a_tensor_injection_weight_the_block_carries_is_named_as_the_tensor(tiny_model_and_tokenizer):
+    """A block can carry its injection weight as a Parameter or a tensor, not only as a module or a number. The run
+    names what the block carries instead of reading it as nothing put, and it does not put several numbers as one
+    number (issue #200, review round 18)."""
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0].injection_weight = nn.Parameter(torch.tensor([1.0, 2.0]))
+    entry = mhc.block_input_edit_targets(model)["by_block"][0]
+    assert entry["injection"]["put_by"] == "injection_weight", entry
+    assert entry["injection"]["weight"] is None, entry
+    assert "as (2,) numbers" in entry["injection"]["read_as"], entry["injection"]["read_as"]
+    assert entry["injection"]["same_as_the_weight_edit_on_the_sublayer"] is False, entry
+
+    # A tensor that puts one number is read as that number.
+    single = TinyMHCModel(layers=1)
+    single.model.layers[0].injection_weight = torch.tensor(3.0)
+    entry = mhc.block_input_edit_targets(single)["by_block"][0]
+    assert entry["injection"]["weight"] == 3.0, entry
+    assert "the number 3.0" in entry["injection"]["read_as"], entry["injection"]["read_as"]
+
+
+def test_the_shape_description_names_the_embedding_row_the_record_puts(tiny_model_and_tokenizer):
+    """A model that names an embedding module puts an embedding row before the block rows, so the row count the
+    controls read as the rank is that row plus the blocks. The description is built from the rows the record puts,
+    not from the block count alone (issue #66, issue #200, review round 18)."""
+    model = TinyMHCModel(layers=2)
+    read = mhc.collect_block_inputs(model, AutoTokenizer.from_pretrained(tiny_model_and_tokenizer), _sets(),
+                                    batch_size=2)
+    blocks = len(read["rows_read_on"]) - 1
+    assert blocks == 2, read["rows_read_on"]
+    assert int(read["rows"].shape[0]) == blocks + 1, read["rows"]
+    assert "the embedding row" in read["shape_read_as"], read["shape_read_as"]
+    assert f"{blocks + 1} rows for {blocks} blocks" in read["shape_read_as"], read["shape_read_as"]
+
+    # A model the run cannot name an embedding for puts no embedding row, and the description says so.
+    no_embedding = TinyMHCModel(layers=1)
+    no_embedding.embed = None
+    read = mhc.collect_block_inputs(no_embedding, AutoTokenizer.from_pretrained(tiny_model_and_tokenizer),
+                                    _sets(), batch_size=2)
+    assert "no embedding module the run could read" in read["embedding_row_named_by"], read
+    assert "not as a layer count plus an embedding row" in read["shape_read_as"], read["shape_read_as"]
+    assert int(read["rows"].shape[0]) == 1, read["rows"]
+
+
 def test_the_multi_stream_model_is_refused_until_the_run_names_this_mode():
     model = TinyMHCModel(layers=1)
     try:

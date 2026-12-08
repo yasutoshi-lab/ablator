@@ -101,7 +101,9 @@ def block_inputs(model) -> list[dict[str, Any]]:
         stream_weight = _named_part(block, PER_STREAM_WEIGHT_NAMES, (nn.Module, torch.Tensor, int, float))
         weight_path = _named_part(block, WEIGHT_PATH_NAMES, nn.Module)
         stream_norm = _named_part(block, STREAM_NORM_NAMES, nn.Module)
-        injection = _named_part(block, INJECTION_NAMES, (nn.Module, int, float))
+        # A block can carry the injection weight as a tensor or a Parameter, not only as a module or a number:
+        # the run names what the block carries instead of reading it as nothing put (issue #200, review round 18).
+        injection = _named_part(block, INJECTION_NAMES, (nn.Module, torch.Tensor, int, float))
         blocks.append({
             "index": index,
             "block": block,
@@ -322,11 +324,18 @@ def injection_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
     elif isinstance(value, nn.Module):
         weight_part = (f"the block puts a learned per-stream injection on `{name}`, so each stream's copy of the "
                        "row is scaled by its own weight")
+    elif isinstance(value, torch.Tensor) and value.numel() != 1:
+        weight_part = (f"the block puts `{name}` as {tuple(value.shape)} numbers, which the run cannot put as one "
+                       "number, so the weight names nothing here and the values are read as the tensor the block "
+                       "carries")
     else:
         weight_part = f"the block puts `{name}` as the number {float(value)}"
     return {
         "put_by": name,
-        "weight": None if isinstance(value, nn.Module) or value is None else float(value),
+        # A tensor that puts one number is read as that number; more than one is not read as a single weight
+        # (issue #200, review round 18).
+        "weight": (float(value) if isinstance(value, (int, float)) or
+                   (isinstance(value, torch.Tensor) and value.numel() == 1) else None),
         "same_as_the_weight_edit_on_the_sublayer": False,
         "read_as": ("the block's input norm sits between the row this mode reads and the sublayer the edit writes, "
                     "and a norm is not linear, so the projection at this position is not the weight edit on the "
@@ -993,9 +1002,17 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # The row count is the blocks this mode read, and there is no embedding row: the model put the streams
         # before any block ran, and a mean over them is a reading this run took, not a row the model carries. The
         # controls read this shape when the run names the row count as the rank (issue #66, issue #200).
-        "shape_read_as": ("the rows are one per block the hook reached. The count is read as the rank the controls "
-                          "compare against, not as a layer count plus an embedding row (issue #66, issue #200). "
-                          f"{len(blocks)} rows for {len(blocks)} blocks."),
+        # The description is built from the rows the record puts: a model that names an embedding module puts an
+        # embedding row before the blocks, and the count the controls read is that row plus the blocks (issue #66,
+        # issue #200, review round 18).
+        "shape_read_as": (("the rows are the embedding row the model put plus one per block the hook reached. The "
+                           "count is read as the rank the controls compare against, and the embedding row is a row "
+                           f"the model carries here ({int(rows.shape[0])} rows for {len(blocks)} blocks and the "
+                           "embedding row).")
+                          if embedding is not None and embedding_rows is not None else
+                          ("the rows are one per block the hook reached. The count is read as the rank the controls "
+                           "compare against, not as a layer count plus an embedding row (issue #66, issue #200). "
+                           f"{len(blocks)} rows for {len(blocks)} blocks.")),
         "collected_on": model,
         "collected_on_named_by": ("the model object this run collected on. A record put on another model cannot "
                                   "authorize a write here, because the path it read is the path that model put, "
