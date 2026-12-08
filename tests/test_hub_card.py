@@ -462,3 +462,11 @@ def test_a_capability_run_on_another_base_is_left_off(tmp_path):
         result, _, _ = run(out, events=recorded("edit", "save", "eval") + recorded(
             "capability", capability_details=details))
         assert result["base_card"]["evidence"]["capability"]["matched"] is False
+
+
+def test_the_table_lists_the_tasks_the_run_asked_for_without_subtasks():
+    capability = {"tasks": ["mmlu", "gsm8k_cot"],
+                  "deltas": {"mmlu_abstract_algebra": {"before": 0.3, "after": 0.3, "delta_pp": 0.0},
+                             "gsm8k_cot": {"before": 0.5, "after": 0.48, "delta_pp": -2.0},
+                             "mmlu": {"before": 0.6, "after": 0.59, "delta_pp": -1.0}}}
+    assert [row[0] for row in hub_card.bench_rows(capability)] == ["mmlu", "gsm8k_cot"]

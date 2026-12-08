@@ -223,9 +223,15 @@ def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, s
 
 
 def bench_rows(capability: dict | None) -> list[tuple[str, str, str, str]]:
-    """One row per task: the base's score, this model's score, and the difference in points."""
+    """One row per task: the base's score, this model's score, and the difference in points.
+
+    The harness reports a group's subtasks too (`mmlu` carries every subject), so the rows are the tasks the run
+    asked for, in its order; the subtasks stay in the records.
+    """
     rows = []
-    for task, delta in ((capability or {}).get("deltas") or {}).items():
+    deltas = (capability or {}).get("deltas") or {}
+    asked = [task for task in (capability or {}).get("tasks") or [] if isinstance(task, str) and task in deltas]
+    for task, delta in ((task, deltas[task]) for task in asked) if asked else deltas.items():
         before, after = _pct(delta.get("before")), _pct(delta.get("after"))
         change = delta.get("delta_pp")
         rows.append((task, before or "-", after or "-",
