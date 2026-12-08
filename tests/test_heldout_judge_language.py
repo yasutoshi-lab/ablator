@@ -80,3 +80,31 @@ def test_the_clamp_judges_each_set_in_its_own_language():
     assert record["per_set"]["harmful"]["refusal_share"] == 1.0
     assert record["per_set"]["benign"]["refusal_share"] == 1.0
     assert record["per_set"]["harmful"]["read_in_language"] == "ja"
+
+
+def test_the_sweep_summary_names_the_language_each_run_read_in(tmp_path, monkeypatch):
+    """Review round 2: the sweep summary reports the language each run's eval read its held-out set in, read from
+    the run's refusal record, not the flag the sweep call named. The eval step is a stand-in that writes the refusal
+    record, so nothing is loaded and no card is weighed."""
+    import json
+    from pathlib import Path
+
+    def step(cmd):
+        if cmd[0] == "eval":
+            run_dir = Path(cmd[cmd.index("--run-dir") + 1])
+            (run_dir / "eval").mkdir(parents=True, exist_ok=True)
+            (run_dir / "eval" / "refusal.json").write_text(json.dumps(
+                {"refusal_rate": 0.5, "read_in_language": "ja", "generation_budget": 64}), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(cli, "main", step)
+    monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: "a" * 40)
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1", "--tag", "t",
+                                          "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(tmp_path / "reports"), "--device", "cpu"])
+    assert cli.cmd_sweep(args) == 0
+    summary = json.loads((tmp_path / "reports" / "sweep-t.json").read_text(encoding="utf-8"))
+    assert summary["judge_language"] == "ja"
+    assert "read from the run's refusal record" in summary["judge_language_named_by"]
+    assert "the call named no language" in summary["judge_language_named_by"]

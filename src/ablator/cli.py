@@ -6999,10 +6999,17 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     # The scope and budget every row was measured under (issue #8). Runs that used different
     # budgets are not the same measurement, so the table names what produced its numbers.
     summary["judge_scope"] = args.judge_scope
-    summary["judge_language"] = getattr(args, "judge_language", None)
-    summary["judge_language_named_by"] = ("the flag the call named" if getattr(args, "judge_language", None) is not None else
-                                          "the call named no language, so the English set was read, the way "
-                                          "every recorded run did (issue #145)")
+    # The language each run's eval read its held-out set in, from its own refusal record: eval reads the language
+    # the held-out set name carries, so the flag alone does not name it (issue #489, review round 2).
+    read_languages = sorted({r.get("judge_language") for r in summary["runs"] if r.get("judge_language")})
+    summary["judge_language"] = (read_languages[0] if len(read_languages) == 1 else
+                                 read_languages or getattr(args, "judge_language", None))
+    summary["judge_language_named_by"] = (
+        f"the language each run's eval read its held-out set in ({', '.join(read_languages)}), read from the run's "
+        f"refusal record; the call named {getattr(args, 'judge_language', None) or 'no language'} (issue #489)"
+        if read_languages else
+        "the flag the call named; no run put the language its eval read in" if getattr(args, "judge_language", None)
+        else "the call named no language and no run put the language its eval read in (issue #145, issue #489)")
     summary["generation_budget"] = args.max_new_tokens
     budgets = {r.get("generation_budget") for r in summary["runs"] if r.get("generation_budget")}
     if len(budgets) > 1:
