@@ -237,7 +237,7 @@ def decoder_layer_path(name: str) -> str | None:
 
 
 def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[bool | None, str]]:
-    """The answer for each path, read by running the model ONCE on CPU with a hook on each side (issue #508).
+    """The answer for each path, read by running the model once on CPU with a hook on each side (issue #508).
 
     `checks` maps a module name to the layer path and the norm name the classification named. One forward answers
     every path in the dict, so a model with N layers is not run once per projection just to read the paths (issue
@@ -530,32 +530,32 @@ def classify_input_path_from_names(model_type: str, layer: str, norm_name: str |
     entry = {"reading": "unreadable", "read_from": read_from, "gain_read_from": None, "norm_name": norm_name,
              "gain_min": None, "gain_max": None, "condition": None, "applied": False,
              "path_read_as": ("the shard path holds no module, so the path was read from the names the checkpoint "
-                              "holds, not from a forward (issue #508)"),
+                              "holds, not from a forward"),
              "gain": None}
     if norm_name is None:
         entry["reading"] = "residual_direct"
         entry["read_as"] = (f"{read_from}, so the module reads the residual directly and the projection runs as "
-                            "issue #144 wrote it (issue #508)")
+                            "issue #144 wrote it")
         return entry
     form = ATTENTION_INPUT_NORM_FORMS.get(key)
     if form is None:
         entry["read_as"] = (f"the family table this code puts names the norm but not the form {key} puts on it, so "
                             "the shard path cannot read the path from the names the checkpoint holds and the edit is "
-                            "refused (issue #508)")
+                            "refused")
         return entry
     if weight is None or weight.device.type == "meta":
         entry["read_as"] = (f"the norm {layer}.{norm_name} is named by the table but no weight is held for it, so "
-                            "the gain is read as not held and the edit is refused (issue #508)")
+                            "the gain is read as not held and the edit is refused")
         return entry
     if int(weight.shape[0]) != int(hidden):
         entry["read_as"] = (f"the norm {layer}.{norm_name} carries {int(weight.shape[0])} entries, not the {hidden} "
                             "the direction carries, so the gain is not read against the module and the edit is "
-                            "refused (issue #508)")
+                            "refused")
         return entry
     if form == "layernorm":
         entry["reading"] = "centered"
         entry["read_as"] = (f"the family table names {layer}.{norm_name} as a norm that subtracts the mean, so the "
-                            "projection cannot be read against it (issue #508)")
+                            "projection cannot be read against it")
         return entry
     from .weights import norm_gain
 
@@ -575,11 +575,11 @@ def classify_input_path_from_names(model_type: str, layer: str, norm_name: str |
     reason = condition_refusal(gain, entry["gain_read_from"])
     if reason:
         entry["reading"] = "unreadable"
-        entry["read_as"] = reason + " (issue #508)"
+        entry["read_as"] = reason + ""
         return entry
     entry["applied"] = True
     entry["read_as"] = (f"the path was named by {entry['read_from']}, the gain was read at "
-                        f"{entry['gain_read_from']}, and {entry['path_read_as']} (issue #508)")
+                        f"{entry['gain_read_from']}, and {entry['path_read_as']}")
     return entry
 
 

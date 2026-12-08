@@ -101,8 +101,12 @@ def test_the_path_is_classified_per_family():
     stored = model.get_submodule("model.layers.0.input_layernorm").weight.to(torch.float32)
     assert torch.allclose(g["gain"] / ((1.0 + 1e-6) ** 0.5), 1.0 + stored, atol=1e-5)
 
+    # A post-norm family can still put a norm before its attention: Gemma 3's decoder layer applies
+    # `input_layernorm` there, so the input side reads through it and the gain is the one that norm applies (issue
+    # #508, review round 1). Only the families whose forward hands the residual straight to the projection are read
+    # as direct.
     g3 = classify_input_paths(gemma3(), [name], 8)[name]
-    assert g3["reading"] == "residual_direct" and "names no norm before the attention" in g3["read_from"]
+    assert g3["reading"] == "rms_gain" and "the family table this code puts for gemma3_text" in g3["read_from"]
 
     o = classify_input_paths(olmo2(), [name], 8)[name]
     assert o["reading"] == "residual_direct"
@@ -146,6 +150,66 @@ def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name()
     assert name is None and "does not name" in read_from
 
 
+def test_a_path_the_source_reading_cannot_see_is_refused_rather_than_read_as_direct():
+    """A layer that reaches the projection through an enclosing attention block names no norm from the source, and a
+    forward this code cannot read names nothing. Neither is read as a direct path; the reading is named as not
+    decided and the edit is refused (issue #508, review round 1)."""
+    from torch import nn
+
+    class Attention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(8, 8, bias=False)
+
+        def forward(self, x):
+            return self.q_proj(x)
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(8, eps=1e-6)
+            self.self_attn = Attention()
+
+        def forward(self, x):
+            # The norm's answer is handed to the attention block, so this code sees no call on the projection itself.
+            return self.self_attn(self.input_layernorm(x))
+
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="not_a_family_in_the_table", hidden_size=8)
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([Layer()])
+    name = "model.layers.0.self_attn.q_proj"
+    entry = classify_input_paths(model, [name], 8, verify=False)[name]
+    assert entry["reading"] == "unreadable"
+    assert "does not call" in entry["read_as"] and "not decided" in entry["read_as"]
+    assert entry["applied"] is False
+
+
+def test_the_path_check_runs_one_forward_for_every_module_it_named():
+    """The check is one forward for the whole model, not one per projection: three input-side names on one layer are
+    read on a single run (issue #508, review round 1)."""
+    from ablator.edit import input_gain
+
+    names = ["model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj",
+             "model.layers.0.self_attn.v_proj"]
+    original = input_gain.read_paths_on
+    seen = {"calls": 0, "checks": []}
+
+    def counted(model, checks):
+        seen["calls"] += 1
+        seen["checks"] = sorted(checks)
+        return original(model, checks)
+
+    input_gain.read_paths_on = counted
+    try:
+        entries = classify_input_paths(qwen(), names, 8)
+    finally:
+        input_gain.read_paths_on = original
+    assert seen["calls"] == 1 and seen["checks"] == names, seen
+    assert all(entries[n]["reading"] == "rms_gain" and "the one CPU forward" in entries[n]["path_read_as"]
+               for n in names)
+
+
 def test_the_gain_projection_empties_the_component_the_norm_reads():
     """`‖W' diag(g) r‖ / ‖W diag(g) r‖` on CPU with random weights, hidden 64, gain drawn from [0.1, 2.1], alpha 1
     (issue #508). The formula issue #144 wrote leaves about 0.41 of the component; the reading puts it out."""
@@ -171,6 +235,26 @@ def test_the_gain_projection_empties_the_component_the_norm_reads():
     for j in range(rows.shape[0]):
         row = rows[j]
         assert float((multi @ (gain * row)).norm() / float((W @ (gain * row)).norm())) < 1e-5
+
+
+def test_the_gain_projection_agrees_with_the_full_sum_across_the_block_split():
+    """A hidden width past `GAIN_BLOCK` writes the same weights as the formula read in one piece: `W diag(g) R^T` is
+    a sum over every column the module reads, so a block cannot answer it from its own columns (issue #258, issue
+    #508, review round 1). CPU, out 8, hidden 4160, rank 2."""
+    from ablator.edit.weights import GAIN_BLOCK
+
+    torch.manual_seed(1)
+    hidden = GAIN_BLOCK + 64
+    W = torch.randn(8, hidden, dtype=torch.float32)
+    gain = 0.1 + 2.0 * torch.rand(hidden, dtype=torch.float32)
+    basis = torch.randn(2, hidden, dtype=torch.float32)
+    rows = torch.linalg.qr(basis.T)[0].T.contiguous()
+
+    blocked = project_in_columns(W, rows, 1.0, gain)
+    full = W - ((W * gain.unsqueeze(0)) @ rows.T) @ (rows / gain.unsqueeze(0))
+    assert torch.allclose(blocked, full, atol=1e-4), float((blocked - full).abs().max())
+    for row in rows:
+        assert float((blocked @ (gain * row)).norm() / float((W @ (gain * row)).norm())) < 1e-5
 
 
 def test_the_edit_the_hook_and_the_pair_run_the_same_reading():

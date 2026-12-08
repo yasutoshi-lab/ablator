@@ -332,7 +332,7 @@ def test_the_final_edit_skips_the_layers_the_run_excluded(monkeypatch):
 
     def fake_apply_edit(model, direction, *, attn_alphas, mlp_alphas, attn_modules, mlp_modules,
                         norm_mode="none", gammas=None, rows_by_layer=None, fused_modules=None,
-                        input_modules=None, input_alphas=None):
+                        input_modules=None, input_alphas=None, input_gains=None, input_gain_by_name=None):
         seen["attn_alphas"] = attn_alphas
         seen["mlp_alphas"] = mlp_alphas
         seen["rows_by_layer"] = rows_by_layer

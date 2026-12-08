@@ -663,23 +663,44 @@ def test_another_spelling_of_the_recorded_local_path_is_the_same_base(tmp_path, 
 
 
 def test_the_shard_path_refuses_a_record_that_puts_a_strength_on_the_input_side(tmp_path):
-    """This path replays the projection on the output side, so a record whose strength sits on the input side is
-    refused rather than written as weights the run did not put. A record that named the side and put no strength
-    on it writes nothing there, so it is streamed as any other (issue #144, review round 3).
+    """A family the path's table names no path for is refused rather than written as weights the run did not put.
+    A family the table names is written on the reading the record put, and a record that carries no rule version is
+    written with the formula issue #144 wrote, not with the gain this code's table would put (issue #144, review
+    round 3; issue #508, review round 1). A record that named the side and put no strength on it writes nothing
+    there, so it is streamed as any other.
     """
     import torch
+
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
 
     base = tmp_path / "base"
     small_saved_model(base)
     direction = torch.arange(1, 5, dtype=torch.float32)
     attn, mlp = {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}
 
+    # A family the table does not name: the path cannot read which formula the run ran.
     out = tmp_path / "sharded"
-    info = export_by_shard(base, out, direction, attn, mlp, "none", "llama",
+    info = export_by_shard(base, out, direction, attn, mlp, "none", "not_a_family_in_the_table",
                            edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0})
     assert not info["streamed"] and "input side" in info["reason"]
     # A refusal writes nothing, so no directory is left behind.
     assert not out.exists()
+
+    # A family the table names, on a record with no rule version: the gain is read but not put on the write, and
+    # the record names why the mode was read as `ignore`.
+    info3 = export_by_shard(base, tmp_path / "no-rule", direction, attn, mlp, "none", "llama",
+                            edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0})
+    assert info3["streamed"] and info3["input_gain_mode"] == "ignore"
+    assert "no rule version" in info3["input_gain_mode_named_by"]
+    entry = info3["input_gain_written"]["model.layers.0.self_attn.q_proj.weight"]
+    assert entry["reading"] == "rms_gain" and entry["applied"] is False
+
+    # The same checkpoint on a record that names `auto` and carries the rule version writes the gain.
+    info4 = export_by_shard(base, tmp_path / "auto", direction, attn, mlp, "none", "llama",
+                            edit_targets="out+qkv", input_alphas={0: 0.5, 1: 0.0},
+                            input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
+    assert info4["input_gain_mode"] == "auto"
+    assert info4["input_gain_written"]["model.layers.0.self_attn.q_proj.weight"]["applied"] is True
 
     # The side named but not acted on: the path writes the same weights the whole-model path would.
     info2 = export_by_shard(base, tmp_path / "sharded-quiet", direction, attn, mlp, "none", "llama",
@@ -696,10 +717,44 @@ def test_the_shard_path_refuses_a_record_that_puts_a_strength_on_the_input_side(
         assert torch.equal(wrote[name], expected), name
 
 
+def test_the_input_side_writes_nothing_on_the_bias_the_projection_holds(tmp_path):
+    """A checkpoint that holds q/k/v biases, the way Qwen2 saves them, is read on the weight: the input-side
+    projection acts on the columns of the weight, and the bias term the linear adds after them passes unchanged, so
+    the path copies the bias as it is stored and names it apart from the tensors it wrote (issue #262, issue #508,
+    review round 1)."""
+    import torch
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
+
+    torch.manual_seed(0)
+    model = Qwen2ForCausalLM(Qwen2Config(vocab_size=300, hidden_size=4, intermediate_size=6,
+                                         num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
+                                         max_position_embeddings=64, attention_bias=True))
+    base = tmp_path / "base-bias"
+    model.save_pretrained(base)
+    direction = torch.arange(1, 5, dtype=torch.float32)
+    info = export_by_shard(base, tmp_path / "out-bias", direction, {}, {}, "none", "qwen2",
+                           edit_targets="out+qkv", input_alphas={0: 0.5},
+                           input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
+    assert info["streamed"], info
+    bias = "model.layers.0.self_attn.q_proj.bias"
+    assert bias in info["input_bias_kept"] and "passes the input-side projection unchanged" in info["input_bias_kept"][bias]
+    assert bias not in info["tensors_the_edit_lands_on"], info["tensors_the_edit_lands_on"]
+    # The weight the same projection reads is written.
+    weight = "model.layers.0.self_attn.q_proj.weight"
+    assert weight in info["input_gain_written"] and info["input_gain_written"][weight]["applied"] is True
+    from safetensors.torch import load_file
+    wrote = load_file(tmp_path / "out-bias" / "model.safetensors")
+    # The bias is the copy the path made, not a tensor the projection read.
+    assert torch.equal(wrote[bias], model.state_dict()[bias].to(torch.bfloat16)), bias
+
+
 def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path):
     """The top-level value is the last stage's strength, so a run whose first stage wrote on the input side can
     read as nothing put there. The check is read on every pass the record names, not on the last one (issue #144,
-    review round 7).
+    review round 7). A family the path's table names is written on the input side instead of refused, so the check
+    is read on the family the refusal belongs to (issue #508, review round 1).
     """
     import torch
 
@@ -710,17 +765,25 @@ def test_a_stage_that_put_a_strength_on_the_input_side_is_not_streamed(tmp_path)
     stages = [(rows, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}, {0: 0.5, 1: 0.0}),
               (rows, {0: 0.0, 1: 0.0}, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0})]
     out = tmp_path / "sharded"
-    info = export_by_shard(base, out, direction, {}, {}, "none", "llama", stages=stages,
+    info = export_by_shard(base, out, direction, {}, {}, "none", "not_a_family_in_the_table", stages=stages,
                            edit_targets="out+qkv")
     assert not info["streamed"] and "input side" in info["reason"]
     assert not out.exists()
 
+    # The family the table names writes the input side, so the first stage's strength is not read as nothing put:
+    # the record names the tensors it wrote on that side.
+    named = export_by_shard(base, tmp_path / "sharded-named", direction, {}, {}, "none", "llama", stages=stages,
+                            edit_targets="out+qkv")
+    assert named["streamed"] and named["input_gain_written"], named
+    assert "model.layers.0.self_attn.q_proj.weight" in named["input_gain_written"]
+
     # Every pass put nothing there, so this record is the output side's, and the path replays it.
     quiet = [(rows, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0}, {0: 0.0, 1: 0.0}),
              (rows, {0: 0.0, 1: 0.0}, {0: 1.0, 1: 0.0}, {0: 0.0, 1: 0.0})]
-    info2 = export_by_shard(base, tmp_path / "sharded-quiet", direction, {}, {}, "none", "llama",
+    info2 = export_by_shard(base, tmp_path / "sharded-quiet", direction, {}, {}, "none", "not_a_family_in_the_table",
                             stages=quiet, edit_targets="out+qkv")
     assert info2["streamed"]
+    assert not info2["input_gain_written"], "a side put at zero on every pass writes nothing there"
 
 
 def test_the_shard_path_writes_no_strength_on_a_layer_the_record_named_as_excluded(tmp_path):
