@@ -137,24 +137,92 @@ def mutable_part(value) -> bool:
     return hasattr(value, "__dict__") and not isinstance(value, nn.Module)
 
 
-def put_contents_at_the_object(obj, copies) -> None:
+CANNOT_BE_COPIED = "the value the run cannot copy"
+
+
+def copy_state(value):
+    """The run's own copy of a state, or `CANNOT_BE_COPIED` when the value cannot be copied (issue #200, review
+    round 45).
+
+    A lock, a file handle, or an object that carries one has no copy the run can put back, so the run cannot read
+    that state as a state it puts: the name is recorded as unavailable, the pair is not run at that batch, and the
+    equivalence is not named from the record there.
+    """
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return CANNOT_BE_COPIED
+
+
+def parts_of(value) -> list:
+    """The parts a container carries, in the order the run reads them (issue #200, review round 42, review
+    round 45).
+
+    A set's elements have to be hashable, so they are not objects the run can put back at, and a tuple cannot be
+    written at, so its parts are read at their own objects.
+    """
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, dict):
+        return list(value.values())
+    return list(getattr(value, "__dict__", {}).values())
+
+
+def snapshot_pairs(value, seen: set[int] | None = None) -> list[tuple[Any, Any]] | None:
+    """The object the model carries and the run's copy of it, for each mutable part reachable from `value` (issue
+    #200, review round 42, review round 45).
+
+    The pairs are kept so a nested mutable object is put back at its own identity instead of being replaced by the
+    copy: a reference the caller holds outside the container keeps that object, and the put-back is the state the
+    collection left at it. None when a part cannot be copied.
+    """
+    if seen is None:
+        seen = set()
+    if id(value) in seen or not mutable_part(value):
+        return []
+    seen.add(id(value))
+    copies = copy_state(value)
+    if copies is CANNOT_BE_COPIED:
+        return None
+    pairs = [(value, copies)]
+    for part in parts_of(value):
+        inner = snapshot_pairs(part, seen)
+        if inner is None:
+            return None
+        pairs.extend(inner)
+    return pairs
+
+
+def put_contents_at_the_object(obj, copies, recorded: set[int]) -> None:
     """The contents are put at the object the model carries, not at the name, so a model that reads the same object
     under another name keeps it (issue #200, review round 24, review round 42). A tuple is put back at the objects
-    inside it, because the run cannot write the tuple itself (issue #200, review round 44)."""
+    inside it, because the run cannot write the tuple itself (issue #200, review round 44). A part the run read as
+    its own pair is put back at its own identity, so a reference the caller holds outside the container keeps that
+    object instead of the copy the run put in its place (issue #200, review round 42, review round 45)."""
     if isinstance(obj, torch.Tensor):
         obj.copy_(copies)
     elif isinstance(obj, list):
-        obj[:] = copies
-    elif isinstance(obj, (dict, set)):
+        del obj[len(copies):]
+        for index, value in enumerate(copies):
+            if index < len(obj) and id(obj[index]) in recorded:
+                continue
+            obj[index] = value
+    elif isinstance(obj, dict):
+        for key in set(obj) - set(copies):
+            del obj[key]
+        for key, value in copies.items():
+            if key in obj and id(obj[key]) in recorded:
+                continue
+            obj[key] = value
+    elif isinstance(obj, set):
         obj.clear()
         obj.update(copies)
     elif isinstance(obj, tuple):
         for part, part_copies in zip(obj, copies):
-            if mutable_part(part):
-                put_contents_at_the_object(part, part_copies)
-    else:
-        obj.__dict__.clear()
-        obj.__dict__.update(copies.__dict__)
+            if id(part) in recorded:
+                put_contents_at_the_object(part, part_copies, recorded)
+    elif hasattr(obj, "__dict__"):
+        put_contents_at_the_object(obj.__dict__, copies.__dict__, recorded)
 
 
 def block_inputs(model) -> list[dict[str, Any]]:
@@ -755,6 +823,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "read_as_not_put_back": set(),
         "read_as_no_state_before_the_probe": set(),
         "answered_through_getattr": set(),
+        "read_as_unavailable": set(),
         "aliases_read_at_the_same_object": {},
         "nested_contents_read_at_two_names": {},
         "state_put_before_each_side": 0,
@@ -764,7 +833,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     def place_of(entry) -> int:
         return block_order.index(entry["index"])
 
-    def restore_state(state, cuda_state, buffers, attributes) -> None:
+    def restore_state(state, cuda_state, buffers, attributes, names_by_object) -> None:
         # The state the collection left is put before each side of the pair, so the two sides answer against the
         # same state, and it is put back after the batch's probe so the model the caller sees after the collection
         # carries the state the collection left (issue #200, review round 21, review round 22, review round 24,
@@ -790,9 +859,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # contents (a submodule, an object without an instance dict) cannot be put back, so the run names the model
         # as one it cannot read as safely probed and does not probe it (issue #200, review round 24, review round
         # 39, review round 40).
-        groups: dict[int, list[tuple[str, Any, Any]]] = {}
+        groups: dict[int, list[tuple[str, Any, Any, list]]] = {}
         for (path, module), named in attributes.items():
-            for key, (original, snapshot, kind) in named.items():
+            for key, (original, snapshot, kind, pairs) in named.items():
                 name = f"{path}.{key}"
                 current = module.__dict__.get(key, state_not_read)
                 if current is state_not_read:
@@ -802,38 +871,51 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     non_buffer_state["read_as_no_state_before_the_probe"].add(name)
                     module.__dict__[key] = original
                     continue
-                if kind == "not_put_back":
+                if kind == "not_put_back" or kind == "unavailable":
+                    # A state the run cannot copy has no copy to put back, so the name is read as unavailable and
+                    # nothing is put at it (issue #200, review round 44, review round 45).
+                    continue
+                if kind != "contents":
+                    if current is not original:
+                        non_buffer_state["bindings_put_back"].add(name)
+                        module.__dict__[key] = original
                     continue
                 if current is not original:
                     non_buffer_state["bindings_put_back"].add(name)
                     module.__dict__[key] = original
-                    # Re-binding a tuple does not put back a part inside it, because the run cannot write the tuple
-                    # itself: the part the model still carries is read at its own object (issue #200, review round
-                    # 24, review round 44).
-                    if kind != "contents" or not isinstance(original, tuple):
-                        continue
-                if kind == "contents":
-                    groups.setdefault(id(original), []).append((name, original, snapshot))
+                # The contents are read at the objects the collection left, not at the objects this call carries:
+                # re-binding a name, or a tuple the run cannot write at, does not put back a part inside it, so a
+                # reference the caller holds outside the container keeps its own object (issue #200, review round
+                # 24, review round 44, review round 45).
+                groups.setdefault(id(original), []).append((name, original, snapshot, pairs))
 
         # The contents are read before anything is put back, so a model that reads the same object at two names is
         # read at both, and the put-back is made at the object instead of at one name's copy (issue #200, review
         # round 24, review round 39, review round 40).
         for names in groups.values():
-            original, snapshot = names[0][1], names[0][2]
-            differs = contents_differ(original, snapshot)
-            if not differs:
+            original, snapshot, pairs = names[0][1], names[0][2], names[0][3]
+            if not contents_differ(original, snapshot):
                 continue
             # The run's copy is put as its own objects: putting the snapshot itself would make the model carry the
             # reading, and a later forward would move the reading instead of the model (issue #200, review round
-            # 42).
-            copies = copy.deepcopy(snapshot)
-            put_contents_at_the_object(original, copies)
-            for name, _, _ in names:
-                non_buffer_state["contents_put_back_at_the_object"].add(name)
-            if len(names) > 1:
-                for name, _, _ in names:
-                    non_buffer_state["aliases_read_at_the_same_object"].setdefault(
-                        name, set()).update(other for other, _, _ in names if other != name)
+            # 42). A part the run read as its own pair is put back at that part's identity, so a reference the
+            # caller holds outside the container keeps the object the collection left, and the put-back at the
+            # container does not replace it with a copy (issue #200, review round 42, review round 45).
+            recorded = {id(part) for part, _ in pairs}
+            for part, part_copies in pairs:
+                if not contents_differ(part, part_copies):
+                    continue
+                put_contents_at_the_object(part, part_copies, recorded)
+                # Each part is named at the names the run read it at, so a nested object carried under two names is
+                # named at both, not only at the name the reading started from (issue #200, review round 24, review
+                # round 42, review round 45).
+                read_at = names_by_object.get(id(part)) or set()
+                for name in read_at:
+                    non_buffer_state["contents_put_back_at_the_object"].add(name)
+                if len(read_at) > 1:
+                    for name in read_at:
+                        non_buffer_state["aliases_read_at_the_same_object"].setdefault(
+                            name, set()).update(other for other in read_at if other != name)
         for (path, module), named in attributes.items():
             for key in list(module.__dict__):
                 # The names the module itself carries are not state the run read at the collection, so a name that
@@ -855,7 +937,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         return max(1e-9, 8.0 * float(eps) * max(1.0, float(value.norm())) * (int(walked_before) + 1))
 
     def probe_pair(block_entries, inputs, changes_by_block, on_module: bool, state, buffers, cuda_state,
-                   attributes):
+                   attributes, names_by_object):
         rows: dict[int, torch.Tensor] = {}
         answers: dict[int, torch.Tensor] = {}
         puts: dict[int, torch.dtype] = {}
@@ -931,7 +1013,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # forward that updates running statistics cannot run one side against the state the other side left,
             # and a forward that moves a counter or a flag cannot run one side against the state the other side's
             # forward put (issue #200, review round 14, review round 20, review round 21, review round 40).
-            restore_state(state, cuda_state, buffers, attributes)
+            restore_state(state, cuda_state, buffers, attributes, names_by_object)
             non_buffer_state["state_put_before_each_side"] += 1
             model(**{key: (value.to(device) if isinstance(value, torch.Tensor) else value)
                      for key, value in inputs.items()})
@@ -976,30 +1058,34 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 # move (issue #200, review round 39, review round 43).
                 if key in MODULE_INTERNAL_NAMES:
                     continue
+                name = f"{path}.{key}"
                 if isinstance(value, torch.Tensor) or isinstance(value, (list, dict, set)):
                     # A shallow copy keeps references to the contents, so an in-place change the probe made inside
                     # the container moves the reading too. The run reads the contents as its own copy, and a nested
                     # object the model carries at another name is named as not put back at that name (issue #200,
                     # review round 24, review round 42).
-                    snapshot = value.clone() if isinstance(value, torch.Tensor) else copy.deepcopy(value)
-                    name = f"{path}.{key}"
+                    pairs = snapshot_pairs(value)
+                    if pairs is None:
+                        # A lock, a file handle, or an object that carries one has no copy the run can put back, so
+                        # the name is read as unavailable instead of raising on the copy (issue #200, review round
+                        # 44, review round 45).
+                        non_buffer_state["read_as_unavailable"].add(name)
+                        named[key] = (value, value, "unavailable", [])
+                        continue
                     # The name the module carries and each mutable part inside it are read at the object the run
                     # saw, so a nested object the model carries under another name is named there too (issue #200,
-                    # review round 24, review round 42).
+                    # review round 24, review round 42, review round 45).
                     nested_state.setdefault(id(value), set()).add(name)
-                    parts = ([value] if isinstance(value, (torch.Tensor, set)) else
-                             list(value) if isinstance(value, list) else list(value.values()))
-                    for part in parts:
-                        if isinstance(part, (torch.Tensor, list, dict, set)):
+                    for part in parts_of(value):
+                        if mutable_part(part):
                             nested_state.setdefault(id(part), set()).add(name)
-                    named[key] = (value, snapshot, "contents")
+                    named[key] = (value, pairs[0][1], "contents", pairs)
                 elif isinstance(value, tuple):
                     # A tuple has no state the run can write at itself, so it is read as a binding unless a part
                     # inside it is a state the run can put back at that part's own object. A part the run cannot put
                     # back — a submodule, or an object with no instance dict — makes the name read as not put back,
                     # as the same kind of state does at a module's own attribute (issue #200, review round 39,
                     # review round 40, review round 44).
-                    name = f"{path}.{key}"
                     movable = [part for part in value if mutable_part(part)]
                     # A part that is itself immutable has no state to put back, so it is read at the name. A part
                     # whose state the run cannot read — a submodule, or an object with no instance dict and no
@@ -1010,46 +1096,61 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                    and not hasattr(part, "__dict__"))]
                     if blocked:
                         non_buffer_state["read_as_not_put_back"].add(name)
-                        named[key] = (value, value, "not_put_back")
+                        named[key] = (value, value, "not_put_back", [])
                     elif movable:
-                        snapshot = tuple(part.clone() if isinstance(part, torch.Tensor) else copy.deepcopy(part)
-                                         for part in value)
-                        nested_state.setdefault(id(value), set()).add(name)
-                        for part in movable:
-                            nested_state.setdefault(id(part), set()).add(name)
-                        named[key] = (value, snapshot, "contents")
+                        pairs = snapshot_pairs(value)
+                        if pairs is None:
+                            non_buffer_state["read_as_unavailable"].add(name)
+                            named[key] = (value, value, "unavailable", [])
+                        else:
+                            nested_state.setdefault(id(value), set()).add(name)
+                            for part in movable:
+                                nested_state.setdefault(id(part), set()).add(name)
+                            named[key] = (value, pairs[0][1], "contents", pairs)
                     else:
-                        named[key] = (value, value, "binding")
+                        named[key] = (value, value, "binding", [])
                 elif isinstance(value, IMMUTABLE_STATE):
-                    named[key] = (value, value, "binding")
+                    named[key] = (value, value, "binding", [])
                 elif isinstance(value, nn.Module) or not hasattr(value, "__dict__"):
                     # A submodule's state is its parameters and buffers, and an object without an instance dict has
                     # no contents the run can read, so neither can be put back: the model is named as one the run
                     # cannot read as safely probed (issue #200, review round 39, review round 40).
-                    non_buffer_state["read_as_not_put_back"].add(f"{path}.{key}")
-                    named[key] = (value, value, "not_put_back")
+                    non_buffer_state["read_as_not_put_back"].add(name)
+                    named[key] = (value, value, "not_put_back", [])
                 else:
-                    named[key] = (value, copy.deepcopy(value), "contents")
+                    pairs = snapshot_pairs(value)
+                    if pairs is None:
+                        non_buffer_state["read_as_unavailable"].add(name)
+                        named[key] = (value, value, "unavailable", [])
+                    else:
+                        nested_state.setdefault(id(value), set()).add(name)
+                        for part in parts_of(value):
+                            if mutable_part(part):
+                                nested_state.setdefault(id(part), set()).add(name)
+                        named[key] = (value, pairs[0][1], "contents", pairs)
             attribute_state[(path, module)] = named
         for names in nested_state.values():
             if len(names) > 1:
                 for name in names:
                     non_buffer_state["nested_contents_read_at_two_names"].setdefault(name, set()).update(
                         other for other in names if other != name)
-        if non_buffer_state["answered_through_getattr"] or non_buffer_state["read_as_not_put_back"]:
+        if (non_buffer_state["answered_through_getattr"] or non_buffer_state["read_as_not_put_back"]
+                or non_buffer_state["read_as_unavailable"]):
             # State the run cannot put back — a name answered through `__getattr__`, a submodule, an object with no
-            # instance dict — means the pair would run against state the collection did not leave, so the probe is
-            # not run for this batch and the model is named as one the run cannot read as safely probed (issue
-            # #200, review round 39, review round 40).
+            # instance dict, or a state the run has no copy of — means the pair would run against state the
+            # collection did not leave, so the probe is not run for this batch and the model is named as one the run
+            # cannot read as safely probed (issue #200, review round 39, review round 40, review round 45).
             non_buffer_state["probe_skipped_at_batches"].append(number)
             for entry in block_entries:
                 probe_undecided[entry["index"]] = (
                     "the probe was not run at this batch because the run read state it cannot put back ("
                     + ", ".join(sorted(non_buffer_state["answered_through_getattr"]
-                                      | non_buffer_state["read_as_not_put_back"]))
-                    + "): a name answered through `__getattr__`, a submodule, or an object with no instance dict "
-                    "is not read as a state the run can put back, so the pair would run against state the "
-                    "collection did not leave (issue #200, review round 39, review round 40)")
+                                      | non_buffer_state["read_as_not_put_back"]
+                                      | non_buffer_state["read_as_unavailable"]))
+                    + "): a name answered through `__getattr__`, a submodule, an object with no instance dict, or a "
+                    "state the run cannot copy is not read as a state the run can put back, so the pair would run "
+                    "against state the collection did not leave (issue #200, review round 39, review round 40, "
+                    "review round 45)")
             return
         try:
             base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
@@ -1084,10 +1185,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     changes_by_block[entry["index"]] = per_item
                 module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block,
                                                                          True, probe_state, buffer_state,
-                                                                         probe_cuda_states, attribute_state)
+                                                                         probe_cuda_states, attribute_state, nested_state)
                 row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False,
                                                                  probe_state, buffer_state, probe_cuda_states,
-                                                                 attribute_state)
+                                                                 attribute_state, nested_state)
                 for place, entry in enumerate(block_entries):
                     key = entry["index"]
                     moved_row, moved_answer = module_side_rows.get(key), module_side_answers.get(key)
@@ -1232,7 +1333,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # The put-back after the batch's probe is the reading the record names; the same state is put before
             # each side of the pair, so the two sides answer against the state the collection left (issue #200,
             # review round 21, review round 22, review round 24, review round 39, review round 40).
-            restore_state(probe_state, probe_cuda_states, buffer_state, attribute_state)
+            restore_state(probe_state, probe_cuda_states, buffer_state, attribute_state, nested_state)
 
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
@@ -1619,9 +1720,16 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # review round 25, review round 42).
             # The mode a module carries is read by `path_modes_read_at`, so it is not read again here as Python
             # state the forward can move (issue #200, review round 21, review round 23, review round 42).
-            "path_attributes_read_at": {name: {key: copy.deepcopy(value) for key, value in module.__dict__.items()
+            "path_attributes_read_at": {name: {key: copy_state(value) for key, value in module.__dict__.items()
                                                 if key not in MODULE_INTERNAL_NAMES}
                                         for name, module, _ in entry["path_modules"]},
+            # A state the run has no copy of cannot be read as a state the record puts, so the equivalence is not
+            # named from it there. A run that cannot copy the state still puts the record instead of failing on the
+            # copy (issue #200, review round 45).
+            "path_attributes_read_as_unavailable": {
+                name: sorted(key for key, value in module.__dict__.items()
+                             if key not in MODULE_INTERNAL_NAMES and copy_state(value) is CANNOT_BE_COPIED)
+                for name, module, _ in entry["path_modules"]},
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
             "stream_slices": _stream_slices(entry, hidden),
@@ -1782,14 +1890,21 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         "the batch is named as skipped instead of read against state the collection did not leave. "
                         "A container's contents are read as the run's own copy, not as references it shares with "
                         "the model, so a nested object the model carries at another name keeps the object the "
-                        "probe moved and is named at `nested_contents_read_at_two_names` (issue #200, review round "
-                        "21, review round 22, review round 24, review round 39, review round 40, review round 42)."),
+                        "probe moved and is named at `nested_contents_read_at_two_names`. A nested part the run "
+                        "read as its own pair is put back at that part's identity, not replaced by the copy, so a "
+                        "reference the caller holds outside the container keeps the object the collection left. A "
+                        "state the run has no copy of — a lock, a file handle, or an object that carries one — is "
+                        "named as unavailable at `read_as_unavailable`, is not read as a state the run puts, and "
+                        "the pair is not run at that batch (issue #200, review round 21, review round 22, review "
+                        "round 24, review round 39, review round 40, review round 42, review round 44, review "
+                        "round 45)."),
             "state_put_before_each_side": non_buffer_state["state_put_before_each_side"],
             "bindings_put_back": sorted(non_buffer_state["bindings_put_back"]),
             "contents_put_back_at_the_object": sorted(non_buffer_state["contents_put_back_at_the_object"]),
             "read_as_not_put_back": sorted(non_buffer_state["read_as_not_put_back"]),
             "read_as_no_state_before_the_probe": sorted(non_buffer_state["read_as_no_state_before_the_probe"]),
             "answered_through_getattr": sorted(non_buffer_state["answered_through_getattr"]),
+            "read_as_unavailable": sorted(non_buffer_state["read_as_unavailable"]),
             "aliases_read_at_the_same_object": sorted(
                 ({"object": name, "also_read_at": sorted(others)}
                  for name, others in non_buffer_state["aliases_read_at_the_same_object"].items()),
@@ -1800,12 +1915,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 key=lambda entry: entry["object"]),
             "probe_skipped_at_batches": non_buffer_state["probe_skipped_at_batches"],
             "probe_can_be_read_as_put_back": not (non_buffer_state["answered_through_getattr"]
-                                                  or non_buffer_state["read_as_not_put_back"]),
+                                                  or non_buffer_state["read_as_not_put_back"]
+                                                  or non_buffer_state["read_as_unavailable"]),
             "named_by": ("the run read the state at the instance dict each module carries, not through "
                          "`__getattr__`, so a module that answers an attribute that way is not read as put back, "
                          "and the probe is not run on such a model. The reading names the models the run can read "
                          "as safely probed, and does not assume a model it cannot put back (issue #200, review "
-                         "round 39, review round 40)."),
+                         "round 39, review round 40). A state the run has no copy of is named at "
+                         "`read_as_unavailable`, is not read as a state the run can put back, and puts no value in "
+                         "the record, so the equivalence is not named from it there (issue #200, review round 45)."),
         },
         "probe_named_by": ("the path between the module and the mean is read by putting a change on each stream's "
                            "output and reading what reaches the norm, at every token position of every batch the "
@@ -1940,6 +2058,15 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
         # not only the modules, the modes, the parameters and the buffers: a flag the model moved after the
         # collection can make the same path answer as a nonlinear operation, and the equivalence is not read from
         # the record there (issue #200, review round 25, review round 42).
+        # A state the run has no copy of puts no value in the record, so the equivalence is not named from it
+        # there: the call reads the record as one that names nothing for that attribute (issue #200, review round
+        # 42, review round 45).
+        for name, unavailable in (entry.get("path_attributes_read_as_unavailable") or {}).items():
+            for attribute in unavailable:
+                shown = name or "the block itself"
+                return None, None, (f"the run read {shown}'s attribute {attribute} as a state it cannot copy, so "
+                                    "the record puts no value for it and the equivalence is not named from it here "
+                                    "(issue #200, review round 42, review round 45)")
         not_read = object()
         for name, read_attributes in (entry.get("path_attributes_read_at") or {}).items():
             now = now_modules.get(name)
@@ -1947,6 +2074,10 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                 continue
             shown = name or "the block itself"
             for attribute, value_read in read_attributes.items():
+                if value_read is CANNOT_BE_COPIED:
+                    # The record put no value for this attribute, so there is nothing to compare (issue #200,
+                    # review round 45).
+                    continue
                 current = getattr(now, attribute, not_read)
                 if current is not_read:
                     return None, None, (f"the run read {shown}'s attribute {attribute} at "

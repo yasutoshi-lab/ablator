@@ -12,6 +12,7 @@ reading on the fixture, not a measurement on a model.
 from __future__ import annotations
 
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -3110,6 +3111,28 @@ class SlotCell:
         self.value = value
 
 
+class UncopyableCell:
+    """An object whose state is an instance dict but carries a lock, so the run has no copy of it and cannot put
+    one back (issue #200, review round 45)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.value = 0
+
+
+class CopyStateBlock(nn.Module):
+    def __init__(self, streams: int, hidden: int, cell: UncopyableCell):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.cell = cell
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
 class CellStateBlock(AttributeStateBlock):
     def __init__(self, streams: int, hidden: int, cell: MutableCell):
         super().__init__(streams, hidden)
@@ -3466,6 +3489,60 @@ def test_a_tuple_that_carries_a_part_the_run_cannot_put_back_is_not_probed_and_i
     assert block.cache == (cell,) and cell is block.cache[0], block.cache
     assert "the probe was not run at this batch" in \
         read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as"], read
+
+
+def test_a_nested_part_referenced_outside_the_container_is_put_back_at_its_own_object(tiny_model_and_tokenizer):
+    """A container's contents are read as the run's own copy, and the put-back put that copy at the container, so a
+    part that a reference outside the model holds kept the probe's move while the block stopped sharing it. The run
+    reads each mutable part as its own pair and puts it back at its own identity, so the reference outside keeps the
+    object the collection left and sees the state the collection left at it (issue #200, review round 42, review
+    round 45)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    inner: list = [0]
+    outside = {"kept": inner}
+    block = NestedStateBlock(2, 4, {"counts": inner})
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.store"], put_back
+    # The part is put back at its own object, so the block and the reference outside the model carry the same
+    # object, and that object carries the state the collection left (issue #200, review round 45).
+    assert block.store["counts"] is inner and outside["kept"] is inner, (block.store, outside)
+    assert inner == [0, 1], inner
+
+
+def test_an_attribute_the_run_cannot_copy_is_recorded_as_unavailable_and_leaves_the_equivalence_undecided(
+        tiny_model_and_tokenizer):
+    """A lock has no copy the run can put back. Copying the path's attributes raised while putting the record, so a
+    model that carries one could not be collected at all. The run records the name as unavailable, does not read the
+    equivalence from a value it puts nothing for, and does not run the pair at a batch that carries such state
+    (issue #200, review round 45)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = CopyStateBlock(2, 4, UncopyableCell())
+    model.model.layers[0] = block
+
+    # A run that does not probe still puts the record, and names the attribute as one the run cannot copy (issue
+    # #200, review round 45).
+    read_no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
+    assert read_no_probe["mixing_named_by"][0]["path_attributes_read_as_unavailable"][""] == ["cell"], \
+        read_no_probe["mixing_named_by"][0]
+
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["path_attributes_read_as_unavailable"][""] == ["cell"], entry
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["read_as_unavailable"]) == ["model.layers.0.cell"], put_back
+    assert put_back["probe_skipped_at_batches"] == [0], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is False, put_back
+
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    reason = got["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "the run read the block itself's attribute cell as a state it cannot copy" in reason, reason
+    assert "the equivalence is not named from it here" in reason, reason
 
 
 def test_the_equivalence_is_not_read_when_a_python_path_attribute_changed_after_the_collection(
