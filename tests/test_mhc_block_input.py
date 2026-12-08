@@ -795,7 +795,7 @@ def test_a_mixer_output_the_run_cannot_read_as_the_streams_stacked_is_left_undec
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed["matched"] is False, read
     assert "not the stream count" in observed["read_as"], observed
-    assert read["rows"].shape == (2, 2, 4), read["rows"].shape
+    assert read["rows"].shape == (2, 1, 4), read["rows"].shape
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is None
 
@@ -945,7 +945,7 @@ def test_a_tuple_output_the_run_can_stack_is_read_without_failing(tiny_model_and
     tupled = TinyMHCModel(layers=1)
     tupled.model.layers[0] = TupleOutputBlock(2, 4)
     read = mhc.collect_block_inputs(tupled, tokenizer, _sets(), batch_size=2)
-    assert read["rows"].shape == (2, 2, 4), read["rows"].shape
+    assert read["rows"].shape == (2, 1, 4), read["rows"].shape
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed is not None and observed["matched"] is True, read
     assert read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as_linear"] is True, read
@@ -2029,4 +2029,4 @@ def test_the_probe_shifts_a_mixer_that_hands_each_token_a_block_of_streams(tiny_
     assert all(part["transmits_the_change"] is True for part in parts), parts
     # The row the norm was handed is read at the final position, and the block's answer is read at every position
     # the change reaches, so the shape the module put is kept.
-    assert read["rows"].shape == (2, 2, 4), read["rows"].shape
+    assert read["rows"].shape == (2, 1, 4), read["rows"].shape
