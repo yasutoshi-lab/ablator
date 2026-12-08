@@ -2684,8 +2684,10 @@ class EmbeddingNotRunModel(TinyMHCModel):
     from it (issue #200, review round 18, review round 33)."""
 
     def forward(self, input_ids=None, **kwargs):
-        row = self.embed.weight[input_ids[0][0]].reshape(1, 1, int(self.config.hidden_size))
-        x = row * torch.ones(1, 1, int(self.config.num_residual_streams), 1, dtype=row.dtype)
+        # The parameter is read directly, so the module the model names as its embedding is not called (issue #200,
+        # review round 33).
+        row = self.embed.weight[input_ids]
+        x = row.unsqueeze(-2) * torch.ones(1, int(self.config.num_residual_streams), 1, dtype=row.dtype)
         for block in self.model.layers:
             x = block(x)
         return x.mean(dim=-2)
@@ -2737,10 +2739,10 @@ def test_a_block_that_ran_its_norm_at_some_forwards_is_named_as_read_incompletel
     assert int(read["rows"].shape[0]) == 2, read["rows"]            # the embedding row plus the block read at both
     assert read["rows_put_by"] == [(0, "model.layers.0.input_layernorm")], read["rows_put_by"]
     assert read["blocks_read_incompletely"] == [{"block": "model.layers.1.input_layernorm",
-                                                 "forwards_read": 1, "block_index": 1}], read
-    assert "of the 2 forwards the run walked" in read["rows_read_on"][2], read["rows_read_on"]
-    assert "the block is named as read incompletely" in read["shape_read_as"] or \
-        "not read as a layer count plus an embedding row" in read["shape_read_as"], read["shape_read_as"]
+                                                 "forwards_read": 1, "items_read": 1, "block_index": 1}], read
+    assert "of the 2 forwards the run walked, so it put rows for 1 of the 2 items the run collected" in \
+        read["rows_read_on"][2], read["rows_read_on"]
+    assert "put rows for fewer items than the 2 the run collected" in read["shape_read_as"], read["shape_read_as"]
     # The block that put rows at every forward is read at its own row; the one that put rows at fewer forwards is
     # not put in the record's rows, so it is named as not read and the edit leaves it unwritten (issue #200,
     # review round 8, review round 34).
@@ -2839,3 +2841,73 @@ def test_the_item_dimension_the_record_puts_is_the_one_the_run_read_at_every_blo
     assert "ran no times at the forwards the run walked, so the run put no row from it here" in read["rows_read_on"][1], \
         read["rows_read_on"]
     assert "the embedding row and the 0 rows the hook reached" in read["shape_read_as"], read["shape_read_as"]
+
+
+class ConditionalStartModel(TinyMHCModel):
+    """The model calls its named embedding module at the first forward it walks and reads its parameter at the
+    next, so the embedding and the block both put rows for one item of the two the run collected (issue #200,
+    review round 35)."""
+
+    def __init__(self, layers: int, streams: int = 2, hidden: int = 4, block=None):
+        super().__init__(layers, streams, hidden)
+        self.forwards_read = 0
+        if block is not None:
+            self.model.layers[0] = block
+
+    def forward(self, input_ids=None, **kwargs):
+        self.forwards_read += 1
+        start = self.embed(input_ids) if self.forwards_read == 1 else self.embed.weight[input_ids]
+        x = start.unsqueeze(-2) * torch.ones(1, int(self.config.num_residual_streams), 1, dtype=start.dtype)
+        for block in self.model.layers:
+            x = block(x)
+        return x.mean(dim=-2)
+
+
+def test_parts_that_skipped_the_same_forward_are_named_against_the_prompts_collected(tiny_model_and_tokenizer):
+    """Equal item counts that are smaller than the prompt set are not read as complete: the record compares each
+    part against the prompts the run walked, so a collection that missed a forward is named as incomplete instead of
+    silently returning a shorter item dimension (issue #200, review round 34, review round 35)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    conditional = NormRunsAtSomeForwardsBlock(2, 4)
+    model = ConditionalStartModel(1, block=conditional)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=1)
+    assert int(read["rows"].shape[0]) == 0, read["rows"]
+    assert read["rows_put_by"] == [], read["rows_put_by"]
+    assert read["blocks_read_incompletely"] == [{"block": "model.layers.0.input_layernorm",
+                                                 "forwards_read": 1, "items_read": 1, "block_index": 0}], read
+    assert "answered at 1 of the 2 forwards the run walked, so it put rows for 1 of the 2 items the run collected" \
+        in read["embedding_row_named_by"], read["embedding_row_named_by"]
+    assert "answered at 1 of the 2 forwards the run walked, so it put rows for 1 of the 2 items the run " \
+        "collected, and the record keeps no row from it here" in read["shape_read_as"], read["shape_read_as"]
+    assert "answered at 1 of the 2 forwards the run walked" in read["rows_read_on"][0], read["rows_read_on"]
+    assert "put rows for 1 of the 2 items the run collected" in read["rows_read_on"][1], read["rows_read_on"]
+
+    # An empty mapping is preserved: a shared row is read at the blocks the record put rows for, so the block the
+    # run never read stays unhooked (issue #200, review round 35).
+    hook = mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [], hook.unit_rows
+        assert hook.requested_blocks_the_record_put_no_row_from == ["model.layers.0.input_layernorm"], hook
+    finally:
+        hook.remove()
+
+
+def test_an_empty_block_mapping_is_honoured_by_a_shared_direction(tiny_model_and_tokenizer):
+    """When no block's input norm ran during collection, the record's mapping is empty, and a direction shared by
+    every block is not read as a row for a block the run never observed (issue #200, review round 33, review
+    round 35)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = NormNotRunBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["rows_put_by"] == [], read["rows_put_by"]
+    hook = mhc.block_input_hook(model, _row(4), {0: 0.5}, record=read)
+    try:
+        assert list(hook.unit_rows) == [], hook.unit_rows
+        assert hook.requested_blocks_the_record_put_no_row_from == ["model.layers.0.input_layernorm"], hook
+        got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+        assert got["written"] == [], got
+        assert got["unwritten_requested_blocks"] == ["model.layers.0.input_layernorm"], got
+        assert "the record put no row from this block" in got["left_unwritten"][0]["named_by"], got
+    finally:
+        hook.remove()

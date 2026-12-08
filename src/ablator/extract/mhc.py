@@ -1236,6 +1236,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
     # instead of failing on the concatenation (issue #200, review round 5).
+    counts: dict[str, int] = {}
+    incomplete: list[tuple[int, str, int]] = []
     if not prompt_set.prompts:
         width = int(hidden) if hidden else 0
         block_rows = torch.zeros((len(blocks), 0, width), dtype=torch.float32)
@@ -1250,16 +1252,23 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         read_blocks = {entry["index"]: torch.cat(per_block[entry["index"]])
                        for entry in blocks if per_block[entry["index"]]}
         width = int(hidden) if hidden else 0
-        counts = {index: int(tensor.shape[0]) for index, tensor in read_blocks.items()}
+        counts.update({index: int(tensor.shape[0]) for index, tensor in read_blocks.items()})
         embedding_cat = (torch.cat(per_block["embedding"]) if embedding is not None and per_block.get("embedding")
                          else None)
         if embedding_cat is not None:
             counts["embedding"] = int(embedding_cat.shape[0])
-        aligned = max(counts.values()) if counts else 0
+        # The item dimension is read against the prompts the run walked: parts that skipped the same forward put
+        # equal counts that are still shorter than the collection, so the largest observed count cannot mark them
+        # complete (issue #200, review round 34, review round 35).
+        aligned = len(prompt_set.prompts)
         complete = [entry for entry in blocks if entry["index"] in read_blocks and counts[entry["index"]] == aligned]
         block_rows = (torch.stack([read_blocks[entry["index"]] for entry in complete])
                       if complete else torch.zeros((0, aligned, width), dtype=torch.float32))
         embedding_rows = embedding_cat.unsqueeze(0) if embedding_cat is not None and int(embedding_cat.shape[0]) == aligned else None
+        # A part that answered at some forwards and not at others is named against the prompts the run collected,
+        # not against the count it happened to put (issue #200, review round 35).
+        embedding_items = int(embedding_cat.shape[0]) if embedding_cat is not None else 0
+        embedding_partial = bool(embedding_cat is not None and embedding_items != aligned)
         incomplete = [(entry["index"], entry["norm_path"], counts[entry["index"]]) for entry in blocks
                       if entry["index"] in read_blocks and counts[entry["index"]] != aligned]
     rows = torch.cat([embedding_rows, block_rows]) if embedding_rows is not None else block_rows
@@ -1340,6 +1349,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            f"{embedding_no_row[0][1]} over {embedding_no_row[0][0]} items, which "
                            f"{embedding_no_row[0][2]}, so it put no single row of the model's width and the record "
                            "puts no row from it; the count is the blocks the hook reached)" if embedding_no_row else
+                           (f"{_embedding_path(model, embedding)} (the module answered at "
+                            f"{len(batches_walked) - len(parts_not_read['embedding'])} of the "
+                            f"{len(batches_walked)} forwards the run walked, so it put rows for {embedding_items} "
+                            f"of the {len(prompt_set.prompts)} items the run collected, and the record does not put "
+                            "them here; the part is named as read incompletely (issue #200, review round 35)"
+                            ) if embedding_partial else
                            f"{_embedding_path(model, embedding)} (the module the model names ran no times at the "
                            "forwards the run walked, so the run read nothing from it and put no row; the count is "
                            "the blocks the hook reached)")]
@@ -1349,7 +1364,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                              "named as not read (issue #200, review round 33))")
                             if prompt_set.prompts and not per_block[entry["index"]] else
                             (f"{entry['norm_path']} (the block ran its input norm at "
-                             f"{len(per_block[entry['index']])} of the {len(batches_walked)} forwards the run walked, "
+                             f"{len(parts_not_read[entry['index']])} of the {len(batches_walked)} forwards the run "
+                             f"walked, so it put rows for {counts[entry['index']]} of the "
+                             f"{len(prompt_set.prompts)} items the run collected, "
                              "so the item dimension the record puts does not include the forwards it put no row at; "
                              "the block is named as read incompletely (issue #200, review round 34))")
                             if (prompt_set.prompts and entry["index"] in
@@ -1365,6 +1382,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
              "put no single row of the model's width. The run put no embedding row, so the record's rows are the "
              "blocks the hook reached and that is not read as a layer count plus an embedding row (issue #200, "
              "review round 18, review round 31, review round 32)") if embedding_no_row else
+            (f"the module the model names its embedding by answered at "
+             f"{len(batches_walked) - len(parts_not_read['embedding'])} of the {len(batches_walked)} forwards the "
+             f"run walked, so it put rows for {embedding_items} of the {len(prompt_set.prompts)} items the run "
+             "collected. The record puts no row from it here, and the row count is the parts the run read at every "
+             "forward it walked (issue #200, review round 35)") if embedding_partial else
             ("the module the model names its embedding by ran no times at the forwards the run walked, so the run "
              "read nothing from it and put no row. The row count is the blocks this mode read, and that is not "
              "read as a layer count plus an embedding row (issue #200, review round 33)") if embedding is not None
@@ -1382,9 +1404,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "count is read as the rank the controls compare against, and the embedding row is a row "
                            f"the model carries here ({int(rows.shape[0])} rows: the embedding row and the "
                            f"{len(rows_put_by)} rows the hook reached."
-                           + (f" {', '.join(path for _, path, _ in read_incompletely)} put rows at fewer forwards "
-                              f"than the {len(batches_walked)} the run walked, so its rows are not put here and the "
-                              "block is named as read incompletely (issue #200, review round 34)."
+                           + (f" {', '.join(path for _, path, _ in read_incompletely)} put rows for fewer items "
+                              f"than the {len(prompt_set.prompts)} the run collected, so their rows are not put "
+                              "here and the blocks are named as read incompletely (issue #200, review round 34, "
+                              "review round 35)."
                               if read_incompletely else ""))
                           if embedding_rows is not None else
                           ("the embedding module the model names answered at the shape "
@@ -1394,6 +1417,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "not read as a layer count plus an embedding row (issue #200, review round 31). "
                            f"{int(rows.shape[0])} rows for {len(blocks)} blocks.")
                           if embedding_no_row else
+                          (f"the embedding module the model names answered at "
+                           f"{len(batches_walked) - len(parts_not_read['embedding'])} of the "
+                           f"{len(batches_walked)} forwards the run walked, so it put rows for {embedding_items} of "
+                           f"the {len(prompt_set.prompts)} items the run collected, and the record keeps no row from "
+                           f"it here. The rows are the parts the run read at every forward it walked, and the count "
+                           f"is not read as a layer count plus an embedding row (issue #200, review round 31, "
+                           f"review round 35). {int(rows.shape[0])} rows for {len(rows_put_by)} blocks the run "
+                           "read.")
+                          if embedding_partial else
                           ("the embedding module the model names ran no times at the forwards the run walked, so "
                            "the run read no shape from it and kept no row. The rows are one per block the hook "
                            "reached, and the count is read as the rank the controls compare against, not as a "
@@ -1405,7 +1437,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            f"{len(rows_put_by)} rows for {len(rows_put_by)} blocks the run read.")),
         "embedding_row_put": embedding_rows is not None,
         "rows_put_by": rows_put_by,
-        "blocks_read_incompletely": [{"block": path, "forwards_read": count, "block_index": index}
+        "blocks_read_incompletely": [{"block": path, "forwards_read": len(parts_not_read[index]),
+                                      "items_read": count, "block_index": index}
                                      for index, path, count in read_incompletely],
         "probe_read_at_mode": caller_mode,
         "probe_read_at_mode_named_by": (f"the mode the caller put on the model when the run collected: "
@@ -1589,13 +1622,17 @@ def _rows_by_block(model, blocks: list[dict[str, Any]], direction: torch.Tensor,
     handed, so the embedding row is not projected here, and the reading names that. A wider basis is not read as one
     row for every block without the run naming which row each block takes.
     """
-    if direction.dim() == 1:
-        return {entry["index"]: direction for entry in blocks}, None
     # The rows the record put are the blocks it read: a block whose named input norm ran no times put no row, so
-    # the order the mapping reads is the order the record put rows in, not the order the model holds blocks in
-    # (issue #44, issue #200, review round 2, review round 33).
-    put_by = (record.get("rows_put_by") if record else None) or [(entry["index"], entry["norm_path"])
-                                                                  for entry in blocks]
+    # the order the mapping reads is the order the record put rows in, not the order the model holds blocks in. An
+    # explicit empty mapping is preserved, so a record that read no block hook nothing on those blocks (issue #44,
+    # issue #200, review round 2, review round 33, review round 35).
+    put_by = (record.get("rows_put_by") if record is not None else None)
+    if put_by is None:
+        put_by = [(entry["index"], entry["norm_path"]) for entry in blocks]
+    if direction.dim() == 1:
+        # A single row shared by every block is read at the blocks the record put rows for: a block the run never
+        # read has no row here, so the projection is not put on it (issue #44, issue #200, review round 35).
+        return ({index: direction for index, _ in put_by}, None)
     rows = int(direction.shape[0])
     if rows == len(put_by):
         return {index: direction[position] for position, (index, _) in enumerate(put_by)}, None
