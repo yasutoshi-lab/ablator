@@ -367,6 +367,7 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
     return {"matched": all(entry["matched"] for entry in observed),
             "residual": max(residuals) if residuals else None,
             "tolerance_named": tol,
+            "number_tol": number_tol,
             "numbers_read": numbers,
             "all_one": all(entry.get("plain_mean_at_the_forward") for entry in observed),
             "plain_mean_at_the_forward": all(entry.get("plain_mean_at_the_forward") for entry in observed),
