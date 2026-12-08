@@ -31,9 +31,17 @@ from ..provenance import real_device
 INPUT_NORM_NAMES = ("input_layernorm", "ln_1")
 # The module the model puts the streams through to make one row, read from the names the families use (issue #200).
 MIXER_NAMES = ("input_mix_weight_up", "hyper_connection_mixer", "mixer", "h_proj")
-# A weight the block puts on each stream before it takes the row. The projection does not commute with a mean read
-# under per-stream weights, so the name is read apart from the mixer (issue #200).
+# A weight the block puts on each stream before it takes the row. The projection commutes with a mean of the
+# module's outputs, so a weight that is a number the block carries does not break the equivalence. A weight that
+# comes from a path the edit would have to write does, because the row is no longer the mean of that module's
+# outputs (issue #200).
 PER_STREAM_WEIGHT_NAMES = ("input_mix_weight", "stream_weights", "mix_weight")
+# The path that decides those weights: a linear that is read into an activation, so the module on the path is not
+# the module whose outputs the row is made of (issue #200).
+WEIGHT_PATH_NAMES = ("input_mix_weight_down", "mix_weight_down", "weight_path")
+# The norm a block puts on each stream before it takes the row. A norm is not linear, so the row it hands to the
+# mean is not the mean of the outputs a weight edit can write (issue #200, issue #97).
+STREAM_NORM_NAMES = ("hc_norm", "stream_norm", "group_norm")
 # The side the block writes a sublayer's output into the row with, read from the names the families use.
 INJECTION_NAMES = ("block_inject_weight", "injection_weight", "inject_weight")
 
@@ -89,7 +97,9 @@ def block_inputs(model) -> list[dict[str, Any]]:
             continue
         norm_name, norm = named
         mixer = _named_part(block, MIXER_NAMES, nn.Module)
-        stream_weight = _named_part(block, PER_STREAM_WEIGHT_NAMES, nn.Module)
+        stream_weight = _named_part(block, PER_STREAM_WEIGHT_NAMES, (nn.Module, torch.Tensor, int, float))
+        weight_path = _named_part(block, WEIGHT_PATH_NAMES, nn.Module)
+        stream_norm = _named_part(block, STREAM_NORM_NAMES, nn.Module)
         injection = _named_part(block, INJECTION_NAMES, (nn.Module, int, float))
         blocks.append({
             "index": index,
@@ -101,6 +111,10 @@ def block_inputs(model) -> list[dict[str, Any]]:
             "mixer": mixer[1] if mixer else None,
             "stream_weight_name": stream_weight[0] if stream_weight else None,
             "stream_weight": stream_weight[1] if stream_weight else None,
+            "weight_path_name": weight_path[0] if weight_path else None,
+            "weight_path": weight_path[1] if weight_path else None,
+            "stream_norm_name": stream_norm[0] if stream_norm else None,
+            "stream_norm": stream_norm[1] if stream_norm else None,
             "injection_name": injection[0] if injection else None,
             "injection": injection[1] if injection else None,
         })
@@ -115,13 +129,38 @@ def mean_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
     projected streams is the projected mean. A block that scales each stream by its own weight before the mean is
     not read as the same intervention, because the scaling is a number the run did not name.
     """
+    if block_entry["stream_norm"] is not None:
+        return {
+            "put_by": block_entry["stream_norm_name"],
+            "projection_commutes_with_the_mean": False,
+            "read_as": ("the block puts each stream through a norm before it takes the row, and a norm is not "
+                        "linear, so the row is not the mean of the outputs a weight edit writes. The hook at this "
+                        "position is not the same intervention as the weight edit on the module that put the "
+                        "streams (issue #200, issue #97)"),
+        }
+    if block_entry["weight_path"] is not None:
+        return {
+            "put_by": block_entry["weight_path_name"],
+            "projection_commutes_with_the_mean": False,
+            "read_as": ("the weights the block puts on the streams come from a path the run reads, not from the "
+                        "module whose outputs the row is made of, so editing that module changes the weights and "
+                        "not the row. The hook at this position is not the same intervention as the weight edit "
+                        "there (issue #200)"),
+        }
+    if isinstance(block_entry["stream_weight"], nn.Module):
+        return {
+            "put_by": block_entry["stream_weight_name"],
+            "projection_commutes_with_the_mean": True,
+            "read_as": ("the block puts a weight on each stream before it takes the row, and the projection is "
+                        "linear, so a weighted mean of projected rows is the projected weighted mean. The weight "
+                        "itself is not what the edit writes here; the module that put the row is (issue #200)"),
+        }
     if block_entry["stream_weight"] is not None:
         return {
             "put_by": block_entry["stream_weight_name"],
-            "projection_commutes_with_the_mean": False,
-            "read_as": ("the block puts its own weight on each stream before it takes the row, so the row is a "
-                        "weighted mean, not a mean the projection can be read through. The hook at this position "
-                        "is not the same intervention as the weight edit on the module that put the streams "
+            "projection_commutes_with_the_mean": True,
+            "read_as": ("the block puts a weight on each stream, and the projection commutes with the mean it "
+                        "takes, so the hook at this position is the weight edit on the module that put the row "
                         "(issue #200)"),
         }
     if block_entry["mixer"] is None:
