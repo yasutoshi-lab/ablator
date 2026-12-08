@@ -162,6 +162,7 @@ def test_the_row_read_is_the_mixing_the_model_put_not_a_mean_the_run_took(tiny_m
 def test_the_hook_at_the_row_and_the_weight_edit_write_the_same_number(tiny_model_and_tokenizer):
     """The block takes the mean of its mixer's outputs with no weight of its own, so the projection at the row
     commutes with the mean and the two paths answer the same number (issue #200)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model, same = TinyMHCModel(layers=2), TinyMHCModel(layers=2)
     row, alpha = _row(4), 0.5
 
@@ -191,6 +192,7 @@ def test_the_weights_a_block_reads_from_its_own_path_are_named_as_that_path(tiny
     through the mean of scaled rows, so the edit on the module that put the row still answers the same change;
     editing the path that decided the weights is a different intervention, and the record names which path the
     weights came from (issue #200)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model, same = TinyMHCModel(layers=1, weight_path=True), TinyMHCModel(layers=1, weight_path=True)
     # The block scales each stream by a number it reads from the path, so the row is not the plain mean of the
     # mixer's outputs. The run reads the numbers at the forward, and a projection commutes through a weighted mean

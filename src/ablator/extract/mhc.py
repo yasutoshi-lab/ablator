@@ -149,7 +149,9 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     somewhere else, or that passes its output through a nonlinear path before the mean, does not match, and the
     run names that block as undecided instead of reading the name as the mixing.
     """
-    contributions = out.reshape(-1, int(streams), int(hidden)).to(torch.float64)
+    # The row and the output are read for one item at a time, so the module's output is read as the
+    # streams stacked at the row width (issue #200, review round 2).
+    contributions = out.reshape(int(streams), int(hidden)).to(torch.float64)
     matrix = torch.stack([contributions[stream] / int(streams) for stream in range(int(streams))], dim=-1)
     target = row.to(torch.float64)
     solved = torch.linalg.lstsq(matrix, target.unsqueeze(-1)).solution.squeeze(-1)
