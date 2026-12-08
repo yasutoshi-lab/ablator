@@ -371,6 +371,46 @@ def license_from_card(card: str | None) -> dict[str, str]:
     return {key: str(meta[key]) for key in LICENSE_FIELDS if isinstance(meta.get(key), str) and meta[key]}
 
 
+MD_LINK = re.compile(r"(!?)\[([^\]]*)\]\(\s*<?([^)\s>]+)>?((?:\s+[\"'][^)]*[\"'])?\s*)\)")
+HTML_REF = re.compile(r"""(<(img|a|source)\b[^>]*?\b(src|href)\s*=\s*)(["'])([^"']+)\4""", re.IGNORECASE)
+
+
+def _relative(target: str) -> bool:
+    return bool(target) and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) and not target.startswith(("#", "//"))
+
+
+def _base_url(base: str, revision: str | None, target: str, raw: bool) -> str:
+    path = target.lstrip("/")
+    while path.startswith("./"):
+        path = path[2:]
+    return f"https://huggingface.co/{base}/{'resolve' if raw else 'blob'}/{revision or 'main'}/{path}"
+
+
+def rebase_links(card: str, base: str, revision: str | None) -> str:
+    """The base's README with its relative links and images pointed at the base's repository (PR #556 review
+    round 10).
+
+    Copied into the derived repository, `LICENSE` or `assets/fig.png` would open the derived repository's files.
+    An image is read through `resolve` so it is served as the file, a link through `blob` so it opens the page.
+    Fenced code is left as written.
+    """
+    def markdown(m: re.Match) -> str:
+        bang, text, target, title = m.groups()
+        if not _relative(target):
+            return m.group(0)
+        return f"{bang}[{text}]({_base_url(base, revision, target, bool(bang))}{title})"
+
+    def html(m: re.Match) -> str:
+        head, tag, _, quote, target = m.groups()
+        if not _relative(target):
+            return m.group(0)
+        return f"{head}{quote}{_base_url(base, revision, target, tag.lower() != 'a')}{quote}"
+
+    parts = re.split(r"(^```.*?^```[^\n]*$)", card, flags=re.MULTILINE | re.DOTALL)
+    return "".join(part if index % 2 else HTML_REF.sub(html, MD_LINK.sub(markdown, part))
+                   for index, part in enumerate(parts))
+
+
 def resolve_license_link(license: dict, base: str, revision: str | None) -> dict:
     """The license with a link relative to the base's repository made absolute (PR #556 review round 9).
 

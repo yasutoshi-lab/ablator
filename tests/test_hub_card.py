@@ -367,3 +367,20 @@ def test_file_urls_are_masked():
     """PR #556 review round 9: the path inside a file URL is a local path too."""
     text, count = hub_card.redact("source: file:///home/user/model and https://example.org/a/b")
     assert "/home/user" not in text and "https://example.org/a/b" in text and count == 1
+
+
+def test_relative_links_in_the_base_card_open_the_base_repository(tmp_path):
+    """PR #556 review round 10: copied as is, relative links would open the derived repository's files."""
+    card = ("---\nlicense: apache-2.0\n---\n\n# Fixture base\n\nSee [the terms](LICENSE) and "
+            "[docs](./docs/a.md \"Docs\"), ![fig](assets/fig.png), <img src=\"assets/b.png\">, "
+            "[site](https://example.org/x) and [top](#top).\n\n```\n[kept](LICENSE)\n```\n")
+    _, _, m = run(tmp_path, base_card=card)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    root = f"https://huggingface.co/{m['model']}"
+    rev = "f" * 40
+    assert f"[the terms]({root}/blob/{rev}/LICENSE)" in ja
+    assert f'[docs]({root}/blob/{rev}/docs/a.md "Docs")' in ja
+    assert f"![fig]({root}/resolve/{rev}/assets/fig.png)" in ja
+    assert f'<img src="{root}/resolve/{rev}/assets/b.png">' in ja
+    assert "[site](https://example.org/x)" in ja and "[top](#top)" in ja
+    assert "```\n[kept](LICENSE)\n```" in ja
