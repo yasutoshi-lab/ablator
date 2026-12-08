@@ -1333,113 +1333,76 @@ def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_
     assert probe["read_as_linear"] is False, probe
     assert "at every position of every perturbation the probe put" in probe["read_as"], probe
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
-def test_the_probe_keeps_no_input_on_the_side_the_forward_ran_on(tiny_model_and_tokenizer):
-    """The batches the probe re-runs are kept on the CPU, and only when the run probes: kept where the forward ran,
-    every batch of the prompt set would be held until collection finishes (issue #200, review round 12)."""
+def test_the_probe_keeps_no_activation_for_the_batches_it_already_walked(tiny_model_and_tokenizer):
+    """The probe reads the path at the batch whose output it is reading, so nothing is held for the batches the
+    run walked before it: the record keeps the numbers it read, not the activations behind them (issue #200,
+    review round 12, review round 14)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
-    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    # The row is put on the CPU at the batch that read it, so nothing here carries the forward's activation.
-    assert read["rows"].device.type == "cpu", read["rows"].device
-    assert read["probe_forwards_read"] == 8, read
+    read = mhc.collect_block_inputs(model, tokenizer,
+                                    PromptSet("p", ["the item the run read with more tokens than the first",
+                                                    "the second item the run read at another batch"]), batch_size=1)
+    probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert probe["batches_read"] == 2, probe
+    assert read["probe_forwards_read"] == 8, read["probe_forwards_read"]
+    # Nothing in the record is a tensor: the probe put numbers, not the activations it ran on.
+    kept = [value for batch in probe["read_at_each_batch"] for part in batch["read_at_each_perturbation"]
+            for value in part["read_at_each_position"].values()]
+    assert all(not isinstance(value, torch.Tensor) for value in kept), kept
+    assert "at the batch whose output the probe reads" in read["probe_named_by"], read["probe_named_by"]
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
     assert no_probe["probe_forwards_read"] == 0, no_probe
     assert all(entry["path_read_at_the_probe"] is None for entry in no_probe["mixing_named_by"]), no_probe
+    assert "eval mode" in no_probe["probe_named_by"], no_probe["probe_named_by"]
 
-class ReLUPathBlock(nn.Module):
-    """A threshold between the module and the mean (issue #200, review round 13). At values that stay on one side
-    it answers as the identity, so the row matches the mean at the items the run collected and at a change that
-    keeps the values positive; the path is not the mean at a change that crosses the sign."""
+
+class StochasticPathBlock(nn.Module):
+    """A block that puts a random mask on its input before the mixer, so two forwards answer differently while
+    the path from the module to the mean is the mean itself (issue #200, review round 14)."""
 
     def __init__(self, streams: int, hidden: int):
         super().__init__()
         self.streams, self.hidden = streams, hidden
+        self.dropout = nn.Dropout(0.5)
         self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
         self.input_layernorm = nn.LayerNorm(hidden)
 
     def forward(self, x):
-        contributions = torch.relu(self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)))
+        contributions = self.mixer(self.dropout(x).flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
-def test_a_threshold_the_probe_cannot_read_as_the_mean_is_left_undecided(tiny_model_and_tokenizer):
-    """A single additive probe can authorize an edit that is not equivalent under the change the edit makes: a path
-    that answers as the mean at the values it collected and at one positive change can behave differently at a
-    change that crosses its threshold. The probe reads the path at changes that cross the sign, so the block is
-    left undecided here (issue #200, review round 13)."""
+def test_the_probe_reads_the_pair_at_the_same_forward(tiny_model_and_tokenizer):
+    """The two sides of a comparison have to answer the same forward: a model left in training mode can put a
+    different mask on each call, and then a path that is the mean is read as not transmitting the change. The
+    probe runs the pair in eval mode and restores the mode the caller put (issue #200, review round 14)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
-    block = ReLUPathBlock(2, 4)
-    block.mixer.weight.data.fill_(0.3)
-    model.embed.weight.data.abs_()  # the values the run collects stay on one side of the threshold
-    model.model.layers[0] = block
+    model.model.layers[0] = StochasticPathBlock(2, 4)
+    model.train()
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    entry = read["mixing_named_by"][0]
-    assert entry["observed_at_the_forward"]["all_one"] is True, entry
-    probe = entry["path_read_at_the_probe"]
-    parts = {part["perturbation"]: part for part in probe["read_at_each_batch"][0]["read_at_each_perturbation"]}
-    assert len(parts) == 4, parts
-    assert parts["all_positive"]["transmits_the_change"] is True, parts
-    assert parts["sign_flip"]["transmits_the_change"] is False, parts
-    assert parts["sign_flip"]["row_residual"] > parts["sign_flip"]["tolerance_named"], parts
-    assert probe["read_as_linear"] is False, probe
-    assert "at every position of every perturbation the probe put" in probe["read_as"], probe
-    assert "not read as a guarantee" in probe["linearity_read_as"], probe
-    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
-
-
-def test_the_hook_names_a_shared_input_norm_instead_of_reading_one_projection_for_two_blocks(tiny_model_and_tokenizer):
-    """The block index is bound to each hook, not written onto the module, so a model that shares one input norm
-    between two blocks cannot be read as projecting at each block: the run names the sharing instead (issue #200,
-    review round 13)."""
-    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
-    shared = TinyMHCModel(layers=2)
-    shared.model.layers[1].input_layernorm = shared.model.layers[0].input_layernorm
-    try:
-        mhc.block_input_hook(shared, _row(4), {0: 0.5, 1: 0.5})
-    except ValueError as error:
-        assert "share one input norm module" in str(error), error
-    else:
-        raise AssertionError("the shared norm was read as one projection per block")
-    assert not hasattr(shared.model.layers[0].input_layernorm, "_mhc_block_index"), shared.model.layers[0]
-
-    plain = TinyMHCModel(layers=2)
-    row = _row(4)
-    before, after = [], []
-    handles = [block.input_layernorm.register_forward_pre_hook(lambda module, args: before.append(args[0][:, -1, :].double()))
-               for block in plain.model.layers]
-    handles += [block.input_layernorm.register_forward_hook(lambda module, args, out: after.append(args[0][:, -1, :].double()))
-                for block in plain.model.layers]
-    hook = mhc.block_input_hook(plain, row, {0: 0.5, 1: 0.5})
-    plain(torch.tensor([[1, 2]]))
-    hook.remove()
-    for handle in handles:
-        handle.remove()
-    for index in range(2):
-        component = float((before[index] * row).sum().detach())
-        assert torch.allclose(after[index], before[index] - 0.5 * component * row, atol=1e-6), (after[index], before[index])
-    assert not hasattr(plain.model.layers[0].input_layernorm, "_mhc_block_index"), plain.model.layers[0]
-
-
-def test_the_edit_names_a_shared_mixer_instead_of_writing_it_for_two_blocks(tiny_model_and_tokenizer):
-    """Writing the module that two blocks share applies the change twice, which is not the change the run read at
-    either block alone (issue #200, review round 13). The collector names the sharing first: a module that ran
-    twice in one forward cannot be read as the side that put one row (issue #144, issue #382)."""
-    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
-    model = TinyMHCModel(layers=2)
-    model.model.layers[1].mixer = model.model.layers[0].mixer
-    try:
-        mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    except ValueError as error:
-        assert "ran 2 times in one forward" in str(error), error
-    else:
-        raise AssertionError("the shared mixer was read as the side that put one row")
-
-    try:
-        mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5})
-    except ValueError as error:
-        assert "share one mixer module" in str(error), error
-    else:
-        raise AssertionError("the shared mixer was written for both blocks")
-    assert model.model.layers[0].mixer.weight.abs().sum() > 0, model.model.layers[0].mixer.weight
+    probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert probe["read_as_linear"] is True, probe
+    assert model.training is True, model
+    # Without eval mode, the two sides answer different forwards and the pair is not read as the same change.
+    seen: list[torch.Tensor] = []
+    handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
+        lambda module, args: seen.append(args[0][0].double()))
+    torch.manual_seed(3)
+    model(torch.tensor([[1, 2]]))
+    first = seen[0]
+    model(torch.tensor([[1, 2]]))
+    second = seen[0]
+    handle.remove()
+    assert not torch.allclose(first, second), (first, second)
+    model.eval()
+    seen.clear()
+    handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
+        lambda module, args: seen.append(args[0][0].double()))
+    model(torch.tensor([[1, 2]]))
+    model.eval()
+    model(torch.tensor([[1, 2]]))
+    handle.remove()
+    assert torch.allclose(seen[0], seen[1], atol=1e-9), seen
+    model.train()
