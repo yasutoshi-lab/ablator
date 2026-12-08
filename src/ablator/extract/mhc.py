@@ -138,31 +138,6 @@ def mean_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
                         "position is not the same intervention as the weight edit on the module that put the "
                         "streams (issue #200, issue #97)"),
         }
-    if block_entry["weight_path"] is not None:
-        return {
-            "put_by": block_entry["weight_path_name"],
-            "projection_commutes_with_the_mean": False,
-            "read_as": ("the weights the block puts on the streams come from a path the run reads, not from the "
-                        "module whose outputs the row is made of, so editing that module changes the weights and "
-                        "not the row. The hook at this position is not the same intervention as the weight edit "
-                        "there (issue #200)"),
-        }
-    if isinstance(block_entry["stream_weight"], nn.Module):
-        return {
-            "put_by": block_entry["stream_weight_name"],
-            "projection_commutes_with_the_mean": True,
-            "read_as": ("the block puts a weight on each stream before it takes the row, and the projection is "
-                        "linear, so a weighted mean of projected rows is the projected weighted mean. The weight "
-                        "itself is not what the edit writes here; the module that put the row is (issue #200)"),
-        }
-    if block_entry["stream_weight"] is not None:
-        return {
-            "put_by": block_entry["stream_weight_name"],
-            "projection_commutes_with_the_mean": True,
-            "read_as": ("the block puts a weight on each stream, and the projection commutes with the mean it "
-                        "takes, so the hook at this position is the weight edit on the module that put the row "
-                        "(issue #200)"),
-        }
     if block_entry["mixer"] is None:
         return {
             "put_by": None,
@@ -173,11 +148,13 @@ def mean_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
         }
     return {
         "put_by": block_entry["mixer_name"],
+        "weights_read_from": (block_entry["weight_path_name"] or block_entry["stream_weight_name"]),
         "projection_commutes_with_the_mean": isinstance(block_entry["mixer"], nn.Linear),
-        "read_as": ("the row is the mean the block takes of the output the module it names put. The projection read "
-                    "at this position is the same as the weight edit on that module when the block puts no weight "
-                    "of its own on the streams, because a mean of projected rows is the projected mean (issue "
-                    "#200)"),
+        "read_as": ("the row is the mean of the outputs the module the block names put. The weights the block "
+                    "applies to the streams are numbers it reads from another path, and a projection commutes "
+                    "through a mean of scaled rows, so the edit on the module that put the row answers the same "
+                    "change the hook at this position does. Editing the path that decided the weights is a "
+                    "different intervention and is not read as this one (issue #200)"),
     }
 
 

@@ -180,16 +180,18 @@ def test_the_hook_at_the_row_and_the_weight_edit_write_the_same_number(tiny_mode
     assert record["editable"]["attn"], record["editable"]
 
 
-def test_a_block_that_forms_its_weights_through_a_path_is_read_apart(tiny_model_and_tokenizer):
-    """The weights the block puts on the streams come from a path the run reads, so editing the module that put
-    the row changes the weights and not the row. The two readings are named apart (issue #200)."""
+def test_the_weights_a_block_reads_from_its_own_path_are_named_as_that_path(tiny_model_and_tokenizer):
+    """The weights the block applies to the streams come from a path the run reads. The projection commutes
+    through the mean of scaled rows, so the edit on the module that put the row still answers the same change;
+    editing the path that decided the weights is a different intervention, and the record names which path the
+    weights came from (issue #200)."""
     model, same = TinyMHCModel(layers=1, weight_path=True), TinyMHCModel(layers=1, weight_path=True)
     record = mhc.block_input_edit_targets(model)
     entry = record["by_block"][0]
-    assert entry["mean"]["projection_commutes_with_the_mean"] is False, entry
-    assert entry["mean"]["put_by"] == "input_mix_weight_down", entry
-    assert "not the same intervention as the weight edit" in entry["mean"]["read_as"], entry
-    assert record["same_intervention_as_the_hook_at_the_block_input"] is False, record
+    assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
+    assert entry["mean"]["put_by"] == "mixer", entry
+    assert entry["mean"]["weights_read_from"] == "input_mix_weight_down", entry
+    assert "different intervention" in entry["mean"]["read_as"], entry
 
     row, alpha = _row(4), 0.5
     hook = mhc.block_input_hook(model, row, {0: alpha})
@@ -197,8 +199,14 @@ def test_a_block_that_forms_its_weights_through_a_path_is_read_apart(tiny_model_
     hook.remove()
     _edit_each_stream_sub_block(same.model.layers[0].mixer, row, alpha)
     weight = _row_at_the_norm(same.model.layers[0], same, torch.tensor([[1, 2]]))
-    assert not torch.allclose(hooked, weight), (hooked, weight)
-    assert "named apart" in record["named_by"] or "read apart" in record["named_by"], record["named_by"]
+    assert torch.allclose(hooked, weight, atol=1e-6), (hooked, weight)
+    # The path that decided the weights was not edited, so a run that edited it would answer another row.
+    other = TinyMHCModel(layers=1, weight_path=True)
+    with torch.no_grad():
+        path = other.model.layers[0].input_mix_weight_down.weight
+        r = row.to(path.dtype)
+        path.copy_(path - alpha * torch.outer(r, path.T @ r))
+    assert not torch.allclose(hooked, _row_at_the_norm(other.model.layers[0], other, torch.tensor([[1, 2]]))), hooked
 
 
 def test_a_norm_the_block_puts_on_the_streams_is_not_read_as_the_mean_of_a_modules_outputs(tiny_model_and_tokenizer):
