@@ -28,7 +28,8 @@ def recorded(*names: str, capability_details: dict | None = None) -> list[dict]:
              "eval": {"event": "eval", "status": "ok", "time": "t3",
                       "details": {"sections": ["refusal"], "weights_source": "artifact"}},
              "capability": {"event": "capability", "status": "ok", "time": "t4",
-                            "details": {"record_id": "r1"} if capability_details is None else capability_details}}
+                            "details": {"record_id": "r1", "model": "test/fixture-base", "resolved_revision": "f" * 40}
+                            if capability_details is None else capability_details}}
     return [steps[name] for name in names]
 
 
@@ -449,3 +450,15 @@ def test_a_refusal_record_a_later_call_wrote_is_left_off(tmp_path):
     result, _, _ = run(tmp_path, events=events, refusal_position=len(events))
     assert "拒否率の記録はありますが" in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     assert result["base_card"]["evidence"]["refusal"]["matched"] is False
+
+
+def test_a_capability_run_on_another_base_is_left_off(tmp_path):
+    """PR #556 review round 15: the scores are compared on the card against the artifact's base."""
+    for details in ({"record_id": "r1", "model": "other/model", "resolved_revision": "f" * 40},
+                    {"record_id": "r1", "model": "test/fixture-base", "resolved_revision": "e" * 40},
+                    {"record_id": "r1", "model": "test/fixture-base"}):
+        out = tmp_path / details["model"].replace("/", "_") / str(len(details))
+        out.mkdir(parents=True, exist_ok=True)
+        result, _, _ = run(out, events=recorded("edit", "save", "eval") + recorded(
+            "capability", capability_details=details))
+        assert result["base_card"]["evidence"]["capability"]["matched"] is False

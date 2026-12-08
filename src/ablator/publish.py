@@ -680,6 +680,11 @@ def artifact_commit(manifest: dict) -> str | None:
     return commit if isinstance(commit, str) and commit else None
 
 
+def base_verified(details: dict, base: str | None, revision: str | None) -> bool:
+    """Whether the base a capability run scored is the artifact's base, by name and by commit."""
+    return bool(base and revision and details.get("model") == base and details.get("resolved_revision") == revision)
+
+
 def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None,
                   refusal_record: dict | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
@@ -728,6 +733,11 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
     elif written is None or scored < written:
         capability = {"matched": False,
                       "read_as": "the capability run came before the save or export that wrote the artifact"}
+    elif not base_verified(details, *artifact_base(manifest)):
+        # The base side is compared on the card as the artifact's base, so it has to be that model at the commit
+        # the artifact was made from; a base with no recorded commit cannot be checked (PR #556 review round 15).
+        capability = {"matched": False,
+                      "read_as": "the capability run's base is not verified as the artifact's base"}
     else:
         capability = {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
     return {"refusal": refusal, "capability": capability}
