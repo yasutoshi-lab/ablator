@@ -89,3 +89,20 @@ def test_an_input_side_with_no_module_stops_before_the_search():
     with pytest.raises(ValueError, match="issue #485"):
         StrengthSearch(model, None, kernel_weights=torch.ones(2), harmful_dev=empty, harmless=empty, benign=empty,
                        targets="out+qkv")
+
+
+def test_the_edit_record_names_the_input_side_it_reached(tiny_model_and_tokenizer, tmp_path):
+    """The real CLI on the suite's tiny CPU Llama (3 layers, hidden 32): every layer carries q/k/v, so the record
+    names no layer without an input side and no projection left out (issue #485, review round 1)."""
+    import yaml
+
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"]) == 0
+    assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
+                     "--overrefusal-gate", "20", "--iterations", "1", "--edit-targets", "out+qkv"]) == 0
+    edit = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]
+    assert edit["layers_without_input_side"] == [] and edit["input_projections_left_out"] == [], edit

@@ -2959,6 +2959,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "targets": result.get("targets"),
         "targets_named_by": result.get("targets_named_by"),
         "input_side_named_by": result.get("input_side_modules_named_by"),
+        # The layers whose output side the edit reached and whose input side it did not, and the projections that
+        # read the residual but were left out with the reason, so a hybrid run names its partial input side
+        # (issue #485, review round 1).
+        "layers_without_input_side": ((search.modules or {}).get("layers_without_input_side")
+                                      if result.get("targets") == "out+qkv" else None),
+        "input_projections_left_out": ([e for e in (search.modules or {}).get("excluded") or []
+                                        if str(e.get("kind", "")).startswith("input_projection")]
+                                       if result.get("targets") == "out+qkv" else None),
         "alpha_in": result.get("alpha_in"),
         "alpha_in_named_by": (result.get("targets") == "out+qkv" and
                               "the strength the run named for the input side, kept apart from the two output sides")
