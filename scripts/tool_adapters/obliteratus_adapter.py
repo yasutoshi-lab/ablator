@@ -30,10 +30,11 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import architecture_of, module_version  # noqa: E402
 try:
     from adapter_record import (adapter_record, resolve_named_by, run_fields, run_inputs, run_tool,
-                          write_config, write_record)
+                                settings_dir, write_config, write_record)
 except ImportError:
     from scripts.tool_adapters.adapter_record import (  # noqa: E402
-    adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, write_config, write_record)
+        adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, settings_dir, write_config,
+        write_record)
 
 
 def settings_for(args: argparse.Namespace, expert_count: int | None) -> dict:
@@ -98,7 +99,10 @@ def main() -> None:
                                                           "measurement: the numbers come from ablator's eval step on "
                                                           "the same held-out set and the same judge (issue #139)")})
 
-    conf = write_config(out_dir, settings, "json")
+    # The settings sit in this run's own dir beside the artifact dir the tool saves its model to, in the form the
+    # tool reads (issue #487).
+    conf = write_config(settings_dir(out_dir), settings, "yaml",
+                        name="obliteratus_settings")
     try:
         sys.path.append(str(clone))
         tool_module = importlib.import_module("obliteratus")
@@ -123,7 +127,7 @@ def main() -> None:
                                    "adapter put (issue #139, review round 2)")
     record["code_read_by_the_adapter"] = read_by
     record["config_file"] = str(conf["path"])
-    record["config_format"] = "json"
+    record["config_format"] = "yaml"
     record["settings_file_named_by"] = ("the settings the adapter wrote, so the tool's own defaults were not read "
                                         "(issue #139)")
     record.update({"status": "ran" if run["ran"] else "not run",
