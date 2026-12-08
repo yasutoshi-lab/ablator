@@ -547,6 +547,8 @@ def card_metadata(manifest: dict, license: dict) -> str:
     meta: dict[str, Any] = {"library_name": "transformers"}
     if license.get("written_on_card"):
         meta["license"] = str(license["license"])
+        # A custom license is found by its name and link, so they are kept with it (PR #556 review round 6).
+        meta.update({key: str(license[key]) for key in ("license_name", "license_link") if license.get(key)})
     base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
     if isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists():
         meta["base_model"] = base
@@ -720,8 +722,10 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     if not license.get("written_on_card") and named:
         # The run named no license, and the base's own card does: that is the license the derived model inherits
         # (issue #547).
-        license = {"license": named, "read_from": "the base's README.md", "inherits_from": base,
-                   "written_on_card": True}
+        license = {**named, "read_from": "the base's README.md", "inherits_from": base, "written_on_card": True}
+    elif license.get("written_on_card") and named.get("license") == str(license.get("license")):
+        # The same license, with the name and the link to the terms the base's card gives (PR #556 review round 6).
+        license = {**license, **named}
     evidence = card_evidence(manifest, arm)
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
             "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}

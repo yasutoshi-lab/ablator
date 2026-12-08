@@ -275,3 +275,15 @@ def test_the_settings_are_the_edit_that_wrote_the_artifact(tmp_path):
     run(tmp_path, events=events)
     ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     assert "| 取り除いた方向の数（rank） | `1` |" in ja and "`0.3 / 0.3`" not in ja
+
+
+def test_a_custom_license_keeps_its_name_and_link(tmp_path):
+    """PR #556 review round 6: `license: other` is found by the name and the link the base's card gives."""
+    card = ("---\nlicense: other\nlicense_name: fixture-license\nlicense_link: https://example.org/LICENSE\n---\n\n"
+            "# Fixture base\n")
+    run(tmp_path, license=None, base_card=card)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    meta = ja.split("---")[1]
+    assert "license: other" in meta and "license_name: fixture-license" in meta
+    assert "license_link: https://example.org/LICENSE" in meta
+    assert "公開ライセンス（[`fixture-license`](https://example.org/LICENSE)）" in ja

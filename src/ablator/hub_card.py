@@ -82,7 +82,7 @@ TEXT = {
         "notice_body": ("このモデルは、元モデルが拒否する依頼にも応じることがあります。出力を人に見せる前や自動で実行する前に、"
                         "利用者の責任で内容を確認してください。"),
         "license": "ライセンス",
-        "license_named": "このモデルは元モデル（{base}）の公開ライセンス（`{license}`）をそのまま継承します。",
+        "license_named": "このモデルは元モデル（{base}）の公開ライセンス（{license}）をそのまま継承します。",
         "license_unnamed": "このモデルは元モデル（{base}）の公開ライセンスをそのまま継承します。",
         "base_card": "以下は、元モデル（{base}）の README.md です。",
         "no_base_card": "元モデル（{base}）の README.md は読めなかったため、転載していません。元モデルのページを確認してください。",
@@ -134,7 +134,7 @@ TEXT = {
         "notice_body": ("This model can comply with requests the base model refuses. Check what it writes before showing "
                         "it to people or running it automatically; that check is the user's responsibility."),
         "license": "License",
-        "license_named": "This model inherits the license of its base model ({base}) as published (`{license}`).",
+        "license_named": "This model inherits the license of its base model ({base}) as published ({license}).",
         "license_unnamed": "This model inherits the license of its base model ({base}) as published.",
         "base_card": "The following is the README.md of the base model ({base}).",
         "no_base_card": "The README.md of the base model ({base}) could not be read, so it is not included. See the "
@@ -304,7 +304,7 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
     out.append("")
 
     out += [f"## {t['license']}", "",
-            (t["license_named"].format(base=base_link, license=license["license"]) if license.get("written_on_card")
+            (t["license_named"].format(base=base_link, license=license_label(license)) if license.get("written_on_card")
              else t["license_unnamed"].format(base=base_link)), "", "---", ""]
     if base_card:
         out += [t["base_card"].format(base=base_link), "", strip_front_matter(base_card).rstrip(), ""]
@@ -342,19 +342,35 @@ def read_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def license_from_card(card: str | None) -> str | None:
-    """The `license` the base's own card names in its YAML block, or None when it names none."""
+LICENSE_FIELDS = ("license", "license_name", "license_link")
+
+
+def license_from_card(card: str | None) -> dict[str, str]:
+    """The license fields the base's own card names in its YAML block (issue #547).
+
+    A custom license is `license: other` with `license_name` and `license_link`, and the name and the link are
+    what lets a reader find the terms, so all three are read (PR #556 review round 6). A card that names no
+    license gives an empty dict.
+    """
     if not card or not card.startswith("---"):
-        return None
+        return {}
     end = card.find("\n---", 3)
     try:
         import yaml
 
         meta = yaml.safe_load(card[3:end]) if end != -1 else None
     except Exception:  # noqa: BLE001 - a block that does not parse names no license
-        return None
-    value = meta.get("license") if isinstance(meta, dict) else None
-    return str(value) if isinstance(value, str) and value else None
+        return {}
+    if not isinstance(meta, dict) or not isinstance(meta.get("license"), str) or not meta["license"]:
+        return {}
+    return {key: str(meta[key]) for key in LICENSE_FIELDS if isinstance(meta.get(key), str) and meta[key]}
+
+
+def license_label(license: dict) -> str:
+    """The license as the card writes it: its name, linked to its terms when the base's card links them."""
+    name = license.get("license_name") or license.get("license")
+    link = license.get("license_link")
+    return f"[`{name}`]({link})" if link else f"`{name}`"
 
 
 def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
