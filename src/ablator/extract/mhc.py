@@ -419,7 +419,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     handles = []
     for entry in blocks:
         def keep(module, args, key=entry["index"]):
-            if probing or not args:
+            if not probing and args:
                 # The row is put on the CPU at the batch that read it, not kept as a view on the card: a capture
                 # that stays where the forward ran holds the sequence-sized activation behind it for every batch
                 # the run walks through (issue #200, review round 2, issue #118). The collector runs under
