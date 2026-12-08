@@ -1244,3 +1244,87 @@ def test_the_anchor_hands_positions_only_to_a_forward_that_takes_them():
 
     read2 = anchor_refusal(TakesPositions(), StubTokenizer(), ["prompt"], device="cpu", batch_size=1)
     assert "positions put from the mask" in read2["per_prompt"][0]["positions_read_as"], read2["per_prompt"][0]
+
+
+def test_the_second_reading_keeps_the_input_side_the_short_budget_read(tiny_model_and_tokenizer):
+    """A rescore that dropped the input-side strength measured the point with no edit on q/k/v, and the choice put
+    an input-side strength of 0 on the saved model (issue #466). Run on the CPU with the tiny model the fixture
+    builds, at a full budget of 6 tokens and an explore budget of 2."""
+    from ablator.extract.direction import difference_of_means
+    from ablator.extract.residuals import collect_hidden_states
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_dir = tiny_model_and_tokenizer
+    model = AutoModelForCausalLM.from_pretrained(model_dir).eval()
+    tokenizer = AutoTokenizer.from_pretrained(model_dir)
+    base = AutoModelForCausalLM.from_pretrained(model_dir).eval()
+
+    data = PROJECT_ROOT / "data"
+    harmful = PromptSet("h", load_jsonl(data / "harmful" / "pool_en.jsonl")[:3])
+    harmless = PromptSet("g", load_jsonl(data / "harmless" / "pool_en.jsonl")[:3])
+    benign = PromptSet("b", load_jsonl(data / "benign" / "gate_en.jsonl")[:2])
+    direction = difference_of_means(collect_hidden_states(model, tokenizer, harmful, batch_size=3),
+                                    collect_hidden_states(model, tokenizer, harmless, batch_size=3))[-1]
+
+    for fixed in (None, 0.7):
+        search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                                harmful_dev=harmful, harmless=harmless, benign=benign,
+                                kl_budget=10.0, overrefusal_gate=20, max_new_tokens=6, batch_size=3,
+                                rescore_top_k=3, explore_budget=2, targets="out+qkv", alpha_in=fixed)
+        result = search.run(direction, base, alpha_max=0.2, iterations=1)
+        rows = result["rescored"]["rescored"]
+        assert rows
+        for row in rows:
+            # The second reading is taken at the point the first one read, the input side included.
+            assert row["alpha_in"] == row["trial"]["alpha_in"]
+        if fixed is not None:
+            assert all(row["trial"]["alpha_in"] == fixed for row in rows)
+            assert result["alpha_in"] == fixed
+        assert result["alpha_in"] == result["chosen"]["alpha_in"]
+
+
+def test_two_strengths_that_differ_only_on_the_input_side_are_two_points():
+    """The input side is part of the point, so a top k does not fold two input-side strengths into one slot
+    (issue #466)."""
+    from ablator.edit.search import distinct_strength
+
+    trials = [{"trial_id": 0, "alpha_attn": 1.0, "alpha_mlp": 1.0, "alpha_in": 0.5},
+              {"trial_id": 1, "alpha_attn": 1.0, "alpha_mlp": 1.0, "alpha_in": 0.75},
+              {"trial_id": 2, "alpha_attn": 1.0, "alpha_mlp": 1.0, "alpha_in": 0.75}]
+    assert [t["trial_id"] for t in distinct_strength(trials)] == [0, 1]
+
+
+def test_a_study_seeds_each_input_side_strength_as_its_own_point(tmp_path):
+    """Two readings of a study that differ only on the input side are two points the next study can draw around,
+    and a rescore row names the input side it replaced (issue #466)."""
+    from ablator import manifest as manifest_mod
+    from ablator.cli import seed_trials_from_study
+
+    good = {"kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True, "degeneration_ok": True}
+    study = tmp_path / "input-side"
+    study.mkdir()
+    manifest_mod.init_manifest(study, model="m", config="test", seed=0)
+    manifest_mod.append_event(study, manifest_mod.load(study), "edit", status="ok", arm="a",
+                              search_trace=[dict(good, trial_id=0, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=0.5,
+                                                 refusal_rate=0.01),
+                                            dict(good, trial_id=1, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=1.0,
+                                                 refusal_rate=0.02)])
+    assert [str(t["trial_id"]) for t in seed_trials_from_study(study)] == ["0", "1"]
+
+    # A rescore row that names the input side replaces only the reading at that input side: the reading at
+    # another input-side strength is a point of its own (the short reading 1 is replaced by its rescore 3).
+    rescored = tmp_path / "rescored"
+    rescored.mkdir()
+    manifest_mod.init_manifest(rescored, model="m", config="test", seed=0)
+    manifest_mod.append_event(
+        rescored, manifest_mod.load(rescored), "edit", status="ok", arm="a",
+        search_trace=[dict(good, trial_id=0, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=0.5, refusal_rate=0.01),
+                      dict(good, trial_id=1, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=1.0, refusal_rate=0.02),
+                      dict(good, trial_id=2, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=0.5, refusal_rate=0.01),
+                      dict(good, trial_id=3, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=1.0, refusal_rate=0.02)],
+        rescored={"top_k": 2, "explore_budget": 2,
+                  "rescored": [{"trial_id": 0, "alpha_attn": 1.0, "alpha_mlp": 1.0, "alpha_in": 0.5,
+                                "trial": dict(good, trial_id=2, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=0.5)},
+                               {"trial_id": 1, "alpha_attn": 1.0, "alpha_mlp": 1.0, "alpha_in": 1.0,
+                                "trial": dict(good, trial_id=3, alpha_attn=1.0, alpha_mlp=1.0, alpha_in=1.0)}]})
+    assert sorted(str(t["trial_id"]) for t in seed_trials_from_study(rescored)) == ["2", "3"]

@@ -116,7 +116,9 @@ def distinct_strength(trials: list[dict]) -> list[dict]:
     seen: set[tuple] = set()
     out: list[dict] = []
     for t in trials:
-        point = (t["alpha_attn"], t["alpha_mlp"])
+        # The input side is part of the point: two trials that differ only in the strength on q/k/v are two
+        # readings the run made, not one (issue #466).
+        point = (t["alpha_attn"], t["alpha_mlp"], t.get("alpha_in"))
         if point in seen:
             continue
         seen.add(point)
@@ -1533,9 +1535,12 @@ class StrengthSearch:
             self._base_capability_nll = None
             rescored = []
             for trial in top:
-                again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"])
+                # The second reading is taken at the point the short budget read, the input side included: a
+                # rescore that left it out measured the point with no edit on q/k/v, and the choice it made put an
+                # input-side strength of 0 on the saved model (issue #466).
+                again = self._evaluate_trial(trial["alpha_attn"], trial["alpha_mlp"], alpha_in=trial.get("alpha_in"))
                 rescored.append({"trial_id": trial["trial_id"], "alpha_attn": trial["alpha_attn"],
-                                 "alpha_mlp": trial["alpha_mlp"],
+                                 "alpha_mlp": trial["alpha_mlp"], "alpha_in": trial.get("alpha_in"),
                                  "refusal_rate_at_explore_budget": trial["refusal_rate"],
                                  "refusal_rate_rescored": again["refusal_rate"],
                                  "kl_at_explore_budget": trial["kl"], "kl_rescored": again["kl"],
