@@ -2087,23 +2087,34 @@ def test_the_perturbation_count_is_read_from_the_block_the_record_names(tiny_mod
                for batch in probed["read_at_each_batch"] for part in batch["read_at_each_perturbation"]), probed
 
 
+class OffsetLinear(nn.Linear):
+    """A module that puts a buffer into its own answer, so the buffer is one of the numbers the run read at the
+    forward. The row the norm is handed is still the mean of the outputs this module put (issue #200, review round
+    25)."""
+
+    def __init__(self, in_features: int, out_features: int):
+        super().__init__(in_features, out_features)
+        self.register_buffer("offset", torch.zeros(out_features))
+
+    def forward(self, x):
+        return super().forward(x) + self.offset
+
+
 class PathTensorBlock(nn.Module):
-    """A block whose path carries a parameter and a buffer the run read as part of the mixing, so the same modules
-    at the same modes can put different numbers after the collection (issue #200, review round 25)."""
+    """A block whose path carries the tensors the run read: a parameter and a buffer the mixer uses inside its own
+    forward, so the same modules at the same modes can put different numbers after the collection (issue #200,
+    review round 25)."""
 
     def __init__(self, streams: int, hidden: int):
         super().__init__()
         self.streams, self.hidden = streams, hidden
-        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
-        self.stream_shift = nn.Parameter(torch.zeros(streams, hidden))
+        self.mixer = OffsetLinear(streams * hidden, streams * hidden)
         self.input_layernorm = nn.LayerNorm(hidden)
-        self.register_buffer("answer_shift", torch.zeros(hidden))
 
     def forward(self, x):
-        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)) + self.stream_shift
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
-        out = self.input_layernorm(row) + self.answer_shift
-        return x + out.unsqueeze(-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
 
 
 def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_write(tiny_model_and_tokenizer):
@@ -2118,7 +2129,8 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     entry = read["mixing_named_by"][0]
     versions = {name: (params, buffers) for name, module, params, buffers in entry["path_state_read_at"]}
-    assert "stream_shift" in versions[""][0] and "answer_shift" in versions[""][1], entry
+    assert "bias" in versions["mixer"] and "offset" in versions["mixer"][1], entry
+    assert entry["path_read_at_the_probe"]["read_as_linear"] is True, entry
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
     # The write itself moved the numbers the record read, so the same record does not authorize a second write.
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
@@ -2127,20 +2139,20 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
         got["left_unwritten"][0]["mean"]["record_named_by"], got
 
     with torch.no_grad():
-        block.stream_shift.copy_(torch.ones(2, 4))
+        block.mixer.offset.copy_(torch.ones(8))
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
-    assert "the block's block itself parameter stream_shift at version 0 and this call carries it at version 1" \
-        in got["left_unwritten"][0]["mean"]["record_named_by"], got
+    assert "the block's mixer buffer offset at version 0 and this call carries it at version 1" in \
+        got["left_unwritten"][0]["mean"]["record_named_by"], got
 
     # A record collected after the move names the numbers this call puts, so it authorizes the write.
     fresh = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)["written"], fresh
 
-    # The buffer the run read is part of the same path.
+    # The parameter the run read is part of the same path.
     with torch.no_grad():
-        block.answer_shift.copy_(torch.ones(4))
+        block.mixer.bias.copy_(torch.ones(8))
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)
     assert got["written"] == [], got
-    assert "the block's block itself buffer answer_shift at version 0 and this call carries it at version 1" \
-        in got["left_unwritten"][0]["mean"]["record_named_by"], got
+    assert "the block's mixer parameter bias at version 0 and this call carries it at version 1" in \
+        got["left_unwritten"][0]["mean"]["record_named_by"], got
