@@ -3296,7 +3296,9 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     tokenizer = ensure_pad_token(tokenizer)
     named_language = getattr(args, "judge_language", None)
-    judge = KeywordJudge(language=named_language or "en")
+    # The held-out set's name carries the language its items are written in (issue #489).
+    heldout_language, heldout_language_named_by = heldout_judge_language(args.heldout, named_language)
+    judge = KeywordJudge(language=heldout_language)
     # The gate is read in the language its own set carries. A sufficiency run that named Japanese for the harmful
     # side while leaving `gate_en` judged the English gate answers as compliant, so the over-refusal reading and
     # the claim the run makes rest on a set that could not match them (issue #145, review round 9).
@@ -3392,6 +3394,10 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                "nothing taken out, so no recovery is claimed here (issue #98, #206).")
     manifest_mod.append_event(run_dir, manifest, "sufficiency", status="ok", model=args.model, arm=args.arm,
                               base=base_record,
+                              # The language the held-out side was judged in, and the side that decided it
+                              # (issue #489).
+                              judge_language=judge.language,
+                              judge_language_named_by=heldout_language_named_by,
                               op="addition", sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
                               # The reading the interventions ran through, and the hook's own firing, are part of the
@@ -3696,6 +3702,26 @@ def clamp_hook_targets(targets: str | None, alpha_in) -> str:
     return "out" if targets == "out+qkv" and alpha_in is None else targets
 
 
+def heldout_judge_language(set_name: str | None, named: str | None) -> tuple[str, str]:
+    """The language the held-out side is judged in, and the side that decided it (issue #489).
+
+    The held-out items are written in the language their set name carries, so the judge reads them in that
+    language, as extract does (`language_of_set`). A set name with no language code is read with the flag, and with
+    the English set when the call named nothing.
+    """
+    language = language_of_set(set_name or "", named)
+    carried = bool(set_name) and set_name.rsplit("_", 1)[-1] == language
+    if carried and named and named != language:
+        return language, (f"the language the held-out set name carries ({set_name}), not the language the call "
+                          f"named ({named}): the items are written in {language} (issue #489)")
+    if carried:
+        return language, f"the language the held-out set name carries ({set_name}) (issue #489)"
+    if named:
+        return language, "the flag the call named; the held-out set name carries no language (issue #489)"
+    return language, ("the call named no language and the held-out set name carries none, so the English set was "
+                      "read, the way every recorded run did (issue #145, issue #489)")
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -3704,7 +3730,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     named_language = getattr(args, "judge_language", None)
-    judge = KeywordJudge(language=named_language or "en")
+    # The held-out items are the ones extract set aside, so their set is the one extract named: the held-out file,
+    # or the harmful pool when the run split the held-out side from it (issue #489).
+    recorded_sets = manifest.get("contrast_set") or {}
+    heldout_set_name = recorded_sets.get("heldout_pool") or recorded_sets.get("harmful_pool")
+    heldout_language, heldout_language_named_by = heldout_judge_language(heldout_set_name, named_language)
+    judge = KeywordJudge(language=heldout_language)
     # The benign gate is its own set, and its name carries the language its items are written in. The default is
     # `gate_en`, so a run that judged the held-out side in Japanese while leaving the gate English counted English
     # refusals as compliant answers, and the over-refusal rate came out as zero on a gate that answered (issue
@@ -5183,9 +5214,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The pattern set this call read, and the sections it did not reuse because those records were read on
         # another set (issue #145, review round 7).
         judge_language=judge.language,
-        judge_language_named_by=("the flag the call named" if getattr(args, "judge_language", None) else
-                                 "the call named no language, so the English set was read, the way every "
-                                 "recorded run did (issue #145)"),
+        judge_language_named_by=heldout_language_named_by,
         resumed_skipped_for_language=(skipped_for_language or None),
         # The set this call read on the political side, and the model that answered its classes. A reproduce call
         # that drops either reads a different set of items, or answers a different class set, so it is not
