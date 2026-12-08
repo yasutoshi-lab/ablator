@@ -36,7 +36,7 @@ EVENTS = recorded("edit", "save", "eval", "capability")
 
 
 def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0", events=None, model=None,
-        verified_base=True):
+        verified_base=True, refusal_position=None):
     m = manifest({"rank": 1, "alpha_attn": 1.0, "alpha_mlp": 0.5, "norm_mode": "none", "kl_budget": 0.1},
                  events=EVENTS if events is None else events, license=license)
     if model is not None:
@@ -52,7 +52,8 @@ def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0",
                                      "base": {"refusal_rate": 0.97, "judged_n": 100},
                                      # The record a real eval writes names its position and its weights.
                                      "measured_by": {"verified_base": verified_base, "weights_source": "artifact",
-                                                     "events_before": next(
+                                                     "events_before": refusal_position if refusal_position
+                                                     is not None else next(
                                                          (i for i, e in enumerate(m["events"])
                                                           if e.get("event") == "eval"), len(m["events"]))}})
     if capability:
@@ -440,3 +441,11 @@ def test_a_capability_record_another_call_wrote_is_left_off(tmp_path):
     result, _, _ = run(tmp_path, events=events)
     assert "ベンチマークの記録はありますが" in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     assert result["base_card"]["evidence"]["capability"]["matched"] is False
+
+
+def test_a_refusal_record_a_later_call_wrote_is_left_off(tmp_path):
+    """PR #556 review round 14: a later eval can write the record and stop before its event."""
+    events = recorded("edit", "save", "eval", "capability")
+    result, _, _ = run(tmp_path, events=events, refusal_position=len(events))
+    assert "拒否率の記録はありますが" in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert result["base_card"]["evidence"]["refusal"]["matched"] is False

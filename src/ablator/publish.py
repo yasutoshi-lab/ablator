@@ -680,7 +680,8 @@ def artifact_commit(manifest: dict) -> str | None:
     return commit if isinstance(commit, str) and commit else None
 
 
-def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None) -> dict[str, dict[str, Any]]:
+def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None,
+                  refusal_record: dict | None = None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
     The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
@@ -703,6 +704,15 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
     if refusal.get("matched") and (written is None or measured_at is None or measured_at < written):
         refusal = {**refusal, "matched": False,
                    "read_as": "the refusal eval came before the save or export that wrote the artifact"}
+    # The record names the position its writer stood at. The first eval at or after it is the event that wrote the
+    # record; a later call can write the record and stop before its event (PR #556 review round 14).
+    position = ((refusal_record or {}).get("measured_by") or {}).get("events_before")
+    writer = next((i for i, e in enumerate(all_events) if isinstance(position, int) and i >= position
+                   and e.get("event") == "eval"), None) if isinstance(position, int) else None
+    if refusal.get("matched") and (writer is None or writer != measured_at
+                                   or all_events[writer].get("status") != "ok"):
+        refusal = {**refusal, "matched": False,
+                   "read_as": "the refusal record is not the one the last refusal eval wrote"}
     scored = max((i for i, e in enumerate(all_events)
                   if e.get("event") == "capability" and e.get("status") == "ok"), default=None)
     details = (all_events[scored].get("details") or {}) if scored is not None else {}
@@ -760,7 +770,7 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         license = {**license, **named}
     read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
             "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
-    evidence = card_evidence(manifest, arm, read["capability"])
+    evidence = card_evidence(manifest, arm, read["capability"], read["refusal"])
     if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
         # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
         # comparison out and shows this model's rate alone (PR #556 review round 13).
