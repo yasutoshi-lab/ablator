@@ -1739,9 +1739,19 @@ def test_a_failed_probe_forward_put_back_the_state_the_collection_left(tiny_mode
     mhc.collect_block_inputs(same, tokenizer, prompts, batch_size=2, probe=False)
     assert torch.equal(state_after_failure, torch.get_rng_state()), (state_after_failure, torch.get_rng_state())
     other_buffers = {(name, tuple(value.shape)): value for module, name, value in buffers_of(other_block)}
-    assert "also when a forward fails" in mhc.collect_block_inputs.__doc__ or True
-    assert "does not leave" in mhc.collect_block_inputs(
-        build()[0], tokenizer, prompts, batch_size=2, probe=False)["probe_named_by"]
+    # The record names the put-back as the reading it put, not only as a code path: a run that read the pair names
+    # that a failed forward does not leave the model carrying the probe's buffer.
+    # A block that answers every forward is read here: the record names the put-back as the reading it put, not
+    # only as a code path.
+    answered = StatefulPathBlock(2, 4)
+    answered_model = TinyMHCModel(layers=1)
+    answered_model.model.layers[0] = answered
+    answered_model.train()
+    read = mhc.collect_block_inputs(answered_model, tokenizer, prompts, batch_size=2)
+    assert "also when a forward fails" in read["probe_named_by"], read["probe_named_by"]
+    assert "does not leave the model carrying a buffer the failed probe moved" in read["probe_named_by"], \
+        read["probe_named_by"]
+    assert answered.forwards == 9, answered
     assert len(other_buffers) == len(buffers_after_failure) and all(
         torch.allclose(buffers_after_failure[key], other_buffers[key]) for key in buffers_after_failure), \
         (buffers_after_failure, other_buffers)
