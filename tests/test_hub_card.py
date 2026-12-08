@@ -19,10 +19,26 @@ ENV = {"ablator_commit": "0123456789abcdef0123456789abcdef01234567", "os": "Ubun
 BASE_CARD = "---\nlicense: apache-2.0\n---\n\n# Fixture base\n\nThe base's own description.\n"
 
 
-def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0"):
+def recorded(*names: str, capability_details: dict | None = None) -> list[dict]:
+    """The events a run that edited, saved, evaluated and scored its artifact would have written."""
+    steps = {"edit": {"event": "edit", "status": "ok", "time": "t1", "details": {}},
+             "save": {"event": "save", "status": "ok", "time": "t2", "details": {}},
+             "eval": {"event": "eval", "status": "ok", "time": "t3",
+                      "details": {"sections": ["refusal"], "weights_source": "artifact"}},
+             "capability": {"event": "capability", "status": "ok", "time": "t4",
+                            "details": capability_details or {}}}
+    return [steps[name] for name in names]
+
+
+EVENTS = recorded("edit", "save", "eval", "capability")
+
+
+def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0", events=None, model=None):
     m = manifest({"rank": 1, "alpha_attn": 1.0, "alpha_mlp": 0.5, "norm_mode": "none", "kl_budget": 0.1},
-                 license=license)
-    m.update(environment=ENV, seed=0, direction_layer=12, provenance={"source": "test/fixture-base",
+                 events=EVENTS if events is None else events, license=license)
+    if model is not None:
+        m["model"] = model
+    m.update(environment=ENV, seed=0, direction_layer=12, provenance={"source": m["model"],
                                                                          "revision": "f" * 40})
     write_manifest(tmp_path, m)
     artifacts = tmp_path / "artifacts"
@@ -118,11 +134,18 @@ def test_the_records_go_up_masked(tmp_path):
 
 def test_redact_masks_the_host_and_local_paths_but_keeps_relative_ones():
     host = socket.gethostname()
-    text = f"ran on {host} at /mnt/hdd/hub/models--x and runs/model/seed0"
+    text = f"ran on {host} at /mnt/hdd/hub/models--x and runs/model/seed0, see https://example.org/data/x"
     clean, count = hub_card.redact(text)
     assert host not in clean or len(host) < 3
     assert "/mnt/hdd" not in clean and "runs/model/seed0" in clean
+    assert "https://example.org/data/x" in clean
     assert count >= 1
+
+
+def test_redact_masks_a_host_another_machine_recorded():
+    """PR #556 review round 1: a record copied from another machine names that machine, not this one."""
+    clean, _ = hub_card.redact('cache_entry:\n  host: other-box-7\n{"hostname": "gpu-node-3", "ghost": "kept"}')
+    assert "other-box-7" not in clean and "gpu-node-3" not in clean and '"ghost": "kept"' in clean
 
 
 def test_the_environment_names_the_os_and_the_cpu(tmp_path):
@@ -142,3 +165,30 @@ def test_a_license_the_run_did_not_name_is_read_from_the_base_card(tmp_path):
     assert "公開ライセンス（`apache-2.0`）をそのまま継承します" in ja
     assert "license: apache-2.0" in ja.split("---")[1]
     assert result["license"]["read_from"] == "the base's README.md"
+
+
+def test_records_that_did_not_measure_the_published_weights_are_left_off(tmp_path):
+    """PR #556 review round 1: a refusal eval of an earlier edit, and a capability run on weights outside the
+    artifacts, are not measurements of what goes up."""
+    events = recorded("edit", "save", "eval") + recorded(
+        "edit", "save", "capability", capability_details={"edited_weights_attributed": "not read: outside"})
+    result, _, _ = run(tmp_path, events=events)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "97.0%" not in ja and "gsm8k_cot" not in ja.split("## 記録のファイル")[0]
+    assert "拒否率の記録はありますが" in ja and "ベンチマークの記録はありますが" in ja
+    evidence = result["base_card"]["evidence"]
+    assert evidence["refusal"]["matched"] is False and evidence["capability"]["matched"] is False
+
+
+def test_a_capability_run_before_the_last_save_is_left_off(tmp_path):
+    run(tmp_path, events=recorded("edit", "save", "eval", "capability") + recorded("save"))
+    assert "ベンチマークの記録はありますが" in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+
+
+def test_a_local_base_path_is_not_written_on_the_card(tmp_path):
+    local = tmp_path / "someone" / "models" / "base"
+    local.mkdir(parents=True)
+    run(tmp_path / "run", model=str(local), base_card=None)
+    for name in (publish.CARD_NAME, publish.CARD_NAME_EN):
+        card = (tmp_path / "run" / name).read_text(encoding="utf-8")
+        assert str(local) not in card and hub_card.LOCAL_MODEL_MARK in card

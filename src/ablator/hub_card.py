@@ -26,10 +26,16 @@ README_JA = "README.md"
 README_EN = "README_EN.md"
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # A path under one of these roots is a place on the machine that ran the run, not something a reader can open.
-LOCAL_PATH = re.compile(r"/(?:home|mnt|media|tmp|root|Users|data|srv|opt|var|scratch|work|workspace)/"
+# A path segment inside a URL (`https://host/data/...`) is not a local path, so the slash must not follow a word
+# character, a dot, a colon or another slash.
+LOCAL_PATH = re.compile(r"(?<![\w.:/-])/(?:home|mnt|media|tmp|root|Users|data|srv|opt|var|scratch|work|workspace)/"
                         r"[^\s\"'`<>|,;)\]}]*")
 LOCAL_PATH_MARK = "<local path>"
 HOST_MARK = "<host>"
+LOCAL_MODEL_MARK = "<local model>"
+# A value recorded under a host key names the machine that wrote the record, which can be another machine than the
+# one publishing it (PR #556 review round 1).
+HOST_FIELD = re.compile(r"""((?<![\w-])["']?(?:host|hostname|host_name)["']?\s*[:=]\s*["']?)([^"'\s,}\]]+)""")
 HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 
 TEXT = {
@@ -52,12 +58,14 @@ TEXT = {
         "base": "元モデル", "this": "このモデル", "rate": "拒否率",
         "unmeasured": "未測定",
         "no_refusal": "このモデルでは拒否率を測っていません。",
+        "refusal_unattributed": "拒否率の記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
         "bench": "ベンチマーク（lm-evaluation-harness）",
         "bench_lead": ("タスクと設定は元モデルと共通です。lm-evaluation-harness とタスクのバージョンは、ablator の commit "
                        "で決まります。各タスクの記録は [`records/eval/capability/`](records/eval/capability) にあります。"),
         "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
         "task": "タスク", "delta": "差（pt）",
         "no_bench": "このモデルではベンチマークを測っていません。",
+        "bench_unattributed": "ベンチマークの記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
         "env": "実行環境",
         "gpu_driver": "GPU ドライバ",
         "unrecorded": "未記録",
@@ -99,6 +107,8 @@ TEXT = {
         "base": "Base model", "this": "This model", "rate": "Refusal rate",
         "unmeasured": "not measured",
         "no_refusal": "The refusal rate was not measured for this model.",
+        "refusal_unattributed": "A refusal record exists, but it could not be confirmed as a measurement of the "
+                                "published weights, so it is not shown.",
         "bench": "Benchmarks (lm-evaluation-harness)",
         "bench_lead": ("The tasks and settings are the same as for the base. The lm-evaluation-harness and task versions "
                        "are the ones the ablator commit calls. The record of each task is in "
@@ -106,6 +116,8 @@ TEXT = {
         "bench_limit": "Each task was scored on its first {limit} items.",
         "task": "Task", "delta": "Delta (pt)",
         "no_bench": "No benchmark was run for this model.",
+        "bench_unattributed": "A benchmark record exists, but it could not be confirmed as a measurement of the "
+                              "published weights, so it is not shown.",
         "env": "Environment",
         "gpu_driver": "GPU driver",
         "unrecorded": "not recorded",
@@ -142,6 +154,8 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
         text = text.replace(prefix, LOCAL_PATH_MARK)
     text, n = LOCAL_PATH.subn(LOCAL_PATH_MARK, text)
     count += n
+    text, n = HOST_FIELD.subn(lambda m: m.group(1) + HOST_MARK if m.group(2) != HOST_MARK else m.group(0), text)
+    count += n
     host = socket.gethostname()
     if host and len(host) >= 3:
         text, n = re.subn(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", HOST_MARK, text)
@@ -152,7 +166,9 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
 def _hub_link(name: str | None) -> str:
     if isinstance(name, str) and HUB_ID.match(name) and not Path(name).exists():
         return f"[{name}](https://huggingface.co/{name})"
-    return f"`{name}`" if name else "`unrecorded`"
+    # A base the run loaded from a local path names a place on that machine, not a model a reader can open
+    # (PR #556 review round 1).
+    return f"`{LOCAL_MODEL_MARK}`" if name else "`unrecorded`"
 
 
 def _commit_link(commit: str | None) -> str:
@@ -225,7 +241,7 @@ def strip_front_matter(text: str) -> str:
 
 def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
            capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
-           base_card: str | None) -> str:
+           base_card: str | None, unattributed: tuple[str, ...] = ()) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
     t = TEXT[lang]
     env = manifest.get("environment") or {}
@@ -239,14 +255,14 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
     out += [f"## {t['eval']}", "", f"### {t['refusal']}", ""]
     base_rate, this_rate = refusal_cells(refusal, lang)
     if this_rate is None:
-        out += [t["no_refusal"], ""]
+        out += [t["refusal_unattributed" if "refusal" in unattributed else "no_refusal"], ""]
     else:
         out += [t["refusal_lead"], "", f"| | {t['base']} | {t['this']} |", "|---|---|---|",
                 f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |", ""]
     out += [f"### {t['bench']}", ""]
     rows = bench_rows(capability)
     if not rows:
-        out += [t["no_bench"], ""]
+        out += [t["bench_unattributed" if "capability" in unattributed else "no_bench"], ""]
     else:
         out += [t["bench_lead"]]
         if (capability or {}).get("limit"):

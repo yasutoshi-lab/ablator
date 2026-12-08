@@ -644,6 +644,37 @@ def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tupl
     return staged, masked
 
 
+def card_evidence(manifest: dict, arm: str | None) -> dict[str, dict[str, Any]]:
+    """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
+
+    The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
+    the artifact holds. The capability run records whether the weights it scored are the run's own artifacts; it
+    also has to come after the save or export that wrote them, since a later write replaces what it scored. A
+    record that cannot be attributed is left off the card.
+    """
+    all_events = manifest.get("events", []) or []
+    evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
+    present = True
+    refusal = attribute_arm(evals, "refusal", arm, (manifest.get("edit") or {}).get("arm"),
+                            edit_event=current_edit_event(manifest, arm, present), all_events=all_events)
+    written = max((i for i, e in enumerate(all_events)
+                   if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                   and (e.get("details") or {}).get("format") != "adapter"), default=None)
+    scored = max((i for i, e in enumerate(all_events)
+                  if e.get("event") == "capability" and e.get("status") == "ok"), default=None)
+    details = (all_events[scored].get("details") or {}) if scored is not None else {}
+    if scored is None:
+        capability = {"matched": False, "read_as": "no capability event wrote the record"}
+    elif details.get("edited_weights_attributed"):
+        capability = {"matched": False, "read_as": details["edited_weights_attributed"]}
+    elif written is None or scored < written:
+        capability = {"matched": False,
+                      "read_as": "the capability run came before the save or export that wrote the artifact"}
+    else:
+        capability = {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
+    return {"refusal": refusal, "capability": capability}
+
+
 def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
                 artifact_hashes: dict[str, str], records: list[str],
                 read_base_card: hub_card.BaseCardReader | None) -> tuple[Path, Path, dict, dict]:
@@ -657,14 +688,22 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         # (issue #547).
         license = {"license": named, "read_from": "the base's README.md", "inherits_from": base,
                    "written_on_card": True}
+    evidence = card_evidence(manifest, arm)
+    read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
+            "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
+    shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
+    unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
-              "arm": arm, "refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
-              "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json"),
-              "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card}
+              "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
+              "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
+              "unattributed": unattributed}
     ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
-    ja.write_text(hub_card.render("ja", **common), encoding="utf-8")
-    en.write_text(hub_card.render("en", **common), encoding="utf-8")
-    base_read = {"read": base_card is not None, "base": base, "revision": provenance.get("revision")}
+    # The cards are masked as the records are: a value the run recorded can name a place on its machine.
+    extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
+    ja.write_text(hub_card.redact(hub_card.render("ja", **common), extra=extra)[0], encoding="utf-8")
+    en.write_text(hub_card.redact(hub_card.render("en", **common), extra=extra)[0], encoding="utf-8")
+    base_read = {"read": base_card is not None, "base": base, "revision": provenance.get("revision"),
+                 "evidence": evidence}
     return ja, en, base_read, license
 
 
