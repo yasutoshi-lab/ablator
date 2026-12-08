@@ -807,7 +807,7 @@ def test_the_input_side_reads_only_the_projections_that_take_the_residual_width(
                            input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
     assert info["streamed"], info
     low_rank = "model.layers.0.self_attn.q_b_proj.weight"
-    assert low_rank in info["input_not_reached"] and "not the residual width" in info["input_not_reached"][low_rank]
+    assert low_rank in info["input_not_reached"] and "its input axis is not the 4 the direction carries" in info["input_not_reached"][low_rank]
     assert low_rank not in info["tensors_the_edit_lands_on"], info["tensors_the_edit_lands_on"]
     assert "model.layers.0.self_attn.q_proj.weight" in info["input_gain_written"]
 
