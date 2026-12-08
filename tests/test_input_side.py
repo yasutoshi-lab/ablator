@@ -437,7 +437,8 @@ def test_the_energy_record_names_the_input_side_it_reached():
             # projection reads, and a stub with no forward is read as a check that could not run (issue #508, review
             # round 4).
             layer = self.model.layers[0]
-            x = input_ids.float().reshape(1, int(self.config.hidden_size))
+            x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
+                            device=input_ids.device)
             return layer.self_attn.o_proj(layer.self_attn.q_proj(layer.input_layernorm(x)))
 
     empty = PromptSet("e", [])

@@ -140,7 +140,10 @@ def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name()
             self.model.layers = nn.ModuleList([Layer()])
 
         def forward(self, input_ids, **kwargs):
-            return self.model.layers[0](input_ids.float())
+            # The check hands a short sequence of ids, so the stub writes the hidden width the model writes.
+            x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
+                            device=input_ids.device)
+            return self.model.layers[0](x)
 
     stub = Stub()
     entry = classify_input_paths(stub, ["model.layers.0.self_attn.q_proj"], 8)["model.layers.0.self_attn.q_proj"]
@@ -206,10 +209,10 @@ def test_the_path_check_runs_one_forward_for_every_module_it_named():
     original = input_gain.read_paths_on
     seen = {"calls": 0, "checks": []}
 
-    def counted(model, checks, hidden):
+    def counted(model, checks):
         seen["calls"] += 1
         seen["checks"] = sorted(checks)
-        return original(model, checks, hidden)
+        return original(model, checks)
 
     input_gain.read_paths_on = counted
     try:
@@ -237,7 +240,7 @@ def test_the_path_check_runs_the_probe_on_the_device_the_model_names():
 
         def forward(self, x):
             # The stub reads the hidden width, so the norm takes a row of it and the path can be compared.
-            return self.self_attn.q_proj(self.input_layernorm(x.reshape(1, 8)))
+            return self.self_attn.q_proj(self.input_layernorm(x))
 
     seen = {}
 
@@ -250,7 +253,9 @@ def test_the_path_check_runs_the_probe_on_the_device_the_model_names():
 
         def forward(self, input_ids, **kwargs):
             seen["device"] = input_ids.device
-            return self.model.layers[0](input_ids.float())
+            x = torch.zeros(input_ids.shape[0], int(self.config.hidden_size), dtype=torch.float32,
+                            device=input_ids.device)
+            return self.model.layers[0](x)
 
     stub = Stub()
     # A model reads the device its parameters sit on; the stub names one so the check can be read without a card.
@@ -547,24 +552,29 @@ def test_the_hook_record_names_the_path_it_ran_its_projection_on():
 
 def test_a_check_the_run_asked_for_but_could_not_run_refuses_the_gain_on_auto():
     """The classification can name a path from the family table and read its gain from a held weight while the one
-    forward it asked for answers nothing — a model that holds a meta parameter is the case the review named. An
-    unread path is not read as a path that matched, so `auto` refuses the edit; the explicit opt-out is the run that
+    forward it asked for answers nothing. A model that holds a meta parameter the forward has to read is that case:
+    the check is attempted, its failure is named, and `auto` refuses the edit. A meta parameter the forward does not
+    read is not a reason to refuse the whole model (issue #508, review round 5). The explicit opt-out is the run that
     named no check, and that run keeps its reading (issue #508, review round 4)."""
+    name = "model.layers.0.self_attn.q_proj"
     model = qwen()
-    # A disk-offloaded run leaves some tensors on the meta device while the norm this test reads holds its weight, so
-    # the gain can be read and the one forward cannot.
     model.model.embed_tokens.weight = torch.nn.Parameter(torch.empty(32, 8, device="meta"),
                                                        requires_grad=False)
-    name = "model.layers.0.self_attn.q_proj"
 
     entry = classify_input_paths(model, [name], 8)[name]
     assert entry["reading"] == "unreadable" and entry["applied"] is False
-    assert "could not read the path" in entry["read_as"] and "meta parameter" in entry["read_as"]
+    assert "could not be run (RuntimeError), so the path is not named" in entry["read_as"]
 
-    # The run that named no check is the opt-out: the path is named as not read, and the mode the flag put is named
-    # on the same line.
-    # The opt-out keeps the gain it read; what changes is that the path was not verified, and the mode the flag put
-    # is named on the same line.
+    # A meta parameter the forward never reads does not stop the check: the one forward runs and the path is
+    # verified, so `auto` applies the gain it read.
+    untouched = qwen()
+    untouched.lm_head_weight = torch.nn.Parameter(torch.empty(8, 32, device="meta"), requires_grad=False)
+    entry2 = classify_input_paths(untouched, [name], 8)[name]
+    assert entry2["reading"] == "rms_gain" and entry2["applied"] is True
+    assert "the module's input is the same tensor the norm" in entry2["path_read_as"]
+
+    # The run that named no check is the opt-out: the gain it read is kept, and what changes is that the path was
+    # not verified. The mode the flag put is named on the same line.
     opted_out = classify_input_paths(model, [name], 8, mode="ignore")[name]
     assert opted_out["reading"] == "rms_gain" and opted_out["applied"] is False
     assert "the path between them was not read" in opted_out["read_as"] and "named `ignore`" in opted_out["read_as"]
@@ -575,7 +585,7 @@ def test_a_check_the_run_asked_for_but_could_not_run_refuses_the_gain_on_auto():
     modules = find_edit_modules(model, "shared", targets="out+qkv", input_gain_mode="auto", path_check=True)
     assert gains_from_record(model, modules, modules.get("attn_in") or []) == {}
     refused = (modules.get("input_gain") or {}).get("refused") or {}
-    assert name in refused and "meta parameter" in refused[name]
+    assert name in refused and "could not be run" in refused[name]
 
 
 def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check():

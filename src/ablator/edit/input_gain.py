@@ -236,7 +236,7 @@ def decoder_layer_path(name: str) -> str | None:
     return None
 
 
-def read_paths_on(model, checks: dict[str, tuple[str, str]], hidden: int) -> dict[str, tuple[bool | None, str]]:
+def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[bool | None, str]]:
     """The answer for each path, read by running the model once on CPU with a hook on each side (issue #508).
 
     `checks` maps a module name to the layer path and the norm name the classification named. One forward answers
@@ -246,9 +246,9 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]], hidden: int) -> dic
     name as the norm's gain. None is returned for a path the forward could not answer, and the reason names that, so
     an unread path is not read as a path that matched.
 
-    The probe is one row of the hidden width, so a norm that reads `hidden` numbers is handed `hidden` numbers: a
-    probe of one element answers nothing on a stub layer that takes the input as the hidden state, and that is read
-    as the check not running rather than as a path that matched (issue #508, review round 4).
+    The probe is a short sequence of token ids, not a sequence as long as the hidden width: `hidden` is the width
+    the embedding writes, not the length a causal model needs, so a two-token forward compares the norm's answer
+    with the module's input without running thousands of positions through the model (issue #508, review round 5).
     """
     out: dict[str, tuple[bool | None, str]] = {}
     seen_norm: dict[str, Any] = {}
@@ -283,18 +283,16 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]], hidden: int) -> dic
         handles.append(module.register_forward_pre_hook(catch_input(module_name)))
 
     if handles:
+        # The probe is put on the device the model holds its parameters on, so a model resident on a card is not run
+        # with a CPU token tensor that the embedding rejects. For a CPU-resident model this is the CPU forward the
+        # issue names (issue #508, review round 3).
+        device = getattr(model, "device", torch.device("cpu"))
         try:
-            if any(param.device.type == "meta" for param in model.parameters()):
-                reason = "the model holds a meta parameter, so a forward here answers nothing"
-                for module_name in named:
-                    out[module_name] = (None, reason)
-                return out
-            # The probe is put on the device the model holds its parameters on, so a model resident on a card is not
-            # run with a CPU token tensor that the embedding rejects. For a CPU-resident model this is the CPU forward
-            # the issue names (issue #508, review round 3).
-            device = getattr(model, "device", torch.device("cpu"))
+            # A model that holds meta parameters is read through the hooks that materialize them, so the forward is
+            # attempted here: a check this code cannot run is named as not read, and the model is not refused before
+            # the forward is tried (issue #508, review round 5).
             with torch.no_grad():
-                model(torch.zeros(1, int(hidden), dtype=torch.long, device=device))
+                model(torch.zeros(1, 2, dtype=torch.long, device=device))
         except Exception as exc:  # a forward this check cannot run is named, not read as a mismatch
             reason = (f"the one forward the check ran on {device} could not be run ({type(exc).__name__}), so the "
                       "path is not named")
@@ -429,7 +427,7 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
                                 "no check (issue #508)")
         out[name] = entry
 
-    for name, (matched, path_read) in read_paths_on(model, checks, int(hidden)).items():
+    for name, (matched, path_read) in read_paths_on(model, checks).items():
         entry = out[name]
         entry["path_read_as"] = path_read
         base = entry.pop("pending_read_as")
