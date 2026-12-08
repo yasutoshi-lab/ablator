@@ -1675,9 +1675,9 @@ class StatefulPathBlock(nn.Module):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
         # The module updates its running statistics on the rows it is handed, so the run reads the state the
-        # forward put (issue #200, review round 21).
+        # forward put, and the row the norm is handed is the one the hook reads (issue #200, review round 21).
         row = self.norm_with_state(row.reshape(-1, self.hidden)).reshape(row.shape)
-        return x + row.unsqueeze(-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
 
 
 def test_the_probe_put_back_the_buffers_the_collection_left(tiny_model_and_tokenizer):
