@@ -940,6 +940,53 @@ def test_a_run_that_collected_no_prompt_names_no_rows(tiny_model_and_tokenizer):
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is None
 
+    # A model the run read no embedding module on, with no prompt walked, is the same empty reading: the record
+    # names the part the run read nothing from instead of failing on a name the run only assigns when prompts were
+    # walked (issue #200, review round 35, review round 41).
+    no_embed = TinyMHCModel(layers=1)
+    no_embed.embed = None
+    read_empty = mhc.collect_block_inputs(no_embed, tokenizer, PromptSet("p", []), batch_size=2)
+    assert read_empty["rows"].shape == (1, 0, 4), read_empty["rows"].shape
+    assert read_empty["embedding_row_put"] is False, read_empty
+    assert "no embedding module the run could read" in read_empty["embedding_row_named_by"], read_empty
+
+
+def test_an_attribute_the_probe_created_is_put_back_to_the_state_the_run_read(tiny_model_and_tokenizer):
+    """The run reads the state at the names each module carries before the probe. A forward that puts a new public
+    attribute there put nothing before the probe, so the run puts back nothing and names the reading instead of
+    leaving the probe's put on the model for the batches it walks after (issue #200, review round 40, review round
+    41)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = CreatedAttributeBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward left nothing at the name, so the probe's put is named and put back to nothing. The
+    # counter the run read before the probe is put back at its value (issue #200, review round 41).
+    assert block.counter == 1, block.counter
+    assert "created" not in block.__dict__, block.__dict__
+    assert read["probe_state_put_back"]["read_as_no_state_before_the_probe"] == ["model.layers.0.created"], read
+    assert read["probe_state_put_back"]["bindings_put_back"] == ["model.layers.0.counter"], read
+
+
+class CreatedAttributeBlock(nn.Module):
+    """The forward puts a new public attribute after the first answer, so the name is the state the probe put and
+    not the state the collection left (issue #200, review round 40, review round 41)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.counter = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.counter += 1
+        if self.counter > 1:
+            self.created = True
+        return x + self.input_layernorm(row).unsqueeze(-2)
 
 
 def test_a_tuple_output_the_run_can_stack_is_read_without_failing(tiny_model_and_tokenizer):

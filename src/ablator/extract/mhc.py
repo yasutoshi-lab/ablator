@@ -775,9 +775,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if key.startswith("_") or key in named:
                     continue
                 # The run read nothing at this name before the probe, so the probe's put is not the state the
-                # collection left: the run puts back nothing and names the reading (issue #200, review round 40).
-                if record:
-                    non_buffer_state["read_as_no_state_before_the_probe"].append(f"{path}.{key}")
+                # collection left: the run puts back nothing and names the reading (issue #200, review round 40,
+                # review round 41).
+                non_buffer_state["read_as_no_state_before_the_probe"].add(f"{path}.{key}")
                 del module.__dict__[key]
 
     def rounding_at(eps: float, value: torch.Tensor, walked_before: int = 0) -> float:
@@ -1426,6 +1426,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         width = int(hidden) if hidden else 0
         block_rows = torch.zeros((len(blocks), 0, width), dtype=torch.float32)
         embedding_rows = torch.zeros((1, 0, width), dtype=torch.float32) if embedding is not None else None
+        # A run that walked no prompt read no items, so no part is partial against the prompts collected: the
+        # reading is put from the same names the record reads for a run that walked prompts, and the record does not
+        # fail on a name only assigned when prompts were walked (issue #200, review round 35, review round 41).
+        aligned, complete, incomplete, embedding_items, embedding_partial = 0, [], [], 0, False
     else:
         # A block whose named input norm ran no times at the forwards the run walked put no row here, so the row
         # count is the blocks the run actually read, and the block that put nothing is named as such (issue #200,
