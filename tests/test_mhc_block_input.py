@@ -2219,3 +2219,110 @@ def test_numbers_the_edit_does_not_write_are_not_read_as_the_projection(tiny_mod
     assert read2["mixing_named_by"][0]["mean"]["numbers_not_written_by_the_edit"] == [], read2
     assert read2["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, read2
     assert mhc.apply_block_input_edit(plain, _row(4), {0: 0.5}, record=read2)["written"], read2
+
+
+class TinyNonzeroTermLinear(nn.Linear):
+    """A mixer that answers with the linear operation plus a term the projection cannot be read as writing. The
+    term is inside the rounding the run compares at, so the sampled match still passes (issue #200, review round
+    27)."""
+
+    def forward(self, x):
+        out = super().forward(x)
+        return out + 1e-6 * out * out
+
+
+class NothingBufferOnPathBlock(nn.Module):
+    """A block whose path carries a module with a buffer put as nothing, which is valid module state and is not a
+    number the run read (issue #200, review round 26, review round 27)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.stream_stat = nn.BatchNorm1d(hidden, track_running_stats=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(self.stream_stat(row)).unsqueeze(-2)
+
+
+class TiedWeightBlock(nn.Module):
+    """A block that answers with a weight the run read through another module: the tensor is not this block's own
+    (issue #200, review round 27)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_a_nonlinear_forward_on_the_weight_is_not_read_as_the_projection(tiny_model_and_tokenizer):
+    """The probe reads the path after the module's output, so a match at the forwards it read does not say that the
+    rank-1 change on the weight produces the output the norm sees. A mixer that answers with a nonlinear term of
+    its own is not read as the same intervention (issue #200, review round 27)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0].mixer = TinyNonzeroTermLinear(8, 8)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["observed_at_the_forward"]["all_one"] is True, entry
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert "TinyNonzeroTermLinear" in entry["mean"]["read_as"], entry
+    assert "read its forward as the linear operation the projection assumes" in entry["mean"]["read_as"], entry
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+
+    # A mixer that answers with the linear operation the projection assumes is read as the same intervention.
+    plain = TinyMHCModel(layers=1)
+    read2 = mhc.collect_block_inputs(plain, tokenizer, _sets(), batch_size=2)
+    entry2 = read2["mixing_named_by"][0]
+    assert entry2["observed_at_the_forward"]["all_one"] is True, entry2
+    assert entry2["mean"]["projection_commutes_with_the_mean"] is None, entry2
+    assert "TinyNonzeroTermLinear" in entry2["mean"]["read_as"], entry2
+
+
+def test_the_record_read_a_none_buffer_as_nothing_and_keeps_it(tiny_model_and_tokenizer):
+    """A module can carry a registered buffer put as nothing. The record names it as nothing, and a call that
+    carries nothing at that name is not read as a change the record could not see (issue #200, review round 26,
+    review round 27)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    block = NothingBufferOnPathBlock(2, 4)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    state = {name: (params, buffers) for name, module, params, buffers in entry["path_state_read_at"]}
+    assert all(version is None for version in state["stream_stat"][1].values()), state
+    assert state["stream_stat"][1], state
+    assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
+
+
+def test_two_blocks_that_answer_with_the_same_tensor_are_named_before_any_write(tiny_model_and_tokenizer):
+    """Distinct mixer modules can carry the same weight tensor. Writing one block writes the tensor both answer
+    with, so a block the call did not ask for is changed by the edit, and the run names the sharing before it
+    writes anything (issue #200, review round 13, review round 27)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    first, second = TiedWeightBlock(2, 4), TiedWeightBlock(2, 4)
+    second.mixer.weight = first.mixer.weight
+    model.model.layers[0], model.model.layers[1] = first, second
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    before = [block.mixer.weight.clone() for block in model.model.layers]
+    try:
+        mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+        raise AssertionError("the run should name the tensor two blocks answer with before it writes")
+    except ValueError as error:
+        assert "answer with the same tensor" in str(error), error
+        assert "weight shared by blocks 0, 1" in str(error), error
+        assert "no block was written here" in str(error), error
+    assert torch.equal(model.model.layers[0].mixer.weight, before[0]), model.model.layers[0].mixer.weight
+    assert torch.equal(model.model.layers[1].mixer.weight, before[1]), model.model.layers[1].mixer.weight

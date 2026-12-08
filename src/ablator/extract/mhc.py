@@ -310,6 +310,22 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
                         "on the weight alone is not read as writing the output the norm sees. The equivalence is "
                         "not named here (issue #200, review round 26)"),
         }
+    # The projection is read as writing the answer through the weight the edit writes. A module that answers with
+    # something else than `F.linear` on its weight — a subclass that puts a nonlinear operation in its own forward —
+    # is not read as the same intervention: the probe perturbs the module's output, which establishes the path
+    # after the output, not that the rank-1 change on the weight produces that output (issue #200, review round 27).
+    if type(block_entry["mixer"]) is not nn.Linear:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
+            "stream_slices": slices,
+            "read_at_the_forward": observed["read_as"],
+            "read_as": ("the row matched the mean of this module's outputs at the forwards the run read, but the "
+                        f"module named as the mixer is a {type(block_entry['mixer']).__name__}, and the run cannot "
+                        "read its forward as the linear operation the projection assumes, so writing the rows of "
+                        "its weight is not read as writing the output the norm sees. The equivalence is not named "
+                        "here (issue #200, review round 27)"),
+        }
     if topology is None or not topology.get("read_as_linear"):
         return {
             "put_by": block_entry["mixer_name"],
@@ -1294,6 +1310,8 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                                           ("buffer", buffers_read, lambda m: m._buffers)):
                 for tensor_name, (tensor_read, version_read) in read_in.items():
                     current = getattr(now, tensor_name, None) if kind == "parameter" else holder(now).get(tensor_name)
+                    if current is None and tensor_read is None:
+                        continue
                     if current is None:
                         return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
                                             f"{version_read}, and this call carries no {kind} at that name, so the "
@@ -1581,6 +1599,25 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
         raise ValueError("two blocks share one mixer module, so writing it for each block applies the change "
                          "twice, and the edit is not read as the intervention the hook makes at either block "
                          "(issue #200, review round 13)")
+    # Distinct modules can carry the same weight or bias tensor. Writing one block writes the tensor both answers
+    # with, so a block the call did not ask for can be changed by the edit, and the run names the sharing before
+    # it writes anything (issue #200, review round 13, review round 27).
+    shared_tensors: dict[tuple[str, int], list[int]] = {}
+    for entry in blocks:
+        mixer = entry["mixer"]
+        if mixer is None:
+            continue
+        for kind in ("weight", "bias"):
+            tensor = getattr(mixer, kind, None)
+            if isinstance(tensor, torch.Tensor):
+                shared_tensors.setdefault((kind, id(tensor)), []).append(entry["index"])
+    shared = sorted({(kind, indexes) for (kind, _), indexes in shared_tensors.items() if len(indexes) > 1})
+    if shared:
+        detail = "; ".join(f"{kind} shared by blocks {', '.join(str(i) for i in indexes)}" for kind, indexes in shared)
+        raise ValueError(f"two blocks answer with the same tensor ({detail}), so the change is written once and "
+                         "reaches both: a block the call did not ask for is changed by this edit, and the edit is "
+                         "not read as the intervention the hook makes at either block alone, so no block was "
+                         "written here (issue #200, review round 13, review round 27)")
     written, left = [], []
     # Every row the run asked for is read before any weight is written: a call that raises on a later block would
     # leave the earlier blocks already mutated, so the model would carry an edit the record never named. The rows
