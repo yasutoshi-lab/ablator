@@ -483,8 +483,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     probe_forwards = 0
     probing = False
 
-    def rounding_at(eps: float, row: torch.Tensor) -> float:
-        return max(1e-9, 8.0 * float(eps) * max(1.0, float(row.norm())))
+    def rounding_at(eps: float, value: torch.Tensor, walked_before: int = 0) -> float:
+        # The rounding the comparison can name grows with the blocks the change walked through before this one: the
+        # same arithmetic is run on both sides at every block before it, and a difference that stays inside that
+        # accumulated rounding is read as the mean within the rounding, not as a path that answers differently
+        # (issue #200, review round 7, review round 16).
+        return max(1e-9, 8.0 * float(eps) * max(1.0, float(value.norm())) * (int(walked_before) + 1))
 
     def probe_pair(block_entries, inputs, changes_by_block, on_module: bool):
         rows: dict[int, torch.Tensor] = {}
@@ -562,11 +566,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         positions_at: dict[int, dict[str, list[dict[str, Any]]]] = {entry["index"]: {} for entry in block_entries}
         for name in names:
             changes_by_block: dict[int, dict[int, torch.Tensor]] = {}
-            for entry in block_entries:
+            for place, entry in enumerate(block_entries):
                 saved = saved_by_block[entry["index"]]
                 eps = torch.finfo(precisions.get(entry["index"], torch.float32)).eps
                 row = per_block[entry["index"]][-1]
-                rounding = max(rounding_at(eps, row[item]) for item in range(row.shape[0]))
+                rounding = max(rounding_at(eps, row[item], place) for item in range(row.shape[0]))
                 # The perturbation is scaled so that the change the probe puts is larger than the rounding the
                 # model's precision puts at that row: a change under the rounding cannot be read as transmitting,
                 # and a genuine mean would be named as undecided (issue #200, review round 7, review round 16).
@@ -584,7 +588,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 changes_by_block[entry["index"]] = per_item
             module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block, True)
             row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False)
-            for entry in block_entries:
+            for place, entry in enumerate(block_entries):
                 key = entry["index"]
                 moved_row, moved_answer = module_side_rows.get(key), module_side_answers.get(key)
                 row_only, answer_only = row_only_rows.get(key), row_only_answers.get(key)
@@ -596,20 +600,30 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     signal = float(changes_by_block[key][item].reshape(int(streams), int(hidden)).mean(dim=0).norm())
                     for pos in range(moved_row.shape[1]):
                         row_residual = float((moved_row[item, pos] - row_only[item, pos]).norm().detach())
-                        rounding = rounding_at(eps, moved_row[item, pos])
+                        rounding = rounding_at(eps, moved_row[item, pos], place)
                         tol = min(rounding, 0.2 * signal)
                         answer_residual = (float((moved_answer[item, pos] - answer_only[item, pos]).norm().detach())
                                            if moved_answer is not None and answer_only is not None else None)
+                        # The answer is read at the rounding its own width puts, and at the rounding accumulated
+                        # over the blocks the change walked through before this one (issue #200, review round 16).
+                        answer_rounding = (rounding_at(eps, moved_answer[item, pos], place)
+                                           if answer_residual is not None else None)
                         # The consumer is read only when the two sides hand the norm the same row at that position:
                         # a path that does not transmit the change moves the block's answer for that reason, not
                         # because the module reaches somewhere else (issue #200, review round 8, review round 12).
+                        consumer_tol = (min(answer_rounding, 0.2 * signal) if answer_rounding is not None else None)
                         positions.append({"item": item, "position": pos,
                                           "row_residual": row_residual, "answer_residual": answer_residual,
-                                          "tolerance_named": tol, "rounding_named": rounding, "signal_named": signal,
+                                          "tolerance_named": tol, "rounding_named": rounding,
+                                          "answer_rounding_named": answer_rounding,
+                                          "consumer_tolerance_named": consumer_tol, "signal_named": signal,
                                           "probe_can_name": rounding <= 0.2 * signal,
                                           "transmits_the_change": row_residual <= tol,
-                                          "consumer_read_as": (answer_residual <= tol) if (row_residual <= tol
-                                                                                          and answer_residual is not None)
+                                          "consumer_can_name": (answer_rounding <= 0.2 * signal
+                                                                if answer_rounding is not None else None),
+                                          "consumer_read_as": (answer_residual <= consumer_tol) if (row_residual <= tol
+                                                                                    and answer_residual is not None
+                                                                                    and consumer_tol is not None)
                                           else None})
                 if positions:
                     positions_at[key][name] = positions
@@ -640,6 +654,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                  "consumer_read_as": (None if any(value["consumer_read_as"] is None
                                                                   for value in positions)
                                                      else all(value["consumer_read_as"] for value in positions)),
+                                 "consumer_can_name": (None if any(value["consumer_can_name"] is None
+                                                                   for value in positions)
+                                                       else all(value["consumer_can_name"] for value in positions)),
+                                 "answer_rounding_named": max(value["answer_rounding_named"] for value in positions
+                                                              if value["answer_rounding_named"] is not None),
                                  "read_at_each_position": positions})
             if not readings:
                 continue
@@ -658,6 +677,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                         "consumer_read_as": (None if any(part["consumer_read_as"] is None
                                                                         for part in readings)
                                                             else all(part["consumer_read_as"] for part in readings)),
+                                        "consumer_can_name": (None if any(part["consumer_can_name"] is None
+                                                                         for part in readings)
+                                                             else all(part["consumer_can_name"] for part in readings)),
+                                        "answer_rounding_named": max(part["answer_rounding_named"] for part in readings
+                                                                     if part["answer_rounding_named"] is not None),
                                         "read_at_each_perturbation": readings}
 
     try:
@@ -745,7 +769,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             if flat:
                 readings_by_block[key] = flat
         own_reading = {key: all(reading["probe_can_name"] and reading["transmits_the_change"]
-                                and reading["consumer_read_as"] for reading in flat)
+                                and reading["consumer_read_as"] and reading["consumer_can_name"] is not False
+                                for reading in flat)
                        for key, flat in readings_by_block.items()}
         # The change is put at every block at once, so a block that answers differently cannot be read as its own
         # path: the difference can have come through a block the run walked before it. A block is read as its own
@@ -791,6 +816,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if failed_before:
                     read_as_text += (", and the run cannot say whether that difference is this block's own path or "
                                      "a change that reached it through a block it walked before")
+            elif any(reading["consumer_can_name"] is False for reading in named):
+                read_as_text = ("the block's answer is compared at a rounding larger than the change the probe put "
+                                "(answer rounding "
+                                f"{[r['answer_rounding_named'] for r in named if r['consumer_can_name'] is False][0]}"
+                                ", signal "
+                                f"{[r['signal_named'] for r in named if r['consumer_can_name'] is False][0]}), so the "
+                                "consumer cannot be read there and the equivalence is left undecided")
             elif any(pos["answer_residual"] is None for pos in named):
                 read_as_text = ("the block's answer could not be read at some position the probe ran on, so the "
                                 "consumer is not read there and the equivalence is left undecided")
