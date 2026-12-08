@@ -62,3 +62,31 @@ def test_the_finished_edit_records_the_cap_it_was_named(monkeypatch, tiny_model_
 def test_no_rank_searches_the_stored_basis(monkeypatch, tiny_model_and_tokenizer, mini_data, tmp_path):
     seen = _cap(monkeypatch, tiny_model_and_tokenizer, mini_data, tmp_path)
     assert seen["max_rank"] == seen["stored"] == 2
+
+
+def test_the_extract_and_edit_events_keep_the_flags_the_call_named(monkeypatch, tiny_model_and_tokenizer, mini_data,
+                                                                    tmp_path):
+    """The flags the calls parsed are written under their own names, so a reproduction puts back the side, the
+    excluded layers and the judge language the call named (issue #473). Tiny model on the CPU, 4 contrast items."""
+    import yaml
+
+    from ablator import cli
+    from ablator import reproduce as reproduce_mod
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                     "--n-contrast", "4", "--seed", "0", "--rank", "2", "--layer", "1",
+                     "--judge-language", "en"]) == 0
+    cli.main(["edit", *common, "--data-root", str(mini_data), "--n-harmless-kl", "4", "--max-new-tokens", "8",
+              "--iterations", "1", "--rank", "1", "--exclude-layers", "0", "--kernel-position", "0.5"])
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    extract = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]["call_flags"]
+    edit = [e for e in manifest["events"] if e["event"] == "edit"][-1]["details"]["call_flags"]
+    assert extract["judge_language"] == "en" and extract["layer"] == 1
+    assert edit["exclude_layers"] == "0" and edit["kernel_position"] == 0.5 and edit["rank"] == 1
+    assert "reports_dir" not in edit
+    plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"},
+                                 {"exclude_layers": None, "kernel_position": None, "alpha_in": None})
+    assert plan["values"]["exclude_layers"]["value"] == "0"
+    assert plan["values"]["kernel_position"]["value"] == 0.5

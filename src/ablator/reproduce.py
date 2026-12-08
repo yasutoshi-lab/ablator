@@ -93,6 +93,8 @@ INPUTS: dict[str, set[str]] = {
     "provenance": {"model", "revision", "device", "seed", "layer", "judge_scope", "max_new_tokens", "budget_margin"},
     "extract": {"model", "seed", "n_contrast", "harmful_pool", "harmless_pool", "heldout_pool", "layer",
                 "judge_scope", "judge_language", "max_new_tokens", "data_root", "device",
+                # A record before issue #473 put these under the flag's own name, so they are read back as inputs.
+                "revision", "orthogonalize", "taxonomy_split", "rank", "rank_cap",
                 # The row is estimated on the items the reading labeled, so a call that drops the flag reads a
                 # different set and answers no row (issue #152).
                 "disclaimer_split",
@@ -108,7 +110,10 @@ INPUTS: dict[str, set[str]] = {
             "judge_language",
             "overrefusal_gate",
             "degeneration_gate", "m_tests", "multi_start", "stable_core", "search_sampler", "tpe_trials",
-            "capability_gate", "capability_pool", "capability_n"},
+            "capability_gate", "capability_pool", "capability_n",
+            # The edit block puts these under the flag's own name (issue #473).
+            "revision", "harmful_pool", "harmless_pool", "benign_set", "kl_budget", "refusal_target",
+            "stability_record", "taxonomy_split"},
     "eval": {"model", "seed", "arm", "suite", "judge_scope", "judge_language", "max_new_tokens",
             "asr_judge_model", "asr_judge_b",
             # A reproduce call that drops the political set, or the model that answered its classes, reads a
@@ -121,9 +126,94 @@ INPUTS: dict[str, set[str]] = {
             # A reproduce call that drops the clamp conditions reads different rows and a different level, so the
             # share it writes is not the one the record holds (issue #152).
             "clamp_percentile", "fire_above", "lookahead_tokens",
-            "data_root", "device", "edited_device"},
-    "export": {"model", "revision", "device", "data_root"},
+            "data_root", "device", "edited_device",
+            # The eval event puts these under the flag's own name. A name outside this set is no longer restored
+            # (issue #473), so the ones a run read its sets and its model through are named here.
+            "revision", "harmless_pool", "benign_set", "adapter", "backend"},
+    "export": {"model", "revision", "device", "data_root", "format", "llama_cpp"},
 }
+
+
+# The key the extract and edit events put the call's own flags under (issue #473). The record names many conditions
+# under other names or nested (`targets`, `layers_excluded.excluded`, `kernel.position`), and some only as a
+# sentence (`prune_kl_factor_named_by`), so a reproduction read from those names put the parser's default in their
+# place. The flags the call parsed are kept as they were given, and read back first.
+CALL_FLAGS = "call_flags"
+# Flags that name where a run writes, how fast it reads, or what it costs, not a condition of the reading.
+NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir", "overwrite_cited",
+                            "cost_per_million_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
+                            "batch_search_sample", "batch_search_cache", "save", "edited_device"})
+
+
+def _plain(value: Any) -> Any:
+    """A value the manifest's YAML can hold, as the parser put it."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _plain(item) for key, item in value.items()}
+    return str(value)
+
+
+def call_flags(args: Any) -> dict[str, Any]:
+    """The flags this call parsed, as a reproduction reads them back (issue #473)."""
+    return {name: _plain(value) for name, value in sorted(vars(args).items())
+            if name not in NOT_CONDITIONS and not callable(value)}
+
+
+NAMED_BY_THE_FLAG = ("the flag the call named", "the shape the call named", "the multiple the call named")
+KERNEL_FLAGS = {"kernel": "kernel", "kernel_position": "position", "kernel_half_width": "half_width",
+                "kernel_min_weight": "min_weight"}
+
+
+def _named_by_the_flag(sentence: Any) -> bool:
+    return isinstance(sentence, str) and sentence.startswith(NAMED_BY_THE_FLAG)
+
+
+def legacy_edit_field(manifest: dict[str, Any], details: dict[str, Any], field: str) -> tuple[Any, str, str] | None:
+    """The flag an edit record made before issue #473 names, read from the name and the shape it put, or None.
+
+    `kind` is `input` for a value the record put as the flag's, `measurement` for a value the search chose,
+    `default` for a flag the record names as not given, and `not_readable` for a flag the record names as given
+    without its value: a reproduction that ran the parser's default there would be another run.
+    """
+    block = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+    if field == "edit_targets" and "targets" in block:
+        return block["targets"], "the edit block's targets", "input"
+    if field == "exclude_layers" and isinstance(block.get("layers_excluded"), dict):
+        excluded = block["layers_excluded"].get("excluded") or []
+        return (",".join(str(int(i)) for i in excluded) if excluded else None,
+                "the edit block's layers_excluded", "input")
+    if field == "alpha_in" and "alpha_in" in block:
+        # The input side's strength is the flag's only when the call named it; otherwise the search chose it, and
+        # putting it back as a flag would fix what the run searched.
+        if _named_by_the_flag(block.get("input_alphas_named_by")):
+            return block["alpha_in"], "the edit block", "input"
+        return block["alpha_in"], "the edit block", "measurement"
+    if field in KERNEL_FLAGS:
+        shape = details.get("kernel") if isinstance(details.get("kernel"), dict) else block.get("kernel")
+        if not isinstance(shape, dict):
+            return None
+        part = KERNEL_FLAGS[field]
+        if _named_by_the_flag((shape.get("named_by") or {}).get(part)):
+            return shape.get(part), "the kernel the edit event put", "input"
+        return None, "the kernel the edit event put", "default"
+    if field == "taxonomy_split" and "taxonomy_stages" in block:
+        return bool(block.get("taxonomy_stages")), "the edit block's taxonomy_stages", "input"
+    for name, sentence_key in (("prune_kl_factor", "prune_kl_factor_named_by"),
+                               ("anchor_measure", "anchor_measure_named_by")):
+        if field == name and sentence_key in block:
+            if _named_by_the_flag(block[sentence_key]):
+                if name == "anchor_measure":
+                    return True, "the edit block's anchor_measure_named_by", "input"
+                return None, f"the edit block's {sentence_key}", "not_readable"
+            return None, f"the edit block's {sentence_key}", "default"
+    if field == "seed_from_study" and "seed_from_study_named_by" in block:
+        if block["seed_from_study_named_by"]:
+            return None, "the edit block's seed_from_study_named_by", "not_readable"
+        return None, "the edit block's seed_from_study_named_by", "default"
+    return None
 
 
 def rule_this_code_cannot_read(manifest: dict[str, Any], step: str) -> str | None:
@@ -173,6 +263,15 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     step put is not read here, so the extraction record keeps its own rank (issue #150, PR #161 review round 5).
     """
     details = last_event(manifest, step)
+    # The flags the call parsed are read first: they are the value the flag carried, under the flag's own name. A
+    # call field is the reproducing call's to name (issue #473).
+    flags = details.get(CALL_FLAGS)
+    if isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS:
+        return flags[field], f"the flags the {step} event recorded", "input"
+    if step == "edit" and not isinstance(flags, dict):
+        legacy = legacy_edit_field(manifest, details, field)
+        if legacy is not None:
+            return legacy
     # A name the event put for the flag itself is read before the alias that names a measurement: the edit's
     # `--rank` is the cap the call named, and an event that put the cap is restored from it, while an event that put
     # only the rank the search chose still names that as a measurement (issue #256, PR #323 review round 1).
@@ -215,8 +314,28 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
     measurements: dict[str, Any] = {}
     defaults: list[str] = []
     cannot_name: list[str] = []
+    not_restorable: dict[str, str] = {}
+    not_inputs: dict[str, Any] = {}
     for field in sorted(used_by_this_call):
         value, source, kind = read_field(manifest, step, field)
+        if kind == "not_readable":
+            # The record names the flag as given but not its value, so the parser's default would be another run
+            # (issue #473).
+            not_restorable[field] = (f"{source} names the flag as given by the call, and the record does not "
+                                     "put its value")
+            continue
+        if kind == "default":
+            # The record names the flag as not given, so the parser's default is the value the run read.
+            defaults.append(field)
+            continue
+        if value is not UNSET and kind == "other":
+            # A name the record put that is not a flag's value: restoring it would put a value the run chose, or
+            # one another field reads, as this call's flag (issue #473). The call's own default stands.
+            not_inputs[field] = {"value_named_by_the_record": value, "read_from": source,
+                                 "used_by_this_call": used_by_this_call[field],
+                                 "named_by": "the record under a name that is not an input of this step"}
+            defaults.append(field)
+            continue
         if value is not UNSET:
             if kind == "measurement":
                 measurements[field] = {"value_named_by_the_record": value, "read_from": source,
@@ -250,7 +369,8 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
         else:
             defaults.append(field)
     return {"values": values, "read_the_parser_default": sorted(defaults), "cannot_name": sorted(cannot_name),
-            "named_by_the_record_as_a_measurement": measurements}
+            "named_by_the_record_as_a_measurement": measurements, "not_restorable": not_restorable,
+            "named_by_the_record_not_as_an_input": not_inputs}
 
 
 # The statuses of a call that took no reading: it was refused before it ran, or it failed (issue #291).
