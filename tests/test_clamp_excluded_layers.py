@@ -43,3 +43,22 @@ def test_the_clamp_leaves_out_the_layers_the_edit_excluded(tiny_model_and_tokeni
         for layer, value in by_layer.items():
             if int(layer) == 0:
                 assert value == 0.0, (name, value)
+
+
+def test_an_exclusion_that_leaves_no_kernel_layer_stops_the_clamp(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    """A kernel on layer 2 alone with layer 2 excluded leaves nothing the edit wrote; the direction was read at layer
+    1, which is not excluded, and the clamp is not moved there (PR #524 review round 1). Same tiny CPU model."""
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(parents=True)
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--no-probe-budget",
+                     "--layer", "1"]) == 0
+    cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
+              "--overrefusal-gate", "20", "--iterations", "1", "--kernel-position", "1.0",
+              "--kernel-half-width", "0.1", "--exclude-layers", "2"])
+    monkeypatch.setattr(clamp_mod, "read_clamp", lambda *a, **k: pytest.fail("no layer is left to read"))
+    with pytest.raises(SystemExit, match="issue #478"):
+        cli.main(["eval", *common, "--suite", "smoke", "--max-new-tokens", "8", "--clamp-percentile", "0.9"])
+

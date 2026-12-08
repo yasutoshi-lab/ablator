@@ -4728,9 +4728,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # layers with the same per-layer strengths. A reading restricted to the layer the direction was extracted
         # at is a different intervention from the one the record compares (issue #152, review round 3).
         covered = [i for i, k in enumerate(kernel) if float(k) > 0]
-        if not covered and int(layer) in excluded_by_edit:
-            raise SystemExit(f"the edit left out layer {int(layer)}, the only layer the clamp reading could attach "
-                             "to, so the hook would run an intervention the edit did not write (issue #478)")
+        if not covered and excluded_by_edit:
+            # The exclusion left no layer the kernel puts weight on, so the edit wrote no layer. Falling back to the
+            # layer the direction was read at would read a layer the edit did not change (issue #478, PR #524
+            # review round 1).
+            raise SystemExit(f"the edit left out layers {sorted(excluded_by_edit)}, which removed every layer the "
+                             "kernel puts weight on, so the edit wrote no layer and the clamp reading has none to "
+                             "attach to (issue #478)")
         layers = covered or [int(layer)]
         if covered and int(layer) not in covered:
             row_reading_layers = "the layers the kernel covers, not the layer the direction was read at"
