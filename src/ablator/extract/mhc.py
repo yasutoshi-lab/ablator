@@ -612,7 +612,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                              else f"the change reached the block's answer by another path than the norm (answer "
                                   f"residual {answer_residual}, tolerance {tol}), so the weight edit writes more "
                                   "than the row the hook changes and the block is not read as the same "
-                                  "intervention")),
+                                  "intervention"))),
             }
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
