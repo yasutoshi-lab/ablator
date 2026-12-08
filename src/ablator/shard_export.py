@@ -316,6 +316,24 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     targets = {name: kind_of(name, moe_experts, edit_targets) for name in mapping
                if kind_of(name, moe_experts, edit_targets) and in_decoder(name)}
+    # The input side is read only on projections that take the residual width, as the whole-model path reads them
+    # (issue #485): a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is named as not reached, so the path
+    # does not put a shorter axis through the column multiplication (issue #508, review round 3).
+    from safetensors import safe_open
+
+    input_not_reached: dict[str, str] = {}
+    if edit_targets == "out+qkv":
+        for name in sorted(targets):
+            if targets[name] != "attn_in":
+                continue
+            with safe_open(artifact / mapping[name], framework="pt") as f:
+                shape = list(f.get_slice(name).get_shape())
+            if len(shape) != 2 or int(shape[1]) != int(rows.shape[-1]):
+                input_not_reached[name] = (f"the tensor carries {shape}, so its input axis is not the "
+                                           f"{int(rows.shape[-1])} the direction carries (issue #485, issue #508, "
+                                           "review round 3)")
+        targets = {k: v for k, v in targets.items() if k not in input_not_reached}
+
     # A record that puts a strength on the input side is written by this path on the side the record named: the
     # classification reads the path from the names the checkpoint holds, so a family the tables do not name is not
     # guessed and the record names the reason the write stopped (issue #144, review round 3, issue #508). A record
@@ -444,16 +462,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     # read as part of the input side and is not put through a multiplication that cannot name its axis.
     from safetensors import safe_open
     input_entries: dict[str, dict] = {}
-    input_not_reached: dict[str, str] = {}
     for name in sorted(n for n in targets if targets[n] == "attn_in" and passes_on(n)):
-        with safe_open(artifact / mapping[name], framework="pt") as f:
-            shape = list(f.get_slice(name).get_shape())
-        if len(shape) != 2 or int(shape[1]) != int(rows.shape[-1]):
-            input_not_reached[name] = (f"the tensor carries {shape}, so its input axis is not the "
-                                       f"{int(rows.shape[-1])} the direction carries. The input side is read only on "
-                                       "projections that read the residual width (issue #485, issue #508, review "
-                                       "round 3)")
-            continue
         norm_name, path_read_from, state = input_norm_name(model_type, layer_path_of(name), set(mapping))
         held_norm = retained.get(gains.get(name))
         input_entries[name] = classify_input_path_from_names(
