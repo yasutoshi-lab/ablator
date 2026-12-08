@@ -68,3 +68,20 @@ def test_the_adapter_leaves_the_artifact_dir_free_of_its_settings(tmp_path):
     assert proc.returncode == 1, proc.stderr[-2000:]
     assert not (out / "config.json").exists() and not (out / "config.toml").exists()
     assert (tmp_path / "_settings" / "artifacts" / "abliterix_settings.toml").is_file()
+
+
+def test_a_parent_the_run_cannot_write_moves_the_settings_to_a_temp_dir(tmp_path, monkeypatch):
+    """The output dir's parent refuses the sibling dir; the settings go to a temp dir, not the artifact dir
+    (review round 2)."""
+    out = tmp_path / "artifacts"
+    out.mkdir()
+    real_mkdir = Path.mkdir
+
+    def refuse(self, *a, **k):
+        if self.name == "artifacts" and self.parent.name == "_settings":
+            raise PermissionError("read-only parent")
+        return real_mkdir(self, *a, **k)
+
+    monkeypatch.setattr(Path, "mkdir", refuse)
+    where = adapter_record.settings_dir(out)
+    assert where.is_dir() and out.resolve() not in (where, *where.parents)

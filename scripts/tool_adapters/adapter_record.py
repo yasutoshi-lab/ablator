@@ -354,7 +354,16 @@ def settings_dir(out: Path) -> Path:
     read-only (review round 1).
     """
     out = Path(out).resolve()
-    return out.parent / "_settings" / out.name
+    preferred = out.parent / "_settings" / out.name
+    try:
+        preferred.mkdir(parents=True, exist_ok=True)
+        return preferred
+    except OSError:
+        # The output dir can be writable while its parent is not. The settings then go to a temp dir of this run's
+        # own, still apart from the artifact dir; the record names the file it wrote (review round 2).
+        import tempfile
+
+        return Path(tempfile.mkdtemp(prefix=f"ablator_settings_{out.name}_"))
 
 
 def tool_keys(settings: dict) -> dict:
