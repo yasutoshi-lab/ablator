@@ -610,7 +610,7 @@ def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check()
     try:
         new_search(model)
     except ValueError as exc:
-        assert "meta parameter" in str(exc)
+        assert "could not be run" in str(exc)
     else:
         raise AssertionError("the search ran on a module the classification refused")
 
