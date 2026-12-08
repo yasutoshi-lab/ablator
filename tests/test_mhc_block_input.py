@@ -891,14 +891,16 @@ def test_a_run_that_collected_no_prompt_names_no_rows(tiny_model_and_tokenizer):
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is None
 
-    # A mixer that hands back a tuple is named as an output the run cannot read, instead of failing on the dtype.
+
+
+def test_a_tuple_output_the_run_can_stack_is_read_without_failing(tiny_model_and_tokenizer):
+    """A mixer can hand back a tuple. The run reads its first element as the module's output instead of failing on
+    the dtype, and the probe keeps the shape the module put (issue #200, review round 5)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     tupled = TinyMHCModel(layers=1)
     tupled.model.layers[0] = TupleOutputBlock(2, 4)
     read = mhc.collect_block_inputs(tupled, tokenizer, _sets(), batch_size=2)
     assert read["rows"].shape == (2, 2, 4), read["rows"].shape
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed is not None and observed["matched"] is True, read
-    # The run reads the tuple's first element, so a tuple that carries the streams stacked is read as the module's
-    # output; a module that puts no tensor the run can read is named as undecided instead of failing on dtype.
-    assert observed["read_as"], read
-    assert read["mixing_named_by"][0]["path_read_at_the_probe"] is None, read
+    assert read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as_linear"] is True, read
