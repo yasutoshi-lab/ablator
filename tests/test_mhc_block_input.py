@@ -4281,3 +4281,57 @@ def test_the_restore_walk_keeps_its_own_record_of_the_pairs_it_put_at(tiny_model
     # A nested part is named at the name the container the run read carries it at (issue #200, review round 42,
     # review round 45).
     assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.store"], put_back
+
+
+def test_the_mps_generator_is_put_before_each_side_when_the_host_carries_one(
+        tiny_model_and_tokenizer, monkeypatch):
+    """The pair is read at the same random state put before each side, but the run read only the CPU and CUDA
+    generators: a host that carries an MPS generator answers a different draw on each side, and the probe advances
+    the caller's sequence. The run reads the generator of each device the host carries and puts it back after the
+    pair, and names the generators it read at (issue #200, review round 14, review round 20, review round 22,
+    review round 53)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+
+    class FakeMps:
+        def __init__(self):
+            self.state = bytearray(b"\x00")
+            self.saw: list[int] = []
+            self.put_back: list[bytes] = []
+
+        def get(self):
+            return bytes(self.state)
+
+        def set(self, value):
+            self.put_back.append(bytes(value))
+            self.state = bytearray(value)
+
+    fake = FakeMps()
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.mps, "get_rng_state", fake.get)
+    monkeypatch.setattr(torch.mps, "set_rng_state", fake.set)
+
+    class StochasticBlock(nn.Module):
+        def __init__(self, streams: int, hidden: int):
+            super().__init__()
+            self.streams, self.hidden = streams, hidden
+            self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+            self.input_layernorm = nn.LayerNorm(hidden)
+
+        def forward(self, x):
+            row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+            # The draw is made on the generator the host carries, not on the CPU generator.
+            fake.state[0] = (fake.state[0] + 1) % 256
+            fake.saw.append(int(fake.state[0]))
+            return x + self.input_layernorm(row).unsqueeze(-2)
+
+    model = TinyMHCModel(layers=1)
+    block = StochasticBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    put_back = read["probe_state_put_back"]
+
+    # The collection forward drew once, and each side answers against the state the collection left, so every side
+    # answers the same draw and the caller's sequence is put back (issue #200, review round 53).
+    assert fake.saw[1:] and all(draw == fake.saw[0] + 1 for draw in fake.saw[1:]), fake.saw
+    assert int(fake.state[0]) == fake.saw[0], (fake.state, fake.saw)
+    assert put_back["device_states_read_at"] == ["cpu", "mps"], put_back

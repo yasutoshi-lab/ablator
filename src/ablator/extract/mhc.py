@@ -821,6 +821,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     caller_mode = "training" if caller_training else "eval"
     rng_state = torch.get_rng_state()
     cuda_states = (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
+    # The state the run puts is read at each device the host carries: the CPU generator, the CUDA devices, and the
+    # MPS generator when the host has one. A stochastic layer on that device answers a different draw on each
+    # call, so without this the two sides of a pair do not answer the same forward, and the probe advances the
+    # caller's sequence (issue #200, review round 14, review round 22, review round 53).
+    mps_state = (torch.mps.get_rng_state() if getattr(torch.backends.mps, "is_available", lambda: False)()
+                  else None)
     handles = []
     for entry in blocks:
         def keep(module, args, kwargs, key=entry["index"]):
@@ -954,13 +960,20 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "aliases_read_at_the_same_object": {},
         "nested_contents_read_at_two_names": {},
         "state_put_before_each_side": 0,
+        # The generators the state is read at are named, so a host that carries no MPS generator does not put one
+        # and the reading is not read as a state the run put at a device it does not have (issue #200, review
+        # round 22, review round 53).
+        "device_states_read_at": ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+                                  + (["mps"] if getattr(torch.backends.mps, "is_available", lambda: False)()
+                                     else []),
         "probe_skipped_at_batches": [],
     }
 
     def place_of(entry) -> int:
         return block_order.index(entry["index"])
 
-    def restore_state(state, cuda_state, buffers, attributes, names_by_object) -> None:
+    def restore_state(state, cuda_state, buffers, attributes, names_by_object,
+                      mps_state: bytes | None = None) -> None:
         # The state the collection left is put before each side of the pair, so the two sides answer against the
         # same state, and it is put back after the batch's probe so the model the caller sees after the collection
         # carries the state the collection left (issue #200, review round 21, review round 22, review round 24,
@@ -998,6 +1011,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # The state is put for each device the host carries, so the two sides answer the same draw on the side
             # the forward runs on (issue #200, review round 22).
             torch.cuda.set_rng_state_all(cuda_state)
+        if mps_state is not None:
+            # The MPS generator is put as the state the collection left, so a stochastic layer on that device
+            # answers the same draw on the two sides, and the caller's sequence is not advanced by the probe
+            # (issue #200, review round 22, review round 53).
+            torch.mps.set_rng_state(mps_state)
         # A binding is put back by re-binding the name. The contents of a container, a tensor, or an object whose
         # state is its own instance dict are put back at the object the model carries, so a module that holds the
         # same object under another name keeps that reference. An object whose state the run cannot read as
@@ -1076,7 +1094,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         return max(1e-9, 8.0 * float(eps) * max(1.0, float(value.norm())) * (int(walked_before) + 1))
 
     def probe_pair(block_entries, inputs, changes_by_block, on_module: bool, state, buffers, cuda_state,
-                   attributes, names_by_object):
+                   attributes, names_by_object, mps_state: bytes | None = None):
         rows: dict[int, torch.Tensor] = {}
         answers: dict[int, torch.Tensor] = {}
         puts: dict[int, torch.dtype] = {}
@@ -1156,7 +1174,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # forward that updates running statistics cannot run one side against the state the other side left,
             # and a forward that moves a counter or a flag cannot run one side against the state the other side's
             # forward put (issue #200, review round 14, review round 20, review round 21, review round 40).
-            restore_state(state, cuda_state, buffers, attributes, names_by_object)
+            restore_state(state, cuda_state, buffers, attributes, names_by_object, mps_state)
             non_buffer_state["state_put_before_each_side"] += 1
             model(**{key: (value.to(device) if isinstance(value, torch.Tensor) else value)
                      for key, value in inputs.items()})
@@ -1181,6 +1199,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # random sequence changed for the batches it walks after (issue #200, review round 21, review round 22).
         probe_state = torch.get_rng_state()
         probe_cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+        # The same reading is made at the MPS generator the host carries (issue #200, review round 22, review
+        # round 53).
+        probe_mps_state = (torch.mps.get_rng_state()
+                           if getattr(torch.backends.mps, "is_available", lambda: False)() else None)
         # Every name each module carries as a buffer is read, including one the run read as nothing put, and
         # including a module that carries no buffer at the collection: a forward can register one later, and the run
         # has no state to put back at a name it read nothing for (issue #200, review round 21, review round 24,
@@ -1331,10 +1353,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     changes_by_block[entry["index"]] = per_item
                 module_side_rows, module_side_answers, puts = probe_pair(block_entries, inputs, changes_by_block,
                                                                          True, probe_state, buffer_state,
-                                                                         probe_cuda_states, attribute_state, nested_state)
+                                                                         probe_cuda_states, attribute_state,
+                                                                         nested_state, probe_mps_state)
                 row_only_rows, row_only_answers, _ = probe_pair(block_entries, inputs, changes_by_block, False,
                                                                  probe_state, buffer_state, probe_cuda_states,
-                                                                 attribute_state, nested_state)
+                                                                 attribute_state, nested_state, probe_mps_state)
                 for place, entry in enumerate(block_entries):
                     key = entry["index"]
                     moved_row, moved_answer = module_side_rows.get(key), module_side_answers.get(key)
@@ -1479,7 +1502,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # The put-back after the batch's probe is the reading the record names; the same state is put before
             # each side of the pair, so the two sides answer against the state the collection left (issue #200,
             # review round 21, review round 22, review round 24, review round 39, review round 40).
-            restore_state(probe_state, probe_cuda_states, buffer_state, attribute_state, nested_state)
+            restore_state(probe_state, probe_cuda_states, buffer_state, attribute_state, nested_state,
+                          probe_mps_state)
 
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
@@ -2029,8 +2053,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "probe_state_put_back": {
             "read_at": ("the state the collection left is put before each side of the pair, so the two sides "
                         "answer against the same state, and put back after the batch's probe so the model the "
-                        "caller sees after the collection carries the state the collection left: the random state, "
-                        "the registered buffers, and the attributes each module carries in its own instance dict. "
+                        "caller sees after the collection carries the state the collection left: the random "
+                        "state at each generator the host carries — the CPU generator, the CUDA devices, and the "
+                        "MPS generator when the host has one — the registered buffers, and the attributes each "
+                        "module carries in its own instance dict. The generators the state was read at are named "
+                        "at `device_states_read_at`; a host that carries no generator for a device puts no state "
+                        "for it, so the pair is read at the generators the host has (issue #200, review round 22, "
+                        "review round 53). "
                         "A binding is put back by re-binding the name, and the contents of a container or a tensor "
                         "are put back at the object the model carries, so a module that holds the same object under "
                         "another name, or a reference to it, keeps that reference and not a copy the probe put in "
@@ -2062,6 +2091,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         "round 24, review round 39, review round 40, review round 42, review round 44, review "
                         "round 45, review round 46, review round 49, review round 50)."),
             "state_put_before_each_side": non_buffer_state["state_put_before_each_side"],
+            "device_states_read_at": sorted(non_buffer_state["device_states_read_at"]),
             "bindings_put_back": sorted(non_buffer_state["bindings_put_back"]),
             "contents_put_back_at_the_object": sorted(non_buffer_state["contents_put_back_at_the_object"]),
             "read_as_not_put_back": sorted(non_buffer_state["read_as_not_put_back"]),
