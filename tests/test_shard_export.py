@@ -739,7 +739,9 @@ def test_the_input_side_writes_nothing_on_the_bias_the_projection_holds(tmp_path
                            input_gain_block={"mode": "auto", "per_module": {}}, input_gain_rule=INPUT_GAIN_RULE)
     assert info["streamed"], info
     bias = "model.layers.0.self_attn.q_proj.bias"
-    assert bias in info["input_bias_kept"] and "passes the input-side projection unchanged" in info["input_bias_kept"][bias]
+    assert bias in info["input_bias_kept"]
+    assert "the bias term the linear adds after them" in info["input_bias_kept"][bias]
+    assert len(info["input_bias_kept"]) == 3, "the other input-side projections are named the same way"
     assert bias not in info["tensors_the_edit_lands_on"], info["tensors_the_edit_lands_on"]
     # The weight the same projection reads is written.
     weight = "model.layers.0.self_attn.q_proj.weight"
