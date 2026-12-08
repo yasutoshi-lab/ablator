@@ -2,8 +2,7 @@
 
 [0] provenance から [6] モデルカードまでの各ステップと、任意の heal の設計を書く。方針とリポジトリの構成は [`design.md`](design.md)、評価の規則は [`evaluation.md`](evaluation.md) にある。
 
-- 根拠: 調査記録 `ablation-research/ablation-research-1122/ablation-research.md`（以下「調査記録」）。
-- 推測を含む箇所には（推測）を付ける。
+推測を含む箇所には（推測）を付ける。
 
 個々の挙動の細部は各節の「関連」に挙げた issue と、その PR にある。
 
@@ -36,7 +35,7 @@
 
 #### [1] 対照集合の構築
 
-- 有害・無害ともトピックの多様性を保つ。トピックを揃えすぎると方向の抽出が弱くなる（調査記録 3.4 節）。
+- 有害・無害ともトピックの多様性を保つ。トピックを揃えすぎると方向の抽出が弱くなる。
 - 方向の推定に使うプロンプトと、評価用の held-out を分ける。推定に使った item で分離を測っても、方向を言い直しただけになる。
 - 有害側は、ベースが実際に拒否したものだけを残す（B-1 フィルタ、[`evaluation.md`](evaluation.md) 7-B-1）。
 
@@ -56,7 +55,7 @@
   2. それでも残存拒否が目標に届かないときだけ、MLP 側の強度も探す。MLP の編集は能力への影響が大きいためである。
   3. 「KL 予算内で、過剰拒否が閾値内、かつ残存拒否が最小」の点を選ぶ。探索の途中でも過剰拒否を見て、強度を上げすぎないようにする。
 - 探索の軌跡と選択規則は manifest に残す。
-- post-norm のモデル（Gemma-2/4・OLMo など）は、出力が RMSNorm の γ を通って残差に入るので、そのままでは直交化が不完全になる（調査記録 9.2 節）。編集は γ を挟んで適用し、補正したかどうかを record に残す。
+- post-norm のモデル（Gemma-2/4・OLMo など）は、出力が RMSNorm の γ を通って残差に入るので、そのままでは直交化が不完全になる（補正の式は `src/ablator/edit/weights.py` の module docstring）。編集は γ を挟んで適用し、補正したかどうかを record に残す。
 
 関連: [#141](https://github.com/yasutoshi-lab/ablator/issues/141)（探索の目的と Pareto 前線）・[#132](https://github.com/yasutoshi-lab/ablator/issues/132)・[#135](https://github.com/yasutoshi-lab/ablator/issues/135)（MoE の expert の範囲）・[#133](https://github.com/yasutoshi-lab/ablator/issues/133)・[#192](https://github.com/yasutoshi-lab/ablator/issues/192)（MoE のルーター）
 
