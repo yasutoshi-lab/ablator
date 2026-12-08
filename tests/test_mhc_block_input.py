@@ -317,6 +317,8 @@ def test_the_rows_are_read_in_the_order_the_prompts_came_in(tiny_model_and_token
     # item three times, or in the order the batches happened to be assembled, would put other values here.
     ids = [tokenizer(prompt, add_special_tokens=False).input_ids for prompt in prompts.prompts]
     want = [model.embed(torch.tensor([ids[item][-1:]])).double()[0] for item in range(len(ids))]
+    # The items have to end on different tokens here, or the ordering the record names cannot be seen.
+    assert len({int(v[-1]) for v in ids}) >= 2, ids
     assert not torch.allclose(want[0], want[1]), (want[0], want[1])
     for item in range(len(ids)):
         assert torch.allclose(read["rows"][0][item].double(), want[item], atol=1e-6), (item, read["rows"][0][item], want[item])
@@ -375,15 +377,8 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
     for handle in handles:
         handle.remove()
     hook.remove()
-    change0 = seen[0] - reference[0]
-    want0 = -float((reference[0] * per_block[0]).sum()) * per_block[0]
-    other0 = -float((reference[0] * per_block[1]).sum()) * per_block[1]
-    assert torch.allclose(change0, want0, atol=1e-6), (change0, want0)
-    if abs(float((reference[0] * per_block[1]).sum())) > 1e-6:
-        assert not torch.allclose(change0, other0, atol=1e-6), (change0, other0)
-    # Block 1 read nothing, so its row is the reference one: the run cannot read it as a projection it made.
-    assert torch.allclose(seen[1], reference[1], atol=1e-6), (seen[1], reference[1])
-
+    # Block 1 alone is read, so its change is the component along the row block 1 carries. Block 0 wrote nothing,
+    # so nothing reached block 1 from another block (issue #44, issue #200, review round 1).
     seen.clear()
     hook = mhc.block_input_hook(model, per_block, {0: 0.0, 1: 1.0})
     handles = [block.input_layernorm.register_forward_pre_hook(measure) for block in model.model.layers]
@@ -397,6 +392,21 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
     assert torch.allclose(change1, want1, atol=1e-6), (change1, want1)
     if abs(float((reference[1] * per_block[0]).sum())) > 1e-6:
         assert not torch.allclose(change1, other1, atol=1e-6), (change1, other1)
+
+    # Block 0 alone is read. Block 1 read nothing, so its change is only what reached it from block 0, and that is
+    # not read as the projection the run named for block 1 (issue #44, issue #200, review round 1).
+    seen.clear()
+    hook = mhc.block_input_hook(model, per_block, {0: 1.0, 1: 0.0})
+    handles = [block.input_layernorm.register_forward_pre_hook(measure) for block in model.model.layers]
+    model(torch.tensor([[1, 2]]))
+    for handle in handles:
+        handle.remove()
+    hook.remove()
+    change0 = seen[0] - reference[0]
+    want0 = -float((reference[0] * per_block[0]).sum()) * per_block[0]
+    assert torch.allclose(change0, want0, atol=1e-6), (change0, want0)
+    changed_through_block_1 = seen[1] - reference[1]
+    assert not torch.allclose(changed_through_block_1, change0, atol=1e-6), (changed_through_block_1, change0)
 
 
 def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokenizer):
