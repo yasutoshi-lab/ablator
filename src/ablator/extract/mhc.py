@@ -572,6 +572,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # review round 14, review round 20, review round 21).
             for module, named in buffers.items():
                 for name, value in named.items():
+                    # The buffer is put back before each side, so the two sides answer against the same state (issue
+                    # #200, review round 21).
                     module._buffers[name] = value
             torch.set_rng_state(state)
             if cuda_states is not None:
@@ -599,8 +601,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # (issue #200, review round 21).
         probe_state = torch.get_rng_state()
         cuda_state = torch.cuda.get_rng_state() if cuda_states is not None else None
-        buffer_state = {module: {name: value.clone() for name, value in module.buffers()}
-                        for module in model.modules() if any(module.buffers())}
+        buffer_state = {module: {name: value.clone() for name, value in module._buffers.items()
+                                 if isinstance(value, torch.Tensor)}
+                        for module in model.modules() if module._buffers}
         base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
         base_mean = base.mean(dim=-2).to(torch.float32)
         names = ("all_positive", "mixed_sign", "doubled", "sign_flip")
