@@ -152,8 +152,14 @@ def subtracts_the_mean(norm, weight: torch.Tensor) -> bool:
     if not isinstance(norm, torch.nn.Module) or weight.device.type == "meta":
         return False
     width = int(weight.shape[0])
-    with torch.no_grad():
-        out = norm(torch.ones(1, width, dtype=torch.float32, device=weight.device))
+    # The probe is put in the dtype the norm's own weight carries: a bf16 or fp16 norm rejects a float32 activation,
+    # and that rejection is read as the probe answering nothing, not as a run that cannot classify (issue #508,
+    # review round 8).
+    try:
+        with torch.no_grad():
+            out = norm(torch.ones(1, width, dtype=weight.dtype, device=weight.device))
+    except Exception:
+        return False
     return out.numel() == width and bool(torch.allclose(out, torch.zeros_like(out), atol=1e-6))
 
 

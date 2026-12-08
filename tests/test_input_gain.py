@@ -807,3 +807,46 @@ def test_the_search_refuses_only_a_module_it_can_put_an_input_strength_on():
         assert "refused" in str(exc)
     else:
         raise AssertionError("a module the run can edit is read as uneditable")
+
+
+def test_the_centered_probe_is_read_in_the_dtype_the_norm_carries():
+    """A low-precision norm rejects a float32 probe. The probe is put in the dtype the norm's weight carries, and a
+    norm that will not take it is read as answering nothing here, so a run is not aborted by the probe (issue #508,
+    review round 8)."""
+    from torch import nn
+
+    def stub(norm):
+        model = nn.Module()
+        model.config = SimpleNamespace(model_type="llama", hidden_size=8)
+        model.model = nn.Module()
+        layer = nn.Module()
+        layer.input_layernorm = norm
+        layer.self_attn = nn.Module()
+        layer.self_attn.q_proj = nn.Linear(8, 6, bias=False)
+        model.model.layers = nn.ModuleList([layer])
+        return model
+
+    bf16 = nn.LayerNorm(8)
+    bf16.weight = nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+    model = stub(bf16)
+    assert subtracts_the_mean(bf16, bf16.weight) is True
+    entry = classify_input_paths(model, ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
+        "model.layers.0.self_attn.q_proj"]
+    assert entry["reading"] == "centered"
+
+    # A norm that will not take the probe is read as not read, and `ignore` still names the formula it ran.
+    class RejectsFloat(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
+
+        def forward(self, x):
+            if x.dtype != self.weight.dtype:
+                raise RuntimeError("the norm rejects the probe's dtype")
+            return x * 0.0
+
+    rejects = RejectsFloat()
+    assert subtracts_the_mean(rejects, rejects.weight) is False
+    entry2 = classify_input_paths(stub(rejects), ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
+        "model.layers.0.self_attn.q_proj"]
+    assert entry2["reading"] == "unreadable" and "could not be read as a diagonal gain" in entry2["read_as"]
