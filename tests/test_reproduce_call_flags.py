@@ -168,3 +168,7 @@ def test_an_old_edit_that_chose_nothing_is_read_from_its_own_event_not_an_earlie
     # The earlier call's side and cost rule are not this event's.
     assert "edit_targets" not in plan["values"]
     assert not plan["not_restorable"]
+    # A condition the event does not name is not read from the earlier call's block either (PR #519 review round 2).
+    manifest["edit"]["kl_budget"] = 0.5
+    plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"}, used_by("edit"))
+    assert "kl_budget" not in plan["values"]

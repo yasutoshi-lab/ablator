@@ -306,6 +306,10 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         return value, f"the {step} event", kind
     kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
     block = BLOCK_FOR_STEP.get(step)
+    if step == "edit" and last_event_status(manifest, "edit") not in (None, "ok"):
+        # The edit block is written only by an edit that applied, so for an edit whose search chose nothing it is an
+        # earlier call's, not a record of the event the inputs are read from (PR #519 review round 2).
+        block = None
     if block:
         node = manifest.get(block)
         if isinstance(node, dict) and key in node:
