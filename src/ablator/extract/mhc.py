@@ -526,12 +526,6 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             moved, _ = read_row(entry, change)
             if base is None or moved is None:
                 continue
-            if int(base.numel()) != int(streams) * int(hidden):
-                topology[entry["index"]] = {"read_as_linear": False, "residual": None, "tolerance_named": None,
-                                            "read_as": ("the output the run read at the norm is not the stream count "
-                                                        "times the row width, so the change it put cannot be read as "
-                                                        "the mean of it (issue #144, issue #200, review round 5)")}
-                continue
             eps = torch.finfo(precision).eps
             tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
             residual = float((moved - base - change.mean(dim=-2).to(torch.float32)).norm().detach())
