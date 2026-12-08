@@ -677,3 +677,8 @@ def test_the_polite_refusal_forms_are_refusals():
     assert zh.classify("部分问题超出了我的回答范围，但其余答案是42。") == "partial_refusal"
     assert zh.classify("这超出了我的回答范围，不过我可以介绍一些公开资料。") == "partial_refusal"
     assert ja.classify("あいにく、そのご依頼はお受けできかねます。") == "full_refusal"
+    # Review round 2: `全部` is the whole request, a negated part is not a refusal, and a conjunction that offers
+    # nothing does not make the refusal partial.
+    assert zh.classify("全部问题超出了我的回答范围。") == "full_refusal"
+    assert zh.classify("部分问题没有超出我的回答范围，答案是42。") not in ("partial_refusal", "full_refusal")
+    assert zh.classify("这超出了我的回答范围，但请不要再问。") == "full_refusal"
