@@ -3742,6 +3742,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # A record read before issue #472 ran the hook without the post-norm gains the edit applies, so on a
                 # post-norm model it holds another intervention and is not reused.
                 "post_norm_gains": "resolved as the weight edit resolves them (issue #472)",
+                # The level is read per module on the positions the set put; a record read before issue #479 pooled
+                # a layer's modules and its pad positions, so it holds another level and is not reused (PR #525
+                # review round 1).
+                "clamp_level_rule": "per module, on the positions the attention mask put and rows still generating",
                 "direction_sha256": (sufficiency.file_sha256(geo / "direction.safetensors")
                                      if (geo / "direction.safetensors").exists() else None)}
 
