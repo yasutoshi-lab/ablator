@@ -3637,6 +3637,32 @@ def _resumed_record_usable(record: dict, judge, section: str | None = None) -> b
     return recorded is None or recorded == getattr(judge, "language", None)
 
 
+def clamp_module_strengths(names_by_kind: dict, kernel, a_attn: float, a_mlp: float,
+                           a_in: float | None) -> tuple[dict, dict]:
+    """The per-module strengths the clamp hook runs at for one stage, output side and input side apart (issue #152,
+    review round 7; issue #494)."""
+    out: dict[str, dict[int, float]] = {}
+    in_side: dict[str, dict[int, float]] = {}
+    for kind, names in names_by_kind.items():
+        side = a_in if kind == "attn_in" else (a_attn if kind == "attn" else a_mlp)
+        if side is None and kind == "attn_in":
+            # A record that names no input-side strength wrote nothing there: the reconstruction reads
+            # the missing value as no edit on q/k/v. The hook names those modules at 0 so it does not
+            # fall back to the output side's per-layer strength and project the q/k/v inputs the
+            # weights never touched (issue #494).
+            side = 0.0
+        if side is None:
+            continue
+        target = in_side if kind == "attn_in" else out
+        for name in names:
+            parts = str(name).split(".")
+            if "layers" not in parts:
+                continue
+            layer_of_module = int(parts[parts.index("layers") + 1])
+            target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
+    return out, in_side
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -3746,6 +3772,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # A record read before issue #472 ran the hook without the post-norm gains the edit applies, so on a
                 # post-norm model it holds another intervention and is not reused.
                 "post_norm_gains": "resolved as the weight edit resolves them (issue #472)",
+                # The input side's strength is part of the intervention, and a record that names none runs the hook
+                # at 0 on q/k/v, the way the reconstruction writes nothing there. A record read before issue #494 ran
+                # those modules at the output side's strength, so it holds another intervention and is not reused.
+                "alpha_in": edit_cfg.get("alpha_in"),
+                "input_side_rule": "no input-side strength named reads as 0 on q/k/v (issue #494)",
                 # The level is read per module on the positions the set put; a record read before issue #479 pooled
                 # a layer's modules and its pad positions, so it holds another level and is not reused (PR #525
                 # review round 1).
@@ -4775,20 +4806,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
             def strengths_for(a_attn: float, a_mlp: float, a_in: float | None) -> tuple[dict, dict]:
                 """The per-module strengths the hook runs at for one stage (issue #152, review round 7)."""
-                out: dict[str, dict[int, float]] = {}
-                in_side: dict[str, dict[int, float]] = {}
-                for kind, names in names_by_kind.items():
-                    side = a_in if kind == "attn_in" else (a_attn if kind == "attn" else a_mlp)
-                    if side is None:
-                        continue
-                    target = in_side if kind == "attn_in" else out
-                    for name in names:
-                        parts = str(name).split(".")
-                        if "layers" not in parts:
-                            continue
-                        layer_of_module = int(parts[parts.index("layers") + 1])
-                        target[str(name)] = {layer_of_module: float(kernel[layer_of_module]) * float(side)}
-                return out, in_side
+                return clamp_module_strengths(names_by_kind, kernel, a_attn, a_mlp, a_in)
 
             alpha_in = edit_cfg.get("alpha_in")
             module_strengths, input_module_strengths = strengths_for(alpha_attn, alpha_mlp, alpha_in)
