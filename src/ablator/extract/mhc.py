@@ -153,6 +153,7 @@ def mutable_part(value) -> bool:
 
 
 CANNOT_BE_COPIED = "the value the run cannot copy"
+NO_VERSION_COUNTER = "the tensor the run read no version counter on"
 
 
 def copy_state(value):
@@ -167,6 +168,22 @@ def copy_state(value):
         return copy.deepcopy(value)
     except Exception:
         return CANNOT_BE_COPIED
+
+
+def version_of(value):
+    """The version the run read on a tensor, or `NO_VERSION_COUNTER` when the tensor carries none (issue #200,
+    review round 25, review round 54).
+
+    A tensor made inside `torch.inference_mode()` does not track a version counter, so reading it raises. The run
+    names the version as nothing it can read at that tensor, so a record that cannot name the number does not
+    authorize the equivalence from it.
+    """
+    if not isinstance(value, torch.Tensor):
+        return None
+    try:
+        return int(value._version)
+    except RuntimeError:
+        return NO_VERSION_COUNTER
 
 
 def slots_of(value) -> list:
@@ -1879,9 +1896,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # so the record names the numbers this call can use, not the versions the probe's own put-back moved
             # (issue #200, review round 25).
             "path_state_read_at": [(name, module,
-                                    {param_name: (param, int(param._version) if isinstance(param, torch.Tensor) else None)
+                                    {param_name: (param, version_of(param))
                                      for param_name, param in module.named_parameters(recurse=False)},
-                                    {buffer_name: (buffer, int(buffer._version) if isinstance(buffer, torch.Tensor) else None)
+                                    {buffer_name: (buffer, version_of(buffer))
                                      for buffer_name, buffer in module._buffers.items()})
                                    for name, module, _ in entry["path_modules"]],
             # The names each module on the path carries are read at the point the record is put, so a child, a
@@ -2243,13 +2260,23 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                                             "numbers the path was built from are not the numbers this run puts "
                                             "and the equivalence is not named from it here (issue #200, review "
                                             "round 26)")
-                    current_version = int(current._version) if isinstance(current, torch.Tensor) else None
+                    if version_read == NO_VERSION_COUNTER:
+                        # A tensor made inside `torch.inference_mode()` answers no version, so the record names the
+                        # number as nothing it can read there, and the equivalence is not named from it (issue
+                        # #200, review round 25, review round 54).
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} as a tensor that "
+                                            "carries no version counter, so no number is read at it there and the "
+                                            "equivalence is not named from the record (issue #200, review round 25, "
+                                            "review round 54)")
+                    current_version = version_of(current)
                     if current_version != version_read:
+                        carried = ("no version counter" if current_version == NO_VERSION_COUNTER
+                                   else f"version {current_version}")
                         return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
-                                            f"{version_read} and this call carries it at version "
-                                            f"{current_version}, so the numbers the path was built from are not "
-                                            "the numbers this run puts and the equivalence is not named from it "
-                                            "here (issue #200, review round 25, review round 26)")
+                                            f"{version_read} and this call carries it at {carried}, so the numbers "
+                                            "the path was built from are not the numbers this run puts and the "
+                                            "equivalence is not named from it here (issue #200, review round 25, "
+                                            "review round 26, review round 54)")
                 # The names the module carries at the collection are read before the tensors put at them: a
                 # parameter or a buffer registered after the collection can decide which path the forward runs, so
                 # a name the record put nothing for is not read as the path the record read (issue #200, review

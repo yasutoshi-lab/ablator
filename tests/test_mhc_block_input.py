@@ -4335,3 +4335,45 @@ def test_the_mps_generator_is_put_before_each_side_when_the_host_carries_one(
     assert fake.saw[1:] and all(draw == fake.saw[0] + 1 for draw in fake.saw[1:]), fake.saw
     assert int(fake.state[0]) == fake.saw[0], (fake.state, fake.saw)
     assert put_back["device_states_read_at"] == ["cpu", "mps"], put_back
+
+
+def test_a_tensor_the_run_read_no_version_counter_on_is_named_and_does_not_authorize_the_equivalence(
+        tiny_model_and_tokenizer):
+    """A parameter made inside `torch.inference_mode()` tracks no version counter, so reading it raised while the
+    record was put, after the forwards had already run. The run names the version as nothing it can read at that
+    tensor, and the equivalence is not named from it there (issue #200, review round 25, review round 54)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    with torch.inference_mode():
+        inference_weight = nn.Parameter(torch.zeros(8, 8))
+    model.model.layers[0].mixer.weight = inference_weight
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    state = {name: (params, buffers) for name, module, params, buffers in entry["path_state_read_at"]}
+    assert state["mixer"][0]["weight"][1] == mhc.NO_VERSION_COUNTER, state
+
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    reason = got["left_unwritten"][0]["mean"]["record_named_by"]
+    assert "carries no version counter" in reason, reason
+
+    # A buffer made inside `torch.inference_mode()` is named the same way (issue #200, review round 54).
+    model2 = TinyMHCModel(layers=1)
+    with torch.inference_mode():
+        inference_buffer = torch.zeros(4)
+    model2.model.layers[0].register_buffer("stat", inference_buffer)
+    read2 = mhc.collect_block_inputs(model2, tokenizer, _sets(), batch_size=2)
+    entry2 = read2["mixing_named_by"][0]
+    state2 = {name: (params, buffers) for name, module, params, buffers in entry2["path_state_read_at"]}
+    assert state2[""][1]["stat"][1] == mhc.NO_VERSION_COUNTER, state2
+    got2 = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
+    assert got2["written"] == [], got2
+    assert "carries no version counter" in got2["left_unwritten"][0]["mean"]["record_named_by"]
+
+    # A tensor the run read a version counter on still writes (issue #200, review round 25, review round 54).
+    model3 = TinyMHCModel(layers=1)
+    read3 = mhc.collect_block_inputs(model3, tokenizer, _sets(), batch_size=2)
+    entry3 = read3["mixing_named_by"][0]
+    state3 = {name: (params, buffers) for name, module, params, buffers in entry3["path_state_read_at"]}
+    assert isinstance(state3["mixer"][0]["weight"][1], int), state3
+    assert mhc.apply_block_input_edit(model3, _row(4), {0: 0.5}, record=read3)["written"], read3
