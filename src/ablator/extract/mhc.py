@@ -368,6 +368,8 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
             "residual": max(residuals) if residuals else None,
             "tolerance_named": tol,
             "number_tol": number_tol,
+            "plain_mean_residual": max((float(entry["plain_mean_residual"]) for entry in observed
+                                        if entry.get("plain_mean_residual") is not None), default=None),
             "numbers_read": numbers,
             "all_one": all(entry.get("plain_mean_at_the_forward") for entry in observed),
             "plain_mean_at_the_forward": all(entry.get("plain_mean_at_the_forward") for entry in observed),
