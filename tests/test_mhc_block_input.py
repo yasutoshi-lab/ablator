@@ -486,12 +486,14 @@ def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokeni
 
     # The block the run can read names the form the editor can apply: the change is per stream, not on the whole
     # matrix (issue #132, issue #200, review round 1).
-    entry = mhc.block_input_edit_targets(mixed, record=read)["by_block"][0]
+    entry = decided["by_block"][0]
     assert entry["stream_slices"] == [[0, 4], [4, 8]], entry
     assert entry["edit_form"].startswith("the rank-1 change is applied to each stream"), entry
     assert entry["row_width_named_by"], entry
-    # `editable` is the sublayer side, which this record says is not the same intervention as the hook here.
-    assert [name.split(".")[-1] for name in record["editable"]["attn"]] == ["o_proj", "o_proj"], record["editable"]
+    # `editable` is the sublayer side, which this record says is not the same intervention as the hook here. The
+    # block that names no mixer puts no sublayer the run can read, so the one block the run can name is read as one
+    # entry, not as the model's layer count (issue #144, issue #200).
+    assert [name.split(".")[-1] for name in decided["editable"]["attn"]] == ["o_proj"], decided["editable"]
 class MixerElsewhereBlock(nn.Module):
     """A block that names a linear module as its mixer but does not put the row out of that module's outputs
     (issue #200, review round 2)."""
