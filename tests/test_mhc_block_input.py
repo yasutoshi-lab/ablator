@@ -1552,7 +1552,7 @@ def test_the_probe_keeps_no_activation_for_the_batches_it_already_walked(tiny_mo
     no_probe = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
     assert no_probe["probe_forwards_read"] == 0, no_probe
     assert all(entry["path_read_at_the_probe"] is None for entry in no_probe["mixing_named_by"]), no_probe
-    assert "eval mode" in no_probe["probe_named_by"], no_probe["probe_named_by"]
+    assert "the mode the caller put" in no_probe["probe_named_by"], no_probe["probe_named_by"]
 
 
 class StochasticPathBlock(nn.Module):
@@ -1572,10 +1572,12 @@ class StochasticPathBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
-def test_the_probe_reads_the_pair_at_the_same_forward(tiny_model_and_tokenizer):
+def test_the_probe_reads_the_pair_at_the_mode_the_caller_put_with_the_same_draw(tiny_model_and_tokenizer):
     """The two sides of a comparison have to answer the same forward: a model left in training mode can put a
-    different mask on each call, and then a path that is the mean is read as not transmitting the change. The
-    probe runs the pair in eval mode and restores the mode the caller put (issue #200, review round 14)."""
+    different mask on each call, and then a path that is the mean is read as not transmitting the change. The probe
+    reads the pair at the mode the caller put, with the same random state put before each side, and puts the
+    caller's state back after it: an equivalence read at another mode than the run uses the model in cannot
+    authorize the edit the model carries (issue #200, review round 14, review round 20)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
     model.model.layers[0] = StochasticPathBlock(2, 4)
@@ -1584,6 +1586,15 @@ def test_the_probe_reads_the_pair_at_the_same_forward(tiny_model_and_tokenizer):
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["read_as_linear"] is True, probe
     assert model.training is True, model
+    assert read["probe_read_at_mode"].startswith("the mode the caller put on the model: training"), read
+    assert "at the mode the caller put" in probe["linearity_read_as"], probe
+    # The pair puts the caller's random state back after it, so the run's randomness is not consumed by the probe.
+    before = torch.get_rng_state()
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert torch.equal(torch.get_rng_state(), before), (torch.get_rng_state(), before)
+    # A run that reads no path does consume the randomness of the forward it walked.
+    mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2, probe=False)
+    assert not torch.equal(torch.get_rng_state(), before), torch.get_rng_state()
     # Without eval mode, the two sides answer different forwards and the pair is not read as the same change.
     seen: list[torch.Tensor] = []
     handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
@@ -1605,10 +1616,11 @@ def test_the_probe_reads_the_pair_at_the_same_forward(tiny_model_and_tokenizer):
     assert torch.allclose(seen[0], seen[1], atol=1e-9), seen
     model.train()
 
-def test_the_probe_restores_each_module_the_caller_put_in_another_mode(tiny_model_and_tokenizer):
-    """A model can carry mixed modes: a model in training mode with a module the caller set to eval. The probe
-    puts the pair on eval for the forward it runs and restores each module's own flag, so the first probe does not
-    change the model for the batches the run collects after it (issue #200, review round 14, review round 15)."""
+def test_the_probe_does_not_move_the_modules_the_caller_put_in_another_mode(tiny_model_and_tokenizer):
+    """A model can carry mixed modes: a model in training mode with a module the caller set to eval. The probe reads
+    the pair at each module's own mode, so it does not change the model for the batches the run collects after it,
+    and it answers the same draw on both sides from the state it puts before each side (issue #200, review round
+    14, review round 15, review round 20)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=2)
     model.model.layers[0] = StochasticPathBlock(2, 4)
@@ -1637,3 +1649,35 @@ def test_the_probe_restores_each_module_the_caller_put_in_another_mode(tiny_mode
         model(torch.tensor([[1, 2]]))
     handle.remove()
     assert all(torch.allclose(row, seen[0], atol=1e-9) for row in seen), seen
+    # The pair is read at each module's own mode with the same state put before each side, so the training module
+    # answers the same draw on both sides and the equivalence is still named.
+    for entry in read["mixing_named_by"]:
+        assert entry["path_read_at_the_probe"]["read_as_linear"] is True, entry
+    assert read["probe_read_at_mode"] == "training", read
+
+
+def test_a_record_put_at_one_mode_does_not_authorize_a_write_at_another(tiny_model_and_tokenizer):
+    """A path that answers the mean at the mode the run read it at can behave differently at another mode, so a
+    record put at eval does not authorize a write made while the model is in training mode, and the other way round
+    (issue #200, review round 14, review round 20)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = StochasticPathBlock(2, 4)
+    model.eval()
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["probe_read_at_mode"] == "eval", read
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"], read
+    model.train()
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "read the path at eval mode" in got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+    other = TinyMHCModel(layers=1)
+    other.model.layers[0] = StochasticPathBlock(2, 4)
+    other.train()
+    read = mhc.collect_block_inputs(other, tokenizer, _sets(), batch_size=2)
+    assert read["probe_read_at_mode"] == "training", read
+    other.eval()
+    got = mhc.apply_block_input_edit(other, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "read the path at training mode" in got["left_unwritten"][0]["mean"]["record_named_by"], got
