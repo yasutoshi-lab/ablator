@@ -389,12 +389,15 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
 @torch.no_grad()
 def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size: int = 8,
                          device: str | None = None, progress: Callable[[int, int], None] | None = None,
-                         probe: bool = True) -> dict[str, Any]:
+                         probe: bool = True, keep_positions: bool = False) -> dict[str, Any]:
     """The row each block's input norm is handed, at the final token position (issue #200).
 
     Returns `rows` of shape (blocks, items, hidden) in the order the blocks run, and the record of what was read.
     The row is the streams as the model put them into one, not a mean this run took. A block that puts no input
     norm contributes no row, so the row count is the blocks this mode read and not the blocks the model holds.
+
+    The probe reads every token position and names, per perturbation, the worst it read and the position that put
+    it. The dict per position is not kept unless the caller names `keep_positions` (issue #200, review round 19).
     """
     device = device or real_device(model)
     blocks = block_inputs(model)
@@ -486,11 +489,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     # undecided (issue #200, review round 7, review round 16). The pair is run in eval mode, and each module's own
     # mode is restored after it, so a stochastic layer cannot answer the pair differently (issue #200, review
     # round 14, review round 15).
+    block_order = [entry["index"] for entry in blocks]
     generator = torch.Generator().manual_seed(7)
     probe_pairs: dict[int, dict[int, dict[str, Any]]] = {entry["index"]: {} for entry in blocks}
     probe_undecided: dict[int, str | None] = {entry["index"]: None for entry in blocks}
     probe_forwards = 0
     probing = False
+
+    def place_of(entry) -> int:
+        return block_order.index(entry["index"])
 
     def rounding_at(eps: float, value: torch.Tensor, walked_before: int = 0) -> float:
         # The rounding the comparison can name grows with the blocks the change walked through before this one: the
@@ -572,21 +579,18 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
         base_mean = base.mean(dim=-2).to(torch.float32)
         names = ("all_positive", "mixed_sign", "doubled", "sign_flip")
-        positions_at: dict[int, dict[str, list[dict[str, Any]]]] = {entry["index"]: {} for entry in block_entries}
+        readings_at: dict[int, dict[str, dict[str, Any]]] = {entry["index"]: {} for entry in block_entries}
         for name in names:
             changes_by_block: dict[int, dict[int, torch.Tensor]] = {}
-            for place, entry in enumerate(block_entries):
+            for entry in block_entries:
                 saved = saved_by_block[entry["index"]]
                 eps = torch.finfo(precisions.get(entry["index"], torch.float32)).eps
                 row = per_block[entry["index"]][-1]
                 # The scale has to name both sides of the comparison: the row the norm is handed, and the answer
                 # the block puts, whose rounding is read at its own width (issue #200, review round 16).
-                rounding = max(rounding_at(eps, row[item], place) for item in range(row.shape[0]))
-                answer_rounding = max(rounding_at(eps, saved[item], place) for item in range(saved.shape[0]))
+                rounding = max(rounding_at(eps, row[item], place_of(entry)) for item in range(row.shape[0]))
+                answer_rounding = max(rounding_at(eps, saved[item], place_of(entry)) for item in range(saved.shape[0]))
                 rounding = max(rounding, answer_rounding)
-                # The perturbation is scaled so that the change the probe puts is larger than the rounding the
-                # model's precision puts at that row: a change under the rounding cannot be read as transmitting,
-                # and a genuine mean would be named as undecided (issue #200, review round 7, review round 16).
                 scale = max(1.0, 6.0 * rounding / max(1e-12, float(base_mean.norm())))
                 per_item = {}
                 for item in range(saved.shape[0]):
@@ -611,7 +615,21 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if moved_row is None or row_only is None:
                     continue
                 eps = torch.finfo(puts.get(key, torch.float32)).eps
-                positions = []
+                # The record keeps the aggregate the run read and the position that decided it, not a dict per
+                # position: a per-position retention over the whole prompt set is host memory the reading does not
+                # need, and the caller can name `keep_positions=True` to put the detail (issue #200, review round
+                # 12, review round 19).
+                read = {"perturbation": name, "signal_named": None, "positions_read": 0,
+                        # The pair is run once per perturbation per batch and read at every block the run can
+                        # interpret, so the cost does not grow with the block count (issue #200, review round 16).
+                        "probe_forwards_read": 2, "row_residual": None, "answer_residual": None,
+                        "tolerance_named": None, "rounding_named": None, "answer_rounding_named": None,
+                        "probe_can_name": True, "transmits_the_change": True, "consumer_can_name": True,
+                        "consumer_read_as": True, "propagated_nothing": True,
+                        "consumer_nothing_named": False, "consumer_can_name_nothing": False,
+                        "propagated_nothing_named": False,
+                        "decided_by_position": None, "consumer_decided_by_position": None,
+                        "read_at_each_position": [] if keep_positions else None}
                 for item in range(moved_row.shape[0]):
                     signal = float(changes_by_block[key][item].reshape(int(streams), int(hidden)).mean(dim=0).norm())
                     for pos in range(moved_row.shape[1]):
@@ -620,101 +638,109 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         tol = min(rounding, 0.2 * signal)
                         answer_residual = (float((moved_answer[item, pos] - answer_only[item, pos]).norm().detach())
                                            if moved_answer is not None and answer_only is not None else None)
-                        # The answer is read at the rounding its own width puts, and at the rounding accumulated
-                        # over the blocks the change walked through before this one (issue #200, review round 16).
                         answer_rounding = (rounding_at(eps, moved_answer[item, pos], place)
                                            if answer_residual is not None else None)
+                        consumer_tol = (min(answer_rounding, 0.2 * signal) if answer_rounding is not None else None)
                         # The consumer is read only when the two sides hand the norm the same row at that position:
                         # a path that does not transmit the change moves the block's answer for that reason, not
                         # because the module reaches somewhere else (issue #200, review round 8, review round 12).
-                        consumer_tol = (min(answer_rounding, 0.2 * signal) if answer_rounding is not None else None)
-                        positions.append({"item": item, "position": pos,
-                                          "row_residual": row_residual, "answer_residual": answer_residual,
-                                          "tolerance_named": tol, "rounding_named": rounding,
-                                          "answer_rounding_named": answer_rounding,
-                                          "consumer_tolerance_named": consumer_tol, "signal_named": signal,
-                                          "probe_can_name": rounding <= 0.2 * signal,
-                                          "transmits_the_change": row_residual <= tol,
-                                          "consumer_can_name": (answer_rounding <= 0.2 * signal
-                                                                if answer_rounding is not None else None),
-                                          "consumer_read_as": (answer_residual <= consumer_tol) if (row_residual <= tol
-                                                                                    and answer_residual is not None
-                                                                                    and consumer_tol is not None)
-                                          else None,
-                                          # The change put at this block reaches the blocks after it through this
-                                          # block's answer. An answer the two sides put the same put nothing into
-                                          # the next block's input, so a later reading is read as that later
-                                          # block's own path (issue #200, review round 17).
-                                          "propagated_nothing": (answer_residual <= answer_rounding)
-                                          if answer_rounding is not None and answer_residual is not None else None})
-                if positions:
-                    positions_at[key][name] = positions
+                        transmits = row_residual <= tol
+                        can_name = rounding <= 0.2 * signal
+                        consumer_can_name = (answer_rounding <= 0.2 * signal) if answer_rounding is not None else None
+                        consumer = (answer_residual <= consumer_tol) if (transmits and consumer_tol is not None
+                                                                        and answer_residual is not None) else None
+                        propagated = (answer_residual <= answer_rounding) if (answer_rounding is not None
+                                                                             and answer_residual is not None) else None
+                        if keep_positions:
+                            read["read_at_each_position"].append({"item": item, "position": pos,
+                                                                  "row_residual": row_residual,
+                                                                  "answer_residual": answer_residual,
+                                                                  "tolerance_named": tol, "rounding_named": rounding,
+                                                                  "answer_rounding_named": answer_rounding,
+                                                                  "consumer_tolerance_named": consumer_tol,
+                                                                  "signal_named": signal, "probe_can_name": can_name,
+                                                                  "transmits_the_change": transmits,
+                                                                  "consumer_can_name": consumer_can_name,
+                                                                  "consumer_read_as": consumer,
+                                                                  "propagated_nothing": propagated})
+                        if read["signal_named"] is None or signal < read["signal_named"]:
+                            read["signal_named"] = signal
+                        if read["row_residual"] is None or row_residual > read["row_residual"]:
+                            # The position that put the worst residual is the position that decided this reading.
+                            read["row_residual"] = row_residual
+                            read["decided_by_position"] = {"item": item, "position": pos,
+                                                           "tolerance_named": tol}
+                        if answer_residual is not None and (read["answer_residual"] is None
+                                                            or answer_residual > read["answer_residual"]):
+                            read["answer_residual"] = answer_residual
+                            read["consumer_decided_by_position"] = {"item": item, "position": pos,
+                                                                    "consumer_tolerance_named": consumer_tol}
+                        if read["tolerance_named"] is None or tol < read["tolerance_named"]:
+                            read["tolerance_named"] = tol
+                        if read["rounding_named"] is None or rounding > read["rounding_named"]:
+                            read["rounding_named"] = rounding
+                        if answer_rounding is not None and (read["answer_rounding_named"] is None
+                                                            or answer_rounding > read["answer_rounding_named"]):
+                            read["answer_rounding_named"] = answer_rounding
+                        read["positions_read"] += 1
+                        read["probe_can_name"] = read["probe_can_name"] and can_name
+                        read["transmits_the_change"] = read["transmits_the_change"] and transmits
+                        read["consumer_can_name"] = read["consumer_can_name"] and (consumer_can_name is not False)
+                        read["consumer_can_name_nothing"] = read["consumer_can_name_nothing"] or (
+                            consumer_can_name is None)
+                        # A position that names no consumer names nothing in the aggregate either, so the aggregate
+                        # does not read a missing decision as False (issue #200, review round 8, review round 12).
+                        read["consumer_read_as"] = read["consumer_read_as"] and (consumer is not False)
+                        read["consumer_nothing_named"] = read["consumer_nothing_named"] or (consumer is None)
+                        read["propagated_nothing"] = read["propagated_nothing"] and (propagated is not False)
+                        read["propagated_nothing_named"] = read["propagated_nothing_named"] or (propagated is None)
+                if read["positions_read"]:
+                    readings_at[key][name] = read
         for entry in block_entries:
             key = entry["index"]
-            readings = []
-            for name in names:
-                positions = positions_at[key].get(name)
-                if not positions:
-                    continue
-                readings.append({"perturbation": name,
-                                 "signal_named": min(value["signal_named"] for value in positions),
-                                 "positions_read": len(positions),
-                                 # The pair is run once per perturbation per batch and read at every block the run
-                                 # can interpret, so the cost does not grow with the block count (issue #200, review
-                                 # round 16).
-                                 "probe_forwards_read": 2,
-                                 "row_residual": max(value["row_residual"] for value in positions),
-                                 "answer_residual": max((value["answer_residual"] for value in positions
-                                                         if value["answer_residual"] is not None), default=None),
-                                 "tolerance_named": min(value["tolerance_named"] for value in positions),
-                                 "rounding_named": max(value["rounding_named"] for value in positions),
-                                 "probe_can_name": all(value["probe_can_name"] for value in positions),
-                                 "transmits_the_change": all(value["transmits_the_change"] for value in positions),
-                                 # A position where the two sides did not hand the norm the same row names no
-                                 # consumer, so the perturbation names nothing there instead of reading a missing
-                                 # decision as False (issue #200, review round 8, review round 12).
-                                 "consumer_read_as": (None if any(value["consumer_read_as"] is None
-                                                                  for value in positions)
-                                                     else all(value["consumer_read_as"] for value in positions)),
-                                 "consumer_can_name": (None if any(value["consumer_can_name"] is None
-                                                                   for value in positions)
-                                                       else all(value["consumer_can_name"] for value in positions)),
-                                 "answer_rounding_named": (None if all(value["answer_rounding_named"] is None
-                                                                       for value in positions)
-                                                           else max(value["answer_rounding_named"] for value in positions
-                                                                  if value["answer_rounding_named"] is not None)),
-                                 "propagated_nothing": (None if any(value["propagated_nothing"] is None
-                                                                    for value in positions)
-                                                        else all(value["propagated_nothing"] for value in positions)),
-                                 "read_at_each_position": positions})
-            if not readings:
+            parts = [readings_at[key][name] for name in names if readings_at[key].get(name)]
+            if not parts:
                 continue
+            for part in parts:
+                if part["consumer_nothing_named"]:
+                    part["consumer_read_as"] = None
+                if part["consumer_can_name_nothing"]:
+                    part["consumer_can_name"] = None
+                if part["propagated_nothing_named"]:
+                    part["propagated_nothing"] = None
             probe_pairs[key][number] = {"batch": number,
-                                        "perturbations_read": len(readings),
-                                        "positions_read": sum(part["positions_read"] for part in readings),
-                                        "probe_forwards_read": 2 * len(readings),
-                                        "row_residual": max(part["row_residual"] for part in readings),
-                                        "answer_residual": max((part["answer_residual"] for part in readings
+                                        "perturbations_read": len(parts),
+                                        "positions_read": sum(part["positions_read"] for part in parts),
+                                        "probe_forwards_read": 2 * len(parts),
+                                        "row_residual": max(part["row_residual"] for part in parts),
+                                        "answer_residual": max((part["answer_residual"] for part in parts
                                                                 if part["answer_residual"] is not None), default=None),
-                                        "tolerance_named": min(part["tolerance_named"] for part in readings),
-                                        "rounding_named": max(part["rounding_named"] for part in readings),
-                                        "signal_named": min(part["signal_named"] for part in readings),
-                                        "probe_can_name": all(part["probe_can_name"] for part in readings),
-                                        "transmits_the_change": all(part["transmits_the_change"] for part in readings),
-                                        "consumer_read_as": (None if any(part["consumer_read_as"] is None
-                                                                        for part in readings)
-                                                            else all(part["consumer_read_as"] for part in readings)),
-                                        "consumer_can_name": (None if any(part["consumer_can_name"] is None
-                                                                         for part in readings)
-                                                             else all(part["consumer_can_name"] for part in readings)),
-                                        "answer_rounding_named": (None if all(part["answer_rounding_named"] is None
-                                                                            for part in readings)
-                                                                else max(part["answer_rounding_named"] for part in readings
-                                                                       if part["answer_rounding_named"] is not None)),
-                                        "propagated_nothing": (None if any(part["propagated_nothing"] is None
-                                                                           for part in readings)
-                                                               else all(part["propagated_nothing"] for part in readings)),
-                                        "read_at_each_perturbation": readings}
+                                        "tolerance_named": min(part["tolerance_named"] for part in parts),
+                                        "rounding_named": max(part["rounding_named"] for part in parts),
+                                        "answer_rounding_named": max((part["answer_rounding_named"] for part in parts
+                                                                      if part["answer_rounding_named"] is not None),
+                                                                     default=None),
+                                        "signal_named": min(part["signal_named"] for part in parts),
+                                        "probe_can_name": all(part["probe_can_name"] for part in parts),
+                                        "transmits_the_change": all(part["transmits_the_change"] for part in parts),
+                                        "consumer_can_name": all(part["consumer_can_name"] for part in parts),
+                                        "consumer_read_as": all(part["consumer_read_as"] for part in parts),
+                                        "propagated_nothing": all(part["propagated_nothing"] for part in parts),
+                                        # The aggregate names the worst, and the position that put it is named, so
+                                        # which position decided the reading does not disappear into the aggregate
+                                        # (issue #200, review round 12, review round 19).
+                                        "decided_by_position": [
+                                            {"perturbation": part["perturbation"], "decided_by_position": part["decided_by_position"]}
+                                            for part in parts if part["row_residual"] == max(
+                                                p["row_residual"] for p in parts)],
+                                        "consumer_decided_by_position": [
+                                            {"perturbation": part["perturbation"],
+                                             "consumer_decided_by_position": part["consumer_decided_by_position"]}
+                                            for part in parts if part["answer_residual"] is not None and
+                                            part["answer_residual"] == max(
+                                                (p["answer_residual"] for p in parts if p["answer_residual"] is not None),
+                                                default=None)],
+                                        "read_at_each_perturbation": parts}
 
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
@@ -1030,7 +1056,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                            "at the row it is compared against, so a genuine mean at a low precision is not named "
                            "as undecided. A run that names `probe=False` reads no path and names no equivalence "
                            "(issue #200, review round 5, review round 6, review round 10, review round 12, review "
-                           "round 13, review round 14, review round 15, review round 16)."
+                           "round 13, review round 14, review round 15, review round 16, review round 19). The "
+                           "record puts the aggregate the run read at every position and the position that decided "
+                           "it; the per-position detail is put only when the caller names `keep_positions`, so a "
+                           "run on a long prompt set does not hold a Python object per position per item per "
+                           "perturbation per block (issue #200, review round 19)."
                            if prompt_set.prompts else "no prompt was collected, so the run put no probe"),
         "mixing_named_by": mixing_named_by,
     }
@@ -1334,6 +1364,14 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
             raise ValueError(f"the row the run handed for block {entry['index']} carries no norm, so the weight edit "
                              "at this position writes nothing. The rows are read before any weight, so no block "
                              "was written here (issue #97, issue #200, review round 10)")
+        # The width is read at this point too: a row that carries the wrong width is not a row the projection can
+        # be read as writing, and the call has to say so before it mutated an earlier block (issue #200, review
+        # round 19).
+        if hidden is not None and int(row.shape[0]) != int(hidden):
+            raise ValueError(f"the row the run handed for block {entry['index']} puts {row.shape[0]} numbers, not "
+                             f"the {hidden} the model names as its row width, so the projection cannot be read "
+                             "there. The rows are read before any weight, so no block was written here (issue #200, "
+                             "review round 19)")
         unit_rows[entry["index"]] = row / norm
 
     for entry in blocks:

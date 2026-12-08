@@ -1458,6 +1458,31 @@ def test_a_record_put_on_another_model_does_not_authorize_a_write(tiny_model_and
     assert "another mixer module" in entry2["mean"]["record_named_by"], entry2
 
 
+def test_a_row_that_carries_the_wrong_width_is_read_before_any_weight_is_written(tiny_model_and_tokenizer):
+    """A row that carries no norm is read before any weight is written. A row that carries a norm but the wrong
+    width is read at the same point: the projection cannot be read as writing it, and a call that raises at a
+    later block would leave the earlier block already mutated (issue #97, issue #200, review round 10, review round
+    19)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    wrong = torch.zeros((2, 8), dtype=torch.float64)
+    wrong[0, 0] = 1.0
+    before = [block.mixer.weight.clone() for block in model.model.layers]
+    try:
+        mhc.apply_block_input_edit(model, wrong, {0: 0.5, 1: 0.5}, record=read)
+        raise AssertionError("the run should raise on the row that carries no width the projection can read")
+    except ValueError as error:
+        assert "puts 8 numbers, not the 4" in str(error), error
+        assert "no block was written here" in str(error), error
+    assert torch.equal(model.model.layers[0].mixer.weight, before[0]), model.model.layers[0].mixer.weight
+    assert torch.equal(model.model.layers[1].mixer.weight, before[1]), model.model.layers[1].mixer.weight
+    # The record does not name a partial edit: nothing was written, so no block answers as the intervention the
+    # hook makes.
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5}, record=read)
+    assert len(got["written"]) == 2, got
+
+
 def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_and_tokenizer):
     """The weight edit writes the module's output at every token position, and the hook projects at every position
     it is handed, so the equivalence is not named from the final token alone. A block whose path answers as the
@@ -1467,7 +1492,7 @@ def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_
     model.model.layers[0] = PositionDependentPathBlock(2, 4)
     read = mhc.collect_block_inputs(model, tokenizer,
                                     PromptSet("p", ["the item the run read with more tokens than the first"]),
-                                    batch_size=2)
+                                    batch_size=2, keep_positions=True)
     entry = read["mixing_named_by"][0]
     # At the position the collector read, the sampled values answer as the mean, so the observation alone would
     # have named this block as a mixing.
@@ -1484,7 +1509,25 @@ def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_
     assert all(not part["transmits_the_change"] for part in parts), parts
     assert probe["read_as_linear"] is False, probe
     assert "at every position of every perturbation the probe put" in probe["read_as"], probe
+    # The aggregate names the worst, and the position that put it is named, so which position decided the reading
+    # does not disappear into the aggregate (issue #200, review round 12, review round 19).
+    for part in parts:
+        decided = part["decided_by_position"]
+        assert decided is not None and decided["position"] != last["position"], part
+        assert all(not value["transmits_the_change"] for value in part["read_at_each_position"]
+                   if value["position"] == decided["position"]), part
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
+
+    # Without the caller naming the detail, the record keeps the aggregate and the position that decided it, not a
+    # dict per position: a run on a long prompt set does not hold one object per position per item per
+    # perturbation per block (issue #200, review round 19).
+    kept_small = mhc.collect_block_inputs(model, tokenizer,
+                                          PromptSet("p", ["the item the run read with more tokens than the first"]),
+                                          batch_size=2)
+    parts = kept_small["mixing_named_by"][0]["path_read_at_the_probe"]["read_at_each_batch"][0][
+        "read_at_each_perturbation"]
+    assert all(part["read_at_each_position"] is None for part in parts), parts
+    assert all(part["positions_read"] > 1 for part in parts), parts
 def test_the_probe_keeps_no_activation_for_the_batches_it_already_walked(tiny_model_and_tokenizer):
     """The probe reads the path at the batch whose output it is reading, so nothing is held for the batches the
     run walked before it: the record keeps the numbers it read, not the activations behind them (issue #200,
@@ -1493,7 +1536,8 @@ def test_the_probe_keeps_no_activation_for_the_batches_it_already_walked(tiny_mo
     model = TinyMHCModel(layers=1)
     read = mhc.collect_block_inputs(model, tokenizer,
                                     PromptSet("p", ["the item the run read with more tokens than the first",
-                                                    "the second item the run read at another batch"]), batch_size=1)
+                                                    "the second item the run read at another batch"]), batch_size=1,
+                                    keep_positions=True)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["batches_read"] == 2, probe
     # Two batches, four changes, two sides each.
