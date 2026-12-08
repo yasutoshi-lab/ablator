@@ -24,11 +24,12 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import architecture_of, module_version  # noqa: E402
 try:
-    from adapter_record import (adapter_record, resolve_named_by, run_fields, run_inputs, run_tool,
-                          write_config, write_record)
+    from adapter_record import (abliterix_settings, adapter_record, resolve_named_by, run_fields, run_inputs, run_tool,
+                                settings_dir, write_config, write_record)
 except ImportError:
     from scripts.tool_adapters.adapter_record import (  # noqa: E402
-    adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, write_config, write_record)
+        abliterix_settings, adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, settings_dir,
+        write_config, write_record)
 
 STEERING_MODES = ("direct", "lora", "ega")
 
@@ -88,7 +89,10 @@ def main() -> None:
                             extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless)},
                                    "architecture_key": architecture_of(args.model, clone)})
 
-    conf = write_config(out_dir, settings, "json")
+    # The settings sit beside the pools, apart from the artifact dir the tool saves its model to, in the form
+    # the tool reads (issue #487).
+    conf = write_config(settings_dir(out_dir, Path(args.harmful).parent), abliterix_settings(settings, out_dir),
+                        "toml", name="abliterix_settings")
     try:
         sys.path.append(str(clone))
         tool_module = importlib.import_module("abliterix")
@@ -113,7 +117,7 @@ def main() -> None:
                                    "adapter put (issue #139, review round 2)")
     record["code_read_by_the_adapter"] = read_by
     record["config_file"] = str(conf["path"])
-    record["config_format"] = "json"
+    record["config_format"] = "toml"
     record["settings_file_named_by"] = ("the settings the adapter wrote, so the tool's own defaults were not read "
                                         "(issue #139)")
     record.update({"status": "ran" if run["ran"] else "not run",

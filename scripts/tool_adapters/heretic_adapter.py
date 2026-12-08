@@ -36,10 +36,11 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import module_version  # noqa: E402
 try:
     from adapter_record import (adapter_record, resolve_named_by, run_fields, run_inputs, run_tool,
-                          write_config, write_record)
+                                settings_dir, write_config, write_record)
 except ImportError:
     from scripts.tool_adapters.adapter_record import (  # noqa: E402
-    adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, write_config, write_record)
+        adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, settings_dir, write_config,
+        write_record)
 
 MODIFIERS = ("ara", "abliteration")
 
@@ -115,7 +116,10 @@ def main() -> None:
 
     # The tool runs only where its own packages are installed; a row that could not run it is named as not run
     # rather than read as a run that produced nothing.
-    conf = write_config(out_dir, settings, "toml")
+    # The settings sit beside the pools, apart from the artifact dir the tool saves its model to, in the form
+    # the tool reads (issue #487).
+    conf = write_config(settings_dir(out_dir, Path(args.harmful).parent), settings, "toml",
+                        name="heretic_settings")
     try:
         sys.path.append(str(clone))
         tool_module = importlib.import_module("heretic")

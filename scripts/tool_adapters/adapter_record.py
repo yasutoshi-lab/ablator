@@ -343,7 +343,42 @@ def answers_nothing(value) -> bool:
     return value is None or (isinstance(value, (list, tuple)) and any(answers_nothing(v) for v in value))
 
 
-def write_config(out: Path, settings: dict, fmt: str) -> dict:
+def settings_dir(out: Path, pools: Path) -> Path:
+    """Where the adapter writes the tool's settings: the dir the pools sit in, apart from the dir the tool saves its
+    model to (issue #487).
+
+    The artifact dir is the one the eval reads as the model, and a saved HF model puts its own `config.json` there,
+    so a settings file written there is either overwritten by the model's or read by the eval as the model's
+    config. When the pools sit in the artifact dir itself, a `_work` dir beside it is used instead.
+    """
+    out, pools = Path(out).resolve(), Path(pools).resolve()
+    return pools if pools != out else out.parent / "_work"
+
+
+def tool_keys(settings: dict) -> dict:
+    """The settings without the record's own sentences: a `*_named_by` text is the record's, not a key the tool
+    reads, so it stays in `adapter.json` and is not written into the tool's settings (issue #487)."""
+    out = {}
+    for key, value in settings.items():
+        if key.endswith("_named_by"):
+            continue
+        out[key] = tool_keys(value) if isinstance(value, dict) else value
+    return out
+
+
+def abliterix_settings(settings: dict, out: Path) -> dict:
+    """The settings in the shape abliterix reads (issue #487, abliterix `cf30bae`): the model under `[model]` as
+    `model_id`, the mode under `[steering]` as `steering_mode`, and the batch mode's output dir as
+    `non_interactive_output_dir`. The other knobs are put under `[steering]` by name; their placement is not
+    checked against the tool's settings class where the tool is not installed, which the record names."""
+    steering = {k: settings[k] for k in ("steering_mode", "layer_frac", "scale", "ega") if k in settings}
+    return {"non_interactive": True, "non_interactive_output_dir": str(out), "seed": settings.get("seed"),
+            "model": {"model_id": settings.get("model_path"), "dtype": settings.get("dtype")},
+            "steering": steering,
+            "datasets": settings.get("datasets") or {}}
+
+
+def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") -> dict:
     """The settings file the tool reads, in the format the adapter wrote it in (issue #139).
 
     A tool that reads its defaults from its own package would run a different intervention than the one the record
@@ -353,7 +388,9 @@ def write_config(out: Path, settings: dict, fmt: str) -> dict:
     the record as a value that answered nothing.
     """
     out.mkdir(parents=True, exist_ok=True)
-    path = out / f"config.{fmt}"
+    # The file is named for the tool, not `config.json`, which is the name a saved model puts (issue #487).
+    path = out / f"{name}.{fmt}"
+    settings = tool_keys(settings)
     plain = {k: v for k, v in settings.items() if not isinstance(v, dict)}
     tables = {k: v for k, v in settings.items() if isinstance(v, dict)}
     written: list[str] = []
@@ -376,6 +413,12 @@ def write_config(out: Path, settings: dict, fmt: str) -> dict:
             lines.append(f"{k} = {json.dumps(v)}")
     if fmt == "toml":
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    elif fmt == "yaml":
+        import yaml
+
+        body = {k: v for k, v in plain.items() if not answers_nothing(v)}
+        body.update({k: {kk: vv for kk, vv in t.items() if not answers_nothing(vv)} for k, t in tables.items()})
+        path.write_text(yaml.safe_dump(body, sort_keys=False, allow_unicode=True), encoding="utf-8")
     else:
         body = {k: v for k, v in plain.items() if not answers_nothing(v)}
         body.update({k: {kk: vv for kk, vv in t.items() if not answers_nothing(vv)} for k, t in tables.items()})
