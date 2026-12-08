@@ -912,7 +912,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # could not read: such a block still puts its answer into the input of the blocks after it, so a later
             # reading that passes cannot be read as that later block's own path unless this block put nothing
             # there (issue #200, review round 17).
-            prefix_ok = prefix_ok and own_reading[key] and put_nothing[key]
+            prefix_ok = prefix_ok and (own_reading[key] or put_nothing.get(key, False))
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
     # instead of failing on the concatenation (issue #200, review round 5).
