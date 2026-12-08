@@ -95,7 +95,7 @@ def test_abliterix_names_the_steering_mode_it_asked_for_not_the_default():
     assert "left EGA off" in moe["ega_named_by"] and "was not used" in moe["ega_named_by"]
     asked = abliterix_adapter.settings_for(argparse.Namespace(steering_mode="direct", ega="on", layer_frac=0.6,
                                                               scale=1.0), is_moe=True)
-    assert "EGA reaches them" in asked["ega_named_by"]
+    assert "EGA can reach" in asked["ega_named_by"]
     inherited = abliterix_adapter.settings_for(argparse.Namespace(steering_mode="lora", ega="off",
                                                                   layer_frac=0.6, scale=1.0), is_moe=True)
     assert "not the mode ablator asked" in inherited["steering_mode_named_by"]

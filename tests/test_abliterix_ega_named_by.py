@@ -23,8 +23,8 @@ def _args(ega="off", mode="direct"):
 
 
 @pytest.mark.parametrize("args, is_moe, part", [
-    (_args(ega="on"), True, "EGA reaches them"),
-    (_args(mode="ega"), True, "EGA reaches them"),
+    (_args(ega="on"), True, "EGA can reach"),
+    (_args(mode="ega"), True, "EGA can reach"),
     (_args(ega="on"), False, "did not run the tool"),
     (_args(mode="ega"), False, "did not run the tool"),
     (_args(ega="on"), None, "could not be read"),
@@ -59,3 +59,10 @@ def test_ega_on_a_dense_model_is_not_run(tmp_path, monkeypatch, capsys):
     assert exit_info.value.code == 1
     record = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert record["status"] == "not run" and "did not run the tool" in record["read_as"]
+
+
+def test_the_expert_count_is_read_under_every_key_and_on_the_text_block():
+    """review round 1: DeepSeek puts the count as `n_routed_experts`, and a wrapper puts it on its text block."""
+    assert abliterix_adapter.is_moe_in({"n_routed_experts": 64})
+    assert abliterix_adapter.is_moe_in({"text_config": {"num_experts": 8}})
+    assert not abliterix_adapter.is_moe_in({"hidden_size": 8, "text_config": {"hidden_size": 8}})

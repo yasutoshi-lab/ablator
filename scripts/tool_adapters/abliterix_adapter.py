@@ -48,7 +48,8 @@ def ega_named_by(args: argparse.Namespace, is_moe: bool | None) -> str:
     """
     if ega_asked(args):
         if is_moe:
-            return "the call asked for EGA and the model has expert modules, so EGA reaches them (issue #132, #507)"
+            return ("the call asked for EGA and the model has expert modules EGA can reach; whether the tool ran is "
+                    "named by the record's status (issue #132, #507)")
         if is_moe is None:
             return ("the call asked for EGA, but the model's config could not be read, so whether the model has "
                     "expert modules EGA can reach is not known (issue #507)")
@@ -79,6 +80,22 @@ def settings_for(args: argparse.Namespace, is_moe: bool | None) -> dict:
     }
 
 
+# The keys the families put the routed expert count under: the ones `expert_count_from` reads, and DeepSeek's
+# `n_routed_experts`, which the backend's reading takes too (issue #507, review round 1).
+EXPERT_COUNT_KEYS = ("num_experts", "n_experts", "num_local_experts", "n_routed_experts")
+
+
+def is_moe_in(config) -> bool:
+    """Whether a config puts a routed expert count, on its top block or on the text block a wrapper puts."""
+    from ablator.edit.weights import config_blocks
+
+    for _, block in config_blocks(config):
+        for key in EXPERT_COUNT_KEYS:
+            if (block.get(key) if isinstance(block, dict) else getattr(block, key, None)):
+                return True
+    return False
+
+
 def is_moe_of(model: str) -> bool | None:
     """Whether the model has expert modules, or None when its config could not be read (issue #507)."""
     try:
@@ -86,8 +103,7 @@ def is_moe_of(model: str) -> bool | None:
         config = AutoConfig.from_pretrained(model)
     except Exception:
         return None
-    return bool(getattr(config, "num_experts", None) or getattr(config, "n_experts", None)
-                or getattr(config, "num_local_experts", None))
+    return is_moe_in(config)
 
 
 def main() -> None:
