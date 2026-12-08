@@ -394,9 +394,9 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
     hook.remove()
     change1 = seen[1] - reference[1]
     want1 = -float((reference[1] * per_block[1]).sum().detach()) * per_block[1]
-    other1 = -float((reference[1] * per_block[0]).sum()) * per_block[0]
+    other1 = -float((reference[1] * per_block[0]).sum().detach()) * per_block[0]
     assert torch.allclose(change1, want1, atol=1e-6), (change1, want1)
-    if abs(float((reference[1] * per_block[0]).sum())) > 1e-6:
+    if abs(float((reference[1] * per_block[0]).sum().detach())) > 1e-6:
         assert not torch.allclose(change1, other1, atol=1e-6), (change1, other1)
 
     # Block 0 alone is read. Block 1 read nothing, so its change is only what reached it from block 0, and that is
@@ -409,7 +409,7 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
         handle.remove()
     hook.remove()
     change0 = seen[0] - reference[0]
-    want0 = -float((reference[0] * per_block[0]).sum()) * per_block[0]
+    want0 = -float((reference[0] * per_block[0]).sum().detach()) * per_block[0]
     assert torch.allclose(change0, want0, atol=1e-6), (change0, want0)
     changed_through_block_1 = seen[1] - reference[1]
     assert not torch.allclose(changed_through_block_1, change0, atol=1e-6), (changed_through_block_1, change0)
