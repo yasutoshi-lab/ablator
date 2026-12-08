@@ -255,9 +255,10 @@ def pair_ids(node) -> set[int]:
     return found
 
 
-def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> set[int]:
+def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None,
+                           put_back: set[tuple[int, int]] | None = None) -> set[int]:
     """Put the run's copy back at the object the model carries, and answer the objects it put at (issue #200, review
-    round 24, review round 42, review round 45, review round 46, review round 49, review round 50).
+    round 24, review round 42, review round 45, review round 46, review round 49, review round 50, review round 52).
 
     The contents are put at the objects, not at the names, so a model that reads the same object under another name
     keeps it. A part the run read as its own pair is put back at its own identity, so a reference the caller holds
@@ -267,12 +268,22 @@ def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> se
     carries, and a name the probe removed at a dict or at an object is put back at that name. A tuple is put back at
     the objects inside it, because the run cannot write the tuple itself (issue #200, review round 44, review round
     50).
+
+    The walk keeps its own record of the pairs it put at, apart from the comparison's record of the pairs it read:
+    a part the comparison read is not read as a part the walk already put back, so a nested container the probe
+    moved is put back at its own object instead of being left with the probe's move (issue #200, review round 52).
     """
     if seen is None:
         seen = set()
+    if put_back is None:
+        put_back = set()
     obj, copies, children = node
+    pair = (id(obj), id(copies))
+    if pair in put_back:
+        return set()
     if not contents_differ(obj, copies, seen):
         return set()
+    put_back.add(pair)
     put_at = {id(obj)}
     if isinstance(obj, torch.Tensor):
         obj.copy_(copies)
@@ -284,7 +295,7 @@ def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> se
                     obj[index] = child[0]
                 else:
                     obj.append(child[0])
-                put_at |= put_pair_at_its_object(child, seen)
+                put_at |= put_pair_at_its_object(child, seen, put_back)
             elif index < len(obj):
                 if contents_differ(obj[index], value, seen):
                     obj[index] = value
@@ -298,7 +309,7 @@ def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> se
             child = children.get(key)
             if child is not None:
                 obj[key] = child[0]
-                put_at |= put_pair_at_its_object(child, seen)
+                put_at |= put_pair_at_its_object(child, seen, put_back)
             elif key in obj:
                 if contents_differ(obj[key], value, seen):
                     obj[key] = value
@@ -313,7 +324,7 @@ def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> se
         for index, value in enumerate(copies):
             child = children.get(index)
             if child is not None:
-                put_at |= put_pair_at_its_object(child, seen)
+                put_at |= put_pair_at_its_object(child, seen, put_back)
     elif hasattr(obj, "__dict__"):
         for key in set(obj.__dict__) - set(copies.__dict__):
             del obj.__dict__[key]
@@ -321,7 +332,7 @@ def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> se
             child = children.get(key)
             if child is not None:
                 obj.__dict__[key] = child[0]
-                put_at |= put_pair_at_its_object(child, seen)
+                put_at |= put_pair_at_its_object(child, seen, put_back)
             elif key in obj.__dict__:
                 if contents_differ(obj.__dict__[key], value, seen):
                     obj.__dict__[key] = value

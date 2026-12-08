@@ -4236,3 +4236,48 @@ def test_a_submodule_the_call_carries_that_the_record_put_no_value_for_is_not_re
     del block.shift
     same = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert same["written"], same
+
+
+class NestedRecordBlock(nn.Module):
+    """The forward moves a part inside a container the run read, so the comparison reads the pair at the parent's
+    own copy and the walk puts the part back at the pair recorded under it (issue #200, review round 42, review
+    round 52)."""
+
+    def __init__(self, streams: int, hidden: int, store: dict):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.store = store
+        self.calls = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.calls += 1
+        if self.calls > 1:
+            self.store["counts"].append(2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_the_restore_walk_keeps_its_own_record_of_the_pairs_it_put_at(tiny_model_and_tokenizer):
+    """A part the comparison read at the parent's copy is not the pair the walk puts back at the part's own copy,
+    so a nested container the probe moved is put back at the object the run read it at. The walk keeps its own
+    record of the pairs it put at, apart from the comparison's record of the pairs it read (issue #200, review
+    round 42, review round 52)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    inner = [1]
+    store = {"counts": inner}
+    block = NestedRecordBlock(2, 4, store)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    node = mhc.snapshot_pairs(store)
+    # The pair the comparison read at the parent's own copy is not the pair the walk put at, so the walk does not
+    # read the nested part as already put back (issue #200, review round 52).
+    assert node[1]["counts"] is not node[2]["counts"][1], node
+    assert inner == [1] and store["counts"] is inner, (inner, store)
+    put_back = read["probe_state_put_back"]
+    # A nested part is named at the name the container the run read carries it at (issue #200, review round 42,
+    # review round 45).
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.store"], put_back
