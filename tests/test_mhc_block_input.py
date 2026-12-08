@@ -2998,3 +2998,168 @@ def test_an_embedding_row_the_record_named_is_mapped_before_the_count_is_read_as
         assert "row 0 is not read as the embedding row here either" in str(error), str(error)
     else:
         raise AssertionError("the run read a row for a block the record put none, through an embedding row it put")
+
+
+class AttributeStateBlock(nn.Module):
+    """A block whose forward moves the Python state it carries outside its registered buffers: a counter the run
+    can put back as a binding, and a list the forward mutates in place, which the run can only put back at the
+    object the model carries (issue #200, review round 39)."""
+
+    def __init__(self, streams: int, hidden: int, shared: list | None = None):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.counter = 0
+        self.lines = shared if shared is not None else []
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        # The forward puts its own state, so a probe that does not put it back changes the model for the batches it
+        # walks after (issue #200, review round 39).
+        self.counter += 1
+        self.lines.append(self.counter)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class MutableCell:
+    """An object the run cannot read as contents it can copy back, so a forward that changed it is named as state
+    the probe can leave (issue #200, review round 39)."""
+
+    def __init__(self):
+        self.value = 0
+
+
+class CellStateBlock(AttributeStateBlock):
+    def __init__(self, streams: int, hidden: int, cell: MutableCell):
+        super().__init__(streams, hidden)
+        self.cell = cell
+
+    def forward(self, x):
+        out = super().forward(x)
+        self.cell.value += 1
+        return out
+
+
+class GetattrStateBlock(AttributeStateBlock):
+    """The module answers an attribute through `__getattr__`, so there is no instance attribute for the run to read
+    at the name it puts, and nothing can be put back for it (issue #200, review round 39)."""
+
+    def __getattr__(self, name):
+        if name == "flag":
+            return True
+        # The module still answers its own parts the way nn.Module does, so the run can read the norm the block
+        # names (issue #200, review round 39).
+        return nn.Module.__getattr__(self, name)
+
+    def forward(self, x):
+        out = super().forward(x)
+        if self.flag:
+            self.counter += 1
+        return out
+
+
+def test_the_probe_put_back_the_python_state_the_forward_moved(tiny_model_and_tokenizer):
+    """The probe runs eight forwards per perturbation per batch. Restoring the random state and the registered
+    buffers does not restore a counter or a list the forward moved, so the later batches and the model after the
+    collection follow paths they would not have followed without probing (issue #200, review round 21, review round
+    22, review round 39)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    prompts = _sets()
+
+    def build():
+        model = TinyMHCModel(layers=2)
+        blocks = [AttributeStateBlock(2, 4, []) for _ in range(2)]
+        for index, block in enumerate(blocks):
+            model.model.layers[index] = block
+        return model, blocks
+
+    probed_model, probed_blocks = build()
+    read = mhc.collect_block_inputs(probed_model, tokenizer, prompts, batch_size=2)
+    plain_model, plain_blocks = build()
+    mhc.collect_block_inputs(plain_model, tokenizer, prompts, batch_size=2, probe=False)
+
+    # The collection forward is the state the run puts back: the probe's own forwards do not leave their counters
+    # moved for the model after the collection (issue #200, review round 39).
+    assert [block.counter for block in probed_blocks] == [block.counter for block in plain_blocks], \
+        ([block.counter for block in probed_blocks], [block.counter for block in plain_blocks])
+    assert [block.counter for block in probed_blocks] == [1, 1], [block.counter for block in probed_blocks]
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["bindings_put_back"]) == ["model.layers.0.counter", "model.layers.1.counter"], put_back
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.lines", "model.layers.1.lines"], \
+        put_back
+    # The model's own config is an object the run cannot read as contents it can put back, so the run names the
+    # model as one it cannot read as safely probed, and does not assume the put-back (issue #200, review round 39).
+    assert put_back["read_as_not_put_back"] == [".config"], put_back
+    assert put_back["answered_through_getattr"] == [] and put_back["named_no_state_before_the_probe"] == [] and \
+        put_back["aliases_read_at_the_same_object"] == [], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is False, put_back
+
+
+def test_a_container_the_probe_put_is_read_at_the_object_the_model_carries(tiny_model_and_tokenizer):
+    """Two blocks hold the same list under two names. The contents are put back at the object, so both modules keep
+    the same reference and the run names the alias instead of replacing it with a copy (issue #200, review round
+    24, review round 39)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    shared: list = []
+    model = TinyMHCModel(layers=2)
+    first = AttributeStateBlock(2, 4, shared)
+    second = AttributeStateBlock(2, 4, shared)
+    model.model.layers[0] = first
+    model.model.layers[1] = second
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward put one line per block, and the probe's forwards put more at the same object: the run
+    # put back the contents the collection left, and names the object as read at both names (issue #200, review
+    # round 39).
+    assert len(shared) == 2, shared
+    assert first.lines is shared and second.lines is shared, (first.lines, second.lines)
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.lines",
+                                                                    "model.layers.1.lines"], put_back
+    assert len(put_back["aliases_read_at_the_same_object"]) == 2, put_back
+    alias = put_back["aliases_read_at_the_same_object"]
+    assert sorted(entry["object"] for entry in alias) == ["model.layers.0.lines", "model.layers.1.lines"], alias
+    assert all(len(entry["also_read_at"]) == 1 for entry in alias), alias
+
+
+def test_a_forward_that_moves_an_object_the_run_cannot_copy_is_named_as_not_put_back(tiny_model_and_tokenizer):
+    """A counter inside a custom object is not read as contents the run can put back, so the model is named as a
+    model the run cannot read as safely probed, and the reading is put instead of an assumption (issue #200,
+    review round 39)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    cell = MutableCell()
+    block = CellStateBlock(2, 4, cell)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    assert cell.value == 1 + 8, cell.value                  # the collection forward plus the probe's forwards
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["read_as_not_put_back"]) == [".config", "model.layers.0.cell"], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is False, put_back
+    assert "cannot be put back by a binding" in put_back["read_at"], put_back
+
+
+def test_a_module_that_answers_through_getattr_is_named_as_state_the_run_cannot_put_back(
+        tiny_model_and_tokenizer):
+    """The run reads the state at the instance dict each module carries. A module that answers an attribute through
+    `__getattr__` has no instance attribute there, so the run names it instead of reading it as put back (issue
+    #200, review round 39)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = GetattrStateBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The root model answers through nn.Module's own lookup, so only the block that defines `__getattr__` is named
+    # (issue #200, review round 39).
+    assert read["probe_state_put_back"]["answered_through_getattr"] == ["model.layers.0"], read
+    assert read["probe_state_put_back"]["probe_can_be_read_as_put_back"] is False, read
+    # The counter the block still carries in its instance dict is put back at the name the run read it on: the
+    # collection forward put two moves on it (one through the block's own path and one at the flag the module
+    # answers through `__getattr__`), and the probe's eight forwards are not left on the model after it
+    # (issue #200, review round 39).
+    assert block.counter == 2, block.counter
+    assert "model.layers.0.counter" in read["probe_state_put_back"]["bindings_put_back"], read

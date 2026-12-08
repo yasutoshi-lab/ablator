@@ -18,10 +18,15 @@ named by the record rather than assumed.
 
 from __future__ import annotations
 
+import copy
 from typing import Any, Callable
 
 import torch
 import torch.nn as nn
+
+# A value of these kinds cannot be changed in place, so the only state a forward can put at a name is the binding
+# itself (issue #200, review round 39).
+IMMUTABLE_STATE = (int, float, bool, str, bytes, complex, tuple, frozenset, type(None))
 
 from ..data import PromptSet
 from ..edit.weights import (find_edit_modules, hidden_size_from, hyper_connection_streams, project_out_rows,
@@ -667,6 +672,22 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     probe_undecided: dict[int, str | None] = {entry["index"]: None for entry in blocks}
     probe_forwards = 0
     probing = False
+    # A forward can change the Python state a module carries besides its registered buffers: a counter, a flag that
+    # decides which path runs, a cached value. Putting back the random state and the buffers does not put that back,
+    # so the run reads the state the collection left at each module and puts it back after the probe. A binding is
+    # put back by re-binding the name; the contents of a container are put back at the object the model carries, so
+    # a module that holds the same container under another name keeps that reference; an object the forward mutated
+    # in place, and a module that answers an attribute through `__getattr__`, cannot be put back by a binding and is
+    # named as what the run read (issue #200, review round 21, review round 22, review round 24, review round 39).
+    state_not_read = object()
+    non_buffer_state: dict[str, Any] = {
+        "bindings_put_back": [],
+        "contents_put_back_at_the_object": [],
+        "read_as_not_put_back": [],
+        "named_no_state_before_the_probe": [],
+        "answered_through_getattr": [],
+        "aliases_read_at_the_same_object": [],
+    }
 
     def place_of(entry) -> int:
         return block_order.index(entry["index"])
@@ -796,6 +817,27 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         buffer_state = {module: {name: value.clone() for name, value in module._buffers.items()
                                  if isinstance(value, torch.Tensor)}
                         for module in model.modules() if module._buffers}
+        # The state the collection left at each module's own attributes, read before the probe runs: the random
+        # state and the registered buffers are not the whole state a forward can move (issue #200, review round 39).
+        attribute_state: dict[tuple[str, nn.Module], dict[str, Any]] = {}
+        for path, module in model.named_modules():
+            if type(module).__getattr__ is not nn.Module.__getattr__:
+                # An attribute this module answers through `__getattr__` has no instance dict entry, so the run can
+                # only read what the dict carries: the module is named, and the run does not read the names it
+                # answers that way as put back (issue #200, review round 39).
+                non_buffer_state["answered_through_getattr"].append(path or type(module).__name__)
+            named = {}
+            for key, value in module.__dict__.items():
+                if key.startswith("_"):
+                    continue
+                if isinstance(value, (list, dict, set)):
+                    named[key] = (value, copy.copy(value))
+                elif isinstance(value, torch.Tensor):
+                    named[key] = (value, value.clone())
+                else:
+                    named[key] = (value, value)
+            if named:
+                attribute_state[(path, module)] = named
         try:
             base = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
             base_mean = base.mean(dim=-2).to(torch.float32)
@@ -985,6 +1027,62 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             torch.set_rng_state(probe_state)
             if probe_cuda_states is not None:
                 torch.cuda.set_rng_state_all(probe_cuda_states)
+            # The state the collection left at the modules' own attributes is put back after the probe. A binding is
+            # put back by re-binding the name; the contents of a container or a tensor are put back at the object
+            # the model carries, so a module that holds the same object under another name keeps that reference. An
+            # object the forward mutated in place, where neither a binding nor a copy puts it back, is named as what
+            # the run read (issue #200, review round 21, review round 22, review round 24, review round 39).
+            # The contents are compared before anything is put back, so a model that reads the same object at two
+            # names is read at both, and the put-back is made at the object instead of at one name's copy (issue
+            # #200, review round 24, review round 39).
+            contents: dict[int, tuple[Any, Any, list[str]]] = {}
+            bindings: list[tuple[str, str, Any, nn.Module]] = []
+            for (path, module), named in attribute_state.items():
+                for key, (original, snapshot) in named.items():
+                    current = module.__dict__.get(key, state_not_read)
+                    if current is state_not_read:
+                        # The name the collection left is gone: the run cannot put back a state it never read as
+                        # there, so the probe's put is named instead (issue #200, review round 39).
+                        non_buffer_state["named_no_state_before_the_probe"].append(f"{path}.{key}")
+                        continue
+                    if current is not original:
+                        bindings.append((path, key, original, module))
+                        continue
+                    if isinstance(original, torch.Tensor):
+                        differs = not torch.equal(original, snapshot)
+                    elif isinstance(original, (list, dict, set)):
+                        differs = original != snapshot
+                    else:
+                        differs = False
+                    if differs:
+                        entry = contents.get(id(original))
+                        name = f"{path}.{key}"
+                        if entry is None:
+                            contents[id(original)] = (original, snapshot, [name])
+                        else:
+                            entry[2].append(name)
+                    elif not isinstance(original, IMMUTABLE_STATE):
+                        # A mutable object the run cannot read as contents (a module, a custom object) is not put
+                        # back by a binding when the forward changed what it carries: the run names it as the state
+                        # the probe can leave (issue #200, review round 39).
+                        non_buffer_state["read_as_not_put_back"].append(f"{path}.{key}")
+
+            for object_id, (original, snapshot, names) in contents.items():
+                if isinstance(original, torch.Tensor):
+                    original.copy_(snapshot)
+                elif isinstance(original, list):
+                    original[:] = snapshot
+                else:
+                    original.clear()
+                    original.update(snapshot)
+                for name in names:
+                    non_buffer_state["contents_put_back_at_the_object"].append(name)
+                    if len(names) > 1:
+                        non_buffer_state["aliases_read_at_the_same_object"].append(
+                            {"object": name, "also_read_at": [other for other in names if other != name]})
+            for path, key, original, module in bindings:
+                module.__dict__[key] = original
+                non_buffer_state["bindings_put_back"].append(f"{path}.{key}")
 
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
@@ -1506,6 +1604,31 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                   "authorize a write here, because the path it read is the path that model put, "
                                   "not the path this model puts (issue #200, review round 12)"),
         "probe_forwards_read": probe_forwards,
+        "probe_state_put_back": {
+            "read_at": ("the state the collection left is put back after the probe's forwards: the random state, "
+                        "the registered buffers, and the attributes each module carries in its own instance dict. "
+                        "A binding is put back by re-binding the name, and the contents of a container or a tensor "
+                        "are put back at the object the model carries, so a module that holds the same object under "
+                        "another name, or a reference to it, keeps that reference and not a copy the probe put in "
+                        "its place. A mutable object the run cannot read as contents, and a module that answers an "
+                        "attribute through `__getattr__`, cannot be put back by a binding, so they are named as "
+                        "state the probe can leave. A model the run read no state on is named as put back by "
+                        "nothing: the run does not read it as a model it enforced (issue #200, review round 21, "
+                        "review round 22, review round 24, review round 39)."),
+            "bindings_put_back": non_buffer_state["bindings_put_back"],
+            "contents_put_back_at_the_object": non_buffer_state["contents_put_back_at_the_object"],
+            "read_as_not_put_back": non_buffer_state["read_as_not_put_back"],
+            "named_no_state_before_the_probe": non_buffer_state["named_no_state_before_the_probe"],
+            "answered_through_getattr": non_buffer_state["answered_through_getattr"],
+            "aliases_read_at_the_same_object": non_buffer_state["aliases_read_at_the_same_object"],
+            "probe_can_be_read_as_put_back": not (non_buffer_state["read_as_not_put_back"]
+                                                  or non_buffer_state["answered_through_getattr"]
+                                                  or non_buffer_state["named_no_state_before_the_probe"]),
+            "named_by": ("the run read the state at the instance dict each module carries, not through "
+                         "`__getattr__`, so a module that answers an attribute that way is not read as put back. "
+                         "The reading names the models the run can read as safely probed, and does not assume a "
+                         "model it cannot put back (issue #200, review round 39)."),
+        },
         "probe_named_by": ("the path between the module and the mean is read by putting a change on each stream's "
                            "output and reading what reaches the norm, at every token position of every batch the "
                            "run walked, at the batch whose output the probe reads, so no activation is held for "
