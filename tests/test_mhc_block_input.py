@@ -4021,3 +4021,122 @@ class HolderBlock(nn.Module):
         row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
         self.holder.step += 1
         return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class RemovedKeyBlock(nn.Module):
+    """The forward removes a name the run read at a dict, so the put-back has nothing to compare at that name. The
+    value the run read is put back at the name the run read it at, so a later side does not run against the state
+    an earlier side left (issue #200, review round 46, review round 50)."""
+
+    def __init__(self, streams: int, hidden: int, store: dict):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.store = store
+        self.calls = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.calls += 1
+        if self.calls > 1 and "scalar" in self.store:
+            self.store.pop("scalar")
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class RemovedAttrCell:
+    pass
+
+
+class RemovedAttrBlock(nn.Module):
+    """The forward removes an attribute of an object whose state is its instance dict, so the put-back has nothing
+    to compare at that name (issue #200, review round 43, review round 50)."""
+
+    def __init__(self, streams: int, hidden: int, cell):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.cell = cell
+        self.calls = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.calls += 1
+        if self.calls > 1 and "scalar" in self.cell.__dict__:
+            self.cell.__dict__.pop("scalar")
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class DeletedMutableBlock(nn.Module):
+    """The forward moves a part inside a mutable attribute and then removes the attribute itself. Re-binding the
+    name alone keeps the probe's move inside the object, so the run puts the contents back at the object as well
+    (issue #200, review round 39, review round 40, review round 50)."""
+
+    def __init__(self, streams: int, hidden: int, state: dict):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.state = state
+        self.calls = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.calls += 1
+        if self.calls > 1:
+            self.state["counts"].append(2)
+            del self.state
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_an_immutable_dict_name_the_probe_removed_is_put_back_at_the_name_the_run_read(tiny_model_and_tokenizer):
+    """A name the probe removed at a dict leaves nothing to compare, so the run puts the value the record read back
+    at that name; without it the dict is left without the name the run read, and the next side runs against the
+    state an earlier side left (issue #200, review round 46, review round 50)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    store = {"counts": [0], "scalar": 5}
+    block = RemovedKeyBlock(2, 4, store)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    assert store == {"counts": [0], "scalar": 5}, store
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.store"], put_back
+
+
+def test_an_attribute_of_an_object_the_probe_removed_is_put_back_at_the_name_the_run_read(tiny_model_and_tokenizer):
+    """The same reading is made at an object whose state is its instance dict: a name the probe removed there is
+    put back at the name the run read it at, so the object the caller holds carries the state the collection left
+    (issue #200, review round 43, review round 50)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    cell = RemovedAttrCell()
+    cell.counts = [0]
+    cell.scalar = 5
+    block = RemovedAttrBlock(2, 4, cell)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    assert cell.counts == [0] and cell.scalar == 5, cell.__dict__
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.cell"], put_back
+
+
+def test_a_mutable_attribute_the_probe_deleted_is_put_back_at_the_object_and_named(tiny_model_and_tokenizer):
+    """A module attribute the probe deleted is put back at the name, and the contents the probe moved inside the
+    object the run read are put back at that object, so the reading names the deletion at both keys and a later
+    side does not run against the state an earlier side left (issue #200, review round 39, review round 40,
+    review round 42, review round 50)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    state = {"counts": [1]}
+    block = DeletedMutableBlock(2, 4, state)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    assert block.__dict__.get("state") is state and state["counts"] == [1], state
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["read_as_no_state_before_the_probe"]) == ["model.layers.0.state"], put_back
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.state"], put_back

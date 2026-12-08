@@ -185,11 +185,12 @@ def slots_of(value) -> list:
 
 def snapshot_pairs(value, seen: set[int] | None = None):
     """The object the model carries, the run's copy of it, and the slots that point at the parts recorded under it
-    (issue #200, review round 42, review round 45, review round 46).
+    (issue #200, review round 42, review round 45, review round 46, review round 50).
 
     The tree is kept so a nested mutable object is put back at its own identity instead of being replaced by the
     copy, and so a part the probe removed is put back at the slot the run read it at instead of reached at an index
-    the container no longer carries. None when the value has no copy the run can put back.
+    the container no longer carries, or at the name a dict or an object no longer carries. None when the value has
+    no copy the run can put back.
     """
     if seen is None:
         seen = set()
@@ -256,15 +257,16 @@ def pair_ids(node) -> set[int]:
 
 def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> set[int]:
     """Put the run's copy back at the object the model carries, and answer the objects it put at (issue #200, review
-    round 24, review round 42, review round 45, review round 46, review round 49).
+    round 24, review round 42, review round 45, review round 46, review round 49, review round 50).
 
     The contents are put at the objects, not at the names, so a model that reads the same object under another name
     keeps it. A part the run read as its own pair is put back at its own identity, so a reference the caller holds
     outside the container keeps that object instead of the copy the run put in its place. A slot that points back at
     a pair the run already read is kept as the object it carries, so a cycle is not replaced by the copy. A slot the
     probe removed is put back at the slot the run read it at, not reached at an index the container no longer
-    carries. A tuple is put back at the objects inside it, because the run cannot write the tuple itself (issue #200,
-    review round 44).
+    carries, and a name the probe removed at a dict or at an object is put back at that name. A tuple is put back at
+    the objects inside it, because the run cannot write the tuple itself (issue #200, review round 44, review round
+    50).
     """
     if seen is None:
         seen = set()
@@ -297,7 +299,12 @@ def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> se
             if child is not None:
                 obj[key] = child[0]
                 put_at |= put_pair_at_its_object(child, seen)
-            elif key in obj and contents_differ(obj[key], value, seen):
+            elif key in obj:
+                if contents_differ(obj[key], value, seen):
+                    obj[key] = value
+            else:
+                # A name the probe removed at the container leaves nothing to compare, so the value the run read is
+                # put back at the name the run read it at (issue #200, review round 46, review round 50).
                 obj[key] = value
     elif isinstance(obj, set):
         obj.clear()
@@ -315,7 +322,12 @@ def put_pair_at_its_object(node, seen: set[tuple[int, int]] | None = None) -> se
             if child is not None:
                 obj.__dict__[key] = child[0]
                 put_at |= put_pair_at_its_object(child, seen)
-            elif key in obj.__dict__ and contents_differ(obj.__dict__[key], value, seen):
+            elif key in obj.__dict__:
+                if contents_differ(obj.__dict__[key], value, seen):
+                    obj.__dict__[key] = value
+            else:
+                # An attribute the probe removed at the object leaves nothing to compare, so the value the run read
+                # is put back at the name the run read it at (issue #200, review round 46, review round 50).
                 obj.__dict__[key] = value
     return put_at
 
@@ -986,23 +998,25 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             for key, (original, snapshot, kind, pairs) in named.items():
                 name = f"{path}.{key}"
                 current = module.__dict__.get(key, state_not_read)
-                if current is state_not_read:
+                gone = current is state_not_read
+                if gone:
                     # The name the collection left is gone: the run cannot read the probe's deletion as a state it
-                    # put back, so the reading names it and the name is put back at the value the run read
-                    # (issue #200, review round 39, review round 40).
+                    # put back, so the reading names it, the name is put back at the value the run read, and the
+                    # contents the probe moved inside that value are put back at the object too, so the next side
+                    # does not run against the state an earlier side left (issue #200, review round 39, review
+                    # round 40, review round 50).
                     non_buffer_state["read_as_no_state_before_the_probe"].add(name)
                     module.__dict__[key] = original
-                    continue
                 if kind == "not_put_back" or kind == "unavailable":
                     # A state the run cannot copy has no copy to put back, so the name is read as unavailable and
                     # nothing is put at it (issue #200, review round 44, review round 45).
                     continue
                 if kind != "contents":
-                    if current is not original:
+                    if not gone and current is not original:
                         non_buffer_state["bindings_put_back"].add(name)
                         module.__dict__[key] = original
                     continue
-                if current is not original:
+                if not gone and current is not original:
                     non_buffer_state["bindings_put_back"].add(name)
                     module.__dict__[key] = original
                 # The contents are read at the objects the collection left, not at the objects this call carries:
@@ -2015,7 +2029,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         "read as its own pair is put back at that part's identity, not replaced by the copy, so a "
                         "reference the caller holds outside the container keeps the object the collection left, and "
                         "a part the probe removed is put back at the slot the run read it at instead of reached at "
-                        "an index the container no longer carries. A buffer a forward registered after the "
+                        "an index the container no longer carries, and a name the probe removed at a dict or at an "
+                        "object is put back at that name. A module attribute the probe removed is put back at the "
+                        "value the run read, and the contents the probe moved inside that value are put back at the "
+                        "object, so such a name is read at `read_as_no_state_before_the_probe` and at "
+                        "`contents_put_back_at_the_object` together, and a later side does not run against the state "
+                        "an earlier side left. A buffer a forward registered after the "
                         "collection left has no state the run read at its name, so the run puts nothing there and "
                         "names it at `buffers_read_as_no_state_before_the_probe`, so a later side does not run "
                         "against a buffer an earlier side left. A buffer name a forward replaced with another "
@@ -2025,7 +2044,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         "named as unavailable at `read_as_unavailable`, is not read as a state the run puts, and "
                         "the pair is not run at that batch (issue #200, review round 21, review round 22, review "
                         "round 24, review round 39, review round 40, review round 42, review round 44, review "
-                        "round 45, review round 46, review round 49)."),
+                        "round 45, review round 46, review round 49, review round 50)."),
             "state_put_before_each_side": non_buffer_state["state_put_before_each_side"],
             "bindings_put_back": sorted(non_buffer_state["bindings_put_back"]),
             "contents_put_back_at_the_object": sorted(non_buffer_state["contents_put_back_at_the_object"]),
