@@ -1331,7 +1331,7 @@ def test_the_probe_reads_the_path_at_every_position_the_edit_reaches(tiny_model_
     assert all(not value["transmits_the_change"] for value in earlier), positions
     assert all(not part["transmits_the_change"] for part in parts), parts
     assert probe["read_as_linear"] is False, probe
-    assert "at every token position of every batch" in probe["read_as"], probe
+    assert "at every position of every perturbation the probe put" in probe["read_as"], probe
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
 def test_the_probe_keeps_no_input_on_the_side_the_forward_ran_on(tiny_model_and_tokenizer):
     """The batches the probe re-runs are kept on the CPU, and only when the run probes: kept where the forward ran,
