@@ -380,8 +380,10 @@ class AblationHook:
                 # and Qwen3.5-MoE) answers one row per token, not per item. The clamp reads items and positions, so
                 # the rows are put back as `(B, T, H)` for the reading and the change is put back on the shape the
                 # module answered (issue #470).
+                # The scalar control reads no direction, so it keeps its scaled-identity reading below whatever the
+                # module reads (PR #516 review round 2).
                 if self.clamp is not None and (self.clamp.projection_form == "clamped" or self.clamp.fires()) \
-                        and classify_expert(str(module_name)) == "routed":
+                        and r_local.dim() != 0 and classify_expert(str(module_name)) == "routed":
                     # A routed expert receives only the tokens its router picked, laid out with no batch or position
                     # axis, so its rows cannot be read as items: the clamp and the decision are named as not read on
                     # it and the module answers as it came (PR #516 review round 1).

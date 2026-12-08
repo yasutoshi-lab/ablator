@@ -811,3 +811,37 @@ def test_a_routed_expert_is_named_as_not_read_and_left_as_it_answered():
     named = [e for e in reading.not_read if e.get("module") == "layers.0.mlp.experts.0.down_proj"]
     assert len(named) == 1 and "routed expert" in named[0]["read_as"]
     assert reading.state == {}
+
+
+def test_the_scalar_control_on_a_routed_expert_keeps_its_scaled_identity():
+    """The scalar control reads no direction, so a routed expert keeps the scaled identity under a clamp
+    (PR #516 review round 2). A one-layer model of width 4 with one Linear per expert, on the CPU."""
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    from ablator.hooks import AblationHook
+
+    torch.manual_seed(0)
+    model = nn.Module()
+    model.config = SimpleNamespace(model_type="qwen3_moe", num_experts=1, hidden_size=4, num_hidden_layers=1)
+    layer, mlp, experts, one = nn.Module(), nn.Module(), nn.Module(), nn.Module()
+    one.down_proj = nn.Linear(4, 4)
+    setattr(experts, "0", one)
+    mlp.experts = experts
+    layer.mlp = mlp
+    model.layers = nn.ModuleList([layer])
+    reading = ClampReading(fire_above=0.0)
+    hook = AblationHook(model, [0], torch.tensor(0.5), {0: 1.0}, clamp=reading, moe_experts="all", normalize=False)
+    hook.attach()
+    try:
+        reading.reset("harmful", ["p1", "p2"])
+        reading.open_batch(2)
+        picked = torch.randn(4, 4)
+        expert = model.layers[0].mlp.experts.get_submodule("0").down_proj
+        with torch.no_grad():
+            plain = torch.nn.functional.linear(picked, expert.weight, expert.bias)
+            answered = expert(picked)
+    finally:
+        hook.remove()
+    assert torch.allclose(answered, plain - 0.25 * plain)
