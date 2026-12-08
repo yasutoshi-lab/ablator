@@ -672,6 +672,9 @@ class ResidualStreamHook:
         # The floor the run named is a level, so it is read through the clamp path; a run that named neither a
         # clamp nor a floor keeps the fast path and measures nothing (issue #152, review round 1).
         self.clamp = clamp if clamp is not None else (ClampReading() if self.floor is None else None)
+        # Whether the level the clamp reads is the floor. A clamp the caller put takes precedence over the floor, so
+        # the record names the floor only when the clamp was built from it (issue #504, review round 1).
+        self.clamp_from_floor = clamp is None and self.floor is not None
         if self.floor is not None and self.clamp is None:
             # The floor the run named directly is the level the clamp reads from. It is not a number a percentile
             # answered, so the record keeps it as the value the run put (issue #152).
@@ -817,10 +820,15 @@ class ResidualStreamHook:
         entry = self.clamp.record()
         entry["read_at"] = "the residual the decoder layer put, at inference time only"
         entry["weights_written"] = False
-        # The level is the floor the run named, or none; the hook keeps no other attribute for it (issue #504).
-        entry["level_named_by"] = ("the floor the run named, so only the part past it was taken out"
-                                   if self.floor is not None else
-                                   "the run named no floor, so the level is the one the clamp reading put")
+        # The level is the floor the run named only when the clamp was built from it; a clamp the caller put is
+        # read as put, even when a floor was named next to it (issue #504, review round 1).
+        if self.clamp_from_floor:
+            entry["level_named_by"] = "the floor the run named, so only the part past it was taken out"
+        elif self.floor is not None:
+            entry["level_named_by"] = ("the run named a floor and put a clamp reading; the clamp reading was used, so "
+                                       "the form and the level are the ones it put, not the floor")
+        else:
+            entry["level_named_by"] = "the run named no floor, so the level is the one the clamp reading put"
         entry["fired_layers"] = {str(l): int(self.fired.get(l, 0)) for l in sorted(self.layer_indices)}
         return entry
 
