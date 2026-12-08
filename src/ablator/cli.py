@@ -1987,6 +1987,38 @@ def final_rows_by_layer(result: dict, searcher_rows: dict | None) -> dict | None
     return searcher_rows
 
 
+def parse_exclude_layers(text: str | None) -> list[int] | None:
+    """The layers `--exclude-layers` names, as a comma list of layer numbers (issue #500).
+
+    A part that is not a whole number is named in the error, so a call that wrote `1;2` or `1-3` is told which part
+    could not be read before any model is loaded.
+    """
+    layers: list[int] = []
+    for part in (text or "").split(","):
+        if not part.strip():
+            continue
+        try:
+            layer = int(part.strip())
+        except ValueError:
+            raise ValueError(f"--exclude-layers part {part.strip()!r} is not a layer number; the flag takes a comma "
+                             "list of layer numbers such as 1,2,3 (issue #500)") from None
+        if layer < 0:
+            # A negative number is outside every model, so it is refused before the layer count is read: a config
+            # that cannot be read before the load would otherwise leave it to be found after two loads (review
+            # round 1).
+            raise ValueError(f"--exclude-layers part {part.strip()!r} is negative; the numbers are 0-based layer "
+                             "indices and a negative one is not read from the end (issue #500)")
+        layers.append(layer)
+    return layers or None
+
+
+def exclude_layers_outside(layers: list[int] | None, num_layers: int | None) -> list[int]:
+    """The named layers the model does not have: a negative number is not read from the end (issue #500)."""
+    if not layers or num_layers is None:
+        return []
+    return sorted({i for i in layers if i < 0 or i >= num_layers})
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -2017,6 +2049,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if getattr(args, "direction_mode", None) == "search" and not getattr(args, "shape_trials", 0):
         print("REFUSED: --direction-mode search puts the mode into the shape space, and the run searches no shape "
               "(--shape-trials 0), so no mode would be searched (issue #499)")
+        return 2
+
+    # The layer list is read before the model is loaded, so a part that is not a layer number stops the call before
+    # two loads (issue #500).
+    try:
+        parse_exclude_layers(getattr(args, "exclude_layers", None))
+    except ValueError as err:
+        print(f"REFUSED: {err}")
         return 2
 
     # The routing artifact is read after the search, so a path that holds no artifact is refused before any model
@@ -2120,6 +2160,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
         return 1
     base_record, load_revision = pinned
 
+    # The layer count is in the config, so a layer the model does not have is refused before the weights are read.
+    # A config that cannot be read here is checked again once the model is loaded (issue #500).
+    named_exclusions = parse_exclude_layers(getattr(args, "exclude_layers", None))
+    if named_exclusions:
+        try:
+            from transformers import AutoConfig
+
+            config_layers = layer_count_from(AutoConfig.from_pretrained(args.model, revision=load_revision))[0]
+        except Exception:  # noqa: BLE001 - the check runs again after the load
+            config_layers = None
+        outside = exclude_layers_outside(named_exclusions, config_layers)
+        if outside:
+            print(f"REFUSED: --exclude-layers names {outside}, which the model ({config_layers} layers, 0 to "
+                  f"{config_layers - 1}) does not have; a negative number is not read from the end (issue #500)")
+            return 2
+
     base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     model, _ = load_model_and_tokenizer(args.model, load_revision,
                                         device=args.edited_device or args.device)
@@ -2197,7 +2253,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
                          "count as nothing put, not as a count of zero (issue #209)")
     # The layers the call took out of the edit set (issue #140). A name the call put is not a layer the shape
     # reached at zero, and a layer the model does not have is not an exclusion.
-    excluded = [int(part) for part in (args.exclude_layers or "").split(",") if part.strip()] or None
+    excluded = parse_exclude_layers(args.exclude_layers)
+    outside = exclude_layers_outside(excluded, num_layers)
+    if outside:
+        print(f"REFUSED: --exclude-layers names {outside}, which the model ({num_layers} layers, 0 to "
+              f"{num_layers - 1}) does not have; a negative number is not read from the end (issue #500)")
+        return 2
     # The points an earlier run measured, put on the sampler before this run draws (issue #142).
     seeded: list[dict] = []
     seed_named_by = None
@@ -7705,7 +7766,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "named no floor read no floor, which is not a floor every layer sat on (issue #140)")
     p.add_argument("--exclude-layers", default=None,
                    help="layers to take out of the edit set, as a comma list. An excluded layer is not a layer "
-                        "that measured zero strength: the run read nothing on it (issue #140)")
+                        "that measured zero strength: the run read nothing on it (issue #140). The numbers are "
+                        "0-based layer indices; a negative number or one past the last layer is refused before the "
+                        "model is loaded, not read from the end (issue #500)")
     p.add_argument("--direction-mode", choices=list(ACQUISITIONS) + ["search"], default=None,
                    help="how the run takes the direction it edits with. `search` puts the mode into the shape "
                         "space; a named mode is fixed by the call and is not in the space (issue #140)")
