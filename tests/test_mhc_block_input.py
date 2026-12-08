@@ -86,7 +86,10 @@ def _edit_each_stream_sub_block(mixer, row, alpha):
             # The module's weight is read as (out, in), so the rank-1 change the projection answers is the row
             # against the row the weight already carries (issue #200, issue #132).
             sub = mixer.weight[stream * width:(stream + 1) * width, :]
-            sub.copy_(sub - alpha * torch.outer(row, sub.T @ row).to(sub.dtype))
+            # The weight is read in the dtype it carries, so the same arithmetic the hook runs is read here in
+            # that dtype. The two paths are compared at the rounding they share (issue #204, issue #200).
+            r = row.to(sub.dtype)
+            sub.copy_(sub - alpha * torch.outer(r, sub.T @ r))
 
 
 def test_the_row_read_is_the_mixing_the_model_put_not_a_mean_the_run_took(tiny_model_and_tokenizer):
@@ -151,7 +154,7 @@ def test_the_hook_at_the_row_and_the_weight_edit_write_the_same_number(tiny_mode
         same(torch.tensor([[1, 2]]))
     finally:
         handle.remove()
-    assert torch.allclose(hooked, seen[0], atol=1e-9), (hooked, seen[0])
+    assert torch.allclose(hooked, seen[0], atol=1e-6), (hooked, seen[0])
 
     record = mhc.block_input_edit_targets(model)
     assert record["same_intervention_as_the_hook_at_the_block_input"] is True, record
