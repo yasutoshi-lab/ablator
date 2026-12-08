@@ -532,13 +532,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     def probe_at_batch(block_entry, inputs, saved: torch.Tensor, number: int) -> dict[str, Any] | None:
         nonlocal probing
         probing = True
+        base_change = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
         perturbations = {
             "all_positive": {item: base_change.reshape(-1).abs() for item in range(saved.shape[0])},
             "mixed_sign": {item: base_change.reshape(-1) for item in range(saved.shape[0])},
             "doubled": {item: base_change.reshape(-1) * 2.0 for item in range(saved.shape[0])},
             "sign_flip": {item: -2.0 * saved[item].mean(dim=0) for item in range(saved.shape[0])},
         }
-        base_change = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
         per_perturbation = []
         for name, changes in perturbations.items():
             moved_row, moved_answer, precision = probe_one(block_entry, inputs, changes, True)
