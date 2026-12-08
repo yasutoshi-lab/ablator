@@ -82,7 +82,7 @@ from .acquire import acquire
 from .kernel import excluded_layers, kernel_weights as make_kernel, shape_reading
 from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_input_side, resolve_gammas,
-                      refuse_input_gain_modules, hidden_size_from, _layer_index,
+                      refuse_input_gain_modules, hidden_size_from, _layer_index, _decoder_layer_number,
                       _hook_owner, _plain_weights_map)
 from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
