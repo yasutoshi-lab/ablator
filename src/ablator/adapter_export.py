@@ -119,7 +119,10 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
                     # The pair the merged path writes on the input side is `B A` with `B = -alpha W diag(g) r` and
                     # `A = r / g`, the same term `edit_one_tensor` writes (issue #508). The gain `gamma` above is the
                     # post-norm gain the output side passes, so it is not read here.
-                    g = input_gain.to(compute)
+                    # The gain and the weight can sit on different devices on a device-mapped model, so the gain is
+                    # put on the device this pair computes on as well as on its precision (issue #508, review round
+                    # 7).
+                    g = input_gain.to(device=read_on.device, dtype=compute)
                     inv = safe_gain(g)
                     # The gain is put on the columns of the base this pass reads, not of the stored weight: a later
                     # pass builds its term on the weight the previous pass left, so a pair that read the original `W`

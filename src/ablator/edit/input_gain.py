@@ -260,19 +260,30 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
     named: dict[str, str] = {}
     side: dict[str, str] = {}
 
+    # A layer that receives `hidden_states` as a keyword argument hands the pre-hook an empty positional tuple, so
+    # the tensor has to be read from the keywords as well. A check that saw no tensor on one side names the path as
+    # not read instead of naming it as a path that matched (issue #508, review round 7).
+    def side_tensor(args, kwargs):
+        if args:
+            first = args[0]
+            if isinstance(first, torch.Tensor):
+                return first
+        got = (kwargs or {}).get("hidden_states")
+        return got if isinstance(got, torch.Tensor) else None
+
     def catch_norm(key: str):
-        def hook(_m, _i, output):
+        def hook(_m, args, kwargs, output):
             seen_norm[key] = output if isinstance(output, torch.Tensor) else None
         return hook
 
     def catch_layer_input(layer_path: str):
-        def hook(_m, inputs):
-            seen_layer[layer_path] = inputs[0] if inputs else None
+        def hook(_m, args, kwargs):
+            seen_layer[layer_path] = side_tensor(args, kwargs)
         return hook
 
     def catch_input(module_name: str):
-        def hook(_m, inputs):
-            seen_input[module_name] = inputs[0] if inputs else None
+        def hook(_m, args, kwargs):
+            seen_input[module_name] = side_tensor(args, kwargs)
         return hook
 
     for module_name, (layer_path, norm_name) in checks.items():
@@ -288,8 +299,8 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
         if norm_name is None:
             named[module_name] = f"layer:{layer_path}"
             side[module_name] = f"layer {layer_path} was handed"
-            handles.append(layer.register_forward_pre_hook(catch_layer_input(layer_path)))
-            handles.append(module.register_forward_pre_hook(catch_input(module_name)))
+            handles.append(layer.register_forward_pre_hook(catch_layer_input(layer_path), with_kwargs=True))
+            handles.append(module.register_forward_pre_hook(catch_input(module_name), with_kwargs=True))
             continue
         norm = getattr(layer, norm_name, None)
         if norm is None:
@@ -298,8 +309,8 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
         key = f"{layer_path}.{norm_name}"
         named[module_name] = key
         side[module_name] = f"norm {key} answered"
-        handles.append(norm.register_forward_hook(catch_norm(key)))
-        handles.append(module.register_forward_pre_hook(catch_input(module_name)))
+        handles.append(norm.register_forward_hook(catch_norm(key), with_kwargs=True))
+        handles.append(module.register_forward_pre_hook(catch_input(module_name), with_kwargs=True))
 
     if handles:
         # The probe is put on the device the model holds its parameters on, so a model resident on a card is not run
@@ -693,6 +704,10 @@ def project_in_columns(W: torch.Tensor, r: torch.Tensor, alpha: float,
     from .weights import GAIN_BLOCK, projection_compute_dtype, safe_gain
 
     dtype = projection_compute_dtype(W, gain)
+    if gain is not None:
+        # The gain can be read on a device the weight is not mapped to, so it is put on the device the projection
+        # writes on as well as on the precision it computes in (issue #508, review round 7).
+        gain = gain.to(device=W.device, dtype=dtype)
     if gain is None:
         # The formula issue #144 wrote, read through the same function the other paths use.
         from .weights import project_out_columns

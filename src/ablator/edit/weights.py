@@ -524,18 +524,26 @@ def refuse_empty_input_side(modules: dict) -> None:
                      f"width. Projections left out: {left_out[:6]} (issue #485)")
 
 
-def refuse_input_gain_modules(modules: dict) -> None:
+def refuse_input_gain_modules(modules: dict, can_edit: set[str] | None = None) -> None:
     """Raise when the run read the input side under `auto` and the classification refused a module it named (issue
     #508).
 
     A run that named `ignore` runs the formula issue #144 wrote for comparison, so it is not refused here: the
     record names the mode the flag put, and a refused reading is named as the classification's decision, not as an
     edit that ran on a gain it could not read.
+
+    `can_edit` names the modules the run can put an input strength on. A module outside that set writes nothing, so
+    its refused reading is named in the record without stopping a run that edits the output side only (issue #508,
+    review round 7). None means every module the classification named can be edited.
     """
     block = modules.get("input_gain") or {}
     refused = block.get("refused") or {}
     if not refused:
         return
+    if can_edit is not None:
+        refused = {n: r for n, r in refused.items() if n in can_edit}
+        if not refused:
+            return
     names = sorted(refused)
     raise ValueError("the run read the input side under `auto`, and the classification refused "
                      f"{len(names)} module(s) it named ({', '.join(names[:6])}): {refused[names[0]]} (issue #508)")

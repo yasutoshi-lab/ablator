@@ -322,8 +322,20 @@ class StrengthSearch:
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
         refuse_empty_input_side(self.modules)
         # A module the classification refused stops the run before any trial, so a strength the search would pick is
-        # not recorded on a module the edit cannot read (issue #508).
-        refuse_input_gain_modules(self.modules)
+        # not recorded on a module the edit cannot read (issue #508). A module the run cannot put an input strength on
+        # writes nothing there: the input side at zero, or a layer the caller took out of the edit set, is not read as
+        # a module the edit would have read, so its refused reading is named in the record without stopping an
+        # output-only intervention (issue #508, review round 7).
+        # `self.num_layers` is read after this point, so the caller's own list names the layers this run took out of
+        # the edit set here. A module on one of them writes nothing, so its refused reading cannot stop a run that
+        # puts no strength on it (issue #508, review round 7).
+        excluded_here = {int(x) for x in (exclude_layers or [])}
+        can_edit = None
+        if self.targets == "out+qkv":
+            can_edit = (set() if self.alpha_in is not None and float(self.alpha_in) == 0.0 else
+                        {n for n in ((self.modules.get("input_gain") or {}).get("refused") or {})
+                         if _decoder_layer_number(n) not in excluded_here})
+        refuse_input_gain_modules(self.modules, can_edit)
         # The gains are taken from the classification `find_edit_modules` just read, including the path check it ran,
         # so a trial does not run the formula on a second reading that never verified the path (issue #508, review
         # round 4).
