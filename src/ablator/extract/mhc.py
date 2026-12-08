@@ -19,6 +19,7 @@ named by the record rather than assumed.
 from __future__ import annotations
 
 import copy
+import inspect
 from typing import Any, Callable
 
 import torch
@@ -154,75 +155,138 @@ def copy_state(value):
         return CANNOT_BE_COPIED
 
 
-def parts_of(value) -> list:
-    """The parts a container carries, in the order the run reads them (issue #200, review round 42, review
-    round 45).
+def slots_of(value) -> list:
+    """The slots a container carries, in the order the run reads them (issue #200, review round 42, review
+    round 45, review round 46).
 
     A set's elements have to be hashable, so they are not objects the run can put back at, and a tuple cannot be
     written at, so its parts are read at their own objects.
     """
     if isinstance(value, (list, tuple)):
-        return list(value)
+        return list(enumerate(value))
     if isinstance(value, dict):
-        return list(value.values())
-    return list(getattr(value, "__dict__", {}).values())
+        return list(value.items())
+    return list(getattr(value, "__dict__", {}).items())
 
 
-def snapshot_pairs(value, seen: set[int] | None = None) -> list[tuple[Any, Any]] | None:
-    """The object the model carries and the run's copy of it, for each mutable part reachable from `value` (issue
-    #200, review round 42, review round 45).
+def snapshot_pairs(value, seen: set[int] | None = None):
+    """The object the model carries, the run's copy of it, and the slots that point at the parts recorded under it
+    (issue #200, review round 42, review round 45, review round 46).
 
-    The pairs are kept so a nested mutable object is put back at its own identity instead of being replaced by the
-    copy: a reference the caller holds outside the container keeps that object, and the put-back is the state the
-    collection left at it. None when a part cannot be copied.
+    The tree is kept so a nested mutable object is put back at its own identity instead of being replaced by the
+    copy, and so a part the probe removed is put back at the slot the run read it at instead of reached at an index
+    the container no longer carries. None when the value has no copy the run can put back.
     """
     if seen is None:
         seen = set()
     if id(value) in seen or not mutable_part(value):
-        return []
+        return None
     seen.add(id(value))
     copies = copy_state(value)
     if copies is CANNOT_BE_COPIED:
         return None
-    pairs = [(value, copies)]
-    for part in parts_of(value):
-        inner = snapshot_pairs(part, seen)
-        if inner is None:
-            return None
-        pairs.extend(inner)
-    return pairs
+    node = (value, copies, {})
+    for slot, part in slots_of(value):
+        child = snapshot_pairs(part, seen)
+        if child is not None:
+            node[2][slot] = child
+    return node
 
 
-def put_contents_at_the_object(obj, copies, recorded: set[int]) -> None:
-    """The contents are put at the object the model carries, not at the name, so a model that reads the same object
-    under another name keeps it (issue #200, review round 24, review round 42). A tuple is put back at the objects
-    inside it, because the run cannot write the tuple itself (issue #200, review round 44). A part the run read as
-    its own pair is put back at its own identity, so a reference the caller holds outside the container keeps that
-    object instead of the copy the run put in its place (issue #200, review round 42, review round 45)."""
+def the_input_argument(module, args, kwargs):
+    """The tensor the module is handed as its input, and the slot the caller put it at (issue #200, review round
+    46).
+
+    A block can call its norm with the input as a keyword, so a hook that reads only the first positional slot sees
+    an empty tuple and applies nothing while the record names the block as acted on. The name the module's own
+    forward puts the input at is read from its signature when the run can read it, and the first tensor the keyword
+    call carries is used when it cannot. None when the call carries no input the run can read.
+    """
+    if args:
+        return args[0], None
+    try:
+        name = next(iter(inspect.signature(module.forward).parameters))
+    except (TypeError, ValueError, StopIteration):
+        name = "input"
+    value = kwargs.get(name)
+    if value is None:
+        for candidate in kwargs.values():
+            if isinstance(candidate, torch.Tensor):
+                return candidate, None
+        return None, None
+    return value, name
+
+
+def put_input_at_the_slot(args, kwargs, value, slot) -> tuple:
+    """The changed input is put in the form the caller handed it in, so a keyword call is not read as a positional
+    one (issue #200, review round 46). A keyword-aware hook answers both forms, so the pair is put as the call that
+    handed the input, not as a positional call the run invented."""
+    if slot is None:
+        return ((value,) + tuple(args[1:]), kwargs)
+    return (args, {**kwargs, slot: value})
+
+
+def pair_ids(node) -> set[int]:
+    """The objects the run read as its own pair under `node`, the node itself included (issue #200, review round
+    42, review round 46)."""
+    found = {id(node[0])}
+    for child in node[2].values():
+        found |= pair_ids(child)
+    return found
+
+
+def put_pair_at_its_object(node) -> set[int]:
+    """Put the run's copy back at the object the model carries, and answer the objects it put at (issue #200, review
+    round 24, review round 42, review round 45, review round 46).
+
+    The contents are put at the objects, not at the names, so a model that reads the same object under another name
+    keeps it. A part the run read as its own pair is put back at its own identity, so a reference the caller holds
+    outside the container keeps that object instead of the copy the run put in its place. A slot the probe removed is
+    put back at the slot the run read it at, not reached at an index the container no longer carries. A tuple is put
+    back at the objects inside it, because the run cannot write the tuple itself (issue #200, review round 44).
+    """
+    obj, copies, children = node
+    if not contents_differ(obj, copies):
+        return set()
+    put_at = {id(obj)}
     if isinstance(obj, torch.Tensor):
         obj.copy_(copies)
     elif isinstance(obj, list):
-        del obj[len(copies):]
         for index, value in enumerate(copies):
-            if index < len(obj) and id(obj[index]) in recorded:
-                continue
-            obj[index] = value
+            child = children.get(index)
+            target = child[0] if child is not None else value
+            if index < len(obj):
+                obj[index] = target
+            else:
+                obj.append(target)
+            if child is not None:
+                put_at |= put_pair_at_its_object(child)
+        del obj[len(copies):]
     elif isinstance(obj, dict):
         for key in set(obj) - set(copies):
             del obj[key]
         for key, value in copies.items():
-            if key in obj and id(obj[key]) in recorded:
-                continue
-            obj[key] = value
+            child = children.get(key)
+            obj[key] = child[0] if child is not None else value
+            if child is not None:
+                put_at |= put_pair_at_its_object(child)
     elif isinstance(obj, set):
         obj.clear()
         obj.update(copies)
     elif isinstance(obj, tuple):
-        for part, part_copies in zip(obj, copies):
-            if id(part) in recorded:
-                put_contents_at_the_object(part, part_copies, recorded)
+        for index, value in enumerate(copies):
+            child = children.get(index)
+            if child is not None:
+                put_at |= put_pair_at_its_object(child)
     elif hasattr(obj, "__dict__"):
-        put_contents_at_the_object(obj.__dict__, copies.__dict__, recorded)
+        for key in set(obj.__dict__) - set(copies.__dict__):
+            del obj.__dict__[key]
+        for key, value in copies.__dict__.items():
+            child = children.get(key)
+            obj.__dict__[key] = child[0] if child is not None else value
+            if child is not None:
+                put_at |= put_pair_at_its_object(child)
+    return put_at
 
 
 def block_inputs(model) -> list[dict[str, Any]]:
@@ -705,21 +769,28 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     cuda_states = (torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None)
     handles = []
     for entry in blocks:
-        def keep(module, args, key=entry["index"]):
-            if not probing and args:
-                # The row is put on the CPU at the batch that read it, not kept as a view on the card: a capture
-                # that stays where the forward ran holds the sequence-sized activation behind it for every batch
-                # the run walks through (issue #200, review round 2, issue #118). The collector runs under
-                # `torch.no_grad()`, so the copy carries no forward graph and nothing behind it is kept for the
-                # batches the run walked (issue #200, review round 11).
-                captured[key].append(args[0][:, -1, :].to(torch.float32).cpu())
-                # The row is read at every position the block answered. A shape that puts no dim for the positions
-                # the run walked is read at the point the collector names, not as a position (issue #200, review
-                # round 5, review round 31).
-                if int(args[0].dim()) >= 3:
-                    row_fulls[key] = args[0].to(torch.float32).cpu()
+        def keep(module, args, kwargs, key=entry["index"]):
+            if probing:
+                return
+            # The input is read at the slot the caller handed the norm, in either argument form: a block can call
+            # its norm with the input as a keyword, and a positional-only reading would put no row while the record
+            # names the block as read (issue #200, review round 5, review round 31, review round 46).
+            row_value, _ = the_input_argument(module, args, kwargs)
+            if row_value is None:
+                return
+            # The row is put on the CPU at the batch that read it, not kept as a view on the card: a capture
+            # that stays where the forward ran holds the sequence-sized activation behind it for every batch
+            # the run walks through (issue #200, review round 2, issue #118). The collector runs under
+            # `torch.no_grad()`, so the copy carries no forward graph and nothing behind it is kept for the
+            # batches the run walked (issue #200, review round 11).
+            captured[key].append(row_value[:, -1, :].to(torch.float32).cpu())
+            # The row is read at every position the block answered. A shape that puts no dim for the positions
+            # the run walked is read at the point the collector names, not as a position (issue #200, review
+            # round 5, review round 31).
+            if int(row_value.dim()) >= 3:
+                row_fulls[key] = row_value.to(torch.float32).cpu()
 
-        handles.append(entry["norm"].register_forward_pre_hook(keep))
+        handles.append(entry["norm"].register_forward_pre_hook(keep, with_kwargs=True))
         if entry["mixer"] is not None:
             def mixed(module, args, out, key=entry["index"]):
                 # The precision the mixing was computed in is named at the module, not at the copy the run reads:
@@ -822,6 +893,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "contents_put_back_at_the_object": set(),
         "read_as_not_put_back": set(),
         "read_as_no_state_before_the_probe": set(),
+        "buffers_read_as_no_state_before_the_probe": set(),
         "answered_through_getattr": set(),
         "read_as_unavailable": set(),
         "aliases_read_at_the_same_object": {},
@@ -838,16 +910,32 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # same state, and it is put back after the batch's probe so the model the caller sees after the collection
         # carries the state the collection left (issue #200, review round 21, review round 22, review round 24,
         # review round 39, review round 40).
+        path_of = {module: path for path, module in attributes}
         for module, named in buffers.items():
             for name, value in named.items():
+                if not isinstance(value, torch.Tensor):
+                    # A buffer the run read as nothing put is kept as the state the collection left, not copied
+                    # (issue #200, review round 34, review round 46).
+                    module._buffers[name] = value
+                    continue
                 # The buffer is put back at the object the module carries, so a model that holds the same buffer
                 # under another name, or that carries a reference to it, keeps that reference (issue #200, review
                 # round 21, review round 24).
                 target = module._buffers.get(name)
-                if target is not None and target.shape == value.shape and target.dtype == value.dtype:
+                if isinstance(target, torch.Tensor) and target.shape == value.shape and target.dtype == value.dtype:
                     target.copy_(value)
                 else:
                     module._buffers[name] = value.clone()
+            for name in list(module._buffers):
+                # A forward can register a buffer the run read nothing for, so the run has no state to put back at
+                # its name: the name is put back to nothing and the reading names it, and the next side does not run
+                # against the buffer an earlier side left (issue #200, review round 21, review round 22, review
+                # round 46).
+                if name in named:
+                    continue
+                non_buffer_state["buffers_read_as_no_state_before_the_probe"].add(
+                    f"{path_of.get(module, '')}.{name}")
+                del module._buffers[name]
         torch.set_rng_state(state)
         if cuda_state is not None:
             # The state is put for each device the host carries, so the two sides answer the same draw on the side
@@ -893,23 +981,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # read at both, and the put-back is made at the object instead of at one name's copy (issue #200, review
         # round 24, review round 39, review round 40).
         for names in groups.values():
-            original, snapshot, pairs = names[0][1], names[0][2], names[0][3]
-            if not contents_differ(original, snapshot):
-                continue
-            # The run's copy is put as its own objects: putting the snapshot itself would make the model carry the
-            # reading, and a later forward would move the reading instead of the model (issue #200, review round
-            # 42). A part the run read as its own pair is put back at that part's identity, so a reference the
-            # caller holds outside the container keeps the object the collection left, and the put-back at the
-            # container does not replace it with a copy (issue #200, review round 42, review round 45).
-            recorded = {id(part) for part, _ in pairs}
-            for part, part_copies in pairs:
-                if not contents_differ(part, part_copies):
-                    continue
-                put_contents_at_the_object(part, part_copies, recorded)
-                # Each part is named at the names the run read it at, so a nested object carried under two names is
-                # named at both, not only at the name the reading started from (issue #200, review round 24, review
-                # round 42, review round 45).
-                read_at = names_by_object.get(id(part)) or set()
+            pairs = names[0][3]
+            # The run's copy is put as its own objects, at the object each part carries, so a reference the caller
+            # holds outside the container keeps that object instead of the copy the run put in its place, and a part
+            # the probe removed is put back at the slot the run read it at instead of reached at an index the
+            # container no longer carries (issue #200, review round 24, review round 42, review round 45, review
+            # round 46). Each part is named at the names the run read it at, so a nested object carried under two
+            # names is named at both, not only at the name the reading started from.
+            for obj_id in put_pair_at_its_object(pairs):
+                read_at = names_by_object.get(obj_id) or set()
                 for name in read_at:
                     non_buffer_state["contents_put_back_at_the_object"].add(name)
                 if len(read_at) > 1:
@@ -974,17 +1054,19 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             return hook
 
         def make_keep(key, changes):
-            def hook(module, args):
-                if not args:
+            def hook(module, args, kwargs):
+                # The pair is read at the slot the caller handed the norm, in either argument form (issue #200,
+                # review round 6, review round 16, review round 46).
+                row_value, slot = the_input_argument(module, args, kwargs)
+                if row_value is None:
                     return
-                row_value = args[0]
                 if not on_module:
                     parts = torch.stack([changes[item].reshape(int(streams), int(hidden)).mean(dim=0)
                                          for item in sorted(changes)])
                     row_value = row_value + parts.unsqueeze(1).to(device=row_value.device, dtype=row_value.dtype)
                 rows[key] = row_value.to(torch.float32).cpu()
                 if not on_module:
-                    return (row_value,) + tuple(args[1:])
+                    return put_input_at_the_slot(args, kwargs, row_value, slot)
             return hook
 
         def make_answer(key):
@@ -999,9 +1081,11 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # change on the row alone, so the module is not shifted on that side (issue #200, review round 6,
             # review round 16).
             if entry["mixer"] is not None and on_module:
-                handles.append(entry["mixer"].register_forward_hook(make_shift(entry["index"], changes_by_block[entry["index"]])))
+                handles.append(entry["mixer"].register_forward_hook(
+                    make_shift(entry["index"], changes_by_block[entry["index"]])))
         for entry in block_entries:
-            handles.append(entry["norm"].register_forward_pre_hook(make_keep(entry["index"], changes_by_block[entry["index"]])))
+            handles.append(entry["norm"].register_forward_pre_hook(
+                make_keep(entry["index"], changes_by_block[entry["index"]]), with_kwargs=True))
         for entry in block_entries:
             handles.append(entry["block"].register_forward_hook(make_answer(entry["index"]))
             )
@@ -1038,9 +1122,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         # random sequence changed for the batches it walks after (issue #200, review round 21, review round 22).
         probe_state = torch.get_rng_state()
         probe_cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
-        buffer_state = {module: {name: value.clone() for name, value in module._buffers.items()
-                                 if isinstance(value, torch.Tensor)}
-                        for module in model.modules() if module._buffers}
+        # Every name each module carries as a buffer is read, including one the run read as nothing put, and
+        # including a module that carries no buffer at the collection: a forward can register one later, and the run
+        # has no state to put back at a name it read nothing for (issue #200, review round 21, review round 24,
+        # review round 34, review round 46).
+        buffer_state = {module: {name: value.clone() if isinstance(value, torch.Tensor) else value
+                                 for name, value in module._buffers.items()}
+                        for module in model.modules()}
         # The state the collection left at each module's own attributes, read before the probe runs: the random
         # state and the registered buffers are not the whole state a forward can move (issue #200, review round 39).
         attribute_state: dict[tuple[str, nn.Module], dict[str, Any]] = {}
@@ -1075,11 +1163,13 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     # The name the module carries and each mutable part inside it are read at the object the run
                     # saw, so a nested object the model carries under another name is named there too (issue #200,
                     # review round 24, review round 42, review round 45).
-                    nested_state.setdefault(id(value), set()).add(name)
-                    for part in parts_of(value):
-                        if mutable_part(part):
-                            nested_state.setdefault(id(part), set()).add(name)
-                    named[key] = (value, pairs[0][1], "contents", pairs)
+                    # The name the module carries and each part the run read as its own pair under it are read
+                    # at the objects the run saw, so a nested object the model carries under another name is
+                    # named there too (issue #200, review round 24, review round 42, review round 45, review
+                    # round 46).
+                    for obj_id in pair_ids(pairs):
+                        nested_state.setdefault(obj_id, set()).add(name)
+                    named[key] = (value, pairs[1], "contents", pairs)
                 elif isinstance(value, tuple):
                     # A tuple has no state the run can write at itself, so it is read as a binding unless a part
                     # inside it is a state the run can put back at that part's own object. A part the run cannot put
@@ -1103,10 +1193,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                             non_buffer_state["read_as_unavailable"].add(name)
                             named[key] = (value, value, "unavailable", [])
                         else:
-                            nested_state.setdefault(id(value), set()).add(name)
-                            for part in movable:
-                                nested_state.setdefault(id(part), set()).add(name)
-                            named[key] = (value, pairs[0][1], "contents", pairs)
+                            for obj_id in pair_ids(pairs):
+                                nested_state.setdefault(obj_id, set()).add(name)
+                            named[key] = (value, pairs[1], "contents", pairs)
                     else:
                         named[key] = (value, value, "binding", [])
                 elif isinstance(value, IMMUTABLE_STATE):
@@ -1123,11 +1212,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         non_buffer_state["read_as_unavailable"].add(name)
                         named[key] = (value, value, "unavailable", [])
                     else:
-                        nested_state.setdefault(id(value), set()).add(name)
-                        for part in parts_of(value):
-                            if mutable_part(part):
-                                nested_state.setdefault(id(part), set()).add(name)
-                        named[key] = (value, pairs[0][1], "contents", pairs)
+                        for obj_id in pair_ids(pairs):
+                            nested_state.setdefault(obj_id, set()).add(name)
+                        named[key] = (value, pairs[1], "contents", pairs)
             attribute_state[(path, module)] = named
         for names in nested_state.values():
             if len(names) > 1:
@@ -1892,17 +1979,23 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                         "the model, so a nested object the model carries at another name keeps the object the "
                         "probe moved and is named at `nested_contents_read_at_two_names`. A nested part the run "
                         "read as its own pair is put back at that part's identity, not replaced by the copy, so a "
-                        "reference the caller holds outside the container keeps the object the collection left. A "
-                        "state the run has no copy of — a lock, a file handle, or an object that carries one — is "
-                        "named as unavailable at `read_as_unavailable`, is not read as a state the run puts, and "
-                        "the pair is not run at that batch (issue #200, review round 21, review round 22, review "
-                        "round 24, review round 39, review round 40, review round 42, review round 44, review "
-                        "round 45)."),
+                        "reference the caller holds outside the container keeps the object the collection left, and "
+                        "a part the probe removed is put back at the slot the run read it at instead of reached at "
+                        "an index the container no longer carries. A buffer a forward registered after the "
+                        "collection left has no state the run read at its name, so the run puts nothing there and "
+                        "names it at `buffers_read_as_no_state_before_the_probe`, so a later side does not run "
+                        "against a buffer an earlier side left. A state the run has no copy of — a lock, a file "
+                        "handle, or an object that carries one — is named as unavailable at "
+                        "`read_as_unavailable`, is not read as a state the run puts, and the pair is not run at that "
+                        "batch (issue #200, review round 21, review round 22, review round 24, review round 39, "
+                        "review round 40, review round 42, review round 44, review round 45, review round 46)."),
             "state_put_before_each_side": non_buffer_state["state_put_before_each_side"],
             "bindings_put_back": sorted(non_buffer_state["bindings_put_back"]),
             "contents_put_back_at_the_object": sorted(non_buffer_state["contents_put_back_at_the_object"]),
             "read_as_not_put_back": sorted(non_buffer_state["read_as_not_put_back"]),
             "read_as_no_state_before_the_probe": sorted(non_buffer_state["read_as_no_state_before_the_probe"]),
+            "buffers_read_as_no_state_before_the_probe": sorted(
+                non_buffer_state["buffers_read_as_no_state_before_the_probe"]),
             "answered_through_getattr": sorted(non_buffer_state["answered_through_getattr"]),
             "read_as_unavailable": sorted(non_buffer_state["read_as_unavailable"]),
             "aliases_read_at_the_same_object": sorted(
@@ -2260,20 +2353,23 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
                          "(issue #200, review round 13)")
 
     def make_project(index):
-        def project(module, args):
-            if not args:
+        def project(module, args, kwargs):
+            # The projection is read and put at the slot the caller handed the norm, in either argument form: a
+            # block that calls its norm with the input as a keyword would otherwise run the projection on nothing
+            # while the record names the block as projected (issue #200, review round 1, review round 46).
+            x, slot = the_input_argument(module, args, kwargs)
+            if x is None:
                 return
             alpha = alphas.get(index)
             if alpha is None or float(alpha) == 0.0:
                 return
-            x = args[0]
             # The row is read as a unit vector, so the change is the component along it and not the magnitude of
             # the vector the caller handed: both factors are read under the same unit row. The projection runs on
             # the dtype the block hands its input in, so the row is put in that dtype here (issue #97, #204, #200,
             # review round 1).
             r_hat = unit[index].to(x.device).to(x.dtype)
             component = (x * r_hat).sum(dim=-1, keepdim=True)
-            return (x - float(alpha) * component * r_hat,) + tuple(args[1:])
+            return put_input_at_the_slot(args, kwargs, x - float(alpha) * component * r_hat, slot)
         return project
 
     # A block the record put no row from has no reading at this position, so no hook is put on its norm: a norm
@@ -2282,7 +2378,8 @@ def block_input_hook(model, direction: torch.Tensor, alphas: dict[int, float], *
     no_row_blocks = [entry for entry in blocks if entry["index"] in alphas and entry["index"] not in rows_by_block]
     for entry in blocks:
         if entry["index"] in unit:
-            handles.append(entry["norm"].register_forward_pre_hook(make_project(entry["index"])))
+            handles.append(entry["norm"].register_forward_pre_hook(
+                make_project(entry["index"]), with_kwargs=True))
 
     class BlockInputHook:
         def __init__(self, handles, blocks, unit, embedding_row_named, no_row_blocks):

@@ -3133,6 +3133,61 @@ class CopyStateBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class PrunedListBlock(nn.Module):
+    """The forward removes a part the run read at, so the put-back reaches an index the list no longer carries. The
+    run puts the part back at the slot the run read it at (issue #200, review round 45, review round 46)."""
+
+    def __init__(self, streams: int, hidden: int, store: dict):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.store = store
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        counts = self.store["counts"]
+        if len(counts) > 1:
+            counts.pop(0)
+        else:
+            counts.append(1)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class NewBufferBlock(nn.Module):
+    """A forward after the collection registers a buffer the run read nothing for, so the run has no state to put
+    back at that name (issue #200, review round 21, review round 46)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.calls = 0
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        self.calls += 1
+        if self.calls > 1:
+            self.register_buffer("cache", torch.ones(1))
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+class KeywordNormBlock(nn.Module):
+    """The block hands its norm the input as a keyword, so a hook that reads only the first positional slot applies
+    nothing while the record names the block as read and projected (issue #200, review round 46)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        row = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        return x + self.input_layernorm(input=row).unsqueeze(-2)
+
+
 class CellStateBlock(AttributeStateBlock):
     def __init__(self, streams: int, hidden: int, cell: MutableCell):
         super().__init__(streams, hidden)
@@ -3543,6 +3598,61 @@ def test_an_attribute_the_run_cannot_copy_is_recorded_as_unavailable_and_leaves_
     reason = got["left_unwritten"][0]["mean"]["record_named_by"]
     assert "the run read the block itself's attribute cell as a state it cannot copy" in reason, reason
     assert "the equivalence is not named from it here" in reason, reason
+
+
+def test_a_list_part_the_probe_removed_is_put_back_at_the_slot_the_run_read_it_at(tiny_model_and_tokenizer):
+    """A forward can remove a part the run read at, so the put-back reaches an index the list no longer carries and
+    raises. The run keeps the slot each part was read at, so a part the probe removed is put back at that slot, and
+    the model carries the state the collection left (issue #200, review round 45, review round 46)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    inner: list = [0, 1]
+    block = PrunedListBlock(2, 4, {"counts": inner})
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The collection forward removed one entry, so the run read the list at [1]; the probe's forwards removed what
+    # was left, and the run puts the part back at the slot the run read it at (issue #200, review round 46).
+    assert inner == [1], inner
+    put_back = read["probe_state_put_back"]
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.store"], put_back
+
+
+def test_a_buffer_the_probe_forward_registered_is_put_back_to_nothing_and_is_named(tiny_model_and_tokenizer):
+    """The buffer reading is the names the module carries at the collection, so a buffer a later forward registers
+    has no state the run read at its name. Without the reading the name stays on the model, and the next side of a
+    pair runs against the buffer an earlier side left (issue #200, review round 21, review round 22, review
+    round 46)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = NewBufferBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    put_back = read["probe_state_put_back"]
+    assert "cache" not in block._buffers, block._buffers
+    assert sorted(put_back["buffers_read_as_no_state_before_the_probe"]) == ["model.layers.0.cache"], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is True, put_back
+    assert put_back["state_put_before_each_side"] == 8, put_back
+
+
+def test_the_projection_is_read_when_the_block_hands_the_norm_the_input_by_keyword(tiny_model_and_tokenizer):
+    """A block can call its input norm with the input as a keyword. A hook that reads only the first positional slot
+    puts no row and applies no projection while the record names the block as read and projected, so the run reads
+    the input at the slot the caller handed it at and puts the change back in the same form (issue #200, review
+    round 5, review round 31, review round 46)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = KeywordNormBlock(2, 4)
+    model.model.layers[0] = block
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+
+    # The row is put on the CPU at the batch that read it, so the run reads a row for this block even though the
+    # call put the input at a name, not at the first positional slot (issue #200, review round 2, review round 31,
+    # review round 46).
+    assert read["rows_put_by"] == [(0, "model.layers.0.input_layernorm")], read["rows_put_by"]
+    targets = mhc.block_input_edit_targets(model, record=read)
+    assert targets["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is True, targets
 
 
 def test_the_equivalence_is_not_read_when_a_python_path_attribute_changed_after_the_collection(
