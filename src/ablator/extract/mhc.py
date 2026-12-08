@@ -544,7 +544,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 if not on_module:
                     parts = torch.stack([change.reshape(int(streams), int(hidden)).mean(dim=0)
                                          for change in changes.values()])
-                    row_value = row_value + parts.to(device=row_value.device, dtype=row_value.dtype)
+                    row_value = row_value + parts.unsqueeze(1).to(device=row_value.device, dtype=row_value.dtype)
                 row[key] = row_value.to(torch.float32).cpu()
                 if not on_module:
                     return (row_value,) + tuple(args[1:])
@@ -598,7 +598,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     # the change that flips the sign of the module's own output at the items the run collected:
                     # a path that passes at every point the probe put is read as the mean, and one that passes
                     # only at the values it collected is not (issue #200, review round 13).
-                    "sign_flip": {item: -2.0 * saved[item] for item in range(saved.shape[0])},
+                    "sign_flip": {item: -2.0 * saved[item].mean(dim=0) for item in range(saved.shape[0])},
                 }
                 per_perturbation = []
                 for name, changes in perturbations.items():
