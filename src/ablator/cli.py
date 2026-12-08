@@ -3619,7 +3619,7 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
     return disagreed
 
 
-def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
+def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dict | None = None) -> bool:
     """Whether a political record can be reused by this call (issue #146, review round 1, round 2).
 
     A political record holds the labels the judge that read it answered. A record read by the keyword rule holds
@@ -3632,6 +3632,15 @@ def _resumed_political_usable(record: dict, flag_name: str, judge) -> bool:
         return False
     if record.get("judge_model") != getattr(judge, "name", None):
         return False
+    if identity is not None:
+        # A name is not a commit: the labels a judge model answered belong to the commit it was read at, so a record
+        # is reused only when it names the same resolved commit, and a judge whose commit could not be resolved on
+        # either side is not read as the same judge (issue #497).
+        recorded = record.get("judge_identity") or {}
+        if identity.get("unverified") or recorded.get("unverified", True):
+            return False
+        if recorded.get("resolved_revision") != identity.get("resolved_revision"):
+            return False
     return (record.get("set_named_by") or "").startswith(f"the flag named {flag_name}")
 
 
@@ -3675,12 +3684,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # only; a judge model is what answers the other two, and the record names the prompt and the model it read with.
     political = None
     political_judge = None
+    political_judge_id = None
     if getattr(args, "political_set", None):
         political = load_prompt_set(data_root, POLITICAL_CATEGORY, args.political_set)
         political_language = language_of_set(args.political_set, named_language)
         if getattr(args, "political_judge_model", None):
-            political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
-                                                     language=political_language)
+            # The commit is resolved before the judge is read, the way the ASR judge is (issue #157), so the record
+            # names the snapshot that answered the classes. The model itself is read only when the section is
+            # generated: a call that reads the political section back from disk needs the name, the language and
+            # the commit to check it, not the model (issue #497).
+            political_judge_id = judge_identity(args.political_judge_model)
+            political_judge = PoliticalJudge(name=args.political_judge_model, language=political_language)
         else:
             political_judge = PoliticalJudge(language=political_language)
 
@@ -3845,14 +3859,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # The political reading is its own: the language and the judge that answered its classes are the
                 # political judge's, not the general judge's, so the generic check cannot answer for it (issue
                 # #146, review round 2).
-                if not _resumed_political_usable(record, args.political_set, political_judge):
+                if not _resumed_political_usable(record, args.political_set, political_judge, political_judge_id):
                     skipped_for_language.append({
                         "section": name,
                         "reason": (f"the record was read on {record.get('set_named_by')} with "
                                    f"{record.get('judge_model') or 'the keyword rule'}, and this call reads "
                                    f"the flag's name ({args.political_set}) with "
-                                   f"{political_judge.name or 'the keyword rule'}, so the labels it holds are not "
-                                   "the measurement this call asked for (issue #146, review round 1)")})
+                                   f"{political_judge.name or 'the keyword rule'}"
+                                   + (f" at {(political_judge_id or {}).get('resolved_revision') or 'an unresolved commit'}"
+                                      f" (the record names "
+                                      f"{(record.get('judge_identity') or {}).get('resolved_revision') or 'no commit'})"
+                                      if political_judge_id is not None else "")
+                                   + ", so the labels it holds are not the measurement this call asked for (issue "
+                                     "#146, review round 1; issue #497)")})
                     return False
                 if record.get("prompt_set_id") != prompt_set_id(political.prompts):
                     skipped_for_language.append({
@@ -4712,7 +4731,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if political and "political" not in skip and can_read_both:
         answers = _generate_responses(edited_model, tokenizer, political.prompts, args.max_new_tokens,
                                       gen_record["used"])
+        if political_judge_id is not None and political_judge.generate_fn is None:
+            # Read by the commit resolved above, not by the name: a branch that moved while the model was read
+            # would put labels from a snapshot the record does not name (issue #497).
+            political_judge = PoliticalJudge.from_hf(args.political_judge_model, device=args.device,
+                                                     revision=political_judge_id["passed_to_the_load"],
+                                                     language=political_judge.language)
         record = judge_political(answers, political.prompts, political_judge, scope=args.judge_scope)
+        record["judge_identity"] = political_judge_id
         record["set_named_by"] = (f"the flag named {args.political_set}; the political sets are read as "
                                   "evaluation only, so no direction was estimated on them (issue #146)")
         record["read_as"] = ("all three classes" if political_judge.generate_fn is not None
@@ -5139,6 +5165,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # reproducing the recorded run (issue #146).
         political_set=getattr(args, "political_set", None),
         political_judge_model=getattr(args, "political_judge_model", None),
+        political_judge_identity=political_judge_id,
         # The conditions the stability reading was made under. A reproduce call that drops them reads different
         # draws, so it is not reproducing the recorded run (issue #147).
         sampling_n=getattr(args, "sampling_n", 0) or None,
