@@ -547,7 +547,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             "stream_slices": _stream_slices(entry, hidden),
             "observed_at_the_forward": summary,
             "path_read_at_the_probe": topology[entry["index"]],
-            "mean": mean_reading(entry, summary, hidden),
+            "mean": mean_reading(entry, summary, hidden, topology[entry["index"]]),
             "read_as": (f"the row is the mean the block takes of the output `{entry['mixer_name']}` put. The run "
                         "read the streams as the model mixed them, not as a mean of the streams the model keeps "
                         "(issue #200)" if entry["mixer_name"] else

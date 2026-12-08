@@ -785,15 +785,19 @@ def test_the_numbers_are_checked_at_every_item_the_run_collected():
     assert summary["numbers_read"] == [[1.0, 1.0], [0.5, 0.8]], summary
     assert summary["matched"] is True, summary
     assert mhc.mean_reading({"stream_norm": None, "mixer_name": "mixer", "mixer": nn.Linear(8, 8, bias=False),
-                             "weight_path_name": None, "stream_weight_name": None}, summary, 4)[
+                             "weight_path_name": None, "stream_weight_name": None}, summary, 4,
+                             {"read_as_linear": True, "read_as": "the probe read the path as the mean"})[
         "projection_commutes_with_the_mean"] is None, summary
 
     # An item that put unit numbers and named nothing between the outputs and the mean is read as a plain mean.
     only_first = mhc._observation_summary([first])
     assert only_first["all_one"] is True, only_first
-    assert mhc.mean_reading({"stream_norm": None, "mixer_name": "mixer", "mixer": nn.Linear(8, 8, bias=False),
-                             "weight_path_name": None, "stream_weight_name": None}, only_first, 4)[
-        "projection_commutes_with_the_mean"] is True, only_first
+    entry = {"stream_norm": None, "mixer_name": "mixer", "mixer": nn.Linear(8, 8, bias=False),
+             "weight_path_name": None, "stream_weight_name": None, "norm_path": "model.layers.0.input_layernorm"}
+    probe = {"read_as_linear": True, "read_as": "the probe read the path as the mean"}
+    assert mhc.mean_reading(entry, only_first, 4, probe)["projection_commutes_with_the_mean"] is True, only_first
+    # The same numbers with no probe named are not read as the path: the run read only the sampled values.
+    assert mhc.mean_reading(entry, only_first, 4)["projection_commutes_with_the_mean"] is None, only_first
 
 
 class NonlinearPathBlock(nn.Module):
@@ -882,6 +886,8 @@ def test_a_run_that_collected_no_prompt_names_no_rows(tiny_model_and_tokenizer):
     tupled = TinyMHCModel(layers=1)
     tupled.model.layers[0] = TupleOutputBlock(2, 4)
     read = mhc.collect_block_inputs(tupled, tokenizer, _sets(), batch_size=2)
-    assert read["rows"].shape == (2, 1, 4), read["rows"].shape
+    assert read["rows"].shape == (2, 2, 4), read["rows"].shape
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
-    assert observed is not None and observed["matched"] is True, read
+    assert observed is not None and observed["matched"] is False, read
+    assert "a tuple" in observed["read_as"], read
+    assert read["mixing_named_by"][0]["path_read_at_the_probe"] is None, read
