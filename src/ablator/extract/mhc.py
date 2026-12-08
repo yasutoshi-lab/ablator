@@ -522,20 +522,33 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 continue
             base, precision = per_block[entry["index"]][0], precisions.get(entry["index"], torch.float32)
             eps = torch.finfo(precision).eps
-            tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
+            # The tolerance is read at the rounding the model's precision puts, but it is not read as larger than
+            # the change the probe put: a rounding bound that overwhelms the probe signal would let a path that
+            # does not transmit the change as the mean pass, and the edit would write a block the record cannot
+            # name. The run names that block as undecided instead (issue #204, issue #200, review round 7).
             expected = change.mean(dim=-2).to(torch.float32)
+            signal = float(expected.norm())
+            rounding = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
+            tol = min(rounding, 0.2 * signal)
             residual = max(float((seen[entry["index"]][item] - base[item] - expected).norm().detach())
                            for item in range(base.shape[0]))
+            inconclusive = rounding > 0.2 * signal
             topology[entry["index"]] = {
-                "read_as_linear": residual <= tol,
+                "read_as_linear": (not inconclusive) and residual <= tol,
                 "residual": residual,
                 "tolerance_named": tol,
+                "rounding_named": rounding,
+                "signal_named": signal,
+                "probe_can_name": not inconclusive,
                 "probe_forwards_read": 1,
                 "read_as": ("the change the run put on the streams reached the norm as the mean of that change, so "
                             "the row is read as the mean this block takes of the module's outputs, not only as "
-                            "equal to it at the items the run collected" if residual <= tol else
-                            f"the change the run put on the streams reached the norm as another reading, not the "
-                            f"mean of it (residual {residual}, tolerance {tol})"),
+                            "equal to it at the items the run collected" if (residual <= tol and not inconclusive) else
+                            ("the change the probe put is smaller than the rounding the model's precision puts at "
+                             f"this width (rounding {rounding}, change {signal}), so the run cannot read the path "
+                             "here and names the block as undecided" if inconclusive else
+                             f"the change the run put on the streams reached the norm as another reading, not the "
+                             f"mean of it (residual {residual}, tolerance {tol})")),
             }
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
