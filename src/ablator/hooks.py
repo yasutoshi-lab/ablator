@@ -63,6 +63,22 @@ def component_rows(t: torch.Tensor, basis_rows: int = 1, has_batch: bool = True)
     return decided
 
 
+def flattened_items(y: torch.Tensor, clamp: ClampReading | None) -> int | None:
+    """The item count to put back on a module output the forward flattened to `(B·T, H)`, or None (issue #470).
+
+    A clamp reading opens each batch with its item count, so an output of two dims whose rows are a multiple of
+    that count, and not the count itself, is read as the batch's tokens laid out item by item. An output with a
+    batch axis, a reading with no batch opened, or rows that are not a multiple are left as they came.
+    """
+    if clamp is None or y.dim() != 2 or not getattr(clamp, "batch_opened", False):
+        return None
+    items = len(getattr(clamp, "batch_items", None) or {})
+    rows = int(y.shape[0])
+    if items <= 0 or rows == items or rows % items != 0:
+        return None
+    return items
+
+
 def apply_change(taken: torch.Tensor, changed: torch.Tensor) -> torch.Tensor:
     """Put the decision on the rows it covers (issue #152).
 
@@ -360,6 +376,13 @@ class AblationHook:
             g_local = g.to(first.device) if g is not None else None
 
             def project_out(y_eff: torch.Tensor) -> torch.Tensor:
+                # A module that reads the batch flattened to `(B·T, H)` (the shared expert of Qwen2-MoE, Qwen3-Next
+                # and Qwen3.5-MoE) answers one row per token, not per item. The clamp reads items and positions, so
+                # the rows are put back as `(B, T, H)` for the reading and the change is put back on the shape the
+                # module answered (issue #470).
+                flat = flattened_items(y_eff, self.clamp)
+                if flat is not None:
+                    return project_out(y_eff.reshape(flat, -1, y_eff.shape[-1])).reshape(y_eff.shape)
                 # rank-1: alpha (y.r) r ; subspace: alpha (y.R^T) R
                 if r_local.dim() == 0:
                     # The matched dense control at the same budget is a scaled identity, and `R.T @ R` on it is
