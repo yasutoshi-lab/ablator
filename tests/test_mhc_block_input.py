@@ -862,7 +862,7 @@ def test_the_probe_reads_the_path_and_not_only_the_sampled_values(tiny_model_and
     read = mhc.collect_block_inputs(nonlinear, tokenizer, _sets(), batch_size=2)
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     assert probe["read_as_linear"] is False, probe
-    assert "did not transmit the change as the mean at every token position of every batch the run walked" in probe["read_as"], probe
+    assert "did not transmit the change as the mean at every position of every perturbation the probe put" in probe["read_as"], probe
     entry = mhc.block_input_edit_targets(nonlinear, record=read)["by_block"][0]
     assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
     got = mhc.apply_block_input_edit(nonlinear, _row(4), {0: 0.5}, record=read)
@@ -1032,7 +1032,7 @@ def test_the_probe_names_a_block_whose_module_reaches_more_than_the_norm(tiny_mo
     probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
     # The path does not transmit the change, so the consumer is not read from the answer here.
     assert probe["norm_is_the_only_consumer_read_as"] is None, probe
-    assert "did not transmit the change as the mean at every token position of every batch the run walked" in probe["read_as"], probe
+    assert "did not transmit the change as the mean at every position of every perturbation the probe put" in probe["read_as"], probe
 
     both = TinyMHCModel(layers=1)
     both.model.layers[0] = StreamsAndNormBlock(2, 4)
@@ -1164,7 +1164,7 @@ def test_the_probe_reads_the_path_at_every_batch_the_run_walked(tiny_model_and_t
     assert per_batch[0]["transmits_the_change"] is True, per_batch
     assert per_batch[1]["transmits_the_change"] is False, per_batch
     assert probe["read_as_linear"] is False, probe
-    assert "at every token position of every batch the run walked" in probe["read_as"], probe
+    assert "at every position of every perturbation the probe put" in probe["read_as"], probe
     assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
         "projection_commutes_with_the_mean"] is None, read
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
@@ -1421,13 +1421,20 @@ def test_the_hook_names_a_shared_input_norm_instead_of_reading_one_projection_fo
 
 def test_the_edit_names_a_shared_mixer_instead_of_writing_it_for_two_blocks(tiny_model_and_tokenizer):
     """Writing the module that two blocks share applies the change twice, which is not the change the run read at
-    either block alone (issue #200, review round 13)."""
+    either block alone (issue #200, review round 13). The collector names the sharing first: a module that ran
+    twice in one forward cannot be read as the side that put one row (issue #144, issue #382)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=2)
     model.model.layers[1].mixer = model.model.layers[0].mixer
-    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     try:
-        mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5}, record=read)
+        mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    except ValueError as error:
+        assert "ran 2 times in one forward" in str(error), error
+    else:
+        raise AssertionError("the shared mixer was read as the side that put one row")
+
+    try:
+        mhc.apply_block_input_edit(model, _row(4), {0: 0.5, 1: 0.5})
     except ValueError as error:
         assert "share one mixer module" in str(error), error
     else:

@@ -709,6 +709,8 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                                        else all(consumers)),
                 "batches_read": len(named),
                 "perturbations_read": sum(batch["perturbations_read"] for batch in named),
+                "signal_named": min(part["signal_named"] for batch in named
+                                    for part in batch["read_at_each_perturbation"]),
                 "positions_read": sum(batch["positions_read"] for batch in named),
                 "probe_forwards_read": 2 * sum(batch["perturbations_read"] for batch in named),
                 "linearity_read_as": ("the path is read as linear at the changes the probe put, at every position "
