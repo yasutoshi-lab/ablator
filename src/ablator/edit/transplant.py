@@ -340,6 +340,30 @@ def transplant_search_space(blend_range: list[float] | None, count_range: list[i
                         "the run named no range, so no point was searched. This is not a point of one")}
 
 
+def held_value(model, name: str, param, hold: bool = True):
+    """The tensor the transplant reads and writes for a parameter: the parameter itself, or the entry the offload
+    hook holds when the parameter is a meta placeholder (issue #483, the rule `router.held_tensor` follows for
+    #395).
+
+    A module `device_map` put off the card keeps a meta parameter and reads its value from the hook's weights map
+    at each forward, so a read of the placeholder has no data and a write into it is lost. A tensor still meta after
+    the lookup is one no hook holds, and the caller names it as not read or not put back. `hold=False` reads the
+    entry without keeping it, for a call that writes nothing.
+    """
+    if not isinstance(param, torch.Tensor) or param.device.type != "meta":
+        return param
+    from .weights import edit_param
+
+    try:
+        return edit_param(model, name, hold=hold)
+    except AttributeError:
+        return param
+
+
+NO_HELD_VALUE = ("the parameter is a meta placeholder and no offload hook holds a value for it, so there is no "
+                 "tensor to read or write (issue #483)")
+
+
 def apply_transplant(model, blend: float, classification: str, direction: torch.Tensor | None = None,
                      scale_record: dict | None = None, write_weights: bool = True,
                      safety_count: int | None = None, direction_source: str | None = None) -> dict:
@@ -373,6 +397,15 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         if classify_expert(name) != "routed":
             continue
         writes = puts_down_proj(name)
+        if writes["written"]:
+            # An offloaded expert is read and written on the entry its hook holds, not on the meta placeholder
+            # (issue #483).
+            param = held_value(model, name, param, hold=write_weights)
+            if param.device.type == "meta":
+                not_read.append({"parameter": name, "read_as": NO_HELD_VALUE,
+                                 "named_by": "the device the parameter and its offload hook put",
+                                 "shape": [int(s) for s in param.shape]})
+                continue
         if not writes["written"]:
             # Every entry of `parameters_not_read` is read the same way: the parameter, the reading, the side that
             # decided it, and the shape the intervention looked at (issue #132, #136, review rounds 2 and 4).
@@ -430,6 +463,14 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
                 continue
             put_by = f"{mod_name}.proj"
         if weight.dim() != 2:
+            continue
+        # An offloaded chooser is read on the entry its hook holds (issue #483). The rows are only read, so the entry
+        # is not kept.
+        weight = held_value(model, f"{put_by}.weight", weight, hold=False)
+        if weight.device.type == "meta":
+            not_read.append({"module": mod_name, "read_as": NO_HELD_VALUE,
+                             "named_by": "the device the weight and its offload hook put",
+                             "shape": [int(s) for s in weight.shape]})
             continue
         layer = names_in_path(mod_name)["layer"]
         rows_by[layer] = f"the rows on `{put_by}`, the module the name puts on the chooser side"
@@ -616,6 +657,14 @@ def replay_recorded_transplant(model, edit_block: dict, run_dir: Path | None = N
             number = int(expert)
             name = named_by.get(number) or named_by.get(str(expert)) or ""
             parameter = parameters.get(name)
+            if parameter is not None:
+                # An offloaded parameter is put back on the entry its hook holds, which the next forward reads. A
+                # meta placeholder no hook holds takes no value, so it is named as not put back (issue #483).
+                parameter = held_value(model, name, parameter)
+                if parameter.device.type == "meta":
+                    not_replayed.append({"layer": entry.get("layer"), "expert": int(expert),
+                                         "named_as": NO_HELD_VALUE})
+                    continue
             if parameter is None:
                 not_replayed.append({"layer": entry.get("layer"), "expert": number,
                                      "named_as": "the record names a parameter this model does not carry, so the "
