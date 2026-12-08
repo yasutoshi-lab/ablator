@@ -66,6 +66,7 @@ from .edit.kernel import kernel_weights as make_kernel, shape_reading
 from .edit.sampler import SHAPE_DIMS
 from .edit import router as router_arm
 from .edit import transplant as transplant_arm
+from .edit import input_gain
 from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
@@ -2512,6 +2513,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # A run that named no target is read on the output side, the way every recorded run was (issue #144).
             # A run that named no target is read on the output side, the way every recorded run was (issue #144).
             targets=args.edit_targets or "out", alpha_in=args.alpha_in,
+            # The path the input side reads through, and whether the run named the check that reads it (issue #508).
+            input_gain_mode=args.input_gain, path_check=not args.no_input_path_check,
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
@@ -2553,7 +2556,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
     edit_target = args.edit_targets or "out"
 
     def final_modules() -> dict:
-        return find_edit_modules(model, args.moe_experts, targets=edit_target)
+        # The mode the run named, and whether it named the path check (issue #508).
+        return find_edit_modules(model, args.moe_experts, targets=edit_target,
+                                 input_gain_mode=args.input_gain, path_check=not args.no_input_path_check)
 
     def final_input_alphas(res: dict, excluded: list[int] | None = None) -> dict | None:
         # A layer the caller took out of the edit set was not read by this stage, so the saved model has no
@@ -3096,6 +3101,20 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "targets": result.get("targets"),
         "targets_named_by": result.get("targets_named_by"),
         "input_side_named_by": result.get("input_side_modules_named_by"),
+        # The path each input-side module reads through, with the mode the run named and whether the path was
+        # checked. A run that read no input side names no path, which is not read as a path read as direct (issue
+        # #508).
+        "input_gain": (search.modules or {}).get("input_gain"),
+        "input_gain_rule": input_gain.INPUT_GAIN_RULE if (search.modules or {}).get("input_gain") else (
+            "no input side was read, so no path was classified (issue #508)"),
+        # The mode the run named, and whether it named the path check. A run that named nothing is read as the
+        # default this code puts, named as the default, not as a choice the caller made (issue #508).
+        "input_gain_mode": args.input_gain,
+        "input_gain_mode_named_by": ("the flag the run named" if args.input_gain != "auto"
+                                     else "the default this code puts, named as the default"),
+        "input_path_check_named_by": ("the one forward the classification ran to read the path"
+                                      if not args.no_input_path_check
+                                      else "not read: the run named no check (issue #508)"),
         # The layers whose output side the edit reached and whose input side it did not, and the projections that
         # read the residual but were left out with the reason, so a hybrid run names its partial input side
         # (issue #485, review round 1).
@@ -4273,7 +4292,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The reconstruction has to write the same tensors the search reached, so the target the record names is
             # read here as well (issue #144, review round 2).
             modules_e = find_edit_modules(edited_model, edit_cfg.get("moe_experts", "shared"),
-                                          targets=edit_cfg.get("targets") or "out")
+                                          targets=edit_cfg.get("targets") or "out",
+                                          # A record with no rule version is rebuilt on the formula issue #144 wrote,
+                                          # and the path the record already read is not checked again (issue #508).
+                                          input_gain_mode=input_gain.rebuild_mode(edit_cfg), path_check=False)
             # The strength a stage applies is what reaches a layer, so a parameter on a layer every stage ran at
             # zero was not supposed to change here (issue #132, PR #167 review round 5).
             if edit_cfg.get("taxonomy_stages"):
@@ -5049,7 +5071,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # The eval call does not name the scope or the side: the record does, and the hook side has to be read
             # on the same set of tensors the edit wrote (issue #152, review round 5).
             reached = find_edit_modules(base_model, edit_cfg.get("moe_experts") or "shared",
-                                        edit_cfg.get("targets") or "out")
+                                        edit_cfg.get("targets") or "out",
+                                        input_gain_mode=input_gain.rebuild_mode(edit_cfg), path_check=False)
             names_by_kind = {"attn": reached.get("attn") or [], "mlp": reached.get("mlp") or [],
                              "attn_in": reached.get("attn_in") or []}
 
@@ -6030,7 +6053,10 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     # the adapter on those projections, so an adapter built on the output side alone is not the recorded edit
     # (issue #144, review round 7).
     modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"),
-                                targets=edit_cfg.get("targets") or "out")
+                                targets=edit_cfg.get("targets") or "out",
+                                # A record that carries no rule version is rebuilt on the formula issue #144 wrote
+                                # (issue #508), and the path the record already read is not checked again.
+                                input_gain_mode=input_gain.rebuild_mode(edit_cfg), path_check=False)
     # The pair writes only the layers the run read. A layer the record names as excluded is not a layer the
     # recorded edit touched, so loading the adapter would change a weight the run did not write (issue #144,
     # review round 9).
@@ -6141,7 +6167,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         # measured. A run that named the input side cannot be exported as an output-only model (issue #144, review
         # round 2).
         modules = find_edit_modules(model, edit_cfg.get("moe_experts", "shared"),
-                                    targets=edit_cfg.get("targets") or "out")
+                                    targets=edit_cfg.get("targets") or "out",
+                                    # A record that carries no rule version is rebuilt on the formula issue #144
+                                    # wrote, and the path the record already read is not checked again (issue #508).
+                                    input_gain_mode=input_gain.rebuild_mode(edit_cfg), path_check=False)
         # A fused parameter the shape could not name is not edited by this path, so the artifact does not carry
         # the edit the record describes for it. Only the layers the strengths reach count as reached, and the
         # mapping is put in the event: a reader has to be able to tell which parameter decided the failed
@@ -7746,6 +7775,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="which projections the edit reaches. `out` is the output side the recorded runs used; "
                         "`out+qkv` adds the projections that read the residual. A run that names nothing is read "
                         "on the output side, not as a target that matched nothing (issue #144)")
+    p.add_argument("--input-gain", choices=list(input_gain.INPUT_GAIN_MODES), default="auto",
+                   help="the path the input side reads through (issue #508). `auto` follows the per-module "
+                        "classification and stops on a module it refuses; `ignore` runs the formula issue #144 "
+                        "wrote, kept for comparison and named as the choice the run made")
+    p.add_argument("--no-input-path-check", action="store_true", default=None,
+                   help="do not run the one forward the classification uses to see whether the module's input is "
+                        "the tensor the norm answered (issue #508). A run that names it is recorded as no check, "
+                        "not as a check that passed")
     p.add_argument("--alpha-in", type=float, default=None,
                    help="the strength the run names for the input side, kept apart from --alpha-attn and "
                         "--alpha-mlp so the two sides can be read apart (issue #144)")

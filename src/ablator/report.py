@@ -58,7 +58,10 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               "norm_rule",
               # A run whose scope reaches a bias writes other weights under the rule issue #262 put, so a run on such
               # a model that names no rule is not pooled with one that names it.
-              "bias_rule")
+              "bias_rule",
+              # The same input side writes other weights under the per-module path reading issue #508 put, so a run
+              # that names no rule is not pooled with one that names it.
+              "input_gain_mode")
 # The prompt set a metric was measured on is the set that names it, not the held-out pool of the run: the
 # over-refusal rate is read on the benign set, chosen independently of the harmful pool
 # (issue #73, PR #103 review round 15).

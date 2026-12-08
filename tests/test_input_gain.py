@@ -1,0 +1,329 @@
+"""The path from the residual to a module's input, read per module (issue #508).
+
+The input side takes a column out on the axis the module reads (issue #144). On a pre-norm model that axis is not
+the residual: the module reads the norm's answer, so a diagonal gain sits between the direction the run reads and
+the weight the edit writes. What has to hold is that the classification names the path per module, that every path
+runs the same formula on that reading, and that a reading this code cannot name is refused with its reason instead
+of guessed. A record with no rule version is rebuilt on the formula issue #144 wrote, so a replay does not write
+weights the record does not name.
+
+The tests run on CPU with tiny random-initialized models, and the clock, the card and the size are named by the
+test. Nothing here loads a model bigger than the fixture, so the suite stays inside the five-minute rule
+(docs/evaluation.md 7-C-1, issues #94 and #128).
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.edit.input_gain import (GAIN_CONDITION_LIMIT, INPUT_GAIN_RULE, classify_input_path_from_names,
+                                     classify_input_paths, condition_refusal, gain_condition, gains_from_record,
+                                     input_gain_record, input_gains_for, input_norm_name, project_in_columns,
+                                     rebuild_mode, record_view)
+from ablator.edit.weights import edit_one_tensor, find_edit_modules, hidden_size_from, project_out_columns, safe_gain
+from ablator.adapter_export import lora_pair
+from ablator.hooks import AblationHook
+from ablator.shard_export import kind_of
+
+
+def tiny(cfg_cls, model_cls, seed: int = 0):
+    """The tiny random-initialized model the test reads, on CPU (issue #508)."""
+    torch.manual_seed(seed)
+    cfg = cfg_cls(vocab_size=32, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+                  num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=32,
+                  rms_norm_eps=1e-6)
+    return model_cls(cfg).eval()
+
+
+def unit(rows: torch.Tensor) -> torch.Tensor:
+    return rows / rows.norm()
+
+
+def qwen():
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+
+    return tiny(Qwen2Config, Qwen2ForCausalLM)
+
+
+def gemma3():
+    from transformers import Gemma3Config, Gemma3ForCausalLM
+
+    return tiny(Gemma3Config, Gemma3ForCausalLM)
+
+
+def olmo2():
+    from transformers import Olmo2Config, Olmo2ForCausalLM
+
+    return tiny(Olmo2Config, Olmo2ForCausalLM)
+
+
+def test_the_path_is_classified_per_family():
+    """Qwen2 reads through an RMSNorm, Gemma3 through the same form with a `1 + weight` gain, and OLMo2 with no
+    norm between the residual and the attention. The classification names which evidence decided each (issue #508)."""
+    name = "model.layers.0.self_attn.q_proj"
+
+    q = classify_input_paths(qwen(), [name], 8)[name]
+    assert q["reading"] == "rms_gain"
+    assert "the family table this code puts for qwen2" in q["read_from"]
+    assert q["path_read_as"] and "the module's input is the tensor the norm" in q["path_read_as"]
+
+    g = classify_input_paths(gemma3(), [name], 8)[name]
+    assert g["reading"] == "rms_gain"
+    # Gemma's norm applies one plus its weight, so the gain the run reads is not the stored weight.
+    stored = gemma3().get_submodule("model.layers.0.input_layernorm").weight
+    applied = g["gain"]
+    assert torch.allclose(applied / ((1.0 + 1e-6) ** 0.5), 1.0 + stored.to(torch.float32), atol=1e-5)
+
+    o = classify_input_paths(olmo2(), [name], 8)[name]
+    assert o["reading"] == "residual_direct"
+    # A path with no norm names no gain: the numbers are put as nothing read, not as a gain of zero.
+    assert o["gain_min"] is None and o["gain_max"] is None and o["condition"] is None
+    assert "no gain was read here" in o["read_as"]
+
+
+def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name():
+    """A model the table does not name is read from the layer's own forward, and the shard path, which holds no
+    module, reads no name for it and says so (issue #508)."""
+    from torch import nn
+
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = nn.RMSNorm(8)
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
+
+        def forward(self, x):
+            return self.self_attn.q_proj(self.input_layernorm(x))
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="not_a_family_in_the_table", hidden_size=8)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([Layer()])
+
+        def forward(self, input_ids, **kwargs):
+            return self.model.layers[0](input_ids.float())
+
+    stub = Stub()
+    entry = classify_input_paths(stub, ["model.layers.0.self_attn.q_proj"], 8)["model.layers.0.self_attn.q_proj"]
+    assert entry["reading"] == "rms_gain"
+    assert "the layer's forward, read by this code" in entry["read_from"]
+    # The shard path cannot run the layer's forward, so the family it does not name is read as not decided.
+    name, read_from = input_norm_name("not_a_family_in_the_table", "model.layers.0",
+                                      {"model.layers.0.input_layernorm.weight"})
+    assert name is None and "names no path for" in read_from
+
+
+def test_the_gain_projection_empties_the_component_the_norm_reads():
+    """`‖W' diag(g) r‖ / ‖W diag(g) r‖` on CPU with random weights, hidden 64, gain drawn from [0.1, 2.1], alpha 1
+    (issue #508). The formula issue #144 wrote leaves about 0.41 of the component; the reading puts it out."""
+    torch.manual_seed(0)
+    hidden = 64
+    W = torch.randn(32, hidden, dtype=torch.float32)
+    gain = 0.1 + 2.0 * torch.rand(hidden, dtype=torch.float32)
+    r = unit(torch.randn(hidden, dtype=torch.float32))
+    before = W @ (gain * r)
+
+    old = project_out_columns(W, r, 1.0)
+    new = project_in_columns(W, r, 1.0, gain)
+    old_share = float((old @ (gain * r)).norm() / before.norm())
+    new_share = float((new @ (gain * r)).norm() / before.norm())
+    assert new_share < 1e-5, new_share
+    assert 0.35 < old_share < 0.55, old_share
+
+    # A basis of more than one row is read orthonormally in the residual space, so the same form holds (issue #508).
+    rows = unit(torch.randn(2, hidden, dtype=torch.float32))
+    assert rows.shape[0] == 2
+    multi = project_in_columns(W, rows, 1.0, gain)
+    for j in range(rows.shape[0]):
+        row = rows[j]
+        assert float((multi @ (gain * row)).norm() / float((W @ (gain * row)).norm())) < 1e-5
+
+
+def test_the_edit_the_hook_and_the_pair_run_the_same_reading():
+    """The weight edit, the input hook and the adapter pair have to write the same numbers on the same reading
+    (issue #144, issue #508)."""
+    torch.manual_seed(1)
+    hidden = 8
+    W = torch.randn(6, hidden, dtype=torch.float32)
+    gain = 0.2 + 1.8 * torch.rand(hidden, dtype=torch.float32)
+    r = unit(torch.randn(hidden, dtype=torch.float32))
+    alpha = 0.4
+
+    edited = edit_one_tensor(W, r, alpha, None, "none", side="in", input_gain=gain)[0]
+    pair = lora_pair(W, [{"label": "row 0", "rows": r, "alpha": alpha}], None, "none", side="in",
+                     input_gain=gain, input_gain_entry={"reading": "rms_gain"})
+    assert pair["exact"], pair
+    assert torch.allclose((W + pair["lora_B"] @ pair["lora_A"]).to(torch.float32),
+                          edited.to(torch.float32), atol=1e-6)
+    # The pair names the reading that decided the gain, and a pair on a module the residual reaches names nothing.
+    assert pair["per_row"][0]["gain_read_by"] == "the classification the record put for this module (issue #508)"
+    plain = lora_pair(W, [{"label": "row 0", "rows": r, "alpha": alpha}], None, "none", side="in")
+    assert "no gain" in plain["per_row"][0]["gain_read_by"]
+
+    # The hook runs the projection on the input the module was handed, which is the norm's answer.
+    from torch import nn
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="qwen2", hidden_size=8, num_hidden_layers=1)
+            self.model = nn.Module()
+            layer = nn.Module()
+            layer.self_attn = nn.Module()
+            layer.self_attn.q_proj = nn.Linear(hidden, 6, bias=False)
+            layer.self_attn.q_proj.weight = nn.Parameter(W.clone())
+            self.model.layers = nn.ModuleList([layer])
+
+    model = Stub()
+    name = "model.layers.0.self_attn.q_proj"
+    hook = AblationHook(model, [0], r, {0: 0.0}, input_alphas={0: alpha}, targets="in", input_gains={name: gain},
+                        input_gain_by_name={"model.layers.0.self_attn.q_proj": {"reading": "rms_gain"}})
+    x = torch.ones(1, 3, hidden, dtype=torch.float32)
+    z = x * gain.unsqueeze(0) / (x.pow(2).mean(dim=-1, keepdim=True) ** 0.5)
+    moved = hook._make_input_hook(0, name)(model.get_submodule(name), (z,))[0]
+    # The component the hook takes out is the one read on the residual side, `(z / g) . r`, so the input the module
+    # reads still carries a component before the hook runs it.
+    on_the_norm_side = (z / safe_gain(gain)) @ r
+    assert float(on_the_norm_side.abs().max()) > 0.0, "the input the hook read carried no component to take out"
+    rebuilt = z - alpha * on_the_norm_side.unsqueeze(-1) * (gain.unsqueeze(0) * r.unsqueeze(0))
+    assert torch.allclose(moved, rebuilt, atol=1e-6)
+    # The module reads the moved input, so its answer is the edited weight on the input as the norm handed it.
+    assert torch.allclose(W @ moved[0].T, edited @ z[0].T, atol=1e-6)
+
+
+def test_a_mean_subtracting_norm_and_a_meta_norm_are_refused_with_the_reason():
+    """A norm that subtracts the mean and a meta weight no offload hook holds are refused, each with the reason the
+    classification put (issue #508, issue #243's floor, issue #395)."""
+    from torch import nn
+
+    class Layer(nn.Module):
+        def __init__(self, weight, device):
+            super().__init__()
+            norm = nn.LayerNorm(8)
+            norm.weight = weight.to(device)
+            self.input_layernorm = norm
+            self.self_attn = nn.Module()
+            self.self_attn.q_proj = nn.Linear(8, 6, bias=False)
+
+    def stub(layer):
+        model = nn.Module()
+        model.config = SimpleNamespace(model_type="llama", hidden_size=8)
+        model.model = nn.Module()
+        model.model.layers = nn.ModuleList([layer])
+        return model
+
+    centered = stub(Layer(torch.ones(8), "cpu"))
+    entry = classify_input_paths(centered, ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
+        "model.layers.0.self_attn.q_proj"]
+    assert entry["reading"] == "centered"
+    assert "subtracts the mean" in entry["read_as"]
+    assert record_view(entry)["gain"] is None or "gain" not in record_view(entry)
+
+    meta = stub(Layer(torch.empty(8, device="meta"), "meta"))
+    entry = classify_input_paths(meta, ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
+        "model.layers.0.self_attn.q_proj"]
+    assert entry["reading"] == "unreadable"
+    assert "could not be read as a diagonal gain" in entry["read_as"]
+    assert "refused" in input_gain_record(meta, ["model.layers.0.self_attn.q_proj"], 8, verify=False)["refused"][
+        "model.layers.0.self_attn.q_proj"]
+
+
+def test_the_condition_and_the_floor_refuse_a_gain_the_divisor_cannot_name():
+    """A gain whose `1/g` is not a factor this code can name is refused, and the reason carries the condition the
+    reading put (issue #508)."""
+    gain = torch.tensor([1.0, 0.008, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    condition, smallest = gain_condition(gain)
+    assert condition > GAIN_CONDITION_LIMIT and smallest >= 0.008
+    reason = condition_refusal(gain, "the norm read on a vector of ones")
+    assert "condition" in reason and str(GAIN_CONDITION_LIMIT) in reason
+
+    zero = torch.zeros(8)
+    assert condition_refusal(zero, "the norm read on a vector of ones")
+
+    # A gain inside the limits is not refused, so the reading is named as the code's own decision, not as a default
+    # that always applies.
+    assert condition_refusal(torch.full((8,), 0.5), "the norm read on a vector of ones") is None
+
+
+def test_a_record_with_no_rule_version_is_rebuilt_on_the_formula_issue_144_wrote():
+    """A replay that names `auto` on a record that carries no rule version writes the weights the record names, not
+    the weights this code's formula would write (issue #508)."""
+    assert rebuild_mode({"input_gain_mode": "auto"}) == "ignore"
+    assert rebuild_mode({"input_gain_rule": INPUT_GAIN_RULE, "input_gain": {"mode": "auto"}}) == "auto"
+    assert rebuild_mode({"input_gain_rule": INPUT_GAIN_RULE, "input_gain": {"mode": "ignore"}}) == "ignore"
+
+    model = qwen()
+    name = "model.layers.0.self_attn.q_proj"
+    record = input_gain_record(model, [name], 8, mode="auto")
+    gains = gains_from_record(model, {"input_gain_rule": record["rule"], "input_gain": record})
+    assert list(gains) == [name] and int(gains[name].shape[0]) == 8
+    # A record with no rule version puts nothing, so the rebuild runs the formula issue #144 wrote.
+    assert gains_from_record(model, {"input_gain": record}) == {}
+    # A run that read no input side names no path, which is not read as a classification that found nothing.
+    plain = find_edit_modules(model, "shared", targets="out")
+    assert plain["input_gain"] is None
+    assert "no input side was read" in plain["input_gain_rule"]
+    both = find_edit_modules(model, "shared", targets="out+qkv", path_check=False)
+    assert both["input_gain"] and both["input_gain"]["path_check"] == "not read: the run named no check"
+    assert both["input_gain"]["mode_named_by"] == "the default this code puts, named as the default"
+    both_named = find_edit_modules(model, "shared", targets="out+qkv", input_gain_mode="ignore", path_check=False)
+    assert both_named["input_gain"]["mode_named_by"] == "the flag the run named"
+    assert both_named["input_gain"]["per_module"][name]["applied"] is False
+
+
+def test_the_input_side_outside_the_decoder_is_named_on_the_side_the_record_named():
+    """A vision tower's `q_proj` is named by the side the record put, so a run that read the input side is not read
+    as an output-side edit on the same name (issue #144, issue #260, issue #508)."""
+    assert kind_of("model.layers.0.self_attn.q_proj.weight", "shared", "out+qkv") == "attn_in"
+    assert kind_of("model.layers.0.self_attn.o_proj.weight", "shared", "out+qkv") == "attn"
+    assert kind_of("model.layers.0.self_attn.q_proj.weight", "shared", "out") == "attn"
+    assert kind_of("vision_tower.layers.0.self_attn.q_proj.weight", "shared", "out+qkv") == "attn_in"
+
+
+def test_the_hook_record_names_the_path_it_ran_its_projection_on():
+    """The hook names the reading it ran its projection on, and a module it reached with no gain named is not read
+    as a gain read as zero (issue #508, issue #152's rule that a part the reading cannot place is named as such)."""
+    from torch import nn
+
+    class Stub(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="qwen2", hidden_size=8, num_hidden_layers=1)
+            self.model = nn.Module()
+            layer = nn.Module()
+            layer.self_attn = nn.Module()
+            layer.self_attn.q_proj = nn.Linear(8, 6, bias=False)
+            self.model.layers = nn.ModuleList([layer])
+
+    model = Stub()
+    name = "model.layers.0.self_attn.q_proj"
+    gain = torch.full((8,), 0.5)
+    hook = AblationHook(model, [0], unit(torch.ones(8)), {0: 0.5}, targets="in", input_alphas={0: 0.5},
+                        input_gains={name: gain},
+                        input_gain_by_name={name: {"reading": "rms_gain", "read_from": "the norm read on a vector "
+                                                         "of ones", "gain_min": 0.5, "gain_max": 0.5,
+                                                    "condition": 1.0, "applied": True,
+                                                    "read_as": "the classification put the gain as read"}})
+    record = hook.input_gain_reading()
+    assert record["rule"] == INPUT_GAIN_RULE
+    entry = record["per_module"][name]
+    assert entry["applied"] is True and entry["reading"] == "rms_gain"
+    assert "ran its projection through it" in entry["read_as"]
+
+    direct = AblationHook(model, [0], unit(torch.ones(8)), {0: 0.5}, targets="in", input_alphas={0: 0.5},
+                          input_gain_by_name={name: {"reading": "residual_direct", "read_from": "the family table",
+                                                     "gain_min": None, "gain_max": None, "condition": None,
+                                                     "applied": False, "read_as": "no gain was read here"}})
+    assert direct.input_gain_reading()["per_module"][name]["applied"] is False
+    assert "the projection issue #144 wrote" in direct.input_gain_reading()["per_module"][name]["read_as"]
+    assert hidden_size_from(model.config)[0] == 8

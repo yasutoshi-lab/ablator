@@ -1,0 +1,551 @@
+"""The path from the residual to a module's input, and the projection the input side runs on it (issue #508).
+
+The input side takes a column out of the weight, on the axis the module reads (issue #144). On a pre-norm model
+that axis is not the residual: the module reads the norm's output, so the component the projection removes is the
+norm's own component, and a diagonal gain the norm applies is not the same as the gain the module sees. The path is
+classified per module, and the formula the edit runs is named from the reading the classification got.
+
+Four readings are read:
+
+- `residual_direct`: no norm sits between the residual and the module, so the projection runs as issue #144 wrote
+  it: `W (I - alpha R^T R)`.
+- `rms_gain`: the module reads through a norm that multiplies by a diagonal gain, so the projection is
+  `W - alpha W diag(g) R^T R diag(1/g)`. A rank-1 basis reads as `W - alpha (W (g . r)) (r / g)^T`.
+- `centered`: the norm subtracts the mean, which the projection cannot be read against. Refused until the second
+  stage of issue #508.
+- `unreadable`: no norm was found, the gain could not be read, the width does not match, or the weight is a meta
+  placeholder no offload hook holds. Refused, with the reason.
+
+The classification is read per module and the same function is used by the weight edit, the hook, the shard and
+adapter exports, the eval rebuild and the clamp's input-side component, so no path runs a formula another path
+would not (issue #508, issue #394's rule for the router side).
+"""
+
+from __future__ import annotations
+
+import inspect
+import re
+from typing import Any
+
+import torch
+
+# The readings this code can name. A value outside these is not a reading the record can name, so the caller
+# refuses it rather than defaulting to one side (the same rule as issue #152's projection forms).
+READINGS = ("residual_direct", "rms_gain", "centered", "unreadable")
+# The modes the flag names. `auto` follows the classification; `ignore` runs the formula issue #144 wrote, which is
+# kept for comparison and named as the choice the run made (issue #508).
+INPUT_GAIN_MODES = ("auto", "ignore")
+
+# The rule the record puts, so a run that read the path is not pooled with one that read it the way issue #144 did.
+INPUT_GAIN_RULE = ("the path from the residual to the module input is read per module: a module the residual "
+                   "reaches with no norm in between keeps the projection issue #144 wrote, a module that reads "
+                   "through a diagonal gain gets that gain, and a norm that subtracts the mean or a gain that "
+                   "cannot be read is refused with its reason (issue #508)")
+
+# The divisor `1/g` can turn a small gain into a large factor. A module whose gain spans more than this ratio, or
+# carries an entry at or under the floor `edit.weights.GAIN_FLOOR`, is read as `unreadable` rather than edited on a
+# factor the run cannot name (issue #508, issue #243's floor).
+GAIN_CONDITION_LIMIT = 100.0
+
+# The norm each family puts between the residual and the attention projections, read from transformers' decoder
+# layer. A family not listed here is read from the layer's own forward, not guessed (issue #380's rule that a norm
+# name is not read across families). A family the table names as `None` puts no norm before its attention, so the
+# module reads the residual directly.
+ATTENTION_INPUT_NORMS: dict[str, str | None] = {
+    "llama": "input_layernorm", "mistral": "input_layernorm", "qwen2": "input_layernorm",
+    "qwen2_moe": "input_layernorm", "qwen3": "input_layernorm", "qwen3_moe": "input_layernorm",
+    "gemma": "input_layernorm", "phi3": "input_layernorm", "phi": "input_layernorm",
+    "starcoder2": "input_layernorm", "stablelm": "input_layernorm", "ln2": "input_layernorm",
+    # Post-norm families: the attention reads the residual, and the norm it names is the one after the sublayer.
+    "gemma2": None, "gemma3": None, "gemma3_text": None, "gemma4": None, "gemma4_text": None,
+    "olmo2": None, "olmo3": None, "exaone4": None, "glm4": None,
+    # A pre-norm family whose norm subtracts the mean: the name is known, the reading is not a diagonal gain.
+    "olmo": "input_layernorm", "falcon": "input_layernorm",
+}
+
+
+# The form each family's attention-input norm applies. The shard path holds no module, so it reads the form from
+# this table instead of running the norm on a vector of ones; a family the table does not name is not guessed, and
+# the edit is refused with the reason (issue #508, issue #380's rule that a norm name is not read across families).
+ATTENTION_INPUT_NORM_FORMS = {
+    "llama": "rmsnorm", "mistral": "rmsnorm", "qwen2": "rmsnorm", "qwen2_moe": "rmsnorm",
+    "qwen3": "rmsnorm", "qwen3_moe": "rmsnorm", "gemma": "rmsnorm", "phi3": "rmsnorm",
+    "starcoder2": "rmsnorm", "stablelm": "rmsnorm",
+    "olmo": "layernorm", "falcon": "layernorm",
+}
+
+
+def gain_condition(gain: torch.Tensor) -> tuple[float, float]:
+    """The condition number and the smallest entry of a gain, read as the divisor `1/g` sees them (issue #508).
+
+    The scalar `1/sqrt(1 + eps)` the norm applies cancels between `diag(g)` and `diag(1/g)`, so the condition is the
+    same on either reading of the gain; the numbers the record puts name the gain the reading that decided them
+    answered.
+    """
+    values = [abs(float(v)) for v in gain.reshape(-1).tolist()]
+    smallest = min(values)
+    return (float(max(values) / smallest) if smallest > 0.0 else float("inf")), smallest
+
+
+def condition_refusal(gain: torch.Tensor, read_from: str) -> str | None:
+    """Why the divisor `1/g` cannot be named on this gain, or None (issue #508).
+
+    The floor `edit.weights.GAIN_FLOOR` and the limit `GAIN_CONDITION_LIMIT` are the numbers this code puts, named
+    as its defaults, not as values the run chose.
+    """
+    from .weights import GAIN_FLOOR
+
+    condition, smallest = gain_condition(gain)
+    if smallest < GAIN_FLOOR:
+        return (f"the gain the reading put ({read_from}) has an entry {smallest} under the floor "
+                f"{GAIN_FLOOR} this code puts, so `1/g` is not a factor this code can name (issue #508)")
+    if condition > GAIN_CONDITION_LIMIT:
+        return (f"the gain the reading put ({read_from}) spans a condition of {condition} over the limit "
+                f"{GAIN_CONDITION_LIMIT} this code puts, so `1/g` is not a factor this code can name (issue #508)")
+    return None
+
+
+def read_norm_gain(model, norm_name: str, norm, hidden: int) -> tuple[torch.Tensor | None, str]:
+    """The gain a norm applies, and where it was read (issue #508, issue #394's rule for the router side).
+
+    The same reading the router side uses: the norm is run on a vector of ones, which answers `g / sqrt(1 + eps)`
+    for an RMSNorm whether it multiplies by its weight or by one plus it. A norm that subtracts the mean takes a
+    vector of ones to zero, so it is not read as a gain. An offloaded norm keeps a meta placeholder and answers the
+    value its offload hook holds (issue #395).
+    """
+    from ..evaluate.diagnostics import _applied_rms_gain, _offloaded_rms_gain
+
+    weight = getattr(norm, "weight", None)
+    if not isinstance(weight, torch.Tensor):
+        return None, f"the norm {norm_name} holds no weight the run can read as a gain"
+    gain = _applied_rms_gain(norm, weight)
+    if gain is None and weight.device.type == "meta":
+        from .router import held_tensor
+
+        held = held_tensor(model, norm_name, weight)
+        gain = _offloaded_rms_gain(norm, held)
+        if gain is not None:
+            return gain.detach().to(torch.float32), (f"the norm {norm_name} holds a meta placeholder, and the gain "
+                                                      "was read from the tensor its offload hook holds")
+    if gain is None:
+        return None, f"the norm {norm_name} could not be read as a diagonal gain"
+    return gain.detach().to(torch.float32), f"the norm {norm_name}, run on a vector of ones"
+
+
+def subtracts_the_mean(norm, weight: torch.Tensor) -> bool:
+    """Whether the norm takes a constant vector to zero, which is the reading a mean-subtracting norm has (issue
+    #508, issue #258's rule that a norm whose form the code cannot read is not guessed).
+
+    A diagonal gain hands a vector of ones back as itself scaled; a norm that subtracts the mean has nothing left to
+    scale, so every entry answers zero. The check runs on the norm itself, not on its name.
+    """
+    if not isinstance(norm, torch.nn.Module) or weight.device.type == "meta":
+        return False
+    width = int(weight.shape[0])
+    with torch.no_grad():
+        out = norm(torch.ones(1, width, dtype=torch.float32, device=weight.device))
+    return out.numel() == width and bool(torch.allclose(out, torch.zeros_like(out), atol=1e-6))
+
+
+def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str]:
+    """The norm the layer's own forward puts in front of the module, read from the source the class carries, or
+    None and the reason (issue #508).
+
+    A name is not guessed here: the forward is read for a norm call whose result reaches the module, so a layer
+    that calls `input_layernorm` and hands the answer to `q_proj` names that norm, and a layer that hands the
+    residual straight to the projection names none.
+    """
+    try:
+        source = inspect.getsource(type(layer_module).forward)
+    except (TypeError, OSError):
+        return None, "the layer's forward could not be read, so the path is not named"
+    lines = [line.strip() for line in source.splitlines()]
+    calls: list[tuple[int, str, str]] = []
+    for position, line in enumerate(lines):
+        match = re.search(r"self\.([A-Za-z_][A-Za-z0-9_]*)\(", line)
+        if match is None:
+            continue
+        attr = match.group(1)
+        module = getattr(layer_module, attr, None)
+        if module is None:
+            continue
+        kind = type(module).__name__.lower()
+        calls.append((position, attr, "norm" if "norm" in kind else "other"))
+    target = next((c for c in calls if c[1] == leaf), None)
+    if target is None:
+        return None, (f"the layer's forward does not call {leaf}, so the path the module reads is not named from "
+                      "the source")
+    earlier = [c for c in calls if c[0] < target[0] and c[2] == "norm"]
+    if not earlier:
+        return None, (f"the layer's forward calls {leaf} with no norm call before it, so the module reads the "
+                      "residual directly")
+    return earlier[-1][1], f"the layer's own forward, read as a norm call ({earlier[-1][1]}) before {leaf}"
+
+
+def path_was_read_on(model, norm_name: str | None, module_name: str) -> tuple[bool | None, str]:
+    """Whether the module's input is the tensor the norm answered, read by running the model once on CPU with a
+    hook on each side (issue #508).
+
+    The check is what tells a norm from a norm with something else between it and the module: a layer that scales or
+    reshapes the norm's output before the projection reads a path this code cannot name as the norm's gain. None is
+    returned when the model cannot be run here, and the reason names that, so an unread path is not read as a path
+    that matched.
+    """
+    if norm_name is None:
+        return None, "no norm was named for this module, so there is nothing to compare the input against"
+    try:
+        layer_path, leaf = module_name.rsplit(".", 1)
+        layer = model.get_submodule(layer_path)
+        norm = getattr(layer, norm_name, None)
+        module = model.get_submodule(module_name)
+    except AttributeError:
+        return None, "the module or its norm could not be read under the names the record puts"
+    if norm is None or module is None:
+        return None, f"the layer {layer_path} holds no {norm_name} the run can read"
+    seen: dict[str, Any] = {}
+
+    def catch_norm(_m, _i, output):
+        seen["norm_output"] = output if isinstance(output, torch.Tensor) else None
+
+    def catch_input(_m, inputs):
+        seen["module_input"] = inputs[0] if inputs else None
+
+    handles = [norm.register_forward_hook(catch_norm), module.register_forward_pre_hook(catch_input)]
+    try:
+        ids = torch.zeros(1, 1, dtype=torch.long)
+        for param in model.parameters():
+            if param.device.type == "meta":
+                return None, "the model holds a meta parameter, so a forward here answers nothing"
+        with torch.no_grad():
+            model(ids)
+    except Exception as exc:  # a forward this check cannot run is named, not read as a mismatch
+        return None, f"the forward could not be run for the path check ({type(exc).__name__}), so the path is not named"
+    finally:
+        for handle in handles:
+            handle.remove()
+    norm_out, module_in = seen.get("norm_output"), seen.get("module_input")
+    if norm_out is None or module_in is None:
+        return None, "the forward answered no tensor on one side of the path, so the path is not named"
+    if int(norm_out.shape[-1]) != int(module_in.shape[-1]):
+        return None, (f"the norm answered {int(norm_out.shape[-1])} and the module reads {int(module_in.shape[-1])}, "
+                      "so the two are not the same axis")
+    return bool(norm_out is module_in), (f"the one CPU forward the check ran: the module's input is the tensor the "
+                                          f"norm {norm_name} answered, or it is not")
+
+
+def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto",
+                         verify: bool = True) -> dict[str, dict]:
+    """The per-module classification the record puts, keyed by the module name (issue #508).
+
+    Every number names what decided it. A path the check could not run is named as not read, not as a path that
+    matched, and a mode the run chose is named as the mode the flag put.
+    """
+    if mode not in INPUT_GAIN_MODES:
+        raise ValueError(f"The input gain mode {mode!r} is not one of {INPUT_GAIN_MODES}, so no formula can be "
+                         "read as named by the run (issue #508)")
+    model_type = (getattr(getattr(model, "config", None), "model_type", None) or "").lower()
+    out: dict[str, dict] = {}
+    for name in names:
+        leaf = name.split(".")[-1]
+        layer_path = name.rsplit(".", 1)[0]
+        try:
+            layer = model.get_submodule(layer_path)
+        except AttributeError:
+            layer = None
+        table_name = ATTENTION_INPUT_NORMS.get(model_type, "__not_in_table__")
+        if table_name == "__not_in_table__":
+            norm_name, read_from = norm_before_the_module(layer, leaf) if layer is not None else (None, "")
+            named_by = f"the layer's forward, read by this code ({read_from})" if norm_name else read_from
+        else:
+            norm_name = table_name
+            named_by = (f"the family table this code puts for {model_type}" if norm_name
+                        else f"the family table this code puts for {model_type}, which names no norm before the "
+                             "attention")
+        entry: dict[str, Any] = {"reading": "unreadable", "read_from": named_by, "norm_name": norm_name,
+                                 "gain_min": None, "gain_max": None, "condition": None,
+                                 "applied": False, "path_read_as": None, "gain": None}
+        if norm_name is None:
+            entry["reading"] = "residual_direct"
+            entry["applied"] = False
+            entry["read_as"] = (f"the module {name} reads the residual with no norm named between it and the "
+                                f"residual ({named_by}), so the projection runs as issue #144 wrote it. No gain was "
+                                "read here, so no gain is named as applied (issue #508)")
+            out[name] = entry
+            continue
+
+        norm = getattr(layer, norm_name, None)
+        weight = getattr(norm, "weight", None) if norm is not None else None
+        if norm is None or not isinstance(weight, torch.Tensor):
+            entry["read_as"] = (f"the layer names {norm_name} but the module holds no tensor the run can read, so "
+                                "the gain is named as not read and the edit is refused (issue #508)")
+            out[name] = entry
+            continue
+        if int(weight.shape[0]) != int(hidden):
+            entry["read_as"] = (f"the norm {norm_name} carries {int(weight.shape[0])} entries, not the {hidden} the "
+                                "direction carries, so the gain is not read against the module and the edit is "
+                                "refused (issue #508)")
+            out[name] = entry
+            continue
+
+        gain, gain_read_from = read_norm_gain(model, f"{layer_path}.{norm_name}", norm, hidden)
+        entry["read_from"] = gain_read_from
+        # The vector the classification read, kept for the paths that run the formula. The record view drops it, so
+        # the numbers the manifest carries are the ones the classification named, not a tensor the record cannot put.
+        entry["gain"] = gain
+        if gain is None:
+            entry["reading"] = "centered" if subtracts_the_mean(norm, weight) else "unreadable"
+            entry["read_as"] = (f"the norm {norm_name} takes a vector of ones to zero, so it subtracts the mean and "
+                                "the projection cannot be read against it (issue #508)" if entry["reading"] ==
+                                "centered" else f"the norm {norm_name} could not be read as a diagonal gain, so the "
+                                                 "edit is refused (issue #508)")
+            out[name] = entry
+            continue
+
+        entry["gain_min"], entry["gain_max"] = float(gain.min()), float(gain.max())
+        entry["condition"] = gain_condition(gain)[0]
+        entry["reading"] = "rms_gain"
+        reason = condition_refusal(gain, entry["read_from"])
+        if reason:
+            entry["reading"] = "unreadable"
+            entry["read_as"] = reason + " (issue #508)"
+            out[name] = entry
+            continue
+
+        if verify:
+            matched, path_read = path_was_read_on(model, norm_name, name)
+            entry["path_read_as"] = path_read
+            if matched is False:
+                entry["reading"] = "unreadable"
+                entry["applied"] = False
+                entry["read_as"] = (f"the path check read a tensor between the norm {norm_name} and the module {name}, "
+                                    "so the module does not read the norm's answer as the projection reads it, and "
+                                    "the edit is refused (issue #508)")
+                out[name] = entry
+                continue
+            if matched is None:
+                entry["read_as"] = (f"the gain the norm {norm_name} answered is read, and the path between it and "
+                                    f"{name} was not read ({path_read}); the gain is applied on the reading the "
+                                    "table or the forward put (issue #508)")
+            else:
+                entry["read_as"] = (f"the gain the norm {norm_name} answered is read, and the path check read the "
+                                    f"module's input as the same tensor the norm answered ({path_read}) (issue #508)")
+        else:
+            entry["read_as"] = (f"the gain the norm {norm_name} answered is read, and the path between it and the "
+                                "module was not checked because the run named no check (issue #508)")
+
+        entry["applied"] = mode == "auto"
+        if mode == "ignore":
+            entry["read_as"] += (". The run named `ignore`, so the projection runs the formula issue #144 wrote "
+                                 "without the gain, and that choice is named here (issue #508)")
+        out[name] = entry
+    return out
+
+
+def record_view(entry: dict) -> dict:
+    """The record-safe copy of one classification entry (issue #508).
+
+    The gain vector the classification read is dropped, so the manifest carries the numbers the classification named
+    rather than a tensor it cannot put. The record names the reading that decided those numbers, so a consumer that
+    reads the gain again on the same model gets the same numbers without the record holding the vector.
+    """
+    return {k: v for k, v in entry.items() if k != "gain"}
+
+
+def rebuild_mode(edit_cfg: dict) -> str:
+    """The mode a rebuild runs under (issue #508).
+
+    A record that carries no rule version was written with the formula issue #144 wrote, so the rebuild writes the
+    same weights under `ignore` even when the call names `auto`: rebuilding on this code's formula would put weights
+    the record does not name. A record that names `ignore` is read as the mode the flag put.
+    """
+    if (edit_cfg or {}).get("input_gain_rule") != INPUT_GAIN_RULE:
+        return "ignore"
+    block = (edit_cfg or {}).get("input_gain") or {}
+    return block.get("mode") or "auto"
+
+
+def gains_from_record(model, edit_cfg: dict, names: list[str] | None = None) -> dict[str, torch.Tensor]:
+    """The gain a rebuild puts on its formula, read from the classification the record put (issue #508).
+
+    A record with no rule version, or one that named `ignore`, puts nothing here: the rebuild runs the formula issue
+    #144 wrote, which is the weights the record names. A module the classification refused is not read again here;
+    the record names the reason it put.
+    """
+    from .weights import hidden_size_from
+
+    block = (edit_cfg or {}).get("input_gain") or {}
+    if not block or (edit_cfg or {}).get("input_gain_rule") != INPUT_GAIN_RULE or block.get("mode") != "auto":
+        return {}
+    width = hidden_size_from(getattr(model, "config", None))[0]
+    if width is None:
+        return {}
+    gains: dict[str, torch.Tensor] = {}
+    per_module = block.get("per_module") or {}
+    for name in sorted(names or per_module):
+        entry = per_module.get(name)
+        if not entry or entry.get("reading") != "rms_gain" or not entry.get("applied"):
+            continue
+        norm_name = entry.get("norm_name")
+        layer_path, _ = name.rsplit(".", 1)
+        try:
+            norm = getattr(model.get_submodule(layer_path), norm_name, None)
+        except AttributeError:
+            continue
+        if norm is None:
+            continue
+        gain, _ = read_norm_gain(model, f"{layer_path}.{norm_name}", norm, int(width))
+        if gain is not None and int(gain.shape[0]) == int(width):
+            gains[name] = gain
+    return gains
+
+
+def input_norm_name(model_type: str, layer: str, names: set[str]) -> tuple[str | None, str]:
+    """The attention input norm the family table names, read from the names the checkpoint holds (issue #508).
+
+    A family the table does not name is not guessed here: the shard path holds no module, so the path is read from
+    the names the checkpoint holds or not at all.
+    """
+    key = (model_type or "").lower()
+    if key not in ATTENTION_INPUT_NORMS:
+        return None, (f"the family table this code puts does not name {key}, so the shard path reads no norm name "
+                      "for the input side (issue #508)")
+    norm_name = ATTENTION_INPUT_NORMS[key]
+    if norm_name is None:
+        return None, (f"the family table this code puts for {key} names no norm before the attention, so the module "
+                      "reads the residual directly (issue #508)")
+    if f"{layer}.{norm_name}.weight" not in names:
+        return None, (f"the family table names {layer}.{norm_name}, but the checkpoint holds no weight under that "
+                      "name, so the gain is read as not held (issue #508)")
+    return norm_name, f"the family table this code puts for {key} ({layer}.{norm_name})"
+
+
+def classify_input_path_from_names(model_type: str, layer: str, norm_name: str | None, weight, hidden: int,
+                                   read_from: str) -> dict:
+    """The classification a shard path can read from the names the checkpoint holds (issue #508).
+
+    A shard path holds no module, so it cannot run the norm on a vector of ones: the gain is read from the weight the
+    table names and the form from `ATTENTION_INPUT_NORM_FORMS`. A family the table does not name is named as not
+    decided, and the edit is refused with the reason.
+    """
+    key = (model_type or "").lower()
+    entry = {"reading": "unreadable", "read_from": read_from, "norm_name": norm_name,
+             "gain_min": None, "gain_max": None, "condition": None, "applied": False,
+             "path_read_as": ("the shard path holds no module, so the path was read from the names the checkpoint "
+                              "holds, not from a forward (issue #508)"),
+             "gain": None}
+    if norm_name is None:
+        entry["reading"] = "residual_direct"
+        entry["read_as"] = (f"{read_from}, so the module reads the residual directly and the projection runs as "
+                            "issue #144 wrote it (issue #508)")
+        return entry
+    form = ATTENTION_INPUT_NORM_FORMS.get(key)
+    if form is None:
+        entry["read_as"] = (f"the family table this code puts names the norm but not the form {key} puts on it, so "
+                            "the shard path cannot read the path from the names the checkpoint holds and the edit is "
+                            "refused (issue #508)")
+        return entry
+    if weight is None or weight.device.type == "meta":
+        entry["read_as"] = (f"the norm {layer}.{norm_name} is named by the table but no weight is held for it, so "
+                            "the gain is read as not held and the edit is refused (issue #508)")
+        return entry
+    if int(weight.shape[0]) != int(hidden):
+        entry["read_as"] = (f"the norm {layer}.{norm_name} carries {int(weight.shape[0])} entries, not the {hidden} "
+                            "the direction carries, so the gain is not read against the module and the edit is "
+                            "refused (issue #508)")
+        return entry
+    if form == "layernorm":
+        entry["reading"] = "centered"
+        entry["read_as"] = (f"the family table names {layer}.{norm_name} as a norm that subtracts the mean, so the "
+                            "projection cannot be read against it (issue #508)")
+        return entry
+    from .weights import norm_gain
+
+    gain = norm_gain(weight, key).detach().to(torch.float32)
+    entry["gain"] = gain
+    entry["gain_min"], entry["gain_max"] = float(gain.min()), float(gain.max())
+    entry["condition"] = gain_condition(gain)[0]
+    entry["reading"] = "rms_gain"
+    reason = condition_refusal(gain, read_from)
+    if reason:
+        entry["reading"] = "unreadable"
+        entry["read_as"] = reason + " (issue #508)"
+        return entry
+    entry["applied"] = True
+    entry["read_as"] = (f"the gain was read from the weight the checkpoint holds under the name the table names, "
+                        f"and the path was not read from a forward ({entry['path_read_as']}) (issue #508)")
+    return entry
+
+
+def input_gains_for(model, names: list[str], hidden: int, mode: str = "auto") -> dict[str, torch.Tensor]:
+    """The gain each path puts on its formula, read from the same classification the record names (issue #508).
+
+    A module the classification read as `residual_direct`, or a run that named `ignore`, carries nothing here: the
+    consumer runs the formula issue #144 wrote, which is not read as a gain read as zero.
+    """
+    entries = classify_input_paths(model, names, hidden, mode=mode, verify=False)
+    return {name: entries[name]["gain"] for name in sorted(entries) if entries[name]["applied"]}
+
+
+def refuse_input_gain(record: dict[str, dict], mode: str = "auto") -> dict[str, str]:
+    """The modules `auto` refuses, with the reason the classification put (issue #508).
+
+    A run that named `ignore` is not refused: the formula issue #144 wrote runs there for comparison, and the
+    record names the mode the flag put. A reading the code cannot name is not read as a reading that was refused
+    after the fact.
+    """
+    if mode == "ignore":
+        return {}
+    return {name: entry["read_as"] for name, entry in record.items() if entry["reading"] in ("centered", "unreadable")}
+
+
+def project_in_columns(W: torch.Tensor, r: torch.Tensor, alpha: float,
+                       gain: torch.Tensor | None) -> torch.Tensor:
+    """The weight the input side gets under the reading the classification named (issue #508, issue #144).
+
+    With no gain this is `W (I - alpha R^T R)`, the formula issue #144 wrote. With a diagonal gain the module reads
+    `z = g . x / rms(x)`, so the component the projection removes is `R diag(1/g) z` and the weight has to answer
+    the same component after the gain is put back: `W - alpha W diag(g) R^T R diag(1/g)`. The rows stay orthonormal
+    in the residual space, so the form holds for a basis of more than one row.
+    """
+    from .weights import GAIN_BLOCK, projection_compute_dtype, safe_gain
+
+    dtype = projection_compute_dtype(W, gain)
+    if gain is None:
+        # The formula issue #144 wrote, read through the same function the other paths use.
+        from .weights import project_out_columns
+
+        return project_out_columns(W, r, alpha)
+
+    rows = r.to(dtype).reshape(1, -1) if r.dim() == 1 else r.to(dtype)
+    g = gain.to(dtype)
+    inv = safe_gain(g)
+    out = torch.empty(W.shape, dtype=dtype, device=W.device)
+    for start in range(0, W.shape[1], GAIN_BLOCK):
+        stop = start + GAIN_BLOCK
+        row_block = rows[:, start:stop]
+        left = g[start:stop].unsqueeze(-1) * W[:, start:stop].to(dtype)      # W diag(g) on this block of columns
+        right = row_block / inv[start:stop].unsqueeze(0)                     # R diag(1/g) on the same block
+        out[:, start:stop] = left - alpha * (left @ right.T) @ right
+    return out
+
+
+def input_gain_record(model, names: list[str], hidden: int, mode: str = "auto",
+                      verify: bool = True) -> dict[str, Any]:
+    """The block the record puts for the input side (issue #508).
+
+    `per_module` holds the classification, and the block names the mode the run chose and whether the path was
+    checked, so a run that named `ignore` is not pooled with one that read the path.
+    """
+    per_module = classify_input_paths(model, names, hidden, mode=mode, verify=verify)
+    refused = refuse_input_gain(per_module, mode)
+    return {
+        "rule": INPUT_GAIN_RULE,
+        "mode": mode,
+        "mode_named_by": ("the flag the run named" if mode != "auto" else
+                          "the default this code puts, named as the default"),
+        "path_check": ("the one CPU forward the check ran" if verify else "not read: the run named no check"),
+        "per_module": {name: record_view(per_module[name]) for name in sorted(per_module)},
+        "refused": {name: refused[name] for name in sorted(refused)},
+        "refused_named_by": ("the classification this code put for each module" if refused
+                             else "no module was refused, which is not read as every module being edited"),
+    }

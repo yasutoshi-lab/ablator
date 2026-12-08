@@ -49,7 +49,9 @@ PRECISION = {"bfloat16": 1e-2, "float32": 1e-6, "float16": 1e-3}
 
 
 def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
-             norm_mode: str, side: str = "out") -> dict[str, Any]:
+             norm_mode: str, side: str = "out",
+             input_gain: torch.Tensor | None = None,
+             input_gain_entry: dict | None = None) -> dict[str, Any]:
     """The pair for one tensor, and whether it represents the edit the merged path writes (issue #149).
 
     The side names which axis the projection acts on, so a pair for an input-side edit is not read as the
@@ -64,6 +66,12 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
     `A` is the row side and `B` the column side, with the post-norm gain on the divisor for `B` and on the weight
     for `A`. A strength is a python number, so it does not widen the storage dtype: the pair is read at the
     precision the weight is stored at, the same way the merged path multiplies a row by its alpha (issue #97).
+
+    `input_gain` is the gain the classification read on the axis the module reads (issue #508): the pair is
+    `B = -alpha W diag(g) r` with `A = r / g`, the same term `edit_one_tensor` writes on that side. The post-norm
+    `gamma` is not read on the input side, so a pair handed both would hold a term the merged path did not write.
+    `input_gain_entry` is the classification the record puts for the module, so the pair names which reading decided
+    the gain, and a module the residual reaches with no norm named carries nothing there.
     """
     # The pair is read at the precision the merged path computes the projection in — float32 for a bf16 weight
     # (issue #299) — and the gain at its own precision, since a float32 Gemma gain rounded to bf16 drops the
@@ -107,6 +115,17 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
         projected = read_on.clone()
         for row in rows:
             if side == "in":
+                if input_gain is not None:
+                    # The pair the merged path writes on the input side is `B A` with `B = -alpha W diag(g) r` and
+                    # `A = r / g`, the same term `edit_one_tensor` writes (issue #508). The gain `gamma` above is the
+                    # post-norm gain the output side passes, so it is not read here.
+                    g = input_gain.to(compute)
+                    inv = safe_gain(g)
+                    gained = W.to(compute) * g.unsqueeze(0)
+                    a_rows.append(row / inv)
+                    b_cols.append(-alpha * (gained @ row))
+                    projected = projected - alpha * torch.outer(gained @ row, row / inv)
+                    continue
                 # `delta = -alpha outer(W r, r)`: the row sits on the axis the module reads, and the projected
                 # vector is the weight's own product with it (issue #144, review round 2).
                 a_rows.append(row)
@@ -138,10 +157,20 @@ def lora_pair(W: torch.Tensor, segments: list[dict], gamma: torch.Tensor | None,
             # (PR #326 review round 1).
             projected = rescale_columns(projected, factor)
         current = projected
-        per_row.append({"label": seg.get("label"), "rows": int(rows.shape[0]), "strength": round(alpha, 8),
-                        "applied": True,
-                        "read_on": ("the stored weight" if n == 0 else "the weight the previous pass left"),
-                        "base": "the weight as it is stored"})
+        row_record = {"label": seg.get("label"), "rows": int(rows.shape[0]), "strength": round(alpha, 8),
+                      "applied": True,
+                      "read_on": ("the stored weight" if n == 0 else "the weight the previous pass left"),
+                      "base": "the weight as it is stored"}
+        if side == "in":
+            # The pair names the reading that decided the gain, so a run that read the path is not compared with a
+            # pair built on the formula issue #144 wrote (issue #508).
+            row_record["gain_read_by"] = ("the classification the record put for this module (issue #508)"
+                                          if input_gain is not None
+                                          else "the classification read no gain for this module, so the pair holds "
+                                               "the term issue #144 wrote (issue #508)")
+            if input_gain_entry is not None:
+                row_record["input_gain"] = dict(input_gain_entry)
+        per_row.append(row_record)
 
     a_side = torch.stack(a_rows)                                 # (rank, cols)
     b_side = torch.stack(b_cols, dim=0).T.contiguous()           # (rows of the weight, rank)
@@ -196,6 +225,17 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     gammas = resolve_gammas(model, modules)
     skip = set(excluded or [])
     pairs = {}
+    # The gain the record's classification read for each input-side module (issue #508). A record that carries no
+    # rule version is rebuilt on the formula issue #144 wrote, so no gain is put on it here, and a run that named
+    # `ignore` is rebuilt on that formula as the record names it.
+    from .edit.input_gain import classify_input_paths, record_view
+    from .edit.weights import hidden_size_from
+
+    block = modules.get("input_gain") or {}
+    width, _ = hidden_size_from(getattr(model, "config", None))
+    entries = (classify_input_paths(model, modules.get("attn_in") or [], int(width),
+                                    mode=block.get("mode") or "ignore", verify=False)
+               if block and width is not None else {})
     # The input side reaches the projections that read the residual; the pair holds that projection as the
     # merged path writes it, so a run that named `out+qkv` is not exported as an output-only model (issue #144,
     # review round 2).
@@ -222,7 +262,10 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
             for seg in segs:
                 # A side whose post-norm correction cannot be exact is not written as a pair (issue #380).
                 refuse_not_exact(gammas, kind, layer, seg["alpha"])
-            pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side)
+            entry = entries.get(name) if side == "in" else None
+            pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side,
+                                    input_gain=(entry if entry is not None and entry.get("applied") else None),
+                                    input_gain_entry=(record_view(entry) if entry is not None else None))
     return pairs
 
 

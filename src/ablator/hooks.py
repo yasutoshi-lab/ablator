@@ -123,6 +123,13 @@ class AblationHook:
                  # output side's (issue #144, review round 1; issue #152, review round 6).
                  module_strengths: dict[str, dict[int, float]] | None = None,
                  input_module_strengths: dict[str, dict[int, float]] | None = None,
+                 # The gain the classification read for each input-side module (issue #508). A module the residual
+                 # reaches with no norm in between carries nothing here, so the hook runs the projection issue #144
+                 # wrote, which is not read as a gain read as zero.
+                 input_gains: dict[str, torch.Tensor] | None = None,
+                 # The per-module classification the record puts (issue #508), so the side the hook ran its
+                 # projection on is named from the reading that decided it.
+                 input_gain_by_name: dict[str, dict] | None = None,
                  # The clamp level and the conditional firing the run named (issue #152). None runs the whole
                  # projection on every row, which is the weight edit the module docstring's equivalence describes.
                  clamp: ClampReading | None = None):
@@ -155,6 +162,10 @@ class AblationHook:
         # runs one number on both is not the intervention the record compares (issue #152, review round 4).
         self.module_strengths = module_strengths or {}
         self.input_module_strengths = input_module_strengths or {}
+        # The gain the classification read per input-side module (issue #508). Nothing on a module means the
+        # projection issue #144 wrote, not a gain read as zero.
+        self.input_gains = input_gains or {}
+        self.input_gain_by_name = input_gain_by_name or {}
         # The reference pass writes nothing, so the strength it runs at is 0 on every module. A per-module strength
         # that stayed on would edit the activations the percentile is read on, and the record would name those
         # numbers as the model's own (issue #152, review round 5).
@@ -301,19 +312,32 @@ class AblationHook:
             # (issue #144, review round 1, the same rule as issue #299). The sign follows the operation the run
             # named: an add-back reads as an add-back on the input side too.
             x32 = x.to(torch.float32)
+            # The gain the classification read for this module (issue #508). The input the hook is handed is the
+            # norm's answer, so the component is read on the divided side and the change is put back through the
+            # gain: `z' = z - alpha ((z / g) . r) (g * r)`. A module the residual reaches with no norm named carries
+            # nothing here, and the hook runs the projection issue #144 wrote.
+            gain = self.input_gains.get(str(module_name))
+            g_local = gain.to(x.device).to(torch.float32) if isinstance(gain, torch.Tensor) and gain.numel() else None
+            inv = safe_gain(g_local) if g_local is not None else None
+            row_side = r_local * g_local if g_local is not None else r_local
             if r_local.dim() == 0:
+                # A scalar control is not a direction, so the component the gain reads is not formed here; the
+                # control is scaled as the hook scales it on the output side (issue #66, issue #152).
                 delta = alpha * (r_local * r_local) * x32
             else:
+                read_on = x32 / inv if inv is not None else x32
                 if self.clamp is None:
                     # No clamp was put, so the input side runs the whole projection, which is the path the weight
                     # edit takes (issue #152, review round 1). The shape follows the direction's rank, not the
                     # component's, so a multi-row basis is multiplied as a matrix (issue #152, review round 2).
                     if r_local.dim() == 1:
-                        delta = alpha * (x32 @ r_local).unsqueeze(-1) * r_local
+                        delta = alpha * (read_on @ r_local).unsqueeze(-1) * row_side
                     else:
-                        delta = alpha * (x32 @ r_local.T) @ r_local
+                        delta = alpha * (read_on @ r_local.T) @ row_side
                 else:
-                    component = (x32 @ r_local.T) if r_local.dim() == 2 else (x32 @ r_local)
+                    # The component the clamp reads is the coefficient on the residual side, which the gain sits on:
+                    # `(z / g) . r`, not `z . r` (issue #508, issue #479's per-module level).
+                    component = (read_on @ r_local.T) if r_local.dim() == 2 else (read_on @ r_local)
                     sizes = component_rows(component.abs(),
                                            basis_rows=int(r_local.shape[0]) if r_local.dim() == 2 else 1,
                                            has_batch=x.dim() >= 2)
@@ -328,8 +352,8 @@ class AblationHook:
                                          self.clamp.mask(sizes,
                                                          is_prefill=(int(sizes.shape[1]) > 1) or None,
                                                          module_key=self._module_key(module_name, layer)))
-                    delta = (alpha * taken.unsqueeze(-1) * r_local if r_local.dim() == 1
-                             else alpha * taken @ r_local)
+                    delta = (alpha * taken.unsqueeze(-1) * row_side if r_local.dim() == 1
+                             else alpha * taken @ row_side)
             sign = -1.0 if self.operation == "removal" else 1.0
             return ((x32 + sign * delta).to(x.dtype), *inputs[1:])
 
@@ -464,6 +488,10 @@ class AblationHook:
         entry["side_the_hook_ran_on"] = self.targets
         entry["operation"] = self.operation
         entry["modules_reached"] = sorted(self._modules)
+        if self.input_gain_by_name:
+            # The path the input side read, as the classification put it, and the gain the hook ran its projection
+            # through (issue #508).
+            entry["input_gain"] = self.input_gain_reading()
         entry["gate_per_layer"] = {str(layer): float(self.alphas[layer]) for layer in sorted(self.alphas)}
         entry["gate_named_by"] = self.clamp.named_by["gate"]
         entry["export_out_of_scope"] = ("the hook writes no weight, so there is no artifact for the export to "
@@ -487,6 +515,37 @@ class AblationHook:
                 # subtracts it and `addition` adds it, so the record can read the applied side without a sign the
                 # caller folded into the alpha (issue #206).
                 "applied_sign": -1.0 if self.operation == "removal" else 1.0}
+
+    def input_gain_reading(self) -> dict:
+        """The path the input hook ran its projection on, per module (issue #508).
+
+        The gain is named from the classification the run read, not from the tensor the module was handed at the
+        forward. A module the hook reached with nothing named for it ran the formula issue #144 wrote, which is not
+        read as a gain read as zero, and the mode the run named is named as the flag put it.
+        """
+        from .edit.input_gain import INPUT_GAIN_RULE
+
+        per_module: dict[str, dict] = {}
+        for name in sorted(self.input_gain_by_name):
+            entry = self.input_gain_by_name[name]
+            gain = self.input_gains.get(name)
+            has_gain = isinstance(gain, torch.Tensor) and int(gain.numel()) > 0
+            per_module[name] = {
+                "reading": entry["reading"],
+                "read_from": entry["read_from"],
+                "gain_min": entry.get("gain_min"),
+                "gain_max": entry.get("gain_max"),
+                "condition": entry.get("condition"),
+                "applied": bool(has_gain),
+                "read_as": ((f"the hook read the gain the classification put for this module ({entry['read_from']}) "
+                             "and ran its projection through it (issue #508)" if has_gain else
+                             f"the hook ran the projection issue #144 wrote on this module, because the "
+                             f"classification named no gain for it (issue #508)")
+                            + f". The classification put: {entry['read_as']}"),
+            }
+        return {"rule": INPUT_GAIN_RULE, "per_module": per_module,
+                "read_by": ("the hook, on the input the module was handed (issue #508)" if per_module
+                            else "the hook reached no module with a path the classification named (issue #508)")}
 
     def frozen_ega_record(self) -> dict:
         """The side the projection ran on, as the record names it (issue #203).
@@ -593,6 +652,9 @@ def single_layer_ablation_generation(
     # The prompts one `generate` call reads. None reads every prompt in one call, which is what this path did
     # before it went through the common helper (issue #505).
     batch_size: int | None = None,
+    # The gain the record's classification put for the module the hook reaches (issue #508). A run that read no
+    # path, or named `ignore`, runs the formula issue #144 wrote.
+    input_gains: dict | None = None, input_gain_by_name: dict | None = None,
 ):
     """Generate with a single-layer ablation, and return the responses with the conditions they were read on.
 
@@ -608,7 +670,9 @@ def single_layer_ablation_generation(
     size = len(prompts) if batch_size is None else int(batch_size)
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
                         normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega,
-                        operation=operation).attach()
+                        operation=operation,
+                        # The gain the record's classification put for the module the hook reaches (issue #508).
+                        input_gains=input_gains, input_gain_by_name=input_gain_by_name).attach()
     try:
         return generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                   batch_size=max(size, 1), device=real_device(model),

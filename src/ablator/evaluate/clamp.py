@@ -700,6 +700,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               level_set: str = "harmless", module_strengths: dict | None = None,
               targets: str = "out", moe_experts: str = "shared",
               input_module_strengths: dict | None = None, batch_size: int | None = None,
+              # The path the input side reads through, as the record put it (issue #508). A record with no rule
+              # version reads nothing here, so the hook runs the formula issue #144 wrote.
+              input_gains: dict | None = None, input_gain_by_name: dict | None = None,
               stop_ids: list[int] | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
@@ -731,7 +734,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         hook = AblationHook(model, layers, direction, {layer: 0.0 for layer in layers}, gammas=gammas,
                             operation="removal", clamp=clamp, module_strengths=module_strengths,
                             targets=targets, moe_experts=moe_experts,
-                            input_module_strengths=input_module_strengths)
+                            input_module_strengths=input_module_strengths,
+                            # The gain the record's classification put for each module the hook reaches (issue #508).
+                            input_gains=input_gains, input_gain_by_name=input_gain_by_name)
     measure_alphas = dict(hook.alphas)
     clamp.observe = True
     # The pass that reads the level writes nothing, so no module is edited during it: the components the percentile

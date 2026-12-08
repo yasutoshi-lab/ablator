@@ -673,14 +673,17 @@ def router_input_gain(model, name: str, module, hidden: int) -> tuple[torch.Tens
         weight = getattr(norm, "weight", None)
         if norm is None or not isinstance(weight, torch.Tensor):
             continue
-        gain = _applied_rms_gain(norm, weight)
-        if gain is None and weight.device.type == "meta":
-            gain = _offloaded_rms_gain(norm, held_tensor(model, f"{match.group(1)}.{norm_name}.weight", weight))
+        from .input_gain import read_norm_gain
+
+        # The same reading the input side uses, so the router and the input side cannot name different gains for the
+        # same norm (issue #394, issue #508).
+        gain, _ = read_norm_gain(model, f"{match.group(1)}.{norm_name}", norm, hidden)
         if gain is None or int(gain.shape[0]) != hidden:
             return None, (f"the norm {match.group(1)}.{norm_name} the router's input goes through could not be "
                           "read as an RMSNorm gain (a LayerNorm, an offloaded weight, or another width), so the "
                           "rows are read against the direction in the residual space")
-        return gain.detach().to(torch.float32), f"{match.group(1)}.{norm_name} (the norm the MLP block reads through)"
+        return gain, (f"{match.group(1)}.{norm_name} (the norm the MLP block reads through, read by the same "
+                      "function the input side uses, issue #508)")
     return None, (f"the layer {match.group(1)} holds none of {', '.join(MLP_INPUT_NORMS)}, so the norm the router's "
                   "input goes through is not read and the rows are read against the direction in the residual space")
 

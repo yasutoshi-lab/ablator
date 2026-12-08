@@ -113,7 +113,11 @@ INPUTS: dict[str, set[str]] = {
             "capability_gate", "capability_pool", "capability_n",
             # The edit block puts these under the flag's own name (issue #473).
             "revision", "harmful_pool", "harmless_pool", "benign_set", "kl_budget", "refusal_target",
-            "stability_record", "taxonomy_split"},
+            "stability_record", "taxonomy_split",
+            # The path the input side reads through changes the weights the edit writes, so a call that drops the mode
+            # rebuilds a different artifact than the record names (issue #508). A record with no rule version is
+            # rebuilt on the formula issue #144 wrote.
+            "input_gain", "no_input_path_check"},
     "eval": {"model", "seed", "arm", "suite", "judge_scope", "judge_language", "max_new_tokens",
             "asr_judge_model", "asr_judge_b",
             # A reproduce call that drops the political set, or the model that answered its classes, reads a
