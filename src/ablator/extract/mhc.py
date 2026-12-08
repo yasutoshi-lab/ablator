@@ -159,40 +159,31 @@ def mean_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def injection_reading(block_entry: dict[str, Any]) -> dict[str, Any]:
-    """The weight the block writes a sublayer's output into this row with, and which side put it (issue #200).
+    """The weight the block writes a sublayer's output into this row with, and what the projection here can be
+    read as writing (issue #200).
 
-    A learned per-stream injection scales the projection by a weight the run did not name, so the hook at this
-    position and the weight edit on the sublayer are named apart.
+    The block's input norm sits between the row this mode reads and the sublayer the weight edit writes, and a norm
+    is not linear, so the projection at the row is not read as the weight edit on the sublayer. The equivalence
+    the record can read is the one on the module that put the row, which `mean_reading` names. The injection weight
+    is still named, because it decides how the sublayer's output comes back into the row.
     """
     name, value = block_entry["injection_name"], block_entry["injection"]
     if name is None:
-        return {"put_by": None, "kind": "nothing the block names", "weight": None,
-                "same_as_the_weight_edit": None,
-                "read_as": ("the block names no injection weight, so the run cannot say what weight the sublayer's "
-                            "output is written into this row with. The hook at this position is not read as the "
-                            "weight edit on the sublayer (issue #200)")}
-    if isinstance(value, nn.Module):
-        return {"put_by": name, "kind": "the module the block puts", "weight": None,
-                "same_as_the_weight_edit": False,
-                "read_as": ("the block puts a learned per-stream injection, so the sublayer's output is written "
-                            "into each stream with its own weight. The projection read at this position is scaled "
-                            "by a weight the run did not name, so it is not the same intervention as the weight "
-                            "edit on the sublayer (issue #200)")}
-    return {"put_by": name, "kind": "the number the block puts", "weight": float(value),
-            "same_as_the_weight_edit": float(value) == 1.0,
-            "read_as": ("the block writes the sublayer's output into the row this mode reads with weight "
-                        f"{float(value)}, so the hook at this position and the weight edit on the sublayer are the "
-                        "same intervention only when that number is 1 (issue #200)")}
-
-
-def _embedding_path(model, module) -> str:
-    for holder_name, holder in (("model", getattr(model, "model", None)), (None, model)):
-        if holder is None:
-            continue
-        for name in EMBEDDING_NAMES:
-            if getattr(holder, name, None) is module:
-                return f"model.{name}" if holder_name else name
-    return "the embedding module the model names"
+        weight_part = ("the block names no injection weight, so the run cannot say what weight the sublayer's "
+                       "output is written back into this row with")
+    elif isinstance(value, nn.Module):
+        weight_part = (f"the block puts a learned per-stream injection on `{name}`, so each stream's copy of the "
+                       "row is scaled by its own weight")
+    else:
+        weight_part = f"the block puts `{name}` as the number {float(value)}"
+    return {
+        "put_by": name,
+        "weight": None if isinstance(value, nn.Module) or value is None else float(value),
+        "same_as_the_weight_edit_on_the_sublayer": False,
+        "read_as": ("the block's input norm sits between the row this mode reads and the sublayer the edit writes, "
+                    "and a norm is not linear, so the projection at this position is not the weight edit on the "
+                    f"sublayer. {weight_part} (issue #200, issue #97)"),
+    }
 
 
 def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size: int = 8,
@@ -378,9 +369,9 @@ def block_input_edit_targets(model, moe_experts: str = "shared") -> dict[str, An
         "editable": editable,
         "same_intervention_as_the_hook_at_the_block_input": (
             all(entry["mean"]["projection_commutes_with_the_mean"] for entry in decided) if decided else None),
-        "named_by": ("the projection at this position is the weight edit on the module that put the row only when "
-                     "the block puts no weight of its own on the streams before it takes the row, and only when "
-                     "the sublayer's output is written back with weight 1. A block that names either is read apart "
-                     "(issue #200)"),
+        "named_by": ("the projection at this position is read as the weight edit on the module that put the row, "
+                     "and not as the weight edit on the sublayer, because the block's input norm sits between them "
+                     "and is not linear. A block that takes the row through a path it puts, or that puts a norm on "
+                     "each stream, is read apart even there (issue #200)"),
         "by_block": per_block,
     }

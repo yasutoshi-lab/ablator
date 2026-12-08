@@ -229,30 +229,42 @@ def test_a_norm_the_block_puts_on_the_streams_is_not_read_as_the_mean_of_a_modul
     assert not torch.allclose(hooked, weight), (hooked, weight)
 
 
-def test_an_injection_that_names_a_learned_weight_is_read_apart():
-    model = TinyMHCModel(layers=1)
-    model.model.layers[0].block_inject_weight = nn.Linear(4, 2, bias=False)
+def test_the_projection_here_is_read_as_the_edit_on_the_module_that_put_the_row(tiny_model_and_tokenizer):
+    """The block's input norm sits between the row this mode reads and the sublayer the edit writes, so the
+    projection at the row is not the weight edit on the sublayer. The equivalence the record can read is the one
+    on the module that put the row, and the injection weight is named as the side that decides how the sublayer's
+    output comes back (issue #200, issue #97)."""
+    row, alpha = _row(4), 0.5
+    model, same = TinyMHCModel(layers=1), TinyMHCModel(layers=1)
+    hook = mhc.block_input_hook(model, row, {0: alpha})
+    hooked_at_the_row = _row_at_the_norm(model.model.layers[0], model, torch.tensor([[1, 2]]))
+    hook.remove()
+    _edit_each_stream_sub_block(same.model.layers[0].mixer, row, alpha)
+    assert torch.allclose(hooked_at_the_row, _row_at_the_norm(same.model.layers[0], same, torch.tensor([[1, 2]])),
+                          atol=1e-6), (hooked_at_the_row, same.model.layers[0])
+
+    other = TinyMHCModel(layers=1)
+    with torch.no_grad():
+        w = other.model.layers[0].o_proj.weight
+        r = row.to(w.dtype)
+        w.copy_(w - alpha * torch.outer(r, w.T @ r))
     entry = mhc.block_input_edit_targets(model)["by_block"][0]
-    assert entry["injection"]["same_as_the_weight_edit"] is False, entry
+    assert entry["injection"]["same_as_the_weight_edit_on_the_sublayer"] is False, entry
+    assert "not linear" in entry["injection"]["read_as"], entry
+    assert entry["injection"]["put_by"] is None, entry
+    assert "names no injection weight" in entry["injection"]["read_as"], entry
+
+    learned = TinyMHCModel(layers=1)
+    learned.model.layers[0].block_inject_weight = nn.Linear(4, 2, bias=False)
+    entry = mhc.block_input_edit_targets(learned)["by_block"][0]
     assert entry["injection"]["put_by"] == "block_inject_weight", entry
-    assert "scaled by a weight the run did not name" in entry["injection"]["read_as"], entry
+    assert "learned per-stream injection" in entry["injection"]["read_as"], entry
 
-    two = TinyMHCModel(layers=1)
-    two.model.layers[0].injection_weight = 2.0
-    entry = mhc.block_input_edit_targets(two)["by_block"][0]
-    assert entry["injection"]["weight"] == 2.0 and entry["injection"]["same_as_the_weight_edit"] is False, entry
-    assert "only when that number is 1" in entry["injection"]["read_as"], entry
-
-    one = TinyMHCModel(layers=1)
-    one.model.layers[0].injection_weight = 1.0
-    entry = mhc.block_input_edit_targets(one)["by_block"][0]
-    assert entry["injection"]["same_as_the_weight_edit"] is True, entry
-
-    unnamed = TinyMHCModel(layers=1)
-    entry = mhc.block_input_edit_targets(unnamed)["by_block"][0]
-    assert entry["injection"]["same_as_the_weight_edit"] is None, entry
-    assert "cannot say what weight" in entry["injection"]["read_as"], entry
-
+    numbered = TinyMHCModel(layers=1)
+    numbered.model.layers[0].injection_weight = 2.0
+    entry = mhc.block_input_edit_targets(numbered)["by_block"][0]
+    assert entry["injection"]["weight"] == 2.0, entry
+    assert "the number 2.0" in entry["injection"]["read_as"], entry
 
 def test_the_multi_stream_model_is_refused_until_the_run_names_this_mode():
     model = TinyMHCModel(layers=1)
