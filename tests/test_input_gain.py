@@ -24,9 +24,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from ablator.edit.input_gain import (GAIN_CONDITION_LIMIT, INPUT_GAIN_RULE, classify_input_path_from_names,
-                                     classify_input_paths, condition_refusal, gain_condition, gains_from_record,
-                                     input_gain_record, input_gains_for, input_norm_name, project_in_columns,
-                                     rebuild_mode, record_view)
+                                     classify_input_paths, condition_refusal, decoder_layer_path, gain_condition,
+                                     gains_from_record, input_gain_record, input_gains_for, input_norm_name,
+                                     project_in_columns, rebuild_mode, record_view)
 from ablator.edit.weights import edit_one_tensor, find_edit_modules, hidden_size_from, project_out_columns, safe_gain
 from ablator.adapter_export import lora_pair
 from ablator.hooks import AblationHook

@@ -96,12 +96,13 @@ def condition_refusal(gain: torch.Tensor, read_from: str) -> str | None:
     from .weights import GAIN_FLOOR
 
     condition, smallest = gain_condition(gain)
+    # The reason is put without the issue tag; the caller names the issue once, so the record does not carry it twice.
     if smallest < GAIN_FLOOR:
         return (f"the gain the reading put ({read_from}) has an entry {smallest} under the floor "
-                f"{GAIN_FLOOR} this code puts, so `1/g` is not a factor this code can name (issue #508)")
+                f"{GAIN_FLOOR} this code puts, so `1/g` is not a factor this code can name")
     if condition > GAIN_CONDITION_LIMIT:
         return (f"the gain the reading put ({read_from}) spans a condition of {condition} over the limit "
-                f"{GAIN_CONDITION_LIMIT} this code puts, so `1/g` is not a factor this code can name (issue #508)")
+                f"{GAIN_CONDITION_LIMIT} this code puts, so `1/g` is not a factor this code can name")
     return None
 
 
@@ -210,10 +211,15 @@ def decoder_layer_path(name: str) -> str | None:
     """The decoder layer a module name puts, which is the block the norm sits on (issue #508, issue #260).
 
     Reading the part before the module's leaf would name `model.layers.0.self_attn` as the layer, and the layer's
-    norm is not held there.
+    norm is not held there. The layer words are the ones `edit.weights._decoder_layer_number` reads for the input
+    side (issue #485), so a family whose layers sit under `h` or `blocks` names the same block here that the edit
+    named as the module's layer.
     """
-    match = re.match(r"^(.*?\blayers\.\d+)", name)
-    return match.group(1) if match else None
+    parts = name.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if part in ("layers", "h", "blocks") and parts[i + 1].isdigit():
+            return ".".join(parts[:i + 2])
+    return None
 
 
 def path_was_read_on(model, norm_name: str | None, module_name: str) -> tuple[bool | None, str]:
