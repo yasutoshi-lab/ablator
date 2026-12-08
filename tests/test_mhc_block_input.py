@@ -3023,6 +3023,28 @@ class AttributeStateBlock(nn.Module):
         return x + self.input_layernorm(row).unsqueeze(-2)
 
 
+class SideStateBlock(nn.Module):
+    """The flag the forward moves decides the path the block puts, so a pair whose two sides answer at different
+    values of it is not the same comparison (issue #200, review round 40)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.flag = "even"
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        if self.flag == "odd":
+            # The path is decided at the state the previous forward left, so the two sides have to answer at the
+            # same value of it (issue #200, review round 40).
+            row = row * 2.0
+        self.flag = "odd" if self.flag == "even" else "even"
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
 class MutableCell:
     """An object the run cannot read as contents it can copy back, so a forward that changed it is named as state
     the probe can leave (issue #200, review round 39)."""
@@ -3062,9 +3084,9 @@ class GetattrStateBlock(AttributeStateBlock):
 
 def test_the_probe_put_back_the_python_state_the_forward_moved(tiny_model_and_tokenizer):
     """The probe runs eight forwards per perturbation per batch. Restoring the random state and the registered
-    buffers does not restore a counter or a list the forward moved, so the later batches and the model after the
-    collection follow paths they would not have followed without probing (issue #200, review round 21, review round
-    22, review round 39)."""
+    buffers does not restore a counter or a list the forward moved, so later batches and the model after the
+    collection follow paths they would not have followed without probing (issue #200, review round 21, review
+    round 22, review round 39, review round 40)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     prompts = _sets()
 
@@ -3087,20 +3109,26 @@ def test_the_probe_put_back_the_python_state_the_forward_moved(tiny_model_and_to
     assert [block.counter for block in probed_blocks] == [1, 1], [block.counter for block in probed_blocks]
     put_back = read["probe_state_put_back"]
     assert sorted(put_back["bindings_put_back"]) == ["model.layers.0.counter", "model.layers.1.counter"], put_back
-    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.lines", "model.layers.1.lines"], \
-        put_back
-    # The model's own config is an object the run cannot read as contents it can put back, so the run names the
-    # model as one it cannot read as safely probed, and does not assume the put-back (issue #200, review round 39).
-    assert put_back["read_as_not_put_back"] == [".config"], put_back
-    assert put_back["answered_through_getattr"] == [] and put_back["named_no_state_before_the_probe"] == [] and \
-        put_back["aliases_read_at_the_same_object"] == [], put_back
-    assert put_back["probe_can_be_read_as_put_back"] is False, put_back
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.lines",
+                                                                    "model.layers.1.lines"], put_back
+    # The model's own config is an object whose state is its instance dict, so its contents can be put back at the
+    # object. The probe moved no contents there, so the run names nothing put back at that name (issue #200,
+    # review round 40).
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.lines",
+                                                                    "model.layers.1.lines"], put_back
+    assert put_back["aliases_read_at_the_same_object"] == [] and \
+        put_back["read_as_no_state_before_the_probe"] == [] and put_back["answered_through_getattr"] == [], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is True, put_back
+    # The state is put before each side of the pair, so the two sides answer against the state the collection left,
+    # and the put is read at the eight forwards the run walked (issue #200, review round 21, review round 40).
+    assert put_back["state_put_before_each_side"] == 8, put_back
+    assert put_back["probe_skipped_at_batches"] == [], put_back
 
 
 def test_a_container_the_probe_put_is_read_at_the_object_the_model_carries(tiny_model_and_tokenizer):
     """Two blocks hold the same list under two names. The contents are put back at the object, so both modules keep
     the same reference and the run names the alias instead of replacing it with a copy (issue #200, review round
-    24, review round 39)."""
+    24, review round 39, review round 40)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     shared: list = []
     model = TinyMHCModel(layers=2)
@@ -3112,7 +3140,7 @@ def test_a_container_the_probe_put_is_read_at_the_object_the_model_carries(tiny_
 
     # The collection forward put one line per block, and the probe's forwards put more at the same object: the run
     # put back the contents the collection left, and names the object as read at both names (issue #200, review
-    # round 39).
+    # round 39, review round 40).
     assert len(shared) == 2, shared
     assert first.lines is shared and second.lines is shared, (first.lines, second.lines)
     put_back = read["probe_state_put_back"]
@@ -3124,10 +3152,11 @@ def test_a_container_the_probe_put_is_read_at_the_object_the_model_carries(tiny_
     assert all(len(entry["also_read_at"]) == 1 for entry in alias), alias
 
 
-def test_a_forward_that_moves_an_object_the_run_cannot_copy_is_named_as_not_put_back(tiny_model_and_tokenizer):
-    """A counter inside a custom object is not read as contents the run can put back, so the model is named as a
-    model the run cannot read as safely probed, and the reading is put instead of an assumption (issue #200,
-    review round 39)."""
+def test_a_mutable_object_the_run_cannot_put_back_at_the_object_is_read_at_the_name_only(
+        tiny_model_and_tokenizer):
+    """A counter inside a custom object is the object's own instance dict, so the run can put it back at the object
+    the model carries, and a reference the caller holds outside the model sees the put-back at the same object
+    (issue #200, review round 39, review round 40)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
     cell = MutableCell()
@@ -3135,31 +3164,62 @@ def test_a_forward_that_moves_an_object_the_run_cannot_copy_is_named_as_not_put_
     model.model.layers[0] = block
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
 
-    assert cell.value == 1 + 8, cell.value                  # the collection forward plus the probe's forwards
+    # The contents are put back at the object, so the caller's reference and the module's name carry the state the
+    # collection left (issue #200, review round 40).
+    assert block.cell is cell and cell.value == 1, (cell.value, block.cell)
     put_back = read["probe_state_put_back"]
-    assert sorted(put_back["read_as_not_put_back"]) == [".config", "model.layers.0.cell"], put_back
-    assert put_back["probe_can_be_read_as_put_back"] is False, put_back
-    assert "cannot be put back by a binding" in put_back["read_at"], put_back
+    assert sorted(put_back["contents_put_back_at_the_object"]) == ["model.layers.0.cell",
+                                                                    "model.layers.0.lines"], put_back
+    assert put_back["read_as_not_put_back"] == [], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is True, put_back
 
 
-def test_a_module_that_answers_through_getattr_is_named_as_state_the_run_cannot_put_back(
-        tiny_model_and_tokenizer):
+def test_the_probe_put_the_state_before_each_side_of_the_pair(tiny_model_and_tokenizer):
+    """A forward that moves a flag decides its own path from that state. Without the put before each side, the
+    second side answers against the state the first side's forward put, so the comparison can read a valid path as
+    other than the mean, or name it undecided (issue #200, review round 40)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    block = SideStateBlock(2, 4)
+    model.model.layers[0] = block
+    # The record is read at the values the block's own forwards answered at, kept outside the model so the run's
+    # put-back does not move the reading the test reads (issue #200, review round 40).
+    answered: list[str] = []
+    handle = block.register_forward_hook(lambda module, args, out: answered.append(module.flag))
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    handle.remove()
+
+    assert len(answered) == 9, answered                  # the collection forward plus the probe's eight
+    sides = [(answered[position], answered[position + 1]) for position in range(1, len(answered), 2)]
+    assert all(left == right for left, right in sides), sides
+    # The state the collection left is put before each side, so every probe forward answers at the flag the
+    # collection left it at, not at the flag the side before it put (issue #200, review round 40).
+    assert all(value == "even" for value in answered[1:]), answered
+    summary = read["mixing_named_by"][0]["observed_at_the_forward"]
+    assert summary["matched"] is True, summary
+    assert read["probe_state_put_back"]["state_put_before_each_side"] == 8, read
+    assert block.flag == "odd", block.flag
+
+
+def test_a_module_that_answers_through_getattr_is_not_probed_and_is_named(tiny_model_and_tokenizer):
     """The run reads the state at the instance dict each module carries. A module that answers an attribute through
-    `__getattr__` has no instance attribute there, so the run names it instead of reading it as put back (issue
-    #200, review round 39)."""
+    `__getattr__` has no instance dict entry there, so the run cannot put that state back, and the pair is not run
+    on such a model: the batch is named as skipped, and the block is named as left undecided (issue #200, review
+    round 39, review round 40)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
     block = GetattrStateBlock(2, 4)
     model.model.layers[0] = block
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
 
-    # The root model answers through nn.Module's own lookup, so only the block that defines `__getattr__` is named
-    # (issue #200, review round 39).
-    assert read["probe_state_put_back"]["answered_through_getattr"] == ["model.layers.0"], read
-    assert read["probe_state_put_back"]["probe_can_be_read_as_put_back"] is False, read
-    # The counter the block still carries in its instance dict is put back at the name the run read it on: the
-    # collection forward put two moves on it (one through the block's own path and one at the flag the module
-    # answers through `__getattr__`), and the probe's eight forwards are not left on the model after it
-    # (issue #200, review round 39).
+    put_back = read["probe_state_put_back"]
+    assert put_back["answered_through_getattr"] == ["model.layers.0"], put_back
+    assert put_back["probe_skipped_at_batches"] == [0], put_back
+    assert put_back["probe_can_be_read_as_put_back"] is False, put_back
+    assert put_back["state_put_before_each_side"] == 0, put_back
+    # The probe was not run, so the block is named as undecided at the run that skipped it, and the counter the run
+    # read at the instance dict is the state the collection left: two moves at the collection forward, one at the
+    # block's own path and one at the flag the module answers through `__getattr__` (issue #200, review round 40).
     assert block.counter == 2, block.counter
-    assert "model.layers.0.counter" in read["probe_state_put_back"]["bindings_put_back"], read
+    assert "the probe was not run at this batch" in \
+        read["mixing_named_by"][0]["path_read_at_the_probe"]["read_as"], read
