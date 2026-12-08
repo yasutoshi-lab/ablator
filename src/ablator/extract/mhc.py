@@ -164,6 +164,10 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     contributions = out.reshape(int(streams), int(hidden)).to(torch.float64)
     matrix = torch.stack([contributions[stream] / int(streams) for stream in range(int(streams))], dim=-1)
     target = row.to(torch.float64)
+    # The plain mean is read directly before the numbers are fitted: when the streams' outputs are linearly
+    # dependent, the fit is not unique and can return numbers that are not one even though the row is exactly the
+    # mean this block takes (issue #144, issue #200, review round 8).
+    direct_residual = float((contributions.mean(dim=0) - target).norm())
     solved = torch.linalg.lstsq(matrix, target.unsqueeze(-1)).solution.squeeze(-1)
     residual = float((matrix @ solved - target).norm())
     # The match is read in the precision the mixing was computed in: a genuine mean is rounded in the model's dtype
@@ -173,15 +177,18 @@ def _mixing_observation(row: torch.Tensor, out: torch.Tensor, streams: int, hidd
     tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(target.norm())))
     number_tol = max(1e-9, 8.0 * float(eps))
     numbers = [float(value) for value in solved]
-    matched = residual <= tol
+    matched = min(direct_residual, residual) <= tol
     plain = all(abs(number - 1.0) <= number_tol for number in numbers)
     return {
         "matched": matched,
         "residual": residual,
+        "plain_mean_residual": direct_residual,
+        "plain_mean_at_the_forward": direct_residual <= tol,
         "tolerance_named": tol,
         "number_tol": number_tol,
         "numbers_read": numbers,
-        "read_as": (("the numbers the run read were all one, so the row is the plain mean of the outputs the "
+        "read_as": (("the row is the plain mean of the outputs the module put, read per stream" if direct_residual <= tol else
+                     "the numbers the run read were all one, so the row is the plain mean of the outputs the "
                      "module put, read per stream" if plain else
                      f"the numbers the run read were {numbers}, so the row is the weighted mean this block put of "
                      "the outputs the module put, read per stream") + f", read at the rounding of {precision}"),
@@ -260,7 +267,7 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
     # is written, so the equivalence is read only when the run read the plain mean at every item it collected and
     # names nothing between the module's outputs and that mean. Numbers the run read from a path are named as the
     # path, but they are not read as fixed here (issue #200, review round 3, review round 4).
-    if not observed["all_one"] or path is not None:
+    if not observed.get("all_one") or path is not None:
         return {
             "put_by": block_entry["mixer_name"],
             "weights_read_from": path,
@@ -361,7 +368,7 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
             "residual": max(residuals) if residuals else None,
             "tolerance_named": tol,
             "numbers_read": numbers,
-            "all_one": all(abs(number - 1.0) <= number_tol for entry in numbers for number in entry),
+            "all_one": all(entry.get("plain_mean_at_the_forward") for entry in observed),
             "read_as": observed[0]["read_as"],
             "forwards_read": len(observed)}
 
@@ -472,15 +479,68 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     # the path by putting a small change on each stream's output and reading what reaches the norm: a row that
     # answers as the mean of that change is read as a mean taken of the module's outputs, and a row that answers
     # otherwise is not. The change is put on one block at a time, because a change put on an earlier block reaches
-    # the later blocks through the norm and the sublayer, which are not the mean this mode reads. The baseline row
-    # is the one the collection already read, so the probe costs one forward per block on the first batch, not two,
-    # and a run that names `probe=False` pays for none of it (issue #200, review round 5, review round 6).
+    # the later blocks through the norm and the sublayer, which are not the mean this mode reads.
+    #
+    # The weight edit changes the module's output wherever the block reads it, while the hook changes only the row
+    # the norm is handed, so the run also reads whether the norm is the only consumer: the same change is put on
+    # the row alone, and the block's answer is compared. A block that writes the change back into its streams
+    # answers differently, and that block is not read as the same intervention (issue #200, review round 5, review
+    # round 6, review round 8). The baseline row is the one the collection already read, so the probe costs the
+    # forwards it needs on the first batch, and a run that names `probe=False` pays for none of it (issue #200,
+    # review round 6).
     topology: dict[int, dict[str, Any] | None] = {entry["index"]: None for entry in blocks}
     probe_forwards = 0
     if probe and prompt_set.prompts and streams and hidden:
         first_batch = prompt_set.prompts[:min(batch_size, len(prompt_set.prompts))]
         inputs = _build_inputs(tokenizer, first_batch, device)
         generator = torch.Generator().manual_seed(7)
+
+        def probe_one(block_entry, change: torch.Tensor, on_module: bool) -> tuple[torch.Tensor | None,
+                                                                                   torch.Tensor | None,
+                                                                                   torch.dtype]:
+            row: dict[int, torch.Tensor] = {}
+            answer: dict[int, torch.Tensor] = {}
+            puts: dict[int, torch.dtype] = {}
+            handles = []
+
+            def shift(module, args, out, key=block_entry["index"]):
+                value = out[0] if isinstance(out, tuple) else out
+                if not isinstance(value, torch.Tensor):
+                    return out
+                puts[key] = value.dtype
+                d = change.to(device=value.device, dtype=value.dtype)
+                changed = value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
+                # The shape the module put is kept, so the block reads the same thing it would have read
+                # (issue #200, review round 5).
+                return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
+
+            def keep(module, args, key=block_entry["index"]):
+                if not args:
+                    return
+                # On the row-only side, the change is put on the row the norm is handed alone, which is what the
+                # hook does; the module's own output is left as the forward put it (issue #200, review round 8).
+                row_value = args[0]
+                if not on_module:
+                    row_value = row_value + change.mean(dim=-2).to(row_value.dtype)
+                row[key] = row_value[:, -1, :].to(torch.float32).cpu()
+
+            def read_answer(module, args, out, key=block_entry["index"]):
+                value = out[0] if isinstance(out, tuple) else out
+                if isinstance(value, torch.Tensor) and value.dim() >= 3:
+                    answer[key] = value[:, -1, :].to(torch.float32).cpu()
+
+            if on_module and block_entry["mixer"] is not None:
+                handles.append(block_entry["mixer"].register_forward_hook(shift))
+            handles.append(block_entry["norm"].register_forward_pre_hook(keep))
+            handles.append(block_entry["block"].register_forward_hook(read_answer))
+            try:
+                model(**inputs)
+            finally:
+                for handle in handles:
+                    handle.remove()
+            return row.get(block_entry["index"]), answer.get(block_entry["index"]), puts.get(
+                block_entry["index"], torch.float32)
+
         for entry in blocks:
             if entry["mixer"] is None:
                 continue
@@ -495,60 +555,57 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                                         "review round 5)")}
                 continue
             change = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
-            seen: dict[int, torch.Tensor] = {}
-
-            def shift(module, args, out, key=entry["index"]):
-                value = out[0] if isinstance(out, tuple) else out
-                if not isinstance(value, torch.Tensor):
-                    return out
-                d = change.to(device=value.device, dtype=value.dtype)
-                changed = value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
-                # The shape the module put is kept, so the block reads the same thing it would have read
-                # (issue #200, review round 5).
-                return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
-
-            def keep(module, args, key=entry["index"]):
-                if args:
-                    seen[key] = args[0][:, -1, :].to(torch.float32).cpu()
-
-            handles = [entry["mixer"].register_forward_hook(shift), entry["norm"].register_forward_pre_hook(keep)]
-            try:
-                model(**inputs)
-                probe_forwards += 1
-            finally:
-                for handle in handles:
-                    handle.remove()
-            if not seen:
+            moved_row, moved_answer, precision = probe_one(entry, change, True)
+            row_only, answer_only, _ = probe_one(entry, change, False)
+            probe_forwards += 2
+            if moved_row is None or row_only is None:
                 continue
-            base, precision = per_block[entry["index"]][0], precisions.get(entry["index"], torch.float32)
             eps = torch.finfo(precision).eps
-            # The tolerance is read at the rounding the model's precision puts, but it is not read as larger than
-            # the change the probe put: a rounding bound that overwhelms the probe signal would let a path that
-            # does not transmit the change as the mean pass, and the edit would write a block the record cannot
-            # name. The run names that block as undecided instead (issue #204, issue #200, review round 7).
+            # The tolerance is read at the rounding the model's precision puts, and the rounding is read per item:
+            # a bound that scales with the whole batch, or that is larger than the change the probe put, would let
+            # a path that does not transmit the change as the mean pass, and the edit would write a block the
+            # record cannot name. The run names that block as undecided instead (issue #204, issue #200, review
+            # round 7).
             expected = change.mean(dim=-2).to(torch.float32)
             signal = float(expected.norm())
-            rounding = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
+            # The row that the module's change produces is compared with the row the hook would produce on the same
+            # forward: they are the same reading only when the path transmits the change as the mean (issue #200,
+            # review round 8).
+            row_residual = max(float((moved_row[item] - row_only[item]).norm().detach())
+                               for item in range(moved_row.shape[0]))
+            rounding = max(1e-9, 8.0 * float(eps) * max(1.0,
+                                                         max(float(moved_row[item].norm())
+                                                             for item in range(moved_row.shape[0]))))
             tol = min(rounding, 0.2 * signal)
-            residual = max(float((seen[entry["index"]][item] - base[item] - expected).norm().detach())
-                           for item in range(base.shape[0]))
+            answer_residual = (max(float((moved_answer[item] - answer_only[item]).norm().detach())
+                                   for item in range(moved_answer.shape[0]))
+                               if moved_answer is not None and answer_only is not None else None)
             inconclusive = rounding > 0.2 * signal
+            single_consumer = answer_residual is not None and answer_residual <= tol
             topology[entry["index"]] = {
-                "read_as_linear": (not inconclusive) and residual <= tol,
-                "residual": residual,
+                "read_as_linear": (not inconclusive) and row_residual <= tol and single_consumer,
+                "residual": row_residual,
+                "answer_residual": answer_residual,
                 "tolerance_named": tol,
                 "rounding_named": rounding,
                 "signal_named": signal,
                 "probe_can_name": not inconclusive,
-                "probe_forwards_read": 1,
-                "read_as": ("the change the run put on the streams reached the norm as the mean of that change, so "
-                            "the row is read as the mean this block takes of the module's outputs, not only as "
-                            "equal to it at the items the run collected" if (residual <= tol and not inconclusive) else
+                "norm_is_the_only_consumer_read_as": single_consumer,
+                "probe_forwards_read": 2,
+                "read_as": ("the change the run put on the streams reached the norm as the mean of that change, and "
+                            "reached the block's answer only through the norm, so the row is read as the mean this "
+                            "block takes of the module's outputs and the module has no other consumer here — not "
+                            "only as equal to it at the items the run collected"
+                            if (row_residual <= tol and single_consumer and not inconclusive) else
                             ("the change the probe put is smaller than the rounding the model's precision puts at "
                              f"this width (rounding {rounding}, change {signal}), so the run cannot read the path "
                              "here and names the block as undecided" if inconclusive else
-                             f"the change the run put on the streams reached the norm as another reading, not the "
-                             f"mean of it (residual {residual}, tolerance {tol})")),
+                             (f"the change reached the block's answer by another path than the norm (answer "
+                              f"residual {answer_residual}, tolerance {tol}), so the weight edit writes more than "
+                              "the row the hook changes and the block is not read as the same intervention"
+                              if not single_consumer else
+                              f"the change the run put on the streams reached the norm as another reading, not the "
+                              f"mean of it (residual {row_residual}, tolerance {tol})"))),
             }
 
     # A run that collected no prompt names no rows, and the shapes the mode already resolved are read as empty
@@ -893,13 +950,17 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
     requested = written + left
     undecided = [entry for entry in requested if entry["mean"]["projection_commutes_with_the_mean"] is None]
     decided = [entry for entry in requested if entry["mean"]["projection_commutes_with_the_mean"] is not None]
+    # A block the run asked for but this call could not write is not read as an intervention the edit made, even
+    # when the record can name its equivalence: the aggregate says nothing while a requested block was left
+    # unwritten (issue #200, review round 8).
     return {
         "read_at": "the row each block's input norm reads, written on the module that put it (issue #200)",
         "weights_written": bool(written),
         "same_intervention_as_the_hook_at_the_block_input": (
-            None if undecided else (all(entry["mean"]["projection_commutes_with_the_mean"]
-                                        for entry in decided) if decided else None)),
+            None if (undecided or left) else (all(entry["mean"]["projection_commutes_with_the_mean"]
+                                                  for entry in decided) if decided else None)),
         "undecided_blocks": [entry["block"] for entry in undecided],
+        "unwritten_requested_blocks": [entry["block"] for entry in left],
         "written": written,
         "left_unwritten": left,
         "embedding_row": embedding_row_named,

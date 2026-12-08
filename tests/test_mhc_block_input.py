@@ -956,3 +956,88 @@ def test_the_probe_costs_one_forward_per_block_it_can_read(tiny_model_and_tokeni
     assert all(entry["mean"]["projection_commutes_with_the_mean"] is None for entry in no_probe["mixing_named_by"]), \
         no_probe
     assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=no_probe)["written"] == [], no_probe
+
+
+class ModuleWithWidth(nn.Module):
+    """A module the run can read the streams stacked on, but that is not a linear module the edit can write
+    (issue #200, review round 8)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.out_features = streams * hidden
+        self.streams, self.hidden = streams, hidden
+
+    def forward(self, x):
+        return x
+
+
+class WidthOnlyBlock(nn.Module):
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = ModuleWithWidth(streams, hidden)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny_model_and_tokenizer):
+    """A block whose equivalence the record can name but whose module the edit cannot write is not read as the
+    intervention the edit made, so the aggregate names nothing (issue #200, review round 8)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = WidthOnlyBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = mhc.block_input_edit_targets(model, record=read)["by_block"][0]
+    assert entry["mean"]["projection_commutes_with_the_mean"] is True, entry
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert got["unwritten_requested_blocks"] == ["model.layers.0.input_layernorm"], got
+    assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
+
+
+class StreamsAndNormBlock(nn.Module):
+    """A block that reads the module's output both to put the row the norm is handed and to write back into its
+    streams, so the weight edit changes more than the row the hook changes (issue #200, review round 8)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + contributions + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_the_probe_names_a_block_whose_module_reaches_more_than_the_norm(tiny_model_and_tokenizer):
+    """The weight edit changes the module's output wherever the block reads it, while the hook changes only the row
+    the norm is handed. A block that writes the change back into its streams answers differently, so the run names
+    it as another intervention instead of writing it (issue #200, review round 8)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = MixerElsewhereBlock(2, 4)  # the name is read, the output does not reach the row
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert probe["norm_is_the_only_consumer_read_as"] is False, probe
+    assert "another path than the norm" in probe["read_as"], probe
+
+    both = TinyMHCModel(layers=1)
+    both.model.layers[0] = StreamsAndNormBlock(2, 4)
+    read = mhc.collect_block_inputs(both, tokenizer, _sets(), batch_size=2)
+    probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert probe["probe_can_name"] is True, probe
+    assert probe["norm_is_the_only_consumer_read_as"] is False, probe
+    assert mhc.block_input_edit_targets(both, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is None, read
+    assert mhc.apply_block_input_edit(both, _row(4), {0: 0.5}, record=read)["written"] == [], read
+
+    single = TinyMHCModel(layers=1)
+    read = mhc.collect_block_inputs(single, tokenizer, _sets(), batch_size=2)
+    probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert probe["norm_is_the_only_consumer_read_as"] is True and probe["read_as_linear"] is True, probe
