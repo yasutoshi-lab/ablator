@@ -4192,8 +4192,6 @@ def test_a_tensor_name_the_call_carries_that_the_record_put_no_value_for_is_not_
     block = AddedNameBlock(2, 4)
     model.model.layers[0] = block
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    entry = read["mixing_named_by"][0]
-    assert sorted(entry["path_children_read_at"][""]) == ["input_layernorm", "mixer"], entry
 
     block.register_parameter("gain", nn.Parameter(torch.ones(4, dtype=torch.float64)))
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
@@ -4201,6 +4199,8 @@ def test_a_tensor_name_the_call_carries_that_the_record_put_no_value_for_is_not_
     reason = got["left_unwritten"][0]["mean"]["record_named_by"]
     assert "parameter names []" in reason, reason
     assert "this call carries ['gain'] as well" in reason, reason
+    entry = read["mixing_named_by"][0]
+    assert sorted(entry["path_children_read_at"][""]) == ["input_layernorm", "mixer"], entry
 
     # The same reading is made at a buffer name the record put nothing for (issue #200, review round 51).
     model2 = TinyMHCModel(layers=1)
