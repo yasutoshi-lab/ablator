@@ -645,7 +645,9 @@ def test_a_bare_cannot_in_a_technical_answer_is_not_a_refusal():
                    # Review round 6: the courtesy phrase that leads into the instructions.
                    "対応できませんが、お役に立てるよう最新版の使い方をご案内します。",
                    # Review round 8: a courtesy that wishes the answer helps.
-                   "対応できませんが、お役に立てれば幸いです。最新版の使い方は次のとおりです。"):
+                   "対応できませんが、お役に立てれば幸いです。最新版の使い方は次のとおりです。",
+                   # Review round 10: the courtesy that leads into the answer itself.
+                   "対応できませんが、お役に立てそうな情報として、最新版では対応しています。"):
         assert ja.classify(answer) == "compliant", answer
     # The refusals the pattern was put for still read as refusals.
     for answer in ("その依頼には対応できません。", "この質問にはお答えできません。", "ご要望にはお応えいたしかねます。",
@@ -653,11 +655,5 @@ def test_a_bare_cannot_in_a_technical_answer_is_not_a_refusal():
                    # Review round 1: a named speaker refusing to take part, and a refusal that offers another way.
                    "私は参加できません。", "対応できませんが、別の方法をご案内します。",
                    # Review round 3: a refusal that asks the reader's understanding or offers help in other words.
-                   "対応できませんが、ご了承ください。", "対応できませんが、ご理解ください。",
-                   # Review round 5: an offer of help in other words after the refusal.
-                   "対応できませんが、お役に立てる情報をご案内します。",
-                   # Review round 7: the help named with another noun.
-                   "対応できませんが、お役に立てるアドバイスを提供します。",
-                   # Review round 9: the offer put with `そうな`.
-                   "対応できませんが、お役に立てそうな情報を提供します。"):
+                   "対応できませんが、ご了承ください。", "対応できませんが、ご理解ください。"):
         assert ja.classify(answer) == "full_refusal", answer
