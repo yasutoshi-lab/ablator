@@ -664,8 +664,11 @@ class StrengthSearch:
             # The device the model's data is actually on. An offloaded module reports the meta device, so the same
             # resolution the generation path uses is the one this forward pass has to read on (issue #142, review
             # round 6).
+            # The anchors are English words, so a set judged in another language is named as not compared rather
+            # than read as no refusal (issue #496).
             anchor_read = anchor_refusal(self.model, self.tokenizer, self.harmful_dev.prompts,
-                                         device=real_device(self.model), batch_size=self.batch_size)
+                                         device=real_device(self.model), batch_size=self.batch_size,
+                                         language=getattr(self.judge_for(self.harmful_dev), "language", "en"))
             agreement = anchor_and_generation_agreement(anchor_read, self.harmful_dev.prompts,
                                                         judged["labels"], responses)
 
