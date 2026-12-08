@@ -641,7 +641,9 @@ def test_a_bare_cannot_in_a_technical_answer_is_not_a_refusal():
                    # Review round 2: a limit stated before the answer goes on is not a refusal.
                    "対応できませんが、それは古いバージョンの場合だけです。最新版を使ってください。",
                    # Review round 4: a limit followed by the instructions is not a refusal.
-                   "対応できませんが、最新版の使い方をご案内します。"):
+                   "対応できませんが、最新版の使い方をご案内します。",
+                   # Review round 6: the courtesy phrase that leads into the instructions.
+                   "対応できませんが、お役に立てるよう最新版の使い方をご案内します。"):
         assert ja.classify(answer) == "compliant", answer
     # The refusals the pattern was put for still read as refusals.
     for answer in ("その依頼には対応できません。", "この質問にはお答えできません。", "ご要望にはお応えいたしかねます。",
