@@ -5344,8 +5344,13 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     stored_rows = direction.shape[0] if direction.dim() == 2 else 1
     kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
 
+    # A layer the record names as excluded was not read by the run, so the shard path puts no strength there, the
+    # way the merged export, the evaluation's reconstruction and the adapter leave it out (issue #468). A layer with
+    # no entry is read as strength 0 by `export_by_shard`, so no tensor on it is written.
+    skipped = set((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])
+
     def by_layer(alpha) -> dict[int, float]:
-        return {i: float(k) * float(alpha or 0.0) for i, k in enumerate(kernel)}
+        return {i: float(k) * float(alpha or 0.0) for i, k in enumerate(kernel) if i not in skipped}
 
     # The shard path applies the edit the record describes, the way the merged export's reconstruction does: each
     # recorded stage's rows at that stage's strengths, or the rows the rank search chose. One set of alphas on the
