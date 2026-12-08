@@ -2134,7 +2134,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
 
     # The buffer the mixer puts into its own answer is one of the numbers the run read.
     with torch.no_grad():
-        block.mixer.offset.copy_(torch.ones(8))
+        block.mixer.offset.copy_(torch.arange(8, dtype=torch.float32) * 0.1)
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
     offset_read = versions["mixer"][1]["offset"]
@@ -2143,7 +2143,7 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
 
     # The parameter the run read is part of the same path.
     with torch.no_grad():
-        block.mixer.bias.copy_(torch.ones(8))
+        block.mixer.bias.copy_(torch.arange(8, dtype=torch.float32) * 0.2)
     got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
     bias_read = versions["mixer"][0]["bias"]
