@@ -288,6 +288,28 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
                         f"block names ({path}) is named, and editing that path is a different intervention and is "
                         "not read as this one (issue #200, review round 3, review round 4)"),
         }
+    # The edit writes the rows of the weight the module answers with, and its bias. A module that puts other
+    # numbers into its own answer — a buffer or another parameter its forward uses — is not read as the same
+    # intervention: the projection the edit makes reaches the output through the weight alone, and the numbers it
+    # does not write stay in the row the norm was handed, so the sampled equality the probe read does not name the
+    # edit as writing the whole output the norm sees (issue #200, review round 26).
+    written_names = ("weight", "bias")
+    extra = sorted([name for name, tensor in block_entry["mixer"].named_parameters(recurse=False)
+                    if name not in written_names]
+                    + [name for name in block_entry["mixer"]._buffers if name not in written_names])
+    if extra:
+        return {
+            "put_by": block_entry["mixer_name"],
+            "weights_read_from": path,
+            "stream_slices": slices,
+            "projection_commutes_with_the_mean": None,
+            "read_at_the_forward": observed["read_as"],
+            "numbers_not_written_by_the_edit": extra,
+            "read_as": ("the row matched the mean of this module's outputs at the forwards the run read, but the "
+                        "module puts numbers the edit does not write (" + ", ".join(extra) + "), so the projection "
+                        "on the weight alone is not read as writing the output the norm sees. The equivalence is "
+                        "not named here (issue #200, review round 26)"),
+        }
     if topology is None or not topology.get("read_as_linear"):
         return {
             "put_by": block_entry["mixer_name"],
@@ -1083,9 +1105,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # so the record names the numbers this call can use, not the versions the probe's own put-back moved
             # (issue #200, review round 25).
             "path_state_read_at": [(name, module,
-                                    {param_name: int(param._version)
+                                    {param_name: (param, int(param._version) if isinstance(param, torch.Tensor) else None)
                                      for param_name, param in module.named_parameters(recurse=False)},
-                                    {buffer_name: int(buffer._version) for buffer_name, buffer in module._buffers.items()})
+                                    {buffer_name: (buffer, int(buffer._version) if isinstance(buffer, torch.Tensor) else None)
+                                     for buffer_name, buffer in module._buffers.items()})
                                    for name, module, _ in entry["path_modules"]],
             "mixer_mode_read_at": (("training" if entry["mixer"].training else "eval")
                                    if entry["mixer"] is not None else None),
@@ -1266,19 +1289,25 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
             shown = name or "block itself"
             for kind, read_in, holder in (("parameter", params_read, lambda m: m.named_parameters(recurse=False)),
                                           ("buffer", buffers_read, lambda m: m._buffers)):
-                for tensor_name, version_read in read_in.items():
+                for tensor_name, (tensor_read, version_read) in read_in.items():
                     current = getattr(now, tensor_name, None) if kind == "parameter" else holder(now).get(tensor_name)
                     if current is None:
                         return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
                                             f"{version_read}, and this call carries no {kind} at that name, so the "
                                             "numbers the path was built from are not the numbers this run puts and "
                                             "the equivalence is not named from it here (issue #200, review round 25)")
-                    if int(current._version) != version_read:
+                    if current is not tensor_read:
+                        return None, None, (f"the run read the block's {shown} {kind} {tensor_name} as another "
+                                            "tensor, so the numbers the path was built from are not the numbers "
+                                            "this run puts and the equivalence is not named from it here (issue "
+                                            "#200, review round 26)")
+                    current_version = int(current._version) if isinstance(current, torch.Tensor) else None
+                    if current_version != version_read:
                         return None, None, (f"the run read the block's {shown} {kind} {tensor_name} at version "
                                             f"{version_read} and this call carries it at version "
-                                            f"{int(current._version)}, so the numbers the path was built from are "
-                                            "not the numbers this run puts and the equivalence is not named from "
-                                            "it here (issue #200, review round 25)")
+                                            f"{current_version}, so the numbers the path was built from are not "
+                                            "the numbers this run puts and the equivalence is not named from it "
+                                            "here (issue #200, review round 25, review round 26)")
         # The record read the modes of every module on the path it walked, not only the mixer and the input norm:
         # a dropout or a normalization module between the mixer and the block's answer can behave differently at
         # another mode, so a reading taken there does not name the path this call runs (issue #200, review round

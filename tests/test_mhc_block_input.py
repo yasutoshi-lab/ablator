@@ -2100,6 +2100,20 @@ class OffsetLinear(nn.Linear):
         return super().forward(x) + self.offset
 
 
+class NothingBufferLinear(nn.Module):
+    """A mixer that carries a registered buffer put as nothing. A module can hold a `None` buffer as valid state,
+    so the record names it as nothing instead of reading a version from it (issue #200, review round 26)."""
+
+    def __init__(self, in_features: int, out_features: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(in_features, out_features))
+        self.bias = nn.Parameter(torch.zeros(out_features))
+        self.register_buffer("shift", None)
+
+    def forward(self, x):
+        return x @ self.weight + (self.shift if self.shift is not None else 0) + self.bias
+
+
 class PathTensorBlock(nn.Module):
     """A block whose path carries the tensors the run read: a parameter and a buffer the mixer uses inside its own
     forward, so the same modules at the same modes can put different numbers after the collection (issue #200,
@@ -2130,7 +2144,6 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     entry = read["mixing_named_by"][0]
     versions = {name: (params, buffers) for name, module, params, buffers in entry["path_state_read_at"]}
     assert "bias" in versions["mixer"][0] and "offset" in versions["mixer"][1], entry
-    assert entry["path_read_at_the_probe"]["read_as_linear"] is True, entry
 
     # The buffer the mixer puts into its own answer is one of the numbers the run read.
     with torch.no_grad():
@@ -2150,15 +2163,58 @@ def test_a_path_tensor_moved_in_place_after_collection_does_not_authorize_the_wr
     assert f"the block's mixer parameter bias at version {bias_read} and this call carries it at version " \
         f"{int(block.mixer.bias._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
 
-    # A record collected after the moves names the numbers this call puts, so it authorizes the write; and the
-    # write itself moves the numbers that record read, so the same record does not authorize a second write.
-    fresh = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)["written"], fresh
-    fresh_versions = {name: (params, buffers) for name, module, params, buffers in
-                      fresh["mixing_named_by"][0]["path_state_read_at"]}
-    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=fresh)
+    # A tensor put in at the same name is another tensor, even when its counter reads the same as the one the run
+    # read: the counter belongs to the tensor, not to the name (issue #200, review round 26).
+    same_version = nn.Parameter(torch.zeros(8))
+    for _ in range(bias_read):
+        same_version.copy_(same_version)
+    assert int(same_version._version) == bias_read, same_version._version
+    block.mixer.bias = same_version
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
     assert got["written"] == [], got
-    weight_read = fresh_versions["mixer"][0]["weight"]
-    assert int(block.mixer.weight._version) > weight_read, block.mixer.weight._version
-    assert f"the block's mixer parameter weight at version {weight_read} and this call carries it at version " \
-        f"{int(block.mixer.weight._version)}" in got["left_unwritten"][0]["mean"]["record_named_by"], got
+    assert "the run read the block's mixer parameter bias as another tensor" in \
+        got["left_unwritten"][0]["mean"]["record_named_by"], got
+
+    # A buffer the module put as nothing is named as nothing, and a tensor put in its place is not the reading the
+    # record carries (issue #200, review round 26).
+    quiet = NothingBufferLinear(8, 8)
+    block2 = PathTensorBlock(2, 4)
+    block2.mixer = quiet
+    model2 = TinyMHCModel(layers=1)
+    model2.model.layers[0] = block2
+    read2 = mhc.collect_block_inputs(model2, tokenizer, _sets(), batch_size=2)
+    entry2 = read2["mixing_named_by"][0]
+    versions2 = {name: (params, buffers) for name, module, params, buffers in entry2["path_state_read_at"]}
+    assert versions2["mixer"]["shift"] is None, versions2
+    with torch.no_grad():
+        quiet.shift = torch.zeros(4)
+    got2 = mhc.apply_block_input_edit(model2, _row(4), {0: 0.5}, record=read2)
+    assert got2["written"] == [], got2
+    assert "the run read the block's mixer buffer shift as nothing and this call carries it at version 0" in \
+        got2["left_unwritten"][0]["mean"]["record_named_by"], got2
+
+
+def test_numbers_the_edit_does_not_write_are_not_read_as_the_projection(tiny_model_and_tokenizer):
+    """The edit writes the rows of the weight the module answers with, and its bias. A module that puts other
+    numbers into its own answer is not read as the same intervention: the projection reaches the output through
+    the weight alone, and the numbers the edit does not write stay in the row the norm was handed, so a probe that
+    passed at the points it read does not name the edit as writing the whole output the norm sees (issue #200,
+    review round 26)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = PathTensorBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    assert entry["path_read_at_the_probe"]["read_as_linear"] is True, entry
+    assert entry["mean"]["numbers_not_written_by_the_edit"] == ["offset"], entry
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    got = mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)
+    assert got["written"] == [], got
+    assert "puts numbers the edit does not write (offset)" in got["left_unwritten"][0]["mean"]["read_as"], got
+
+    # A mixer whose answer is put by the weight and the bias the edit writes is read as the same intervention.
+    plain = TinyMHCModel(layers=1)
+    read2 = mhc.collect_block_inputs(plain, tokenizer, _sets(), batch_size=2)
+    assert read2["mixing_named_by"][0]["mean"]["numbers_not_written_by_the_edit"] == [], read2
+    assert read2["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, read2
+    assert mhc.apply_block_input_edit(plain, _row(4), {0: 0.5}, record=read2)["written"], read2
