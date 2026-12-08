@@ -3804,7 +3804,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                    "the hook made on the items it read, so a record that disagrees on any of them "
                                    "is not the measurement this call asked for (issue #152)")})
                     return False
-                results[name] = record
+                # A record written before issue #481 ran the same firing; the reading of what it never changes is
+                # put on the record this call returns, as on a new one (PR #526 review round 2).
+                from .evaluate.clamp import name_what_the_firing_never_changes
+
+                results[name] = name_what_the_firing_never_changes(record)
                 resumed.append(name)
                 return True
             if name == "political":
