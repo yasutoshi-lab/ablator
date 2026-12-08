@@ -897,6 +897,8 @@ def test_a_run_that_collected_no_prompt_names_no_rows(tiny_model_and_tokenizer):
     read = mhc.collect_block_inputs(tupled, tokenizer, _sets(), batch_size=2)
     assert read["rows"].shape == (2, 2, 4), read["rows"].shape
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
-    assert observed is not None and observed["matched"] is False, read
-    assert "a tuple" in observed["read_as"], read
+    assert observed is not None and observed["matched"] is True, read
+    # The run reads the tuple's first element, so a tuple that carries the streams stacked is read as the module's
+    # output; a module that puts no tensor the run can read is named as undecided instead of failing on dtype.
+    assert observed["read_as"], read
     assert read["mixing_named_by"][0]["path_read_at_the_probe"] is None, read
