@@ -22,7 +22,8 @@ BASE_CARD = "---\nlicense: apache-2.0\n---\n\n# Fixture base\n\nThe base's own d
 def recorded(*names: str, capability_details: dict | None = None) -> list[dict]:
     """The events a run that edited, saved, evaluated and scored its artifact would have written."""
     steps = {"edit": {"event": "edit", "status": "ok", "time": "t1", "details": {}},
-             "save": {"event": "save", "status": "ok", "time": "t2", "details": {}},
+             "save": {"event": "save", "status": "ok", "time": "t2",
+                      "details": {"ablator_commit": ENV["ablator_commit"]}},
              "eval": {"event": "eval", "status": "ok", "time": "t3",
                       "details": {"sections": ["refusal"], "weights_source": "artifact"}},
              "capability": {"event": "capability", "status": "ok", "time": "t4",
@@ -287,3 +288,36 @@ def test_a_custom_license_keeps_its_name_and_link(tmp_path):
     assert "license: other" in meta and "license_name: fixture-license" in meta
     assert "license_link: https://example.org/LICENSE" in meta
     assert "公開ライセンス（[`fixture-license`](https://example.org/LICENSE)）" in ja
+
+
+def test_commit_is_the_one_that_wrote_the_weights(tmp_path):
+    """The checkout can move between the run's initialization and the save (PR #556 review round 7)."""
+    events = recorded("edit", "save", "eval", "capability")
+    events[1]["details"]["ablator_commit"] = "a" * 40
+    run(tmp_path, events=events)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert f"/commit/{'a' * 40}" in ja
+    assert ENV["ablator_commit"] not in ja
+
+
+def test_writer_without_a_commit_leaves_it_unrecorded(tmp_path):
+    events = recorded("edit", "save", "eval", "capability")
+    events[1]["details"] = {}
+    run(tmp_path, events=events)
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert ENV["ablator_commit"] not in ja and "`unrecorded`" in ja
+
+
+def test_save_records_the_commit(tmp_path, monkeypatch):
+    from ablator import artifacts
+
+    class Saver:
+        def save_pretrained(self, out, **_):
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "config.json").write_text("{}", encoding="utf-8")
+            (out / "model.safetensors").write_bytes(b"weights")
+
+    monkeypatch.setattr(environment, "ablator_commit", lambda: "b" * 40)
+    m = {"events": []}
+    artifacts.save_and_verify(Saver(), Saver(), tmp_path / "artifacts", tmp_path, m)
+    assert m["events"][-1]["details"]["ablator_commit"] == "b" * 40

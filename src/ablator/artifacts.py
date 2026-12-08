@@ -296,8 +296,12 @@ def save_and_verify(model_obj, tokenizer, out: Path, run_dir: Path | None = None
     info = verify_artifact(out)
     info["hashes"] = artifact_hashes(out)
     if manifest is not None:
+        # The commit that wrote the weights, which the hub card names; the checkout can move after the run was
+        # initialized (PR #556 review round 7).
+        from .environment import ablator_commit
+
         append_event(run_dir, manifest, event, status="ok" if info["ok"] else "error",
                      path=str(out), sizes=info["sizes"], hashes=info["hashes"], empty=info["empty"],
-                     missing=info["missing"], arm=arm,
+                     missing=info["missing"], arm=arm, ablator_commit=ablator_commit(),
                      **comparison(compare_against, info["hashes"], event), **extra)
     return info

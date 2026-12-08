@@ -666,6 +666,20 @@ def artifact_base(manifest: dict) -> tuple[str | None, str | None]:
     return manifest.get("model") or provenance.get("source"), provenance.get("revision")
 
 
+def artifact_commit(manifest: dict) -> str | None:
+    """The ablator commit that wrote the artifact, as the save or export that wrote it recorded it.
+
+    The run's environment block is read when the run is initialized, and the checkout can move before the edit or
+    the export, so the card names the writer's commit; a writer that recorded none leaves it unrecorded rather
+    than naming the initialization's (PR #556 review round 7).
+    """
+    producer = next(((e.get("details") or {}) for e in reversed(manifest.get("events", []) or [])
+                     if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                     and (e.get("details") or {}).get("format") != "adapter"), None) or {}
+    commit = producer.get("ablator_commit")
+    return commit if isinstance(commit, str) and commit else None
+
+
 def card_evidence(manifest: dict, arm: str | None) -> dict[str, dict[str, Any]]:
     """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
 
@@ -709,8 +723,10 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
     # and an unverified one is not filled in from the run's provenance (PR #556 review round 4).
     # The settings are the edit that wrote the artifact, as the report reads them: a later edit that did not save
     # replaces the manifest's block but not the weights (PR #556 review round 5).
+    # The commit the card names is the one that wrote the weights (PR #556 review round 7).
     manifest = {**manifest, "model": base, "provenance": {**(manifest.get("provenance") or {}), "source": base},
-                "edit": edit_record(manifest, arm, True)}
+                "edit": edit_record(manifest, arm, True),
+                "environment": {**(manifest.get("environment") or {}), "ablator_commit": artifact_commit(manifest)}}
     if base is None:
         # A base the record cannot verify has no license the card can say the model inherits.
         license = {"read_as": "the artifact names no verified base", "written_on_card": False}

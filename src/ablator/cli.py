@@ -5946,6 +5946,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     complete = check["ok"] and not unreadable and not arm_incomplete and not transplant_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
                               **loaded,
+                              # The commit that wrote the weights, for the hub card (PR #556 review round 7).
+                              ablator_commit=environment.ablator_commit(),
                               reason=("the shard path could not put back rows the record named: "
                                       f"{replayed_arm['not_replayed']}") if arm_incomplete else
                                       ("the shard path could not put back tensors the transplant record named: "
