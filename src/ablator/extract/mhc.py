@@ -572,9 +572,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             # review round 14, review round 20, review round 21).
             for module, named in buffers.items():
                 for name, value in named.items():
-                    # The buffer is put back before each side, so the two sides answer against the same state (issue
-                    # #200, review round 21).
-                    module._buffers[name] = value
+                    # The buffer is put back before each side, so the two sides answer against the same state. The
+                    # forward updates the buffer in place, so the side is handed a copy and not the reading itself
+                    # (issue #200, review round 21).
+                    module._buffers[name] = value.clone()
             torch.set_rng_state(state)
             if cuda_states is not None:
                 torch.cuda.set_rng_state_all([cuda_state])
@@ -728,7 +729,7 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     readings_at[key][name] = read
         for module, named in buffer_state.items():
             for name, value in named.items():
-                module._buffers[name] = value
+                module._buffers[name] = value.clone()
         torch.set_rng_state(probe_state)
         if cuda_states is not None:
             torch.cuda.set_rng_state_all([cuda_state])
