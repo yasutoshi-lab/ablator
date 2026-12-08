@@ -615,5 +615,6 @@ def test_the_search_reads_its_gains_from_the_classification_that_ran_the_check()
     plain = qwen()
     search = new_search(plain)
     recorded = gains_from_record(plain, search.modules, search.modules.get("attn_in") or [])
-    assert recorded and search.input_gains == recorded
+    assert recorded and set(search.input_gains) == set(recorded) and \
+           all(torch.equal(search.input_gains[n], recorded[n]) for n in recorded)
     assert all(search.input_gain_by_name[n]["path_read_as"] for n in search.input_gains)
