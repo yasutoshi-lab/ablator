@@ -435,37 +435,63 @@ def test_a_wider_basis_names_which_row_each_block_reads(tiny_model_and_tokenizer
     assert not torch.allclose(changed_through_block_1, change0, atol=1e-6), (changed_through_block_1, change0)
 
 
+class UnnamedMixingBlock(nn.Module):
+    """A block that takes the mean of a module it does not name as its mixer (issue #200, issue #135)."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.side_that_puts_the_row = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        row = self.side_that_puts_the_row(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden)).mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
 def test_the_equivalence_names_a_block_it_could_not_decide(tiny_model_and_tokenizer):
-    model = TinyMHCModel(layers=2)
-    model.model.layers[0].mixer = nn.Linear(8, 8, bias=False)
-    del model.model.layers[1].mixer
+    """A name is not a reading. A block that names a linear module as its mixer is not read as equivalent until the
+    run reads, at a forward, that the row is a mean of that module's outputs, and a block that names no mixer is
+    undecided either way (issue #200, review round 2)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
-    # A call that read no forward leaves both blocks undecided: the name a block carries for its mixer is not a
-    # reading that the row is the mean this block takes (issue #200, review round 2).
+    model = TinyMHCModel(layers=2)
+    model.model.layers[0] = MixerElsewhereBlock(2, 4)
+    model.model.layers[1] = UnnamedMixingBlock(2, 4)
+
     record = mhc.block_input_edit_targets(model)
     assert record["same_intervention_as_the_hook_at_the_block_input"] is None, record
     assert record["undecided_blocks"] == ["model.layers.0.input_layernorm", "model.layers.1.input_layernorm"], record
 
-    # At the forward the run read, block 0 takes the mean of its named module's outputs and block 1 names no module
-    # at all, so the aggregate is still undecided and names the block it could not decide (issue #200, review
-    # round 2).
+    # At the forward the run read, block 0 names a mixer whose outputs do not make the row, so it is still
+    # undecided, and block 1 names no mixer module at all.
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert read["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is None, read
+    assert "not a mean of the outputs this module put" in read["mixing_named_by"][0]["mean"]["read_as"], read
+    assert read["mixing_named_by"][1]["mean"]["projection_commutes_with_the_mean"] is None, read
     decided = mhc.block_input_edit_targets(model, record=read)
-    assert decided["by_block"][0]["mean"]["projection_commutes_with_the_mean"] is True, decided
-    assert decided["by_block"][1]["mean"]["projection_commutes_with_the_mean"] is None, decided
     assert decided["same_intervention_as_the_hook_at_the_block_input"] is None, decided
-    assert decided["undecided_blocks"] == ["model.layers.1.input_layernorm"], decided
-    # The block the run could read names the form the editor can apply: the change is per stream, not on the
-    # whole matrix (issue #132, issue #200, review round 1).
-    entry = record["by_block"][0]
+    assert decided["undecided_blocks"] == ["model.layers.0.input_layernorm", "model.layers.1.input_layernorm"], \
+        decided
+
+    # A block the run read as taking the mean of its named module's outputs is decided at that forward, so the
+    # aggregate names the block it could not decide and not an equivalence the model does not have.
+    mixed = TinyMHCModel(layers=2)
+    mixed.model.layers[1] = UnnamedMixingBlock(2, 4)
+    read = mhc.collect_block_inputs(mixed, tokenizer, _sets(), batch_size=2)
+    assert read["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, read
+    assert mhc.block_input_edit_targets(mixed, record=read)["undecided_blocks"] == [
+        "model.layers.1.input_layernorm"], mhc.block_input_edit_targets(mixed, record=read)
+    assert mhc.block_input_edit_targets(mixed, record=read)["same_intervention_as_the_hook_at_the_block_input"] is \
+        None, mhc.block_input_edit_targets(mixed, record=read)
+
+    # The block the run can read names the form the editor can apply: the change is per stream, not on the whole
+    # matrix (issue #132, issue #200, review round 1).
+    entry = mhc.block_input_edit_targets(mixed, record=read)["by_block"][0]
     assert entry["stream_slices"] == [[0, 4], [4, 8]], entry
     assert entry["edit_form"].startswith("the rank-1 change is applied to each stream"), entry
     assert entry["row_width_named_by"], entry
     # `editable` is the sublayer side, which this record says is not the same intervention as the hook here.
-    assert [name.split(".")[-1] for name in record["editable"]["attn"]] == ["o_proj", "o_proj"], \
-        record["editable"]
-
-
+    assert [name.split(".")[-1] for name in record["editable"]["attn"]] == ["o_proj", "o_proj"], record["editable"]
 class MixerElsewhereBlock(nn.Module):
     """A block that names a linear module as its mixer but does not put the row out of that module's outputs
     (issue #200, review round 2)."""
@@ -550,6 +576,7 @@ def test_the_direction_is_mapped_in_the_order_the_blocks_were_read(tiny_model_an
     assert [entry["index"] for entry in blocks] == [1], blocks
 
     row = _row(4)
+    marker = _row(4, seed=7)
     ids = torch.tensor([[1, 2]])
     base = _row_at_the_norm(model.model.layers[1], model, ids)
     # The change is the component along the row the run handed, read on the row the block put (issue #97).
@@ -557,16 +584,20 @@ def test_the_direction_is_mapped_in_the_order_the_blocks_were_read(tiny_model_an
 
     record = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     assert record["rows"].shape == (2, 2, 4), record["rows"].shape
-    hook = mhc.block_input_hook(model, record["rows"], {1: 1.0}, record=record)
+    hook = mhc.block_input_hook(model, torch.stack([marker, row]), {1: 1.0}, record=record)
     hooked = _row_at_the_norm(model.model.layers[1], model, ids)
     named = hook.record()["embedding_row"]
     hook.remove()
     assert torch.allclose(hooked - base, want, atol=1e-6), (hooked, base, want)
     assert named and "row 0 is the embedding row" in named, named
+    # A run that read the first row as the block's row would put another change here, so the mapping has to name
+    # which row is which.
+    wrong = -float((base * marker).sum().detach()) * marker
+    assert not torch.allclose(hooked - base, wrong, atol=1e-6), (hooked, base, wrong)
 
-    # The same count with no record named is a wider basis, and the run cannot read which row each block takes.
+    # The same row count with no record named is a wider basis, and the run cannot read which row each block takes.
     try:
-        mhc.block_input_hook(model, record["rows"], {1: 1.0})
+        mhc.block_input_hook(model, torch.stack([marker, row]), {1: 1.0})
     except ValueError as error:
         assert "cannot read which row each block projects" in str(error), str(error)
     else:
