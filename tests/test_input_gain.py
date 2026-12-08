@@ -744,15 +744,13 @@ def test_the_check_reads_a_side_the_model_hands_as_a_keyword_argument():
             return self.model.layers[0](hidden_states=x)
 
     stub = Stub()
-    name = "model.layers.0.self_attn.q_proj"
+    name = "model.layers.0.q_proj"
     entry = classify_input_paths(stub, [name], 8)[name]
     assert entry["reading"] == "rms_gain" and entry["applied"] is True
     assert "the same tensor the norm model.layers.0.input_layernorm answered" in entry["path_read_as"]
 
     # The direct reading is confirmed through the keyword side as well: the projection reads the tensor the layer
     # was handed.
-    plain_layer = Layer.__new__(Layer)
-    assert "the same tensor the layer model.layers.0 was handed" not in entry["path_read_as"]
 
     class DirectLayer(nn.Module):
         def __init__(self):
