@@ -719,15 +719,29 @@ def test_the_bias_of_the_module_that_put_the_row_is_projected_with_it(tiny_model
                               atol=1e-6), (hooked, base)
 
 
+class OddWidthBlock(nn.Module):
+    """A block whose mixer name puts a width that is not the stream count times the row width (issue #200, review
+    round 3)."""
+
+    def __init__(self, streams: int, hidden: int, groups: int):
+        super().__init__()
+        self.streams, self.hidden, self.groups = streams, hidden, groups
+        self.mixer = nn.Linear(streams * hidden, groups * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+
+    def forward(self, x):
+        contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.groups, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
 def test_a_mixer_output_the_run_cannot_read_as_the_streams_stacked_is_left_undecided(tiny_model_and_tokenizer):
     """A named mixer can put an output the run cannot read as the streams stacked. The collection keeps the rows it
     read and names that block as undecided instead of failing on the reshape (issue #144, issue #200, review
     round 3)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=1)
-    block = TinyMHCBlock(2, 4)
-    block.mixer = nn.Linear(8, 12, bias=False)
-    model.model.layers[0] = block
+    model.model.layers[0] = OddWidthBlock(2, 4, 3)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
     observed = read["mixing_named_by"][0]["observed_at_the_forward"]
     assert observed["matched"] is False, read
