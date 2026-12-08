@@ -921,6 +921,23 @@ def test_the_edit_returns_a_record_for_a_block_it_cannot_write(tiny_model_and_to
     assert got["left_unwritten"][0]["block"] == "model.layers.1.input_layernorm", got
 
 
+def test_the_probe_names_a_block_it_cannot_read_at_low_precision(tiny_model_and_tokenizer):
+    """A tolerance read only at the rounding the model's precision puts can be larger than the change the probe
+    put, and then a path that does not transmit the change as the mean would pass. The run names such a block as
+    undecided instead of writing it (issue #204, issue #200, review round 7)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    wide = TinyMHCModel(layers=1, streams=2, hidden=64)
+    wide = wide.bfloat16()
+    read = mhc.collect_block_inputs(wide, tokenizer, _sets(), batch_size=8)
+    probe = read["mixing_named_by"][0]["path_read_at_the_probe"]
+    assert probe["probe_can_name"] is False, probe
+    assert probe["rounding_named"] > 0.2 * probe["signal_named"], probe
+    assert "cannot read the path here" in probe["read_as"], probe
+    entry = mhc.block_input_edit_targets(wide, record=read)["by_block"][0]
+    assert entry["mean"]["projection_commutes_with_the_mean"] is None, entry
+    assert mhc.apply_block_input_edit(wide, _row(64), {0: 0.5}, record=read)["written"] == [], read
+
+
 def test_the_probe_costs_one_forward_per_block_it_can_read(tiny_model_and_tokenizer):
     """The probe reuses the baseline row the collection already read, so it costs one forward per block the run can
     read, not two, and a run that names `probe=False` reads no path and names no equivalence (issue #200, review
