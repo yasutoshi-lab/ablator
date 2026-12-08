@@ -888,6 +888,9 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                 # block whose answer the two sides put the same put nothing, so the later reading is read as the
                 # later block's own (issue #200, review round 17).
                 "read_by_earlier_blocks_that_put_nothing": [str(k) for k in quiet_before],
+                # Whether the answer the two sides put the same at this block, so the change put here did not
+                # reach the blocks after it (issue #200, review round 17).
+                "propagated_nothing": put_nothing.get(key),
                 "batches_read": len(batches),
                 "perturbations_read": len(perturbation_names),
                 "positions_read": sum(reading["positions_read"] for reading in named),
