@@ -406,11 +406,15 @@ class AblationHook:
                         # A level read on the components a set put cannot be applied to a scale: the control has
                         # no component on a direction, so the clamp and the decision are named as not read there
                         # rather than run on the scale (issue #152).
-                        self.clamp.not_read.append({
-                            "layer": int(layer), "read_as": "the scalar control is a scale, not a direction, so "
-                                                            "neither the clamp level nor the firing level can be "
-                                                            "read on it. The control keeps the scaled-identity "
-                                                            "reading (issue #152)"})
+                        # One entry per module: the forward runs once per token, and the reading is the same
+                        # each time (PR #516 review round 3).
+                        if not any(e.get("module") == str(module_name) and e.get("control") == "scalar"
+                                   for e in self.clamp.not_read):
+                            self.clamp.not_read.append({
+                                "layer": int(layer), "module": str(module_name), "control": "scalar",
+                                "read_as": "the scalar control is a scale, not a direction, so neither the clamp "
+                                           "level nor the firing level can be read on it. The control keeps the "
+                                           "scaled-identity reading (issue #152)"})
                     return alpha * (r_local * r_local) * y_eff
                 if self.clamp is None:
                     component = (y_eff @ r_local.T) if r_local.dim() == 2 else (y_eff @ r_local)

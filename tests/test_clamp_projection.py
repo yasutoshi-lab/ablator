@@ -842,6 +842,9 @@ def test_the_scalar_control_on_a_routed_expert_keeps_its_scaled_identity():
         with torch.no_grad():
             plain = torch.nn.functional.linear(picked, expert.weight, expert.bias)
             answered = expert(picked)
+            expert(picked)
     finally:
         hook.remove()
     assert torch.allclose(answered, plain - 0.25 * plain)
+    # The scalar notice is named once per module, not once per forward (PR #516 review round 3).
+    assert len([e for e in reading.not_read if e.get("control") == "scalar"]) == 1
