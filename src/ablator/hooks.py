@@ -478,25 +478,37 @@ class AblationHook:
                                                       "that expert's slice"}
                                           for name in sorted(self.summed_modules)]}
 
+    def _side(self, name: str) -> tuple[int, str]:
+        layer = int(name.split("layers.")[1].split(".")[0])
+        leaf = name.split(".")[-1]
+        if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
+            # The projection that reads the residual is not the one that writes it back, so the hook is named on
+            # the side it ran (issue #144).
+            return layer, "input"
+        return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
+
+    def refuse_inexact_sides(self) -> None:
+        """Raise when a hooked output side runs at a strength its post-norm correction cannot make exact (issue
+        #380).
+
+        The check reads the strength the forward applies to each module, so a caller that attached the hook at
+        strength 0 and put the strengths on it afterwards (the clamp reading) calls it again once they are put
+        (issue #472).
+        """
+        for name in self._modules:
+            layer, kind = self._side(name)
+            if kind != "input":
+                alpha = self.strength_for(name, layer) if self.strengths_active else self.alphas.get(layer, 0.0)
+                refuse_not_exact(self.gammas, kind, layer, alpha)
+
     def attach(self) -> "AblationHook":
         self._modules = self._resolve_submodules()
-
-        def side(name: str) -> tuple[int, str]:
-            layer = int(name.split("layers.")[1].split(".")[0])
-            leaf = name.split(".")[-1]
-            if self.targets in ("in", "out+qkv") and leaf in INPUT_ATTENTION_SUFFIXES:
-                # The projection that reads the residual is not the one that writes it back, so the hook is named
-                # on the side it ran (issue #144).
-                return layer, "input"
-            return layer, "attn" if leaf in ATTENTION_SUFFIXES else "mlp"
+        side = self._side
 
         # A side whose post-norm correction cannot be exact is not hooked at a strength. Every module is checked
         # before the first hook is registered, so a refusal leaves no hook on the model (issue #380, PR #418 review
         # round 2).
-        for name in self._modules:
-            layer, kind = side(name)
-            if kind != "input":
-                refuse_not_exact(self.gammas, kind, layer, self.alphas.get(layer, 0.0))
+        self.refuse_inexact_sides()
         for name, module in self._modules.items():
             layer, kind = side(name)
             gamma = (self.gammas.get(kind, {}) or {}).get(layer)

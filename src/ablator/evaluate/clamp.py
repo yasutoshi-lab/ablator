@@ -594,6 +594,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # The pass that reads the shares runs at the strength the record names for each module, so the hook is
             # the intervention the comparison is made against (issue #152, review round 5).
             hook.strengths_active = True
+            # The hook was attached at strength 0, where no side is refused, so the check that a post-norm side can
+            # be corrected exactly is run again at the strengths this pass applies (issue #472).
+            hook.refuse_inexact_sides()
             clamp.reset(set_name, items)
             # The batch is named before the forward runs, so a batch that put one position still names its own
             # prompt. `batch_size` is the size the run put for the generation; a set larger than it is read in the
