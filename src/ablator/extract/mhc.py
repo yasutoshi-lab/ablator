@@ -270,8 +270,8 @@ def mean_reading(block_entry: dict[str, Any], observed: dict[str, Any] | None = 
             "read_as": ("the row matched a weighted mean of this module's outputs at the forwards the run read, "
                         "but the numbers the block applies are not read as fixed under the edit: they can be the "
                         "output of the module the edit writes, so writing the weight writes them too. The path the "
-                        f"block names ({path}) is named, and the equivalence is not read from it (issue #200, "
-                        "review round 3, review round 4)"),
+                        f"block names ({path}) is named, and editing that path is a different intervention and is "
+                        "not read as this one (issue #200, review round 3, review round 4)"),
         }
     return {
         "put_by": block_entry["mixer_name"],
