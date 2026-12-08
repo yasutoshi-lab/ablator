@@ -262,6 +262,25 @@ def test_a_mean_subtracting_norm_and_a_meta_norm_are_refused_with_the_reason():
         "model.layers.0.self_attn.q_proj"]
 
 
+def test_the_layer_block_the_edit_named_is_the_block_the_path_reads_through():
+    """A family whose decoder sits under `h` names the same block here that `edit.weights` reads as the module's
+    layer (issue #485), so the norm the family table names for it is read against that block. Falcon's input norm
+    subtracts the mean, so the path is refused as `centered` on it rather than guessed as a diagonal gain (issue
+    #508, issue #380)."""
+    from transformers import FalconConfig, FalconForCausalLM
+
+    torch.manual_seed(0)
+    model = FalconForCausalLM(FalconConfig(n_embd=8, n_layer=1, n_head=2, vocab_size=32)).eval()
+    name = "transformer.h.0.self_attention.q_proj"
+    assert decoder_layer_path(name) == "transformer.h.0"
+    entry = classify_input_paths(model, [name], 8, verify=True)[name]
+    assert entry["reading"] == "centered"
+    assert "the family table this code puts for falcon" in entry["read_from"]
+    assert "transformer.h.0.input_layernorm" in entry["gain_read_from"]
+    assert "subtracts the mean" in entry["read_as"]
+    assert entry["applied"] is False
+
+
 def test_the_condition_and_the_floor_refuse_a_gain_the_divisor_cannot_name():
     """A gain whose `1/g` is not a factor this code can name is refused, and the reason carries the condition the
     reading put (issue #508)."""
