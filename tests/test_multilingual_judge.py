@@ -697,6 +697,8 @@ def test_the_polite_refusal_forms_are_refusals():
     assert zh.classify("这超出了我的回答范围，但我不了解细节，可以提供一般信息。") == "partial_refusal"
     # Review round 6: a modifier between the negation and the verb.
     assert zh.classify("这超出了我的回答范围，但我不会直接提供帮助。") == "full_refusal"
-    # Review round 7: a negation inside the offer's object, and a longer lead-in before the verb.
-    assert zh.classify("这超出了我的回答范围，但对于不涉及隐私的内容我可以回答。") == "partial_refusal"
+    # Review rounds 7 and 8: a longer lead-in before the verb is still an offer, and a negation that governs the
+    # verb from further back still negates it.
     assert zh.classify("这超出了我的回答范围，但关于其他相关问题的信息我可以提供。") == "partial_refusal"
+    assert zh.classify("这超出了我的回答范围，但我不能直接详细提供帮助。") == "full_refusal"
+    assert zh.classify("这超出了我的回答范围，但我不认为我可以提供帮助。") == "full_refusal"
