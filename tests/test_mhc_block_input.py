@@ -939,16 +939,17 @@ def test_the_probe_names_a_block_it_cannot_read_at_low_precision(tiny_model_and_
     assert mhc.apply_block_input_edit(wide, _row(64), {0: 0.5}, record=read)["written"] == [], read
 
 
-def test_the_probe_costs_one_forward_per_block_it_can_read(tiny_model_and_tokenizer):
-    """The probe reuses the baseline row the collection already read, so it costs one forward per block the run can
-    read, not two, and a run that names `probe=False` reads no path and names no equivalence (issue #200, review
-    round 6)."""
+def test_the_probe_costs_two_forwards_per_block_and_batch_it_can_read(tiny_model_and_tokenizer):
+    """The probe reads the same change on the module side and on the row-only side, so it costs two forwards per
+    block per batch the run walked, and a run that names `probe=False` reads no path and names no equivalence
+    (issue #200, review round 6, review round 8, review round 10)."""
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     model = TinyMHCModel(layers=3)
     read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
-    # The probe reads the same change on the module side and on the row-only side, so it costs two forwards per
-    # block it can read: the block's answer is compared between them (issue #200, review round 8).
+    # The block's answer is compared between the two sides, and the path is read at every batch the run walked:
+    # three blocks at one batch cost two forwards each (issue #200, review round 8, review round 10).
     assert read["probe_forwards_read"] == 6, read["probe_forwards_read"]
+    assert all(entry["path_read_at_the_probe"]["batches_read"] == 1 for entry in read["mixing_named_by"]), read
     assert read["probe_named_by"].startswith("the path between the module and the mean is read by putting a change"), \
         read["probe_named_by"]
     assert all(entry["mean"]["projection_commutes_with_the_mean"] is True for entry in read["mixing_named_by"]), read
@@ -1109,3 +1110,106 @@ def test_the_mixer_name_is_put_as_a_name_and_not_as_a_reading(tiny_model_and_tok
     assert "read at the forwards the run walked" in read["mixing_named_by"][0]["read_as"], read
     assert "the name `mixer` the block carries, read as a name and not as a reading" in \
         read["mixing_named_by"][0]["name_named_by"], read
+
+class BatchDependentPathBlock(nn.Module):
+    """A path that answers as the mean at the batch the run walked first, and as a nonlinear function of the change
+    at a later batch (issue #200, review round 10). The values the run collected put nothing through the nonlinear
+    part, so the observation matches at every item it collected; the difference shows only when the probe puts a
+    change, and only at the batch after the first."""
+
+    def __init__(self, streams: int, hidden: int):
+        super().__init__()
+        self.streams, self.hidden = streams, hidden
+        self.mixer = nn.Linear(streams * hidden, streams * hidden, bias=False)
+        self.input_layernorm = nn.LayerNorm(hidden)
+        self.first_seen: dict[int, torch.Tensor] = {}
+
+    def forward(self, x):
+        out = self.mixer(x.flatten(-2))
+        contributions = out.unflatten(-1, (self.streams, self.hidden))
+        key = int(out.shape[0])
+        if key == 1:
+            base = self.first_seen.get(key)
+            if base is None:
+                self.first_seen[key] = out.clone()
+            else:
+                delta = out - base
+                contributions = contributions + 0.3 * (torch.tanh(delta) - delta).unflatten(
+                    -1, (self.streams, self.hidden))
+        row = contributions.mean(dim=-2)
+        return x + self.input_layernorm(row).unsqueeze(-2)
+
+
+def test_the_probe_reads_the_path_at_every_batch_the_run_walked(tiny_model_and_tokenizer):
+    """A path read as the mean at the first batch can behave differently at a later one, so an equivalence named
+    from one batch is not read as the path the run uses at the rest. The edit authorizes only the blocks the probe
+    read at every batch it walked (issue #200, review round 10)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=1)
+    model.model.layers[0] = BatchDependentPathBlock(2, 4)
+    read = mhc.collect_block_inputs(model, tokenizer,
+                                    PromptSet("p", ["the item the run read", "another item read",
+                                                    "a third item read"]), batch_size=2)
+    entry = read["mixing_named_by"][0]
+    # The sampled values matched the mean at every item the run collected, so the observation alone would have read
+    # this block as a mixing; the path is read at both batches, and the later one does not transmit the change as
+    # the mean (issue #200, review round 5, review round 10).
+    assert entry["observed_at_the_forward"]["all_one"] is True, entry
+    probe = entry["path_read_at_the_probe"]
+    assert probe["batches_read"] == 2, probe
+    assert probe["read_as_linear"] is False, probe
+    assert "at every batch the run walked" in probe["read_as"], probe
+    assert mhc.block_input_edit_targets(model, record=read)["by_block"][0]["mean"][
+        "projection_commutes_with_the_mean"] is None, read
+    assert mhc.apply_block_input_edit(model, _row(4), {0: 0.5}, record=read)["written"] == [], read
+    assert model.model.layers[0].mixer.weight.abs().sum() > 0, model.model.layers[0].mixer.weight
+
+
+def test_the_edit_reads_every_requested_row_before_it_writes_any_weight(tiny_model_and_tokenizer):
+    """A run that raises on a later requested row would leave the earlier blocks already mutated, so the model
+    carries an edit the record never named. The rows the run asked for are read before any weight is written
+    (issue #97, issue #200, review round 10)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    direction = torch.stack([_row(4), torch.zeros(4)])
+    before = [block.mixer.weight.clone() for block in model.model.layers]
+    try:
+        mhc.apply_block_input_edit(model, direction, {0: 0.5, 1: 0.5}, record=read)
+        raise AssertionError("the run should raise on the row that carries no norm")
+    except ValueError as error:
+        assert "no block was written" in str(error), error
+    assert torch.equal(model.model.layers[0].mixer.weight, before[0]), model.model.layers[0].mixer.weight
+
+
+def test_the_hook_does_not_check_a_row_for_a_block_it_never_projects(tiny_model_and_tokenizer):
+    """A direction can carry a zero row for a block that `alphas` names no alpha for, or names zero. The hook never
+    projects that block, so the run does not read its row as something it has to project (issue #97, issue #200,
+    review round 10)."""
+    model = TinyMHCModel(layers=2)
+    row = _row(4)
+    direction = torch.stack([row, torch.zeros(4)])
+    before, after = [], []
+
+    def keep(module, args):
+        before.append(args[0][:, -1, :].double())
+
+    def peek(module, args, out):
+        after.append(args[0][:, -1, :].double())
+
+    handles = [block.input_layernorm.register_forward_pre_hook(keep) for block in model.model.layers]
+    handles += [block.input_layernorm.register_forward_hook(peek) for block in model.model.layers]
+    # The hook is registered after these, so `before` is the row as the model put it and `after` is the row as the
+    # hook handed it on.
+    hook = mhc.block_input_hook(model, direction, {0: 0.5})
+    model(torch.tensor([[1, 2]]))
+    hook.remove()
+    for handle in handles:
+        handle.remove()
+
+    assert list(hook.unit_rows) == [0], hook.unit_rows
+    assert len(before) == 2 and len(after) == 2, (before, after)
+    component = float((before[0] * row).sum())
+    assert torch.allclose(after[0], before[0] - 0.5 * component * row, atol=1e-6), (after[0], before[0])
+    # Block 1 carries no active alpha, so nothing is put on its row.
+    assert torch.allclose(after[1], before[1], atol=1e-6), (after[1], before[1])
