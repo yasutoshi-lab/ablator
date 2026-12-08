@@ -1875,7 +1875,7 @@ class StrengthSearch:
     def run_shape_search(self, direction: torch.Tensor, base_model, *,
                          n_trials: int = 8, alpha_max: float = 1.0, iterations: int = 5, seed: int = 0,
                          shape_dims: tuple[str, ...] = SHAPE_DIMS, fixed: dict | None = None,
-                         acquisitions: tuple[str, ...] | None = None) -> dict:
+                         acquisitions: tuple[str, ...] | None = None, stored_as: str | None = None) -> dict:
         """Extended search (phase 5), with the shape as a variable the run searches (issue #140).
 
         A shape point is the kernel the run reads plus the values it was given room to choose. A value the caller
@@ -1889,7 +1889,11 @@ class StrengthSearch:
         stack = direction if direction.dim() == 2 else direction.reshape(1, -1)
         # Whether the extraction stored one row per layer, or a span of rank k. The shape the run reads is named
         # here so a basis is not read as a stack just because the counts match (issue #140).
-        self._stored_as = "per_layer_stack" if stack.dim() == 2 and stack.shape[0] >= self.num_layers + 1 else "basis"
+        # A caller that read how the extraction stored it names the kind; the row count alone cannot tell a stack
+        # from a span of the same size (issue #477).
+        self._stored_as = (("per_layer_stack" if stored_as == "per_layer_stack" else "basis") if stored_as is not None
+                           else "per_layer_stack" if stack.dim() == 2 and stack.shape[0] >= self.num_layers + 1
+                           else "basis")
         # Row-wise, the way every other entry point normalizes: a (rank, hidden) basis divided by its Frobenius
         # norm reads as a scaled basis to whoever reads this line (issue #193). Each trial normalizes the rows it
         # actually acquired.

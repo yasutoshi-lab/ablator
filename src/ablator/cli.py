@@ -305,6 +305,23 @@ def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> P
     return out
 
 
+def _stored_direction_kind(run_dir: Path, stored: torch.Tensor) -> str:
+    """How the extraction stored the direction: one row per layer, a span, or one row (issue #477).
+
+    Extraction writes the selected layer's row, or a rank-k basis; it writes no per-layer stack. A geometry file
+    that names a stack is read as one; a 2-D direction it does not name is a span, whatever its row count.
+    """
+    geo = run_dir / "direction" / "geometry.json"
+    named = json.loads(geo.read_text(encoding="utf-8")).get("stored_as") if geo.exists() else None
+    if named == "per_layer_stack" and stored.dim() == 2:
+        return "per_layer_stack"
+    return "basis" if stored.dim() == 2 else "single_row"
+
+
+# The acquisitions that read a row per layer: a span or a single row has none, so they read nothing on it (#477).
+STACK_ACQUISITIONS = ("per_layer", "interpolated")
+
+
 def _load_direction(run_dir: Path) -> torch.Tensor:
     from safetensors.torch import load_file
 
@@ -2014,6 +2031,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
 
+    # `per_layer` and `interpolated` read one row per layer, and extraction stores no such stack, so a mode the
+    # direction cannot answer is refused before any model is loaded, not after two models were read (issue #477).
+    stored_kind = None
+    if (run_dir / "direction" / "direction.safetensors").exists():
+        stored_kind = _stored_direction_kind(run_dir, _load_direction(run_dir))
+        if args.direction_mode in STACK_ACQUISITIONS and stored_kind != "per_layer_stack":
+            print(f"REFUSED: --direction-mode {args.direction_mode} reads one row per layer, but the stored "
+                  f"direction is {'a span' if stored_kind == 'basis' else 'one row'}, not a per-layer stack: "
+                  "extraction stores the selected layer's row or a rank basis. Run with --direction-mode "
+                  "single_layer or search (issue #477)", file=sys.stderr)
+            return 2
+
     # A stored basis (a 2-D direction) is searched over its rank, and the taxonomy split runs its own stages, so
     # neither runs the kernel-shape search. A `--shape-trials` the call named would be dropped without a word, so
     # the combination is refused before any model is loaded (issue #292).
@@ -2162,12 +2191,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
                    else "the shape the run reads by default, not a shape the call chose"),
     }
     acquisition_record = None
+    # The direction as stored, before a fixed acquisition took its rows: the shape search applies the same mode to
+    # each trial, so it is handed what the mode reads, not what the mode already returned (issue #477).
+    stored_direction = direction
     if args.direction_mode not in (None, "search"):
         edit_direction_test, acquisition_record = acquire(
             direction, args.direction_mode,
             layer=(manifest.get("direction_layer") if args.direction_index is None
                    else int(round(args.direction_index))),
-            index=args.direction_index, layer_count=num_layers, named_by="the flag the call named")
+            index=args.direction_index, layer_count=num_layers, named_by="the flag the call named",
+            # The kind the extraction stored, so a span is not read as a stack because its row count matches
+            # (issue #477).
+            stored_as=stored_kind or "basis")
         if edit_direction_test is None:
             print(f"REFUSED: {acquisition_record['not_read']} (issue #140)", file=sys.stderr)
             return 1
@@ -2567,13 +2602,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
                         ("min_weight", args.kernel_min_weight), ("kernel", args.kernel)) if value is not None}
         if args.direction_mode not in (None, "search"):
             named_shape["acquisition"] = args.direction_mode
+        # The acquisitions the stored direction can answer: on a span or one row, `per_layer` and `interpolated`
+        # read nothing, so a search over them spends the trial budget on trials that measure nothing (issue #477).
+        searched_acquisitions = (tuple(a for a in ACQUISITIONS if stored_kind == "per_layer_stack"
+                                       or a not in STACK_ACQUISITIONS)
+                                 if args.direction_mode == "search" else None)
         result = search.run_shape_search(
-            direction, base_model, n_trials=args.shape_trials,
+            stored_direction if args.direction_mode not in (None, "search") else direction,
+            base_model, n_trials=args.shape_trials,
             alpha_max=args.alpha_max, seed=args.seed, iterations=args.iterations,
             shape_dims=tuple(d for d in SHAPE_DIMS if d not in named_shape),
             fixed=named_shape,
-            acquisitions=ACQUISITIONS if args.direction_mode == "search" else None,
+            acquisitions=searched_acquisitions,
+            stored_as=stored_kind,
         )
+        if searched_acquisitions is not None and searched_acquisitions != ACQUISITIONS:
+            result["acquisitions_left_out"] = {
+                "left_out": [a for a in ACQUISITIONS if a not in searched_acquisitions],
+                "read_as": ("the stored direction is not a per-layer stack, so these acquisitions read no row; "
+                            "the search drew only from the ones it can answer (issue #477)")}
         # A shape choice the rule did not make has no kernel to build: the run records that it chose nothing
         # instead of writing the tie as a shape (issue #141).
         if not result.get("edit_applied", True):
@@ -2837,6 +2884,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
              "index_named_by": ("the position the call named" if args.direction_index is not None
                                 else "the position the shape point put")}),
         "layers_excluded": excluded_layers(num_layers, excluded),
+        # The acquisitions a `search` run left out because the stored direction cannot answer them (issue #477).
+        "acquisitions_left_out": result.get("acquisitions_left_out"),
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
