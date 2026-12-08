@@ -1406,3 +1406,36 @@ def test_the_probe_reads_the_pair_at_the_same_forward(tiny_model_and_tokenizer):
     handle.remove()
     assert torch.allclose(seen[0], seen[1], atol=1e-9), seen
     model.train()
+
+def test_the_probe_restores_each_module_the_caller_put_in_another_mode(tiny_model_and_tokenizer):
+    """A model can carry mixed modes: a model in training mode with a module the caller set to eval. The probe
+    puts the pair on eval for the forward it runs and restores each module's own flag, so the first probe does not
+    change the model for the batches the run collects after it (issue #200, review round 14, review round 15)."""
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    model = TinyMHCModel(layers=2)
+    model.model.layers[0] = StochasticPathBlock(2, 4)
+    model.model.layers[1] = StochasticPathBlock(2, 4)
+    model.train()
+    model.model.layers[0].dropout.eval()
+    read = mhc.collect_block_inputs(model, tokenizer, _sets(), batch_size=2)
+    assert model.training is True, model
+    assert model.model.layers[0].dropout.training is False, model.model.layers[0]
+    assert model.model.layers[1].dropout.training is True, model.model.layers[1]
+    # The module the caller left in training mode still answers differently at two forwards, so the probe did not
+    # put the whole model into one mode for the run.
+    seen: list[torch.Tensor] = []
+    handle = model.model.layers[1].input_layernorm.register_forward_pre_hook(
+        lambda module, args: seen.append(args[0][0].double()))
+    torch.manual_seed(5)
+    for _ in range(4):
+        model(torch.tensor([[1, 2]]))
+    handle.remove()
+    assert len({tuple(map(tuple, row.tolist())) for row in seen}) > 1, seen
+    # The module the caller set to eval answers the same row at every forward.
+    seen.clear()
+    handle = model.model.layers[0].input_layernorm.register_forward_pre_hook(
+        lambda module, args: seen.append(args[0][0].double()))
+    for _ in range(3):
+        model(torch.tensor([[1, 2]]))
+    handle.remove()
+    assert all(torch.allclose(row, seen[0], atol=1e-9) for row in seen), seen

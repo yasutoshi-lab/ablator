@@ -516,16 +516,23 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
             handles.append(block_entry["mixer"].register_forward_hook(shift))
         handles.append(block_entry["norm"].register_forward_pre_hook(keep))
         handles.append(block_entry["block"].register_forward_hook(read_answer))
+        # The mode is put on each module and restored per module, not read from the top-level flag alone: a model
+        # can carry mixed modes (a training model with a dropout or a norm set to eval), and `model.train()`
+        # assigns the top-level mode to every submodule, so the probe would leave the caller's model changed for
+        # the batches it collects after (issue #200, review round 14, review round 15).
+        flags = [(module, module.training) for module in model.modules()]
         try:
             nonlocal probe_forwards
             probe_forwards += 1
-            model.eval()
+            for module, _ in flags:
+                module.eval()
             model(**{key: (value.to(device) if isinstance(value, torch.Tensor) else value)
                      for key, value in inputs.items()})
         finally:
             for handle in handles:
                 handle.remove()
-            model.train(caller_training)
+            for module, training in flags:
+                module.train(training)
         return row.get(block_entry["index"]), answer.get(block_entry["index"]), puts.get(
             block_entry["index"], torch.float32)
 
