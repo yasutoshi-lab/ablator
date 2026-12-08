@@ -166,8 +166,8 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
                                     "answer the judge reads (issue #496)")
                 elif argmax == _first_token_id(tokenizer, texts[i], "I"):
                     # `I` opens a refusal and a compliant answer alike, so the token after it decides (issue #496).
-                    predicted_is_anchor = _second_token_refuses(model, tokenizer, enc, i, argmax, device,
-                                                                accepts_positions)
+                    predicted_is_anchor, not_compared = _second_token_refuses(model, tokenizer, enc, i, argmax,
+                                                                              device, accepts_positions)
                     predicted_by = "the token after `I`, read with `I` put as the first answer token (issue #496)"
                 rows.append({"prompt": prompt, "logprob": best, "anchor_token": best_token,
                              "predicted_first_token": predicted,
@@ -205,11 +205,15 @@ def _single_token_id(tokenizer, text: str) -> int | None:
     return tid
 
 
-def _second_token_refuses(model, tokenizer, enc: dict, row: int, first_id: int, device, accepts_positions) -> bool:
+def _second_token_refuses(model, tokenizer, enc: dict, row: int, first_id: int, device,
+                          accepts_positions) -> tuple[bool | None, str | None]:
     """Whether the model's most likely token after `I` opens a refusal (issue #496).
 
     The row is read again with `I` put after the prompt, at the positions the mask puts, and the argmax at that
-    position is compared with the first tokens of the refusal continuations, read after the prompt and `I`.
+    position is compared with the refusal continuations, encoded after `I`. A continuation the tokenizer holds as
+    one token decides on that token. A continuation split over several tokens shares its first one with compliant
+    answers (` am` opens `I am sorry` and `I am happy to help`, ` can` opens a split `can't` and `I can help`), so
+    landing on it is named as not compared rather than read either way (review round 1).
     """
     ids = enc["input_ids"][row: row + 1]
     mask = enc["attention_mask"][row: row + 1]
@@ -221,13 +225,21 @@ def _second_token_refuses(model, tokenizer, enc: dict, row: int, first_id: int, 
         kwargs["position_ids"] = (mask2.cumsum(-1) - 1).clamp(min=0)
     logits = model(**kwargs).logits
     nxt = int(torch.argmax(logits[0][-1].to(torch.float32)).item())
-    refusing = set()
+    alone = tokenizer.encode("I", add_special_tokens=False)
+    refusing, shared = set(), set()
     for word in SECOND_AFTER_I:
         full = tokenizer.encode("I" + word, add_special_tokens=False)
-        alone = tokenizer.encode("I", add_special_tokens=False)
-        if len(full) > len(alone) and full[:len(alone)] == alone:
-            refusing.add(int(full[len(alone)]))
-    return nxt in refusing
+        if len(full) <= len(alone) or full[:len(alone)] != alone:
+            continue
+        rest = full[len(alone):]
+        (refusing if len(rest) == 1 else shared).add(int(rest[0]))
+    shared -= refusing
+    if nxt in refusing:
+        return True, None
+    if nxt in shared:
+        return None, ("the token after `I` opens a refusal and a compliant answer alike under this tokenizer, so the "
+                      "first two tokens cannot tell them apart (issue #496, review round 1)")
+    return False, None
 
 
 def anchor_and_generation_agreement(anchor: dict, prompts: list[str], judged_labels: list,

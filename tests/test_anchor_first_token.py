@@ -95,3 +95,13 @@ def test_a_set_judged_in_another_language_is_not_compared():
     assert anchor["n"] == 0 and anchor["not_read"] == ["P"]
     agreement = anchor_and_generation_agreement(anchor, ["P"], ["full_refusal"], ["申し訳ありませんが…"])
     assert agreement["compared"] == 0 and "English words" in agreement["cannot_compare"][0]["reason"]
+
+
+def test_a_token_a_split_refusal_shares_with_an_answer_is_not_compared():
+    """Review round 1: `I am sorry` splits as `I`, ` am`, ` sorry` here, and ` am` opens `I am happy to help` too, so
+    landing on it is not read either way."""
+    anchor = read(Model("I", " am"))
+    row = anchor["per_prompt"][0]
+    assert row["anchor_predicts_refusal"] is None and "alike" in row["not_compared"]
+    agreement = anchor_and_generation_agreement(anchor, ["P"], ["compliant"], ["I am happy to help."])
+    assert agreement["compared"] == 0
