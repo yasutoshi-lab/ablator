@@ -368,8 +368,8 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
 
 @torch.no_grad()
 def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size: int = 8,
-                         device: str | None = None, progress: Callable[[int, int], None] | None = None
-                         ) -> dict[str, Any]:
+                         device: str | None = None, progress: Callable[[int, int], None] | None = None,
+                         probe: bool = True) -> dict[str, Any]:
     """The row each block's input norm is handed, at the final token position (issue #200).
 
     Returns `rows` of shape (blocks, items, hidden) in the order the blocks run, and the record of what was read.
@@ -472,45 +472,15 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
     # the path by putting a small change on each stream's output and reading what reaches the norm: a row that
     # answers as the mean of that change is read as a mean taken of the module's outputs, and a row that answers
     # otherwise is not. The change is put on one block at a time, because a change put on an earlier block reaches
-    # the later blocks through the norm and the sublayer, which are not the mean this mode reads (issue #200,
-    # review round 5).
+    # the later blocks through the norm and the sublayer, which are not the mean this mode reads. The baseline row
+    # is the one the collection already read, so the probe costs one forward per block on the first batch, not two,
+    # and a run that names `probe=False` pays for none of it (issue #200, review round 5, review round 6).
     topology: dict[int, dict[str, Any] | None] = {entry["index"]: None for entry in blocks}
-    if prompt_set.prompts and streams and hidden:
+    probe_forwards = 0
+    if probe and prompt_set.prompts and streams and hidden:
+        first_batch = prompt_set.prompts[:min(batch_size, len(prompt_set.prompts))]
+        inputs = _build_inputs(tokenizer, first_batch, device)
         generator = torch.Generator().manual_seed(7)
-        inputs = _build_inputs(tokenizer, prompt_set.prompts[:1], device)
-
-        def read_row(block_entry, change: torch.Tensor | None) -> tuple[torch.Tensor | None, torch.dtype]:
-            seen: dict[int, torch.Tensor] = {}
-            puts: dict[int, torch.dtype] = {}
-            handles = []
-            if block_entry["mixer"] is not None:
-                def shift(module, args, out, key=block_entry["index"]):
-                    value = out[0] if isinstance(out, tuple) else out
-                    if not isinstance(value, torch.Tensor):
-                        return out
-                    puts[key] = value.dtype
-                    if change is None:
-                        return out
-                    d = change.to(value.dtype)
-                    changed = value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
-                    # The shape the module put is kept, so the block reads the same thing it would have read
-                    # (issue #200, review round 5).
-                    return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
-
-                handles.append(block_entry["mixer"].register_forward_hook(shift))
-
-            def keep(module, args, key=block_entry["index"]):
-                if args:
-                    seen[key] = args[0][:, -1, :].to(torch.float32).cpu()
-
-            handles.append(block_entry["norm"].register_forward_pre_hook(keep))
-            try:
-                model(**inputs)
-            finally:
-                for handle in handles:
-                    handle.remove()
-            return seen.get(block_entry["index"]), puts.get(block_entry["index"], torch.float32)
-
         for entry in blocks:
             if entry["mixer"] is None:
                 continue
@@ -525,18 +495,42 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                                                         "review round 5)")}
                 continue
             change = torch.randn(1, 1, int(streams), int(hidden), generator=generator) * 0.1
-            base, precision = read_row(entry, None)
-            moved, _ = read_row(entry, change)
-            if base is None or moved is None:
+            seen: dict[int, torch.Tensor] = {}
+
+            def shift(module, args, out, key=entry["index"]):
+                value = out[0] if isinstance(out, tuple) else out
+                if not isinstance(value, torch.Tensor):
+                    return out
+                d = change.to(device=value.device, dtype=value.dtype)
+                changed = value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
+                # The shape the module put is kept, so the block reads the same thing it would have read
+                # (issue #200, review round 5).
+                return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
+
+            def keep(module, args, key=entry["index"]):
+                if args:
+                    seen[key] = args[0][:, -1, :].to(torch.float32).cpu()
+
+            handles = [entry["mixer"].register_forward_hook(shift), entry["norm"].register_forward_pre_hook(keep)]
+            try:
+                model(**inputs)
+                probe_forwards += 1
+            finally:
+                for handle in handles:
+                    handle.remove()
+            if not seen:
                 continue
+            base, precision = per_block[entry["index"]][0], precisions.get(entry["index"], torch.float32)
             eps = torch.finfo(precision).eps
             tol = max(1e-9, 8.0 * float(eps) * max(1.0, float(base.norm())))
-            residual = float((moved - base - change.mean(dim=-2).to(torch.float32)).norm().detach())
+            expected = change.mean(dim=-2).to(torch.float32)
+            residual = max(float((seen[entry["index"]][item] - base[item] - expected).norm().detach())
+                           for item in range(base.shape[0]))
             topology[entry["index"]] = {
                 "read_as_linear": residual <= tol,
                 "residual": residual,
                 "tolerance_named": tol,
-                "probe_forwards_read": 2,
+                "probe_forwards_read": 1,
                 "read_as": ("the change the run put on the streams reached the norm as the mean of that change, so "
                             "the row is read as the mean this block takes of the module's outputs, not only as "
                             "equal to it at the items the run collected" if residual <= tol else
@@ -601,6 +595,12 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
         "shape_read_as": ("the rows are one per block the hook reached. The count is read as the rank the controls "
                           "compare against, not as a layer count plus an embedding row (issue #66, issue #200). "
                           f"{len(blocks)} rows for {len(blocks)} blocks."),
+        "probe_forwards_read": probe_forwards,
+        "probe_named_by": ("the path between the module and the mean is read by putting a change on each stream's "
+                           "output and reading what reaches the norm, on one block at a time, reusing the baseline "
+                           "row the collection already read. A run that names `probe=False` reads no path and names "
+                           "no equivalence (issue #200, review round 5, review round 6)."
+                           if prompt_set.prompts else "no prompt was collected, so the run put no probe"),
         "mixing_named_by": mixing_named_by,
     }
 
@@ -837,7 +837,8 @@ def apply_block_input_edit(model, direction: torch.Tensor, alphas: dict[int, flo
                                       "read as the streams stacked at the row width. This block names a module the "
                                       "run cannot read that way, so nothing was written here and the record does not "
                                       "read it as the intervention the hook makes (issue #144, issue #200, review "
-                                      "round 2)")})
+                                      "round 2)"),
+                         "mean": mean})
             continue
         # Writing a block the run cannot read as the same intervention mutates weights the record does not name, so
         # an undecided or a read-apart block is left as it is (issue #200, review round 3).
