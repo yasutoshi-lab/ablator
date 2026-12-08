@@ -1674,7 +1674,9 @@ class StatefulPathBlock(nn.Module):
     def forward(self, x):
         contributions = self.mixer(x.flatten(-2)).unflatten(-1, (self.streams, self.hidden))
         row = contributions.mean(dim=-2)
-        row = self.norm_with_state(row)
+        # The module updates its running statistics on the rows it is handed, so the run reads the state the
+        # forward put (issue #200, review round 21).
+        row = self.norm_with_state(row.reshape(-1, self.hidden)).reshape(row.shape)
         return x + row.unsqueeze(-2)
 
 
