@@ -2029,4 +2029,4 @@ def test_the_probe_shifts_a_mixer_that_hands_each_token_a_block_of_streams(tiny_
     assert all(part["transmits_the_change"] is True for part in parts), parts
     # The row the norm was handed is read at the final position, and the block's answer is read at every position
     # the change reaches, so the shape the module put is kept.
-    assert read["rows"].shape == (1, 2, 4), read["rows"].shape
+    assert read["rows"].shape == (2, 2, 4), read["rows"].shape

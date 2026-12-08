@@ -1224,6 +1224,10 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
             return None, None, (f"the run read the norm module at {norm_mode} mode and this call runs it at "
                                 f"{current_norm} mode, so the path the record read is not read as the path this run "
                                 "puts and the equivalence is not named from it here (issue #200, review round 21)")
+        if mixer_mode is not None and mixer_mode != current_mixer:
+            return None, None, (f"the run read the mixer module at {mixer_mode} mode and this call runs it at "
+                                f"{current_mixer} mode, so the outputs the record read are not the outputs this run "
+                                "puts and the equivalence is not named from it here (issue #200, review round 21)")
         # The record read the modes of every module on the path it walked, not only the mixer and the input norm:
         # a dropout or a normalization module between the mixer and the block's answer can behave differently at
         # another mode, so a reading taken there does not name the path this call runs (issue #200, review round
@@ -1246,10 +1250,6 @@ def _record_for(record: dict[str, Any] | None, block_entry: dict[str, Any], mode
                                     "the path the record read is not read as the path this run puts and the "
                                     "equivalence is not named from it here (issue #200, review round 21, review "
                                     "round 23)")
-        if mixer_mode is not None and mixer_mode != current_mixer:
-            return None, None, (f"the run read the mixer module at {mixer_mode} mode and this call runs it at "
-                                f"{current_mixer} mode, so the outputs the record read are not the outputs this run "
-                                "puts and the equivalence is not named from it here (issue #200, review round 21)")
         return entry.get("observed_at_the_forward"), entry.get("path_read_at_the_probe"), None
     return None, None, None
 
