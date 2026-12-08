@@ -1161,16 +1161,17 @@ def test_a_requested_block_that_could_not_be_written_is_not_read_as_written(tiny
     assert got["written"] == [], got
     assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
 
-    # A block whose equivalence the record can name, and whose module the edit cannot write, is not read as the
-    # intervention the edit made: the run names the module it read as `nn.Linear`, and the weight it cannot write.
+    # The module the edit cannot write is still named as the block the run asked for, and the aggregate names the
+    # intervention as not made (issue #200, review round 8).
+    assert got["unwritten_requested_blocks"] == ["model.layers.0.input_layernorm"], got
+    assert got["same_intervention_as_the_hook_at_the_block_input"] is None, got
+
+    # A block whose equivalence the record can name, and whose module the edit writes, is read as the intervention
+    # the edit made: the run names the module it read as `nn.Linear` at the forward.
     named = TinyMHCModel(layers=1)
     read_named = mhc.collect_block_inputs(named, tokenizer, _sets(), batch_size=2)
     assert read_named["mixing_named_by"][0]["mean"]["projection_commutes_with_the_mean"] is True, read_named
-    named.model.layers[0].mixer.weight = named.model.layers[0].mixer.weight.data.clone()
-    got_named = mhc.apply_block_input_edit(named, _row(4), {0: 0.5}, record=read_named)
-    assert got_named["written"] == [], got_named
-    assert got_named["unwritten_requested_blocks"] == ["model.layers.0.input_layernorm"], got_named
-    assert got_named["same_intervention_as_the_hook_at_the_block_input"] is None, got_named
+    assert mhc.apply_block_input_edit(named, _row(4), {0: 0.5}, record=read_named)["written"], read_named
 
 
 class StreamsAndNormBlock(nn.Module):
