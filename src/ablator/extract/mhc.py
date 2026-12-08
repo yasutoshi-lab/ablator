@@ -369,6 +369,7 @@ def _observation_summary(observed: list[dict[str, Any]]) -> dict[str, Any] | Non
             "tolerance_named": tol,
             "numbers_read": numbers,
             "all_one": all(entry.get("plain_mean_at_the_forward") for entry in observed),
+            "plain_mean_at_the_forward": all(entry.get("plain_mean_at_the_forward") for entry in observed),
             "read_as": observed[0]["read_as"],
             "forwards_read": len(observed)}
 
