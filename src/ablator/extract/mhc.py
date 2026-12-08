@@ -492,7 +492,10 @@ def collect_block_inputs(model, tokenizer, prompt_set: PromptSet, *, batch_size:
                     if change is None:
                         return out
                     d = change.to(value.dtype)
-                    return value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
+                    changed = value + (d.reshape(1, 1, -1) if value.dim() == 3 else d)
+                    # The shape the module put is kept, so the block reads the same thing it would have read
+                    # (issue #200, review round 5).
+                    return (changed,) + tuple(out[1:]) if isinstance(out, tuple) else changed
 
                 handles.append(block_entry["mixer"].register_forward_hook(shift))
 
