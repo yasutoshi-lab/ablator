@@ -413,6 +413,10 @@ def test_the_energy_record_names_the_input_side_it_reached():
     class Layer(nn.Module):
         def __init__(self):
             super().__init__()
+            # The family table names `input_layernorm` for llama, so a stub that holds none is read as a path the
+            # classification could not read and `auto` refuses it (issue #508). The fixture keeps the norm so the
+            # energy reading runs on the path the record names.
+            self.input_layernorm = nn.RMSNorm(8, eps=1e-6)
             self.self_attn = nn.Module()
             self.self_attn.q_proj = nn.Linear(8, 8, bias=False)
             self.self_attn.o_proj = nn.Linear(8, 8, bias=False)

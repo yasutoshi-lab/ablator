@@ -118,8 +118,8 @@ def test_an_excluded_layer_is_not_named_as_missing_its_input_side(tiny_model_and
 
     real = search_mod.find_edit_modules
 
-    def lookup(model, moe_experts="shared", targets="out"):
-        out = real(model, moe_experts, targets=targets)
+    def lookup(model, moe_experts="shared", targets="out", **path_read):
+        out = real(model, moe_experts, targets=targets, **path_read)
         if targets == "out+qkv":
             out["layers_without_input_side"] = [0]
         return out
