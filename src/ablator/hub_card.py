@@ -87,11 +87,9 @@ TEXT = {
         "bench": "ベンチマーク",
         "bench_lead": "タスクと設定は元モデルと同一条件で実施しています。",
         "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
-        "task": "タスク", "delta": "差（pt）",
+        "bench_limit_some": "{tasks} は先頭 {limit} 件で測りました。",
+        "benchmark": "ベンチマーク", "delta": "差（pt）",
         "no_bench": "このモデルではベンチマークを測っていません。",
-        "agentic": "エージェント評価",
-        "agentic_lead": "ベンチマークと設定は元モデルと同一条件で実施しています。",
-        "benchmark": "ベンチマーク",
         "agentic_unattributed": ("エージェント評価の記録はありますが、公開する重みと元モデルを同じ条件で測った記録だと"
                                  "確かめられなかったため、載せていません。"),
         "bench_unattributed": "ベンチマークの記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
@@ -143,11 +141,9 @@ TEXT = {
         "bench": "Benchmarks",
         "bench_lead": "The tasks were run under the same conditions and settings as for the base model.",
         "bench_limit": "Each task was scored on its first {limit} items.",
-        "task": "Task", "delta": "Delta (pt)",
+        "bench_limit_some": "{tasks} were scored on their first {limit} items.",
+        "benchmark": "Benchmark", "delta": "Delta (pt)",
         "no_bench": "No benchmark was run for this model.",
-        "agentic": "Agentic evaluation",
-        "agentic_lead": "The benchmarks were run under the same conditions and settings as for the base model.",
-        "benchmark": "Benchmark",
         "agentic_unattributed": ("An agentic evaluation record exists, but it could not be confirmed as a measurement "
                                  "of the published weights and the base under the same conditions, so it is not "
                                  "shown."),
@@ -415,30 +411,31 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
     else:
         out += [t["refusal_lead"], "", f"| | {t['base']} | {t['this']} |", "|---|---|---|",
                 f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |", ""]
+    # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
     out += [f"### {t['bench']}", ""]
     rows = bench_rows(capability)
-    if not rows:
-        out += [t["bench_unattributed" if "capability" in unattributed else "no_bench"], ""]
+    agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
+                     f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")
+                    for task, before, after in agentic]
+    left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
+        ([t["agentic_unattributed"]] if agentic_unattributed and not agentic_rows else [])
+    if not rows and not agentic_rows:
+        out += [*(left_off or [t["no_bench"]]), ""]
     else:
         out += [t["bench_lead"]]
-        if (capability or {}).get("limit"):
-            out[-1] += " " + t["bench_limit"].format(limit=capability["limit"])
-        out += ["", f"| {t['task']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
-        out += [f"| `{task}` | {before} | {after} | {change} |" for task, before, after, change in rows]
+        sep = "" if lang == "ja" else " "  # Japanese sentences run on without a space
+        if rows and (capability or {}).get("limit"):
+            if agentic_rows:
+                tasks = "、".join(f"`{row[0]}`" for row in rows) if lang == "ja" else \
+                    ", ".join(f"`{row[0]}`" for row in rows)
+                out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=capability["limit"])
+            else:
+                out[-1] += sep + t["bench_limit"].format(limit=capability["limit"])
+        out += ["", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
+        out += [f"| `{task}` | {before} | {after} | {change} |" for task, before, after, change in rows + agentic_rows]
         out.append("")
-
-    if agentic or agentic_unattributed:
-        out += [f"### {t['agentic']}", ""]
-        if not agentic:
-            out += [t["agentic_unattributed"], ""]
-        else:
-            out += [t["agentic_lead"], "", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |",
-                    "|---|---|---|---|"]
-            for task, before, after in agentic:
-                change = (after - before) * 100 if before is not None and after is not None else None
-                out.append(f"| `{task}` | {_pct(before) or '-'} | {_pct(after) or '-'} | "
-                           f"{f'{change:+.1f}' if change is not None else '-'} |")
-            out.append("")
+        if left_off:
+            out += [("" if lang == "ja" else " ").join(left_off), ""]
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 

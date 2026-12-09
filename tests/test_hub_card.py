@@ -526,19 +526,21 @@ def run_agentic(tmp_path, *, base_model="test/fixture-base", edited_model=None, 
 
 def test_the_agentic_table_compares_the_base_and_the_artifact(tmp_path):
     result, api, ja = run_agentic(tmp_path)
-    assert "### エージェント評価" in ja
-    assert "| `terminal_bench` | 40.0% | 35.0% | -5.0 |" in ja
+    table = ja[ja.index("### ベンチマーク"):ja.index("## 注意事項")]
+    assert table.count("| ベンチマーク | 元モデル |") == 1
+    assert table.index("| `gsm8k_cot` |") < table.index("| `terminal_bench` | 40.0% | 35.0% | -5.0 |")
     assert "records/agentic/base/agentic_harbor.json" in api.took
     assert "/home/someone" not in (tmp_path / "hub_records" / "records" / "agentic" / "edited" /
                                    "agentic_harbor.json").read_text(encoding="utf-8")
     assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
     en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
-    assert "### Agentic evaluation" in en
+    assert "| `terminal_bench` | 40.0% | 35.0% | -5.0 |" in en
 
 
 def test_no_agentic_run_leaves_the_table_out(tmp_path):
     run(tmp_path)
-    assert "エージェント評価" not in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "エージェント評価" not in ja and "terminal_bench" not in ja
 
 
 def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):

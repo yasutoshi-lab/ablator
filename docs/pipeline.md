@@ -81,7 +81,7 @@
 
 - 元モデルと、重みを作った ablator の commit
 - 拒否率とタスクごとの lm-evaluation-harness の値（どちらも元モデルと並べる）
-- エージェント評価の値（`ablator agentic --side base` と `--side edited` を同じ設定で実行したときだけ。別の表で元モデルと並べる）
+- エージェント評価の値（`ablator agentic --side base` と `--side edited` を同じ設定で実行したときだけ。lm-eval のタスクと同じ表に、元モデルと並べて載せる）
 - 主な設定、実行環境（OS・CPU・GPU・GPU ドライバ）、重みの SHA256
 - ライセンス（元モデルの公開ライセンスを継承する旨）と、その後ろに転載する元モデルの README.md
 
