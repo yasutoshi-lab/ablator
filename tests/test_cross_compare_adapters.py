@@ -226,10 +226,16 @@ def test_the_print_a_tool_gives_travels_with_the_record_as_its_own_answer(tmp_pa
            "trials_named_by": "the tool answered no trial count, which is not a count of one",
            "code_ran_on": {"resolved": None, "named_by": "the child answered no resolved module path"},
            "command": ["python", "-c", "…"], "cwd_named_by": "run from outside the clone",
-           "output_tail": "Running trial 1 of 1… step 3 loss 0.4167 converged=True"}
+           "output": "Running trial 1 of 1… step 3 loss 0.4167 converged=True",
+           "output_tail": "step 3 loss 0.4167 converged=True"}
     record = record_helper.run_fields(run)
-    assert "converged=True" in record["tool_output"]
-    assert "the tool's answer, not the adapter's" in record["tool_output_named_by"]
+    # The trial names the values it sampled at its start, so cutting the print to its end loses them.
+    assert "Running trial 1 of 1" in record["tool_output"] and "whole print" in record["tool_output_named_by"]
+
+    # A run that carried only the end of the print is named as carrying only the end.
+    partial = record_helper.run_fields({**run, "output": ""})
+    assert "Running trial 1 of 1" not in partial["tool_output"]
+    assert "only the end of the print" in partial["tool_output_named_by"]
 
 
 def test_the_settings_file_carries_the_inputs_the_tool_needs(tmp_path):

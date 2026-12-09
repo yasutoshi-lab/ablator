@@ -298,6 +298,9 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             "entry_point_named_by": entry["named_by"],
             "device_named_by": device_named_by,
             "cwd_named_by": "run from outside the clone, so a planted module in the clone cannot shadow an import",
+            # The whole print, not only its end: a tool names the values it sampled at the start of a trial, and the
+            # L-BFGS steps come between that and the end, so cutting to the tail loses the numbers the record needs.
+            "output": out_text,
             "output_tail": tail,
             }
 
@@ -322,9 +325,10 @@ def run_fields(run: dict) -> dict:
             # A tool that samples its own search values prints them; a tool that has no results file leaves only the
             # print, so the L-BFGS steps, the convergence and the values the trial answered travel with the record
             # as the tool's own answer (issue #138).
-            "tool_output": run.get("output_tail"),
-            "tool_output_named_by": ("what the child printed, so the values named in it are the tool's answer, not "
-                                     "the adapter's"),
+            "tool_output": run.get("output") or run.get("output_tail"),
+            "tool_output_named_by": ("the whole print the child gave, so the values named in it are the tool's "
+                                     "answer, not the adapter's" if run.get("output") else
+                                     "only the end of the print, so a value named earlier in it is not carried"),
             "read_as": ("the tool ran and wrote the artifact files its own output put; the trial count and the trial "
                         "it picked are the tool's answer, and the files it did not write are named as not this "
                         "run's (issue #139, review round 2)"
