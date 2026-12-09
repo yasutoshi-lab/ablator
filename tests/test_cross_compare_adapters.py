@@ -84,6 +84,9 @@ def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
     # The tool's own default names ten benchmark tasks; a row that left them to the default ran tasks the ablator
     # row did not, so the comparison's eval is not the same eval for both.
     assert conf["benchmarks"] == []
+    # A field that answers a string is not written as a bool: `false` there is a settings error, not a setting.
+    assert conf["upload_reproducibility_information"] == "none" and isinstance(
+        conf["upload_reproducibility_information"], str)
 
     other, _ = heretic_adapter.settings_for(settings(modifier="abliteration"), 32, ["b"], ["g"], tmp_path)
     assert other["modifiers"] == [{"plugin": "heretic.modifiers.abliteration.Abliteration"}]

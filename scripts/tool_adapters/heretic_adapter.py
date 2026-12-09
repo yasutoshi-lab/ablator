@@ -99,7 +99,9 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         "model_action": "save",
         "save_directory": str(out_dir),
         "enable_shell": False,
-        "upload_reproducibility_information": False,
+        # The field answers a string, not a bool: "none" is the value the schema reads, and a `false` there is a
+        # settings error, not a setting the tool took.
+        "upload_reproducibility_information": "none",
         "scorers": [{"plugin": "heretic.scorers.keyword_rate.KeywordRate", "optimization": "minimize"},
                     {"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"}],
         # The comparison evaluates both rows with ablator's eval; a benchmark list the tool answered from its own
