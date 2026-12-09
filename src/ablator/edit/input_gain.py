@@ -455,8 +455,11 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
         if gain is None:
             centered, why = subtracts_the_mean(norm, weight)
             if centered == "not_read":
-                entry["read_as"] = (f"{why}, so the mean reading is not named here and the gain is named as not "
-                                    "read, and the edit is refused (issue #508, review round 8)")
+                # The gain is named as not read, and the probe that could not run is named as the reason for the mean
+                # reading, not as a reading that found no mean (issue #508, review round 8).
+                entry["read_as"] = (f"the norm {norm_name} could not be read as a diagonal gain, and {why}, so the "
+                                    "mean reading is not named here and the edit is refused (issue #508, review "
+                                    "round 8)")
                 out[name] = entry
                 continue
             entry["reading"] = "centered" if centered else "unreadable"
