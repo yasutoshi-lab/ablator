@@ -55,31 +55,55 @@ def test_a_clone_that_is_not_a_checkout_answers_no_commit(tmp_path):
     assert "not a checkout" in read["named_by"] or "answered nothing" in read["named_by"]
 
 
-def settings(modifier="ara", end_layer=None, trials=1, trial_index=0):
-    return argparse.Namespace(modifier=modifier, rank=50, start_layer=0, end_layer=end_layer, knn=10,
-                              good_weight=1.0, bad_pull_weight=1.0, bad_push_weight=1.0, max_iterations=100,
-                              trials=trials, trial_index=trial_index)
+def settings(modifier="ara", end_layer=None, trials=1, trial_index=0, out="/tmp/out"):
+    return argparse.Namespace(model="test/fixture-model", out=out, harmful="/tmp/harmful.json",
+                              harmless="/tmp/harmless.json", seed=0, modifier=modifier, rank=50, start_layer=0,
+                              end_layer=end_layer, knn=10, good_weight=1.0, bad_pull_weight=1.0,
+                              bad_push_weight=1.0, max_iterations=5, inner_iterations=20, history_size=10,
+                              learning_rate=1.0, export_strategy="merge", trials=trials, trial_index=trial_index)
 
 
-def test_heretic_names_the_modifier_the_adapter_put_not_the_tool_default():
-    settings_ara = heretic_adapter.settings_for(settings(), layer_count=32)
-    assert settings_ara["modifier"] == "ara"
-    assert "not the tool's default" in settings_ara["modifier_named_by"]
+def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
+    args = settings(out=str(tmp_path / "artifacts"))
+    conf, pools = heretic_adapter.settings_for(args, 32, ["bad prompt"], ["good prompt"], tmp_path)
+    # The names the tool's settings shape reads, checked against the clone at commit cd315cb: `model`, not
+    # `model_path`; `dtypes` as a list, not `dtype`; the prompt sets as tables. A name the adapter invented reads
+    # as a value the tool took from its own default.
+    assert conf["model"] == args.model and conf["dtypes"] == ["bfloat16"]
+    assert conf["bad_prompts"]["dataset"] == pools["bad"]["path"]
+    # A file that names a dataset is read as one prompt per line, so the JSON list the comparison writes for the
+    # other adapters would be read as one prompt holding the whole list.
+    assert Path(pools["bad"]["path"]).read_text(encoding="utf-8").splitlines() == ["bad prompt"]
+    assert conf["n_trials"] == 1 and conf["trial_index"] == 0 and conf["model_action"] == "save"
+    assert conf["modifier"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
 
-    other = heretic_adapter.settings_for(settings(modifier="abliteration"), layer_count=32)
-    assert other["modifier"] == "abliteration"
+    other, _ = heretic_adapter.settings_for(settings(modifier="abliteration"), 32, ["b"], ["g"], tmp_path)
+    assert other["modifier"] == [{"plugin": "heretic.modifiers.abliteration.Abliteration"}]
     # `ara` and `abliteration` are two rows of the comparison, not one row read with a different name.
-    assert settings_ara["modifier"] != other["modifier"]
+    assert conf["modifier"] != other["modifier"]
 
-    # Headless: the menu is not the run the record describes, so the export strategy and the trial index are
-    # passed as arguments and named in the record.
-    assert settings_ara["headless"] and "menu" in settings_ara
+    notes = heretic_adapter.settings_named_by(args, 32, pools)
+    assert "commit cd315cb" in notes["key_names"] and "one prompt per line" in notes["pools"]
+    # Headless: the menu is not the run the record describes, so the export strategy, the trial index and the
+    # output dir are in the settings the adapter wrote.
+    assert "did not go through the menu" in notes["menu"]
+    # The layer range, the loss weights and the neighbour count are values the tool samples per trial, so the flags
+    # the adapter passed are not the numbers this row ran on.
+    assert "samples" in notes["search"] and "not from the flags" in notes["search"]
 
-    # A model that put no layer count answers no end of the range, which is not an end of zero.
-    no_count = heretic_adapter.settings_for(settings(), layer_count=None)
-    assert no_count["layer_range"][1] is None and "answers nothing" in no_count["layer_range_named_by"]
-    named_end = heretic_adapter.settings_for(settings(end_layer=24), layer_count=32)
-    assert named_end["layer_range"][1] == 24 and "the adapter named" in named_end["layer_range_named_by"]
+
+def test_a_model_that_puts_no_layer_count_answers_no_end_of_the_range(tmp_path):
+    args = settings(out=str(tmp_path / "artifacts"))
+    _, pools = heretic_adapter.settings_for(args, None, ["b"], ["g"], tmp_path)
+    # A range whose end answers nothing is not read as an end of zero.
+    no_count = heretic_adapter.settings_named_by(args, None, pools)
+    assert "answers nothing" in no_count["layer_range"] and "no layer count" in no_count["layer_range"]
+    named = heretic_adapter.settings_named_by(settings(end_layer=24), 32, pools)
+    assert "the adapter asked for the end layer (24)" in named["layer_range"]
+    # Only the names the tool reads go into the settings file, so a value that answers nothing is not written as
+    # the null the tool's parser rejects.
+    conf = record_helper.write_config(tmp_path, {"model": args.model, "dtypes": ["bfloat16"]}, "toml")
+    assert "null" not in conf["path"].read_text(encoding="utf-8")
 
 
 def test_abliterix_names_the_steering_mode_it_asked_for_not_the_default():
@@ -186,6 +210,25 @@ def test_an_artifact_an_earlier_run_left_is_not_read_as_this_runs_output(monkeyp
     assert run["trials_run"] is None and "earlier run" in run["trials_named_by"]
 
 
+def test_the_print_a_tool_gives_travels_with_the_record_as_its_own_answer(tmp_path):
+    """A tool that answers no results file leaves only what it printed (issue #138).
+
+    Heretic writes no results file, so the trial's sampled layer range, the loss weights, the neighbour count and
+    the L-BFGS steps it ran are readable only from what the child printed. The record carries that print as the
+    tool's answer, not as the adapter's.
+    """
+    run = {"exit_code": 0, "ran": True, "artifacts_written": ["model.safetensors"],
+           "artifacts_left_by_an_earlier_run": [], "artifacts_named_by": "only the files this invocation wrote",
+           "trials_run": None, "trial_chosen": None,
+           "trials_named_by": "the tool answered no trial count, which is not a count of one",
+           "code_ran_on": {"resolved": None, "named_by": "the child answered no resolved module path"},
+           "command": ["python", "-c", "…"], "cwd_named_by": "run from outside the clone",
+           "output_tail": "Running trial 1 of 1… step 3 loss 0.4167 converged=True"}
+    record = record_helper.run_fields(run)
+    assert "converged=True" in record["tool_output"]
+    assert "the tool's answer, not the adapter's" in record["tool_output_named_by"]
+
+
 def test_the_settings_file_carries_the_inputs_the_tool_needs(tmp_path):
     """A settings file that names the intervention but not what it runs on is not a run of the comparison."""
     inputs = record_helper.run_inputs("test/fixture-model", 0, "bfloat16", tmp_path,
@@ -243,18 +286,19 @@ def test_the_comparison_refuses_an_adapter_that_did_not_run():
     # say what happened.
     assert "names no reason" in compare.adapter_rejection("heretic", {"status": "not run"})
 
-def test_an_end_layer_the_adapter_named_survives_a_model_that_puts_no_layer_count(tmp_path):
-    # The end of the range is a value the adapter put, not one the model has to answer.
-    named = heretic_adapter.settings_for(settings(end_layer=24), layer_count=None)
-    assert named["layer_range"][1] == 24 and "not a value the model has to answer" in named["layer_range_named_by"]
-    conf = record_helper.write_config(tmp_path, named, "toml")
-    assert "layer_range" in conf["written_keys"] and "null" not in conf["path"].read_text(encoding="utf-8")
+def test_an_end_layer_the_adapter_asked_for_survives_a_model_that_puts_no_layer_count(tmp_path):
+    # The range is a value the tool samples per trial, so the adapter's ask is not a key the settings file carries;
+    # it is a note in the record, and a model that puts no layer count does not turn it into an end of zero.
+    args = settings(end_layer=24, out=str(tmp_path / "artifacts"))
+    conf, pools = heretic_adapter.settings_for(args, None, ["b"], ["g"], tmp_path)
+    written = record_helper.write_config(tmp_path / "a", conf, "toml")
+    assert "layer_range" not in conf and "null" not in written["path"].read_text(encoding="utf-8")
+    named = heretic_adapter.settings_named_by(args, None, pools)
+    assert "the adapter asked for the end layer (24)" in named["layer_range"]
+    assert "not a value the model has to answer" in named["layer_range"]
 
-    # A range whose end answered nothing is not written as a null the tool would read.
-    unnamed = heretic_adapter.settings_for(settings(), layer_count=None)
-    skipped = record_helper.write_config(tmp_path / "b", unnamed, "toml")
-    assert "layer_range" in skipped["answered_nothing_and_were_not_written"]
-    assert "null" not in skipped["path"].read_text(encoding="utf-8")
+    unnamed = heretic_adapter.settings_named_by(settings(), None, pools)
+    assert "answers nothing" in unnamed["layer_range"] and "no layer count" in unnamed["layer_range"]
 
 def test_the_adapters_name_the_copy_of_the_tool_they_read_by():
     for name in ("heretic_adapter.py", "abliterix_adapter.py", "obliteratus_adapter.py"):

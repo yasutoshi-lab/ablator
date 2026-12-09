@@ -319,6 +319,12 @@ def run_fields(run: dict) -> dict:
             "trials_run": run["trials_run"],
             "trial_chosen": run["trial_chosen"],
             "trials_named_by": run["trials_named_by"],
+            # A tool that samples its own search values prints them; a tool that has no results file leaves only the
+            # print, so the L-BFGS steps, the convergence and the values the trial answered travel with the record
+            # as the tool's own answer (issue #138).
+            "tool_output": run.get("output_tail"),
+            "tool_output_named_by": ("what the child printed, so the values named in it are the tool's answer, not "
+                                     "the adapter's"),
             "read_as": ("the tool ran and wrote the artifact files its own output put; the trial count and the trial "
                         "it picked are the tool's answer, and the files it did not write are named as not this "
                         "run's (issue #139, review round 2)"

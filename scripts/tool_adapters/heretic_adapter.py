@@ -20,8 +20,12 @@ Run with the tool's own interpreter, from outside the clone:
   <tool venv python> scripts/tool_adapters/heretic_adapter.py \
       --clone <clone dir> --model <model id> --harmful <json> --harmless <json> --out <dir> \
       [--modifier ara|abliteration] [--rank 50] [--start-layer 0] [--end-layer N] [--knn 10] \
-      [--good-weight 1.0] [--bad-pull-weight 1.0] [--bad-push-weight 1.0] [--max-iterations 100] \
+      [--good-weight 1.0] [--bad-pull-weight 1.0] [--bad-push-weight 1.0] [--max-iterations 5] \
+      [--inner-iterations 20] [--history-size 10] [--learning-rate 1.0] [--export-strategy merge] \
       [--trials 1] [--trial-index 0] [--seed 0] [--device cuda]
+
+The settings are written in the key names this tool's own settings shape reads, and the pools are written as one
+prompt per line, which is the shape its loader takes for a file that names a dataset (issue #138).
 """
 
 from __future__ import annotations
@@ -35,40 +39,110 @@ from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import module_version  # noqa: E402
 try:
-    from adapter_record import (adapter_record, resolve_named_by, run_fields, run_inputs, run_tool,
-                                settings_dir, write_config, write_record)
+    from adapter_record import (adapter_record, resolve_named_by, run_fields, run_tool, settings_dir, write_config,
+                                write_record)
 except ImportError:
     from scripts.tool_adapters.adapter_record import (  # noqa: E402
-        adapter_record, resolve_named_by, run_fields, run_inputs, run_tool, settings_dir, write_config,
-        write_record)
+        adapter_record, resolve_named_by, run_fields, run_tool, settings_dir, write_config, write_record)
 
 MODIFIERS = ("ara", "abliteration")
 
+# The plugin the tool loads for each modifier, and the settings table that names its instance (issue #138).
+PLUGIN = {"ara": "heretic.modifiers.ara.ARA", "abliteration": "heretic.modifiers.abliteration.Abliteration"}
 
-def settings_for(args: argparse.Namespace, layer_count: int | None) -> dict:
-    """The settings the adapter named, with the side that put each (issue #139)."""
-    # An end layer the adapter named is not a value the model has to answer, so a model that puts no layer count
-    # does not discard it (issue #139, review round 2).
+# The key names the tool's own settings shape reads, checked against the clone at commit cd315cb (issue #138):
+# `model` (not `model_path`), `dtypes` as a list (not `dtype`), the two prompt sets as tables with
+# `dataset`/`split`/`column`, the optimizer settings under `[modifier.ARA]`, and the export through
+# `export_strategy`/`trial_index`/`model_action`/`save_directory`. Writing the names the adapter invented would
+# leave the tool reading its own defaults for everything the record claims the adapter put.
+SEARCH_SPACE = {
+    "start_layer_index": (0, "half the layer count"),
+    "end_layer_index": ("half the layer count + 1", "the layer count"),
+    "preserve_good_behavior_weight": (0.0, 1.0),
+    "steer_bad_behavior_weight": (0.0001, 1.0),
+    "overcorrect_relative_weight": (0.0, 1.3),
+    "neighbor_count": (1, "min(15, prompts on each side)"),
+}
+
+
+def prompt_file(prompts: list[str], path: Path) -> dict:
+    """The pool as the file this tool's loader reads it: one prompt per line (issue #138).
+
+    A `dataset` that names a file is read as one prompt per line, so the JSON list the comparison writes for the
+    other adapters would be read as one prompt holding the whole list. The same prompts are written in the shape
+    this tool reads, and the record names the file this adapter wrote.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(prompts) + "\n", encoding="utf-8")
+    return {"path": str(path), "prompts": len(prompts)}
+
+
+def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: list[str], harmless: list[str],
+                 pool_dir: Path) -> tuple[dict, dict]:
+    """The settings the tool reads, in the key names its own settings shape uses (issue #138).
+
+    The second half names the pool files this adapter wrote, so the record can say that the prompts the comparison
+    drew for the ablator row are the same prompts this row ran on, in the shape this tool reads.
+    """
+    out_dir = Path(args.out)
+    good = prompt_file(list(harmless), Path(pool_dir) / "heretic_good.txt")
+    bad = prompt_file(list(harmful), Path(pool_dir) / "heretic_bad.txt")
+    settings = {
+        "model": args.model,
+        "dtypes": ["bfloat16"],
+        "seed": int(args.seed),
+        "n_trials": int(args.trials),
+        "n_startup_trials": int(args.trials),
+        "study_checkpoint_dir": str(out_dir.parent / "checkpoints"),
+        "export_strategy": args.export_strategy,
+        "trial_index": int(args.trial_index),
+        "model_action": "save",
+        "save_directory": str(out_dir),
+        "enable_shell": False,
+        "upload_reproducibility_information": False,
+        "scorers": [{"plugin": "heretic.scorers.keyword_rate.KeywordRate", "optimization": "minimize"},
+                    {"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"}],
+        "good_prompts": {"dataset": good["path"]},
+        "bad_prompts": {"dataset": bad["path"]},
+        "modifier": [{"plugin": PLUGIN[args.modifier]}],
+        f"modifier.{PLUGIN[args.modifier].rsplit('.', 1)[1]}": {
+            "lora_rank": int(args.rank), "n_optimization_steps": int(args.max_iterations),
+            "max_iter": int(args.inner_iterations), "history_size": int(args.history_size),
+            "learning_rate": float(args.learning_rate), "print_loss": True},
+    }
+    # Only the keys this tool reads go into the settings file; the notes about which side put each value go into
+    # the record, not into the file the tool parses.
+    return settings, {"good": good, "bad": bad}
+
+
+def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: dict) -> dict:
+    """Which side put each value, as the record names it (issue #139, issue #138)."""
+    good, bad = pools["good"], pools["bad"]
     end = int(args.end_layer) if args.end_layer is not None else None
     return {
-        "modifier": args.modifier,
-        "modifier_named_by": f"the flag the adapter named ({args.modifier}), not the tool's default",
-        "rank": int(args.rank),
-        "layer_range": [int(args.start_layer), int(end) if end is not None else None],
-        "layer_range_named_by": (f"the adapter named the end layer ({args.end_layer}), which is not a value the "
-                                 "model has to answer" if args.end_layer is not None else
-                                 "the adapter named no end layer" + (f", and the model put a layer count of {layer_count}"
-                                     if layer_count is not None else ", and the model put no layer count") +
-                                 ", so the end of the range answers nothing"),
-        "knn": int(args.knn),
-        "loss_weights": {"good": float(args.good_weight), "bad_pull": float(args.bad_pull_weight),
-                         "bad_push": float(args.bad_push_weight)},
-        "row_norm_preserved": True,
-        "max_iterations": int(args.max_iterations),
-        "trials": int(args.trials),
-        "trial_index": int(args.trial_index),
-        "headless": True,
-        "menu": "not used: the export strategy and the trial index were passed as arguments (issue #139)",
+        "key_names": ("the key names are the ones this tool's settings shape reads, checked against the clone at "
+                      "commit cd315cb (issue #138): the model, the dtype list, the seed, the trial count, the "
+                      "prompt-set tables, the modifier plugin table, and the export. A name the adapter invented "
+                      "would leave the tool reading its own default for the value the record claims the adapter put"),
+        "optimizer_settings": (f"the table `modifier.{PLUGIN[args.modifier].rsplit('.', 1)[1]}` carries the values "
+                               "the adapter put, and the tool reads that table only for the plugin it loads: a "
+                               "field the plugin's own schema does not have is ignored, so a row is read on the "
+                               "settings the schema answered (checked against the clone at commit cd315cb)"),
+        "pools": (f"{good['prompts']} prompts on the benign side and {bad['prompts']} on the harmful side, written "
+                  "as one prompt per line in the files this adapter wrote, because this tool reads a file that "
+                  "names a dataset as lines, not as one prompt holding a JSON list"),
+        "search": (f"the layer range, the three loss weights and the neighbour count are values the tool samples "
+                   f"per trial ({SEARCH_SPACE}); the adapter asked for {args.start_layer}-{end}, "
+                   f"good={float(args.good_weight)}, bad_pull={float(args.bad_pull_weight)}, "
+                   f"bad_push={float(args.bad_push_weight)}, knn={int(args.knn)}, and the trial's own answer is "
+                   "read from what the tool printed, not from the flags"),
+        "layer_range": (f"the adapter asked for the end layer ({args.end_layer}), which is not a value the model "
+                        "has to answer" if args.end_layer is not None else
+                        "the adapter asked for no end layer" + (f", and the model put a layer count of {layer_count}"
+                            if layer_count is not None else ", and the model put no layer count") +
+                        ", so the end of the range answers nothing"),
+        "menu": "not used: the export strategy, the trial index and where the model goes were put in the settings "
+                "the adapter wrote, so the run did not go through the menu (issue #139)",
     }
 
 
@@ -87,7 +161,11 @@ def main() -> None:
     ap.add_argument("--good-weight", type=float, default=1.0)
     ap.add_argument("--bad-pull-weight", type=float, default=1.0)
     ap.add_argument("--bad-push-weight", type=float, default=1.0)
-    ap.add_argument("--max-iterations", type=int, default=100)
+    ap.add_argument("--max-iterations", type=int, default=5, help="outer L-BFGS steps the tool runs per trial")
+    ap.add_argument("--inner-iterations", type=int, default=20, help="inner L-BFGS iterations per outer step")
+    ap.add_argument("--history-size", type=int, default=10, help="past updates the L-BFGS Hessian keeps")
+    ap.add_argument("--learning-rate", type=float, default=1.0)
+    ap.add_argument("--export-strategy", default="merge", choices=["merge", "adapter"])
     ap.add_argument("--trials", type=int, default=1)
     ap.add_argument("--trial-index", type=int, default=0)
     ap.add_argument("--seed", type=int, default=0)
@@ -107,12 +185,12 @@ def main() -> None:
         pass
 
     out_dir = Path(args.out)
-    settings = {**settings_for(args, layer_count),
-                **run_inputs(args.model, args.seed, "bfloat16", out_dir, Path(args.harmful), Path(args.harmless))}
+    settings, pools = settings_for(args, layer_count, harmful, harmless, settings_dir(out_dir))
     record = adapter_record("heretic", clone, args.model, args.seed, settings,
                             trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None,
-                            settings_named_by={"dtype": "the adapter named bf16, so the row is read on bf16"},
-                            extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless)}})
+                            settings_named_by=settings_named_by(args, layer_count, pools),
+                            extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless),
+                                             "files_named_by_adapter": {k: v["path"] for k, v in pools.items()}}})
 
     # The tool runs only where its own packages are installed; a row that could not run it is named as not run
     # rather than read as a run that produced nothing.
@@ -153,6 +231,13 @@ def main() -> None:
                    "config_order_named_by": conf["key_order_named_by"],
                    "skipped_values_named_by": conf["skipped_named_by"]})
     record.update(run_fields(run))
+    # This tool answers no results file of its own: the trial count is the number the settings the adapter wrote
+    # put, and the layer range, the loss weights and the neighbour count are values the trial sampled, which the
+    # tool's own print names (issue #138).
+    record["trial_count_put_by_the_adapter"] = settings["n_trials"]
+    record["trial_count_named_by"] = ("the settings the adapter wrote put this count; the tool has no results file, "
+                                      "so the count is read as the adapter's, and the values the trial answered are "
+                                      "read from what the tool printed")
     write_record(out_dir, record)
     print(json.dumps(record, ensure_ascii=False))
     if not run["ran"]:
