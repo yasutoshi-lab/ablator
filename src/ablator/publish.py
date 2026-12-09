@@ -843,7 +843,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The server loads the hub's default branch unless it is told a commit, and the branch can have moved
             # since the artifact was made; the base side has to name the artifact's commit (PR #556 review round 21).
             read_as[runner] = "the base side's server did not name the commit the artifact was made from"
-        elif not e_details.get("model") or Path(str(e_details["model"])).resolve() != artifacts:
+        elif not (e_details.get("model_path") or e_details.get("model")) or \
+                Path(str(e_details.get("model_path") or e_details["model"])).resolve() != artifacts:
             read_as[runner] = "the edited side did not score the run's artifacts"
         elif written is None or e_at < written:
             read_as[runner] = "the edited side came before the save or export that wrote the artifact"

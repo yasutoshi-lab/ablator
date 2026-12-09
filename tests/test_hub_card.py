@@ -661,3 +661,19 @@ def test_masked_json_records_parse_whatever_their_strings_hold():
     parsed = json.loads(masked)
     assert parsed["n"] == 1 and parsed["hostname"] is None and parsed["host"] == hub_card.HOST_MARK
     assert "abc" not in parsed["note"] and "/home/someone" not in masked
+
+
+def test_the_edited_side_is_read_by_the_path_it_resolved(tmp_path, monkeypatch):
+    """PR #556 review round 27: a relative --model is read from where the agentic call ran, not from publish."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(run_dir, "base", "test/fixture-base", 0.40),
+        agentic_side(run_dir, "edited", "artifacts", 0.35)]
+    events[-1]["details"]["model_path"] = str((run_dir / "artifacts").resolve())
+    events[-1]["details"]["server"]["model_id"] = "artifacts"
+    result, _, _ = run(run_dir, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}

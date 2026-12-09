@@ -6413,6 +6413,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               # The side the call scored and the model it names, so the hub card can pair the base with the
               # artifact under the same settings (issue #547).
               "side": getattr(args, "side", None), "model": args.model,
+              # A local path as this call read it, so a later publish run from another directory reads the same
+              # weights (PR #556 review round 27).
+              "model_path": str(Path(args.model).resolve()) if Path(args.model).exists() else None,
               # The harness's own flags can change what it scores, so a paired comparison reads them too (PR #556
               # review round 19).
               "harness_args": shlex.split(args.harness_args or "")}
