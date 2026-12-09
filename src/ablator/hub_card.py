@@ -37,10 +37,12 @@ FILE_URL = re.compile(r"file:/[^\s\"'`<>|,;)\]}]*", re.IGNORECASE)
 WINDOWS_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:(?:\\{1,2}|/)|\\{2,4}[\w.$-]+(?:\\{1,2}))[^\s\"'`<>|,;)\]}]*")
 # Credentials a record can carry: a judge's API key in its JSON, a token in a server flag, or a user and password
 # in a URL. Published records name none of them (PR #556 review round 19).
+# A quoted value is masked whole, spaces included (PR #556 review round 20).
+SECRET_VALUE = r"""("[^"\n]*"|'[^'\n]*'|[^"'\s,}\]]+)"""
 SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:[\w-]*(?:api[_-]?key|apikey|token|secret|password|passwd)|"""
-                          r"""authorization)["']?\s*[:=]\s*["']?)([^"'\s,}\]]+)""", re.IGNORECASE)
-SECRET_FLAG = re.compile(r"(--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*(?:=|\s+|\",\s*\"|',\s*'|\n\s*-\s*))"
-                         r"([^\s\"',\]]+)", re.IGNORECASE)
+                          r"""authorization)["']?\s*[:=]\s*)""" + SECRET_VALUE, re.IGNORECASE)
+SECRET_FLAG = re.compile(r"""(["']?--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*["']?"""
+                         r"""(?:=|\s*,\s*|\s+|\n\s*-\s*))""" + SECRET_VALUE, re.IGNORECASE)
 SECRET_TOKEN = re.compile(r"\b(?:hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
                           r"github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{12,}=*)")
 URL_CREDENTIALS = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@\"']+@")
@@ -170,6 +172,15 @@ TEXT = {
 }
 
 
+def _mask_secret(m: re.Match) -> str:
+    """The prefix with its value masked, keeping the value's quotes so the record still parses."""
+    value = m.group(2)
+    quote = value[0] if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0] else ""
+    if value.strip(quote) == SECRET_MARK:
+        return m.group(0)
+    return f"{m.group(1)}{quote}{SECRET_MARK}{quote}"
+
+
 def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
     """The text with local paths and the host name masked, and how many places were masked (issue #547).
 
@@ -182,11 +193,9 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
     count += n
     text, n = SECRET_TOKEN.subn(SECRET_MARK, text)
     count += n
-    text, n = SECRET_FLAG.subn(lambda m: m.group(1) + SECRET_MARK if m.group(2) != SECRET_MARK else m.group(0), text)
-    count += n
-    text, n = SECRET_FIELD.subn(lambda m: m.group(1) + SECRET_MARK if m.group(2) != SECRET_MARK else m.group(0),
-                                text)
-    count += n
+    for pattern in (SECRET_FLAG, SECRET_FIELD):
+        text, n = pattern.subn(_mask_secret, text)
+        count += n
     for prefix in sorted({p for p in extra if p and len(p) > 1}, key=len, reverse=True):
         count += text.count(prefix)
         text = text.replace(prefix, LOCAL_PATH_MARK)

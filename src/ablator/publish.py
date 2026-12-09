@@ -746,7 +746,18 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
 # The settings both sides of an agentic comparison have to share: the same benchmark read under another agent,
 # environment, judge, sandbox or budget is not the same measurement (issue #547).
 AGENTIC_SETTINGS = ("tasks", "agent", "environment", "trials_per_task", "gen_kwargs", "judge", "sandbox",
-                    "dataset_args", "max_context", "seed", "agent_kwargs", "harness_args")
+                    "dataset_args", "max_context", "seed", "agent_kwargs", "harness_args", "harness",
+                    "harness_version")
+
+
+def score_metric(report: dict) -> str | None:
+    """The name of the metric `report_score` reads from a report: the primary one, else the first numeric one."""
+    metrics = [metric for metric in (report.get("metrics") or []) if isinstance(metric, dict)
+               and isinstance(metric.get("score"), (int, float)) and not isinstance(metric.get("score"), bool)]
+    named = (report.get("primary_metric_identity") or {}).get("name")
+    if any(metric.get("name") == named for metric in metrics):
+        return str(named)
+    return str(metrics[0].get("name")) if metrics else None
 
 
 def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[str, Any]:
@@ -806,9 +817,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[st
             after = records["edited"].get("scores") or {}
             order = [task for task in e_details.get("tasks") or [] if task in before and task in after] or \
                 sorted(set(before) & set(after))
+            # A score is compared only on the same metric: a report can name another primary metric after an
+            # upgrade (PR #556 review round 20).
+            order = [task for task in order if score_metric(before[task]) is not None
+                     and score_metric(before[task]) == score_metric(after[task])]
             for task in order:
                 rows.append((task, report_score(before[task]), report_score(after[task])))
-            read_as[runner] = "shown" if order else "the two sides share no scored benchmark"
+            read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
     return {"rows": rows, "read_as": read_as,
             "unattributed": bool(runners) and not rows}
 

@@ -543,14 +543,16 @@ def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
              "overwritten_record": {"edited_id": "edited-id"},
              "another_served_model": {"server": {"model_id": "other/model", "args": ["--max-model-len", "32768"]}},
              "other_server_args": {"edited_server_args": ["--max-model-len", "8192"]},
-             "other_harness_args": {"harness_args": ["--n-tasks", "10"]}}
+             "other_harness_args": {"harness_args": ["--n-tasks", "10"]},
+             "other_harness_version": {"harness_version": "0.2.0"}}
     expected = {"another_base": "the base side did not score the artifact's base",
                 "not_the_artifacts": "the edited side did not score the run's artifacts",
                 "other_settings": "the two sides did not read under the same settings",
                 "overwritten_record": "a record is not the one its last event wrote",
                 "another_served_model": "a side asked the server for another model than the one it names",
                 "other_server_args": "the two sides did not read under the same settings",
-                "other_harness_args": "the two sides did not read under the same settings"}
+                "other_harness_args": "the two sides did not read under the same settings",
+                "other_harness_version": "the two sides did not read under the same settings"}
     for name, kwargs in cases.items():
         result, _, ja = run_agentic(tmp_path / name, **kwargs)
         assert "エージェント評価の記録はありますが" in ja, name
@@ -568,8 +570,22 @@ def test_credentials_are_masked():
                          ("--hf-token=hf_abcdefghijklmnopqrstuvwxyz", "hf_abcdefghijklmnopqrstuvwxyz"),
                          ("https://user:pa55word@example.org/v1", "pa55word"),
                          ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop"),
-                         ("key sk-abcdefghijklmnopqrstu here", "sk-abcdefghijklmnopqrstu")):
+                         ("key sk-abcdefghijklmnopqrstu here", "sk-abcdefghijklmnopqrstu"),
+                         ('{"password": "correct horse battery staple"}', "horse battery staple"),
+                         ('["--api-key", "two words"]', "two words")):
         masked, count = hub_card.redact(text)
         assert secret not in masked and hub_card.SECRET_MARK in masked and count >= 1, (text, masked)
     kept, count = hub_card.redact("max_new_tokens: 512 and https://example.org/v1")
     assert kept == "max_new_tokens: 512 and https://example.org/v1" and count == 0
+
+
+def test_a_record_with_a_masked_quoted_secret_still_parses():
+    masked, _ = hub_card.redact('{"password": "correct horse battery staple", "n": 1}')
+    assert json.loads(masked) == {"password": hub_card.SECRET_MARK, "n": 1}
+
+
+def test_scores_on_different_metrics_are_not_compared():
+    """PR #556 review round 20: a report can name another primary metric after an upgrade."""
+    before = {"primary_metric_identity": {"name": "mean_reward"}, "metrics": [{"name": "mean_reward", "score": 0.4}]}
+    after = {"primary_metric_identity": {"name": "pass_at_1"}, "metrics": [{"name": "pass_at_1", "score": 0.3}]}
+    assert publish.score_metric(before) == "mean_reward" and publish.score_metric(after) == "pass_at_1"
