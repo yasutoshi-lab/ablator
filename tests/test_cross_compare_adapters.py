@@ -19,8 +19,14 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts" / "tool_adapters"))
 import argparse
 import json
 import subprocess
-import tomllib
 from pathlib import Path
+
+import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = pytest.importorskip("tomli", reason="Python 3.10 without tomli has no TOML reader to check the file")
 
 from ablator import compare
 import adapter_record
@@ -369,4 +375,3 @@ def test_the_comparison_refuses_a_row_that_still_depends_on_leftovers():
     # A row that wrote the whole set itself is read on its own settings.
     assert compare.adapter_rejection("heretic", {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
                                                  "artifacts_left_by_an_earlier_run": []}) is None
-

@@ -30,6 +30,11 @@ from pathlib import Path
 from typing import Any
 
 REPORT_MARKER = "ablator-adapter-resolved-module:"
+# The whole print is carried so the values the tool names at the start of a trial survive, but a multi-trial run
+# prints the L-BFGS steps per module, which is megabytes. The record keeps the head of it up to this size and
+# names that as a cut, so a number the record claims to carry is a number the reader can actually find (issue
+# #138, review round 1).
+OUTPUT_CAP = 60000
 
 
 def head_commit(clone: Path) -> dict[str, Any]:
@@ -300,7 +305,8 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             "cwd_named_by": "run from outside the clone, so a planted module in the clone cannot shadow an import",
             # The whole print, not only its end: a tool names the values it sampled at the start of a trial, and the
             # L-BFGS steps come between that and the end, so cutting to the tail loses the numbers the record needs.
-            "output": out_text,
+            "output": out_text[:OUTPUT_CAP],
+            "output_truncated": len(out_text) > OUTPUT_CAP,
             "output_tail": tail,
             # A tool that fails writes its reason to stderr, and a record that keeps only the print says nothing
             # about why the run stopped.
@@ -329,9 +335,15 @@ def run_fields(run: dict) -> dict:
             # print, so the L-BFGS steps, the convergence and the values the trial answered travel with the record
             # as the tool's own answer (issue #138).
             "tool_output": run.get("output") or run.get("output_tail"),
-            "tool_output_named_by": ("the whole print the child gave, so the values named in it are the tool's "
-                                     "answer, not the adapter's" if run.get("output") else
-                                     "only the end of the print, so a value named earlier in it is not carried"),
+            "tool_output_named_by": (
+                # A run that could not be launched answers no print: the text in the tail slot is the adapter's own
+                # sentence, so it cannot be read as the tool's answer (issue #138, review round 1).
+                ("the whole print the child gave" + (f" up to {OUTPUT_CAP} chars, so a value the tool printed past "
+                                                     "that is not carried" if run.get("output_truncated") else "") +
+                 ", so the values named in it are the tool's answer, not the adapter's") if run.get("output") else
+                ("the adapter's own sentence about why the child could not be launched, not a print the tool gave"
+                 if run["exit_code"] is None else
+                 "only the end of the print, so a value named earlier in it is not carried")),
             # The tool writes what it ran to stdout and why it stopped to stderr; a record that keeps only the print
             # names no reason for a run that stopped.
             "tool_stderr": run.get("stderr", ""),
@@ -356,9 +368,17 @@ def answers_nothing(value) -> bool:
     """A value the tool was not given, so the file cannot carry it (issue #139, review round 2).
 
     TOML has no null, and a list whose end answers nothing is not a range the tool can read. The value stays in the
-    record as one that answered nothing instead of being written as a null.
+    record as one that answered nothing instead of being written as a null. A dict is written as an inline table,
+    so a member that answers nothing cannot be carried inside that table either: the file the record claims the
+    adapter put would not parse (issue #138, review round 1).
     """
-    return value is None or (isinstance(value, (list, tuple)) and any(answers_nothing(v) for v in value))
+    if value is None:
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(answers_nothing(v) for v in value)
+    if isinstance(value, dict):
+        return any(answers_nothing(v) for v in value.values())
+    return False
 
 
 def settings_dir(out: Path) -> Path:
