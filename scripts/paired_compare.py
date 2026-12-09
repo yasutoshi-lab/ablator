@@ -55,6 +55,7 @@ from ablator.evaluate.capability import (
     item_entries,
     item_log,
     per_item_scores,
+    read_format,
     resolve_run_dir,
     run_identity,
     subproblem_pairs,
@@ -470,6 +471,7 @@ def main() -> None:
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
+                row[task]["_format"] = read_format(read_from, task, no_timestamp)
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 # The base row is not paired against itself, but its own second-level reading is still the input
@@ -492,6 +494,15 @@ def main() -> None:
                 _keep_pairing(row, task, pairing)
                 _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
                 _flag_for(args.no_timestamp, "base"), no_timestamp)
+                continue
+            # MMMU Pro's formats ask the same questions in different shapes, so rows that share an id across two
+            # formats are not one item read twice (PR #561 review round 2).
+            arm_format = read_format(read_from, task, no_timestamp)
+            if arm_format != base_cell.get("_format"):
+                row[task] = {"error": f"the base read {task} in the format {base_cell.get('_format')!r} and this arm "
+                                      f"in {arm_format!r}, so their items are not the same questions"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
                 continue
             common = sorted(set(items) & set(base_items))
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
@@ -586,6 +597,7 @@ def main() -> None:
             cell = r.get(task)
             if isinstance(cell, dict):
                 cell.pop("_items", None)
+                cell.pop("_format", None)
                 cell.pop("_names", None)
         r.pop("_dir", None)
         r.pop("_names", None)

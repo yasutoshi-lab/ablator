@@ -178,6 +178,8 @@ record は二つの count を区別して残す。held-out の size（sampling �
 | MMMU Pro（ハーネス名 `mmmu_pro`） | 1,730（test split、形式ごとに同じ問題） | [MMMU/MMMU_Pro](https://huggingface.co/datasets/MMMU/MMMU_Pro)（paper arxiv:2409.02813） | `apache-2.0`（dataset card の license 表記） | 2026-12-09 | `0d7426df4ccb3d8704a992fe6850abee7c262127` |
 
 - 形式は `standard (4 options)`・`standard (10 options)`・`vision`（問題文ごと画像にしたもの）の 3 つで、どれも 1,730 問。同じ問題でも形式が違えば同じ measurement ではないので、run が読んだ形式を record に残す
+- 件数・形式・ライセンスは Hugging Face の dataset card で確認した。evalscope は hub を名で置かないと ModelScope から読み、MMMU Pro はそこでは `AI-ModelScope/MMMU_Pro` という名前になる。record の `dataset` はこの名前、`hf_dataset` は Hugging Face 側の名前を残す
+- 形式ごとに問題文と選択肢が違うので、`paired_compare.py` は基準と比較対象の形式が違えば対にしない。形式は各 run が書いた snapshot から読む
 - adapter は形式を名で置かないと `standard (4 options)` を読む。ablator の既定は `configs/eval/default.yaml` の `dataset_format: "standard (10 options)"`
 - どの問題にも画像がつく。config に画像の経路（`vision_config`・`mm_vision_tower` など）がなく、architecture がすべてテキストだけの `*ForCausalLM` のモデルは画像を読めないので、ハーネスを起動する前に断る。どちらとも決められないときや config を読めなかったときは断らず、record に `takes_image_input: null` と残す
 - ハーネスは evalscope（`evalscope/benchmarks/mmmu_pro/mmmu_pro_adapter.py`、adapter が名で残す `evaluation_version` は `v1.1`）。主指標は `acc`

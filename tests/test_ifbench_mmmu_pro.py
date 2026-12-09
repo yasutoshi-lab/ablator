@@ -121,3 +121,46 @@ def test_a_benchmark_left_off_in_the_config_is_not_read(tmp_path, monkeypatch):
 def test_the_card_names_them_as_they_are_published():
     assert hub_card.benchmark_name("ifbench") == "IFBench"
     assert hub_card.benchmark_name("mmmu_pro") == "MMMU Pro"
+
+
+def _mmmu_run(root: Path, fmt: str | None) -> str:
+    """An MMMU Pro run as evalscope wrote it: the rows and the snapshot naming the format it read."""
+    run = root / "20261209_120000"
+    (run / "reviews" / "m").mkdir(parents=True)
+    rows = [{"index": i, "sample_score": {"sample_id": i, "score": {"status": "success", "value": {"acc": 1.0}}}}
+            for i in range(3)]
+    (run / "reviews" / "m" / "mmmu_pro_Art.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
+                                                              encoding="utf-8")
+    (run / "configs").mkdir()
+    args = {"mmmu_pro": {"extra_params": {"dataset_format": fmt}}} if fmt else {}
+    (run / "configs" / "task_config.yaml").write_text(yaml.safe_dump({"dataset_args": args}), encoding="utf-8")
+    return str(root)
+
+
+def test_two_mmmu_pro_formats_are_not_paired(tmp_path):
+    """PR #561 review round 2: rows that share an id across formats are not the same question."""
+    import importlib
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    pc = importlib.import_module("paired_compare")
+    base = _mmmu_run(tmp_path / "base", "standard (10 options)")
+    for name, fmt, paired in (("same", "standard (10 options)", True), ("vision", "vision", False),
+                              ("unnamed", None, False)):
+        saved = sys.argv
+        sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={_mmmu_run(tmp_path / name, fmt)}",
+                    "--tasks", "mmmu_pro", "--out", str(tmp_path / f"{name}.json")]
+        try:
+            pc.main()
+        finally:
+            sys.argv = saved
+        out = json.loads((tmp_path / f"{name}.json").read_text(encoding="utf-8"))
+        cell = next(row["mmmu_pro"] for row in out["rows"] if row["arm"] == "ours")
+        assert ("error" not in cell) is paired, (name, cell)
+        if paired:
+            assert cell["paired_by"] == "sample_id" and cell["n"] == 3
+
+
+def test_the_record_names_the_mirror_the_harness_reads():
+    named = capability.benchmark_record("mmmu_pro")
+    assert named["dataset"] == "AI-ModelScope/MMMU_Pro" and named["hf_dataset"] == "MMMU/MMMU_Pro"

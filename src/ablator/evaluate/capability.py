@@ -540,7 +540,8 @@ def run_agentic(
         # two benchmarks cannot keep one of their results and lose the other (issue #90, issue #92).
         result["benchmarks"] = {benchmark: benchmark_record(benchmark) for benchmark in benchmarks}
         for benchmark in benchmarks:
-            fmt = dataset_format(benchmark, dataset_args)
+            # The format the harness's own snapshot names, or the one the run handed it when it wrote none.
+            fmt = read_format(read_from, benchmark, no_timestamp) or dataset_format(benchmark, dataset_args)
             if fmt:
                 result["benchmarks"][benchmark]["dataset_format"] = fmt
         scores: dict[str, Any] = {}
@@ -911,7 +912,10 @@ MMMU_PRO = {
     "harness": "evalscope",
     "benchmark": "mmmu_pro",
     "evaluation_version": "v1.1",
-    "dataset": "MMMU/MMMU_Pro",
+    # The harness reads ModelScope unless the run names another hub, and the dataset there is the mirror the
+    # adapter names. The Hugging Face dataset is the one the facts below were read from (PR #561 review round 2).
+    "dataset": "AI-ModelScope/MMMU_Pro",
+    "hf_dataset": "MMMU/MMMU_Pro",
     "split": "test",
     "license": "apache-2.0",
     "items": 1730,
@@ -983,6 +987,7 @@ def benchmark_record(benchmark: str) -> dict[str, Any]:
         if "primary_metric" in facts:
             record["primary_metric"] = facts["primary_metric"]
         if benchmark == MMMU_PRO["benchmark"]:
+            record["hf_dataset"] = facts["hf_dataset"]
             record["formats_named"] = list(facts["formats"])
             record["input_named"] = facts["input"]
     return record
@@ -1040,6 +1045,22 @@ def dataset_format(benchmark: str, dataset_args: dict[str, Any] | None) -> str |
         return None
     named = (((dataset_args or {}).get(benchmark) or {}).get("extra_params") or {}).get("dataset_format")
     return named or MMMU_PRO["harness_default_format"]
+
+
+def read_format(arm_dir: Path, benchmark: str, no_timestamp: bool = False) -> str | None:
+    """The MMMU Pro format a run's own snapshot names, or `None` when the run wrote no snapshot (PR #561 review
+    round 2).
+
+    The format is read from what the harness wrote, not from the flags ablator passed, so two runs are compared
+    on the format each of them actually read.
+    """
+    if benchmark != MMMU_PRO["benchmark"]:
+        return None
+    snapshot = evalscope_snapshot(arm_dir, benchmark, no_timestamp)
+    if not snapshot:
+        return None
+    return dataset_format(benchmark, snapshot.get("dataset_args") if isinstance(snapshot.get("dataset_args"), dict)
+                          else None)
 
 # What the harness can say about a subproblem: the code ran and its tests answered, or the code never ran.
 # The adapter counts a run that errored as 0, so a rate the harness printed includes subproblems the sandbox
@@ -1637,7 +1658,7 @@ HARNESS_FIELDS = {
 # For Terminal-Bench the name the harness puts on an item is the task, not the trial: the trial name carries a
 # random suffix the run drew, so two reads of the same task do not share it (issue #91).
 HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id", "scicode": "sample_id",
-                    "terminal_bench": "task_name"}
+                    "terminal_bench": "task_name", "ifbench": "sample_id", "mmmu_pro": "sample_id"}
 
 
 # A run names its files with a date stamp: `2026-11-22T17-23-42.928938` in current releases, `20261129_163404`
