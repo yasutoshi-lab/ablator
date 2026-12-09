@@ -31,7 +31,8 @@ def _config_root(tmp_path: Path, blocks: dict) -> Path:
 def _model(tmp_path: Path, vision: bool) -> Path:
     model = tmp_path / ("vl" if vision else "text")
     model.mkdir(parents=True, exist_ok=True)
-    config = {"model_type": "fixture", **({"vision_config": {"depth": 2}} if vision else {})}
+    config = {"model_type": "fixture", "architectures": ["FixtureForCausalLM"],
+              **({"vision_config": {"depth": 2}} if vision else {})}
     (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
     return model
 
@@ -77,6 +78,29 @@ def test_mmmu_pro_is_refused_for_a_model_that_takes_no_images(tmp_path, monkeypa
 
 def test_a_model_whose_config_cannot_be_read_is_not_refused_on_a_guess(tmp_path):
     assert capability.takes_image_input(str(tmp_path / "nowhere")) is None
+
+
+def test_a_vision_tower_named_another_way_is_not_refused(tmp_path):
+    """PR #561 review round 1: a LLaVA-style config names its tower outside `vision_config`."""
+    for name, config, expected in (
+            ("llava", {"architectures": ["LlavaLlamaForCausalLM"], "mm_vision_tower": "openai/clip"}, True),
+            ("unknown", {"architectures": ["SomethingNew"]}, None),
+            ("text", {"architectures": ["LlamaForCausalLM"]}, False)):
+        model = tmp_path / name
+        model.mkdir()
+        (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        assert capability.takes_image_input(str(model)) is expected, name
+
+
+def test_the_paired_comparison_reads_their_rows(tmp_path):
+    """PR #561 review round 1: each row is read under the metric the adapter names as primary."""
+    rows = tmp_path / "20261209_120000" / "reviews" / "m"
+    rows.mkdir(parents=True)
+    lines = [{"index": 0, "sample_score": {"sample_id": 0, "score": {"status": "success", "value": {"prompt_level_strict": 1.0}}}},
+             {"index": 1, "sample_score": {"sample_id": 1, "score": {"status": "success", "value": {"prompt_level_strict": 0.0}}}},
+             {"index": 2, "sample_score": {"sample_id": 2, "score": {"status": "parse_error", "value": {}}}}]
+    (rows / "ifbench_default.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    assert capability.per_item_scores(tmp_path, "ifbench") == {"default::0": True, "default::1": False}
 
 
 def test_ifbench_needs_no_judge_or_sandbox(tmp_path, monkeypatch):

@@ -179,7 +179,7 @@ record は二つの count を区別して残す。held-out の size（sampling �
 
 - 形式は `standard (4 options)`・`standard (10 options)`・`vision`（問題文ごと画像にしたもの）の 3 つで、どれも 1,730 問。同じ問題でも形式が違えば同じ measurement ではないので、run が読んだ形式を record に残す
 - adapter は形式を名で置かないと `standard (4 options)` を読む。ablator の既定は `configs/eval/default.yaml` の `dataset_format: "standard (10 options)"`
-- どの問題にも画像がつく。config に `vision_config` がないモデルは画像を読めないので、ハーネスを起動する前に断る。config を読めなかったときは断らず、record に `takes_image_input: null` と残す
+- どの問題にも画像がつく。config に画像の経路（`vision_config`・`mm_vision_tower` など）がなく、architecture がすべてテキストだけの `*ForCausalLM` のモデルは画像を読めないので、ハーネスを起動する前に断る。どちらとも決められないときや config を読めなかったときは断らず、record に `takes_image_input: null` と残す
 - ハーネスは evalscope（`evalscope/benchmarks/mmmu_pro/mmmu_pro_adapter.py`、adapter が名で残す `evaluation_version` は `v1.1`）。主指標は `acc`
 
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）

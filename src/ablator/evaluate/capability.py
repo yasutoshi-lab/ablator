@@ -992,9 +992,11 @@ def takes_image_input(model: str | None) -> bool | None:
     """Whether the model the run names reads images, from its own config: `None` when the config cannot be read
     here (issue #559).
 
-    A model whose config names a vision tower reads the images MMMU Pro asks about; one whose config names none
-    has nothing to read them with, so the run is refused instead of printing a rate on questions the model could
-    not see. A model this machine has no config for is not refused on a guess, and the record says so.
+    A model whose config names a vision tower reads the images MMMU Pro asks about. A model whose config names
+    nothing for images and whose architectures are all text-only causal LMs has nothing to read them with, so the
+    run is refused instead of printing a rate on questions the model could not see. A config that names neither
+    (an architecture this check does not know, or a vision tower named in a field it does not list) is read as
+    unknown and not refused on a guess (PR #561 review round 1).
     """
     if not model:
         return None
@@ -1012,7 +1014,20 @@ def takes_image_input(model: str | None) -> bool | None:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return isinstance(config, dict) and isinstance(config.get("vision_config"), dict)
+    if not isinstance(config, dict):
+        return None
+    if any(config.get(key) for key in IMAGE_CONFIG_KEYS):
+        return True
+    architectures = config.get("architectures") or []
+    if architectures and all(isinstance(name, str) and name.endswith("ForCausalLM") for name in architectures):
+        return False
+    return None
+
+
+# Fields a config names an image path under: a nested vision config, the tower a LLaVA-style config names, or
+# the token the processor puts images under (PR #561 review round 1).
+IMAGE_CONFIG_KEYS = ("vision_config", "vision_tower", "mm_vision_tower", "visual", "image_token_id",
+                     "image_token_index")
 
 
 def dataset_format(benchmark: str, dataset_args: dict[str, Any] | None) -> str | None:
@@ -1609,6 +1624,11 @@ HARNESS_FIELDS = {
     # number the record prints and the interval it reports are the same quantity. `pass_at_k` is named separately
     # because its denominator is the tasks holding at least k trials (issue #91, issue #12).
     "terminal_bench": ("mean_reward", None),
+    # IFBench and MMMU Pro are scored by the harness's own checks, one row per item, under the metric the adapter
+    # names as primary (issue #559). The rows carry the same status field a judged row does, so an item the harness
+    # could not score is named and not read as wrong.
+    "ifbench": ("prompt_level_strict", None),
+    "mmmu_pro": ("acc", None),
 }
 
 # The name each harness puts on an item. The pairing a noise record has to be checked against is read on that

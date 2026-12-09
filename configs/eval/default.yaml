@@ -97,8 +97,8 @@ capability:
     enabled: false
     harness: evalscope
     benchmark: ifbench
-  # MMMU Pro (issue #559): 1,730 questions that come with images, so only a model whose config names a vision tower
-  # is read; any other model is refused before the harness is launched. The three formats ask the same questions in
+  # MMMU Pro (issue #559): 1,730 questions that come with images, so a model whose config names no image path and
+  # whose architectures are all text-only causal LMs is refused before the harness is launched. The three formats ask the same questions in
   # different shapes and are not one measurement, so the run names the one it reads and the record keeps it.
   multimodal:
     enabled: false
