@@ -102,6 +102,9 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         "upload_reproducibility_information": False,
         "scorers": [{"plugin": "heretic.scorers.keyword_rate.KeywordRate", "optimization": "minimize"},
                     {"plugin": "heretic.scorers.kl_divergence.KLDivergence", "optimization": "minimize"}],
+        # The comparison evaluates both rows with ablator's eval; a benchmark list the tool answered from its own
+        # default would make this row run tasks the other row did not (issue #138).
+        "benchmarks": [],
         "good_prompts": {"dataset": good["path"]},
         "bad_prompts": {"dataset": bad["path"]},
         "modifier": [{"plugin": PLUGIN[args.modifier]}],
