@@ -624,3 +624,31 @@ def test_private_endpoint_hosts_are_masked_and_public_links_kept():
         assert count == 1 and hub_card.HOST_MARK in masked, (url, masked)
     for url in ("https://huggingface.co/org/model", "https://github.com/yasutoshi-lab/ablator"):
         assert hub_card.redact(url) == (url, 0)
+
+
+def test_structured_credentials_are_masked_whole():
+    """PR #556 review round 24: an object or a list under a credential field, and a flag in a YAML list."""
+    record = {"judge": {"api_key": {"value": "sensitive-value"}, "model": "m"},
+              "server": {"args": ["--api-key", "mysecret123", "--max-model-len", "8192"]}, "n": 1}
+    masked, count = hub_card.redact_record(json.dumps(record), "json")
+    parsed = json.loads(masked)
+    assert "sensitive-value" not in masked and "mysecret123" not in masked and count == 2
+    assert parsed["judge"]["model"] == "m" and parsed["server"]["args"][2:] == ["--max-model-len", "8192"]
+    import yaml
+
+    text = yaml.safe_dump(record, sort_keys=False)
+    masked, _ = hub_card.redact_record(text, "yaml")
+    assert "sensitive-value" not in masked and "mysecret123" not in masked
+    assert yaml.safe_load(masked)["n"] == 1
+    flat, _ = hub_card.redact("args:\n- --api-key\n- mysecret123\n")
+    assert "mysecret123" not in flat
+
+
+def test_a_staged_manifest_masks_a_judge_key(tmp_path):
+    events = recorded("edit", "save", "eval", "capability") + [
+        {"event": "agentic", "status": "error", "time": "t9",
+         "details": {"judge": {"models": [{"model_id": "j", "api_key": "sk-live-secret-value"}]},
+                     "server": {"model_id": "m", "args": ["--api-key", "two words here"]}}}]
+    run(tmp_path, events=events)
+    staged = (tmp_path / "hub_records" / "records" / "manifest.yaml").read_text(encoding="utf-8")
+    assert "sk-live-secret-value" not in staged and "two words here" not in staged

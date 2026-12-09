@@ -639,7 +639,8 @@ def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tupl
     for rel, text in sources:
         out = staging / rel
         out.parent.mkdir(parents=True, exist_ok=True)
-        clean, count = hub_card.redact(text, extra=extra)
+        kind = {".json": "json", ".yaml": "yaml", ".yml": "yaml"}.get(Path(rel).suffix, "text")
+        clean, count = hub_card.redact_record(text, kind, extra=extra)
         out.write_text(clean, encoding="utf-8")
         staged.append((out, rel))
         masked[rel] = count

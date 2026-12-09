@@ -48,7 +48,7 @@ SECRET_NAME = (r"""[\w-]*?(?:secret|password|passwd|credential|api[_-]?key|apike
 SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:""" + SECRET_NAME + r""")["']?\s*[:=]\s*)""" + SECRET_VALUE,
                           re.IGNORECASE)
 SECRET_FLAG = re.compile(r"""(["']?--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*["']?"""
-                         r"""(?:=|\s*,\s*|\s+|\n\s*-\s*))""" + SECRET_VALUE, re.IGNORECASE)
+                         r"""(?:=|\s*,\s*|\n\s*-\s+|\s+))""" + SECRET_VALUE, re.IGNORECASE)
 SECRET_TOKEN = re.compile(r"\b(?:hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
                           r"github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{12,}=*)")
 URL_CREDENTIALS = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@\"']+@")
@@ -180,6 +180,61 @@ TEXT = {
                         "base model's page.",
     },
 }
+
+
+SECRET_KEY = re.compile(rf"^(?:{SECRET_NAME})$", re.IGNORECASE)
+SECRET_FLAG_NAME = re.compile(r"^--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*$", re.IGNORECASE)
+
+
+def redact_data(value: Any) -> tuple[Any, int]:
+    """The parsed record with every credential masked whole, and how many were masked (PR #556 review round 24).
+
+    A field whose name marks a credential has its whole value masked, an object or a list included, and a flag
+    such as `--api-key` in an argument list has the item after it masked.
+    """
+    if isinstance(value, dict):
+        out, count = {}, 0
+        for key, item in value.items():
+            if isinstance(key, str) and SECRET_KEY.match(key) and item not in (None, True, False, SECRET_MARK):
+                out[key], count = SECRET_MARK, count + 1
+            else:
+                out[key], n = redact_data(item)
+                count += n
+        return out, count
+    if isinstance(value, list):
+        out_list, count, after_flag = [], 0, False
+        for item in value:
+            if after_flag and item != SECRET_MARK:
+                out_list.append(SECRET_MARK)
+                count += 1
+            else:
+                masked, n = redact_data(item)
+                out_list.append(masked)
+                count += n
+            after_flag = isinstance(item, str) and bool(SECRET_FLAG_NAME.match(item))
+        return out_list, count
+    return value, 0
+
+
+def redact_record(text: str, kind: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
+    """A JSON or YAML record masked through its parsed structure first, then as text (PR #556 review round 24).
+
+    A record that does not parse is masked as text only.
+    """
+    count = 0
+    try:
+        if kind == "json":
+            data, count = redact_data(json.loads(text))
+            text = json.dumps(data, ensure_ascii=False, indent=2)
+        elif kind == "yaml":
+            import yaml
+
+            data, count = redact_data(yaml.safe_load(text))
+            text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
+    except Exception:  # noqa: BLE001 - a record that does not parse is masked as text
+        count = 0
+    text, n = redact(text, extra=extra)
+    return text, count + n
 
 
 def _changed_subn(pattern: re.Pattern, replace: Callable[[re.Match], str], text: str) -> tuple[str, int]:
