@@ -142,6 +142,20 @@ def test_the_records_go_up_masked(tmp_path):
         tmp_path / publish.RECORDS_STAGING / "records" / "manifest.yaml")
 
 
+def test_a_normalized_record_names_the_results_file_it_goes_up_beside(tmp_path):
+    """PR #556 review round 29: the model-named directory is not uploaded, so the reference follows the file."""
+    side = tmp_path / "eval" / "capability" / "base"
+    for model in ("a__model", "b__model"):
+        (side / model).mkdir(parents=True)
+        (side / model / "results.json").write_text(json.dumps({"model": model}), encoding="utf-8")
+    (side / "normalized.json").write_text(json.dumps({"results_file": "b__model/results.json"}), encoding="utf-8")
+    picked = {rel: path for path, rel in hub_card.eval_records(tmp_path)}
+    rel = "records/eval/capability/base/normalized.json"
+    assert picked["records/eval/capability/base/results.json"] == side / "b__model" / "results.json"
+    staged = json.loads(hub_card.staged_reference(picked[rel].read_text(encoding="utf-8"), rel))
+    assert staged["results_file"] == "results.json"
+
+
 def test_redact_masks_the_host_and_local_paths_but_keeps_relative_ones():
     host = socket.gethostname()
     text = f"ran on {host} at /mnt/hdd/hub/models--x and runs/model/seed0, see https://example.org/data/x"

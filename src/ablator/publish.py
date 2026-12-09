@@ -634,7 +634,7 @@ def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tupl
     sources.append((f"{hub_card.RECORDS_DIR}/manifest.yaml", manifest_text))
     sources.append((f"{hub_card.RECORDS_DIR}/report.md", report))
     for path, rel in hub_card.eval_records(run_dir):
-        sources.append((rel, path.read_text(encoding="utf-8")))
+        sources.append((rel, hub_card.staged_reference(path.read_text(encoding="utf-8"), rel)))
     staged, masked = [], {}
     for rel, text in sources:
         out = staging / rel

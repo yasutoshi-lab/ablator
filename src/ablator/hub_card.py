@@ -510,14 +510,43 @@ def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
             picked[f"{RECORDS_DIR}/agentic/{side}/{path.name}"] = path
     if not eval_dir.is_dir():
         return [(path, rel) for rel, path in sorted(picked.items())]
+    # The results file each side's normalized record names wins its flattened name, so the reference the staged
+    # record is rewritten to points at the file the scores were read from (PR #556 review round 29).
+    referenced = set()
+    for side in ("base", "edited"):
+        named = (read_json(eval_dir / "capability" / side / "normalized.json") or {}).get("results_file")
+        if isinstance(named, str) and named:
+            referenced.add((eval_dir / "capability" / side / named).resolve())
     for path in sorted(eval_dir.rglob("*.json")):
         parts = path.relative_to(eval_dir).parts
         if len(parts) >= 3 and parts[0] == "capability" and parts[1] in ("base", "edited"):
             rel = f"capability/{parts[1]}/{path.name}"
         else:
             rel = "/".join(parts)
-        picked.setdefault(f"{RECORDS_DIR}/eval/{rel}", path)
+        key = f"{RECORDS_DIR}/eval/{rel}"
+        if key not in picked or path.resolve() in referenced:
+            picked[key] = path
     return [(path, rel) for rel, path in sorted(picked.items())]
+
+
+def staged_reference(text: str, rel: str) -> str:
+    """A side's normalized capability record, its results file named by the flattened path it goes up under.
+
+    The harness's results sit under a directory named after the model it loaded, which is not uploaded, so the
+    reference is rewritten to the name beside the record (PR #556 review round 29). Other records are unchanged.
+    """
+    parts = rel.split("/")
+    if parts[-1] != "normalized.json" or parts[-4:-2] != ["eval", "capability"] or parts[-2] not in ("base", "edited"):
+        return text
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    named = data.get("results_file") if isinstance(data, dict) else None
+    if not isinstance(named, str) or "/" not in named:
+        return text
+    data["results_file"] = named.rsplit("/", 1)[-1]
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 def read_json(path: Path) -> dict | None:
