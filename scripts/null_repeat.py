@@ -55,6 +55,8 @@ from ablator.evaluate.capability import (  # noqa: E402
     per_item_scores,
     resolve_run_dir,
     run_identity,
+    read_format,
+    MMMU_PRO,
 )
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
 from ablator.evaluate.paired import ensure_pad_token, generate_greedy  # noqa: E402
@@ -330,6 +332,21 @@ def main() -> None:
                                     per_item_scores(right_dir, task, *HARNESS_FIELDS[task], right_flag),
                                     conditions, item_pairing(task, left_dir, right_dir, left_flag, right_flag))
                             for task in tasks]
+                # MMMU Pro's formats ask different questions under the same ids, so its rows are measured only when
+                # both sides' snapshots name the same format, whichever task the identity above was read for
+                # (PR #561 review round 5).
+                for index, task in enumerate(tasks):
+                    if task != MMMU_PRO["benchmark"]:
+                        continue
+                    formats = (read_format(left_dir, task, left_flag), read_format(right_dir, task, right_flag))
+                    if None in formats or formats[0] != formats[1]:
+                        rows[index] = {"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                                       "conditions": conditions,
+                                       "pairing": {"paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"), "items": 0,
+                                                   "names": [], "measured": "scoring"},
+                                       "reason": (f"the two sides' snapshots do not name one {task} format "
+                                                  f"({formats[0]!r} against {formats[1]!r}), so their items are not "
+                                                  "the same questions read twice")}
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:

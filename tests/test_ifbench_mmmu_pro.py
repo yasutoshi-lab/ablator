@@ -185,3 +185,39 @@ def test_a_null_repeat_across_mmmu_pro_formats_is_not_one_measurement(tmp_path):
     assert ten["dataset_format"] == "standard (10 options)"
     assert any(part.startswith("dataset_format") for part in nr.identity_mismatch(ten, vision))
     assert nr.identity_mismatch(ten, again) == []
+
+
+def test_a_null_repeat_reads_the_mmmu_pro_format_even_when_it_is_not_the_first_task(tmp_path):
+    """PR #561 review round 5: the identity is read for the first task, so the format is checked per task."""
+    import importlib
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    nr = importlib.import_module("null_repeat")
+
+    def side(name, fmt):
+        run = tmp_path / name / "20261209_120000"
+        (run / "reviews" / "m").mkdir(parents=True)
+        for task, field in (("ifbench", "prompt_level_strict"), ("mmmu_pro", "acc")):
+            rows = [{"index": i, "sample_score": {"sample_id": i, "score": {"status": "success",
+                                                                            "value": {field: 1.0}}}}
+                    for i in range(3)]
+            (run / "reviews" / "m" / f"{task}_default.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        (run / "configs").mkdir()
+        snapshot = {"model_id": "m", "seed": 0, "generation_config": {"max_tokens": 1024, "temperature": 0},
+                    "dataset_args": {"mmmu_pro": {"extra_params": {"dataset_format": fmt}}}}
+        (run / "configs" / "task_config.yaml").write_text(yaml.safe_dump(snapshot), encoding="utf-8")
+        return str(tmp_path / name)
+
+    saved = sys.argv
+    sys.argv = ["null_repeat.py", "--per-item-first", side("a", "standard (10 options)"),
+                "--per-item-second", side("b", "vision"), "--tasks", "ifbench,mmmu_pro",
+                "--out", str(tmp_path / "out.json")]
+    try:
+        nr.main()
+    finally:
+        sys.argv = saved
+    rows = {row["scope"]: row for row in json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"]}
+    assert rows["ifbench"]["n"] == 3
+    assert rows["mmmu_pro"]["status"] == "unmeasured" and "format" in rows["mmmu_pro"]["reason"]

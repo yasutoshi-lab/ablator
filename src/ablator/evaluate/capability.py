@@ -1067,19 +1067,19 @@ def dataset_format(benchmark: str, dataset_args: dict[str, Any] | None) -> str |
 
 
 def read_format(arm_dir: Path, benchmark: str, no_timestamp: bool = False) -> str | None:
-    """The MMMU Pro format a run's own snapshot names, or `None` when the run wrote no snapshot (PR #561 review
-    round 2).
+    """The MMMU Pro format a run's own snapshot names, or `None` when its snapshot names none (PR #561 review
+    rounds 2 and 5).
 
     The format is read from what the harness wrote, not from the flags ablator passed, so two runs are compared
-    on the format each of them actually read.
+    on the format each of them actually read. A snapshot that names no format is not read as the harness's
+    default: two such runs cannot be told to have read the same questions.
     """
     if benchmark != MMMU_PRO["benchmark"]:
         return None
-    snapshot = evalscope_snapshot(arm_dir, benchmark, no_timestamp)
-    if not snapshot:
-        return None
-    return dataset_format(benchmark, snapshot.get("dataset_args") if isinstance(snapshot.get("dataset_args"), dict)
-                          else None)
+    args = evalscope_snapshot(arm_dir, benchmark, no_timestamp).get("dataset_args")
+    named = (((args if isinstance(args, dict) else {}).get(benchmark) or {}).get("extra_params") or {}) \
+        .get("dataset_format")
+    return named if isinstance(named, str) and named else None
 
 # What the harness can say about a subproblem: the code ran and its tests answered, or the code never ran.
 # The adapter counts a run that errored as 0, so a rate the harness printed includes subproblems the sandbox
