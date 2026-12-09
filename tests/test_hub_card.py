@@ -499,15 +499,19 @@ def agentic_side(tmp_path, side, model, score, record_id=None, **settings):
         encoding="utf-8")
     return {"event": "agentic", "status": "ok", "time": f"t-{side}",
             "details": {"runner": "harbor", "side": side, "model": model, "record_id": record_id,
+                        "server": {"model_id": model, "args": ["--max-model-len", "32768"]}, "harness_args": [],
                         **AGENTIC_SETTINGS, **settings}}
 
 
-def run_agentic(tmp_path, *, base_model="test/fixture-base", edited_model=None, edited_id=None, **edited_settings):
+def run_agentic(tmp_path, *, base_model="test/fixture-base", edited_model=None, edited_id=None,
+                edited_server_args=None, **edited_settings):
     tmp_path.mkdir(parents=True, exist_ok=True)
     events = recorded("edit", "save", "eval", "capability") + [
         agentic_side(tmp_path, "base", base_model, 0.40),
         agentic_side(tmp_path, "edited", edited_model or str(tmp_path / "artifacts"), 0.35,
                      record_id=edited_id, **edited_settings)]
+    if edited_server_args:
+        events[-1]["details"]["server"]["args"] = edited_server_args
     if edited_id:
         (tmp_path / "agentic" / "edited" / "agentic_harbor.json").write_text(
             json.dumps({"record_id": "another-call", "scores": {}}), encoding="utf-8")
@@ -536,9 +540,36 @@ def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
     cases = {"another_base": {"base_model": "other/model"},
              "not_the_artifacts": {"edited_model": "/elsewhere/weights"},
              "other_settings": {"trials_per_task": 3},
-             "overwritten_record": {"edited_id": "edited-id"}}
+             "overwritten_record": {"edited_id": "edited-id"},
+             "another_served_model": {"server": {"model_id": "other/model", "args": ["--max-model-len", "32768"]}},
+             "other_server_args": {"edited_server_args": ["--max-model-len", "8192"]},
+             "other_harness_args": {"harness_args": ["--n-tasks", "10"]}}
+    expected = {"another_base": "the base side did not score the artifact's base",
+                "not_the_artifacts": "the edited side did not score the run's artifacts",
+                "other_settings": "the two sides did not read under the same settings",
+                "overwritten_record": "a record is not the one its last event wrote",
+                "another_served_model": "a side asked the server for another model than the one it names",
+                "other_server_args": "the two sides did not read under the same settings",
+                "other_harness_args": "the two sides did not read under the same settings"}
     for name, kwargs in cases.items():
         result, _, ja = run_agentic(tmp_path / name, **kwargs)
         assert "エージェント評価の記録はありますが" in ja, name
         assert "| `terminal_bench` |" not in ja, name
-        assert result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"] != "shown", name
+        read_as = result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
+        assert read_as == expected[name], (name, read_as)
+
+
+def test_credentials_are_masked():
+    """PR #556 review round 19: a judge's key, a token flag or a URL password is not published."""
+    for text, secret in (('{"api_key": "abc123secret"}', "abc123secret"),
+                         ("judge:\n  api_key: abc123secret\n", "abc123secret"),
+                         ('"OPENAI_API_KEY=abc123secret"', "abc123secret"),
+                         ('["--api-key", "abc123secret"]', "abc123secret"),
+                         ("--hf-token=hf_abcdefghijklmnopqrstuvwxyz", "hf_abcdefghijklmnopqrstuvwxyz"),
+                         ("https://user:pa55word@example.org/v1", "pa55word"),
+                         ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop"),
+                         ("key sk-abcdefghijklmnopqrstu here", "sk-abcdefghijklmnopqrstu")):
+        masked, count = hub_card.redact(text)
+        assert secret not in masked and hub_card.SECRET_MARK in masked and count >= 1, (text, masked)
+    kept, count = hub_card.redact("max_new_tokens: 512 and https://example.org/v1")
+    assert kept == "max_new_tokens: 512 and https://example.org/v1" and count == 0

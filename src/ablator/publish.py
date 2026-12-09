@@ -746,7 +746,7 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
 # The settings both sides of an agentic comparison have to share: the same benchmark read under another agent,
 # environment, judge, sandbox or budget is not the same measurement (issue #547).
 AGENTIC_SETTINGS = ("tasks", "agent", "environment", "trials_per_task", "gen_kwargs", "judge", "sandbox",
-                    "dataset_args", "max_context", "seed", "agent_kwargs")
+                    "dataset_args", "max_context", "seed", "agent_kwargs", "harness_args")
 
 
 def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[str, Any]:
@@ -793,7 +793,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[st
             read_as[runner] = "the edited side did not score the run's artifacts"
         elif written is None or e_at < written:
             read_as[runner] = "the edited side came before the save or export that wrote the artifact"
-        elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS):
+        elif any((details.get("server") or {}).get("model_id") != details.get("model")
+                 for details in (b_details, e_details)):
+            # The harness asks the server for the served model, so a side that served another name than the
+            # model it names cannot be read as that model (PR #556 review round 19).
+            read_as[runner] = "a side asked the server for another model than the one it names"
+        elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
+                (b_details.get("server") or {}).get("args") != (e_details.get("server") or {}).get("args"):
             read_as[runner] = "the two sides did not read under the same settings"
         else:
             before = records["base"].get("scores") or {}
