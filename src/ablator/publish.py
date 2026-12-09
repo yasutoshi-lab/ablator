@@ -747,7 +747,10 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
 # environment, judge, sandbox or budget is not the same measurement (issue #547).
 AGENTIC_SETTINGS = ("tasks", "agent", "environment", "trials_per_task", "gen_kwargs", "judge", "sandbox",
                     "dataset_args", "max_context", "seed", "agent_kwargs", "harness_args", "harness",
-                    "harness_version", "no_timestamp")
+                    "harness_version", "no_timestamp", "eval_batch_size", "n_concurrent")
+# The conditions the harness itself reports in each side's record: Harbor's job settings, the agent's version and
+# the dataset it read, and the judge's version (PR #556 review round 22).
+AGENTIC_REPORTED = ("settings", "agent_version", "dataset_ref", "judge_version")
 
 
 def score_metric(report: dict) -> str | None:
@@ -840,7 +843,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # model it names cannot be read as that model (PR #556 review round 19).
             read_as[runner] = "a side asked the server for another model than the one it names"
         elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
-                server_settings(b_details) != server_settings(e_details):
+                server_settings(b_details) != server_settings(e_details) or \
+                any(records["base"].get(key) != records["edited"].get(key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"
         else:
             before = records["base"].get("scores") or {}

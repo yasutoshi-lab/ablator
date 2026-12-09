@@ -487,13 +487,14 @@ AGENTIC_SETTINGS = {"tasks": ["terminal_bench"], "agent": {"name": "terminus-2"}
                     "trials_per_task": 1, "gen_kwargs": "temperature=0"}
 
 
-def agentic_side(tmp_path, side, model, score, record_id=None, **settings):
+def agentic_side(tmp_path, side, model, score, record_id=None, agent_version="1.0", **settings):
     """The record and the event one `ablator agentic --side` call writes."""
     record_id = record_id or f"{side}-id"
     folder = tmp_path / "agentic" / side
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "agentic_harbor.json").write_text(json.dumps(
         {"record_id": record_id, "side": side, "run_dir": "/home/someone/harbor/job",
+         "agent_version": agent_version, "dataset_ref": "terminal-bench/terminal-bench-2-1@abc",
          "scores": {"terminal_bench": {"name": "terminal_bench", "primary_metric_identity": {"name": "mean_reward"},
                                        "metrics": [{"name": "mean_reward", "score": score, "num": 90}]}}}),
         encoding="utf-8")
@@ -549,7 +550,9 @@ def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
              "other_harness_args": {"harness_args": ["--n-tasks", "10"]},
              "other_harness_version": {"harness_version": "0.2.0"},
              "other_layout": {"no_timestamp": True},
-             "base_at_another_commit": {"base_revision": "e" * 40}}
+             "base_at_another_commit": {"base_revision": "e" * 40},
+             "other_agent_version": {"agent_version": "2.0"},
+             "other_concurrency": {"n_concurrent": 16}}
     expected = {"another_base": "the base side did not score the artifact's base",
                 "not_the_artifacts": "the edited side did not score the run's artifacts",
                 "other_settings": "the two sides did not read under the same settings",
@@ -559,7 +562,9 @@ def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
                 "other_harness_args": "the two sides did not read under the same settings",
                 "other_harness_version": "the two sides did not read under the same settings",
                 "other_layout": "the two sides did not read under the same settings",
-                "base_at_another_commit": "the base side's server did not name the commit the artifact was made from"}
+                "base_at_another_commit": "the base side's server did not name the commit the artifact was made from",
+                "other_agent_version": "the two sides did not read under the same settings",
+                "other_concurrency": "the two sides did not read under the same settings"}
     for name, kwargs in cases.items():
         result, _, ja = run_agentic(tmp_path / name, **kwargs)
         assert "エージェント評価の記録はありますが" in ja, name
