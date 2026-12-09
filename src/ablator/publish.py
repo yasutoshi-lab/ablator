@@ -763,6 +763,15 @@ def score_metric(report: dict) -> str | None:
     return str(metrics[0].get("name")) if metrics else None
 
 
+def reported(record: dict, key: str) -> Any:
+    """A condition the harness reported, apart from the model name each side was asked to score: that one differs
+    by design and is checked against the side's own model (PR #556 review round 23)."""
+    value = record.get(key)
+    if key == "settings" and isinstance(value, dict):
+        return {name: setting for name, setting in value.items() if name != "model"}
+    return value
+
+
 def served_revision(details: dict) -> str | None:
     """The commit the server was started at, as its recorded `--revision` flag names it."""
     args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
@@ -844,7 +853,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             read_as[runner] = "a side asked the server for another model than the one it names"
         elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
                 server_settings(b_details) != server_settings(e_details) or \
-                any(records["base"].get(key) != records["edited"].get(key) for key in AGENTIC_REPORTED):
+                any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"
         else:
             before = records["base"].get("scores") or {}

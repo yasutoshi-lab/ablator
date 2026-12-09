@@ -40,8 +40,13 @@ WINDOWS_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:(?:\\{1,2}|/)|\\{2,4}[\w.$-]+(?
 # A quoted value is masked whole, spaces included (PR #556 review round 20).
 # An escaped quote inside a JSON string does not end it (PR #556 review round 21).
 SECRET_VALUE = r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^"'\s,}\]]+)"""
-SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:[\w-]*(?:api[_-]?key|apikey|token|secret|password|passwd)|"""
-                          r"""authorization)["']?\s*[:=]\s*)""" + SECRET_VALUE, re.IGNORECASE)
+# A credential's name can go on after the word that marks it (`aws_secret_access_key`, `secret_key`); `token` is
+# a credential only as a word of its own, so `max_new_tokens`, `tokenizer` and `pad_token_id` are kept (PR #556
+# review round 23).
+SECRET_NAME = (r"""[\w-]*?(?:secret|password|passwd|credential|api[_-]?key|apikey|access[_-]?key|private[_-]?key|"""
+               r"""token(?![a-zA-Z])(?!_id))[\w-]*|authorization""")
+SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:""" + SECRET_NAME + r""")["']?\s*[:=]\s*)""" + SECRET_VALUE,
+                          re.IGNORECASE)
 SECRET_FLAG = re.compile(r"""(["']?--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*["']?"""
                          r"""(?:=|\s*,\s*|\s+|\n\s*-\s*))""" + SECRET_VALUE, re.IGNORECASE)
 SECRET_TOKEN = re.compile(r"\b(?:hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
@@ -50,6 +55,10 @@ URL_CREDENTIALS = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@\"']+@")
 SECRET_MARK = "<secret>"
 LOCAL_PATH_MARK = "<local path>"
 HOST_MARK = "<host>"
+# A URL's host is masked when it names a machine rather than a public site: an IP address, `localhost`, a name with
+# no dot, or a name under a private suffix. A public link such as the Hub's is kept (PR #556 review round 23).
+URL_HOST = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^\s/@\"']+@)?)(\[[0-9a-fA-F:]+\]|[^\s/:\"'<>@)\]]+)")
+PRIVATE_SUFFIXES = (".local", ".lan", ".internal", ".intranet", ".corp", ".home", ".localdomain", ".home.arpa")
 LOCAL_MODEL_MARK = "<local model>"
 # A value recorded under a host key names the machine that wrote the record, which can be another machine than the
 # one publishing it (PR #556 review round 1).
@@ -173,6 +182,25 @@ TEXT = {
 }
 
 
+def _changed_subn(pattern: re.Pattern, replace: Callable[[re.Match], str], text: str) -> tuple[str, int]:
+    """`pattern.subn`, counting only the places the replacement changed."""
+    changed = 0
+
+    def counted(m: re.Match) -> str:
+        nonlocal changed
+        out = replace(m)
+        changed += out != m.group(0)
+        return out
+
+    return pattern.sub(counted, text), changed
+
+
+def _private_host(host: str) -> bool:
+    name = host.lower().strip("[]")
+    return (bool(re.fullmatch(r"[0-9.]+|[0-9a-f:]+", name)) or name == "localhost" or "." not in name
+            or name.endswith(PRIVATE_SUFFIXES))
+
+
 def _mask_secret(m: re.Match) -> str:
     """The prefix with its value masked, keeping the value's quotes so the record still parses."""
     value = m.group(2)
@@ -198,7 +226,7 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
     text, n = SECRET_TOKEN.subn(SECRET_MARK, text)
     count += n
     for pattern in (SECRET_FLAG, SECRET_FIELD):
-        text, n = pattern.subn(_mask_secret, text)
+        text, n = _changed_subn(pattern, _mask_secret, text)
         count += n
     for prefix in sorted({p for p in extra if p and len(p) > 1}, key=len, reverse=True):
         count += text.count(prefix)
@@ -210,6 +238,9 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
     text, n = WINDOWS_PATH.subn(LOCAL_PATH_MARK, text)
     count += n
     text, n = LOCAL_PATH.subn(LOCAL_PATH_MARK, text)
+    count += n
+    text, n = _changed_subn(URL_HOST, lambda m: m.group(1) + HOST_MARK if _private_host(m.group(2))
+                            else m.group(0), text)
     count += n
     text, n = HOST_FIELD.subn(lambda m: m.group(1) + HOST_MARK if m.group(2) != HOST_MARK else m.group(0), text)
     count += n

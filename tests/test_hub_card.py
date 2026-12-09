@@ -495,6 +495,7 @@ def agentic_side(tmp_path, side, model, score, record_id=None, agent_version="1.
     (folder / "agentic_harbor.json").write_text(json.dumps(
         {"record_id": record_id, "side": side, "run_dir": "/home/someone/harbor/job",
          "agent_version": agent_version, "dataset_ref": "terminal-bench/terminal-bench-2-1@abc",
+         "settings": {"model": model, "agent": "terminus-2", "n_attempts": 1},
          "scores": {"terminal_bench": {"name": "terminal_bench", "primary_metric_identity": {"name": "mean_reward"},
                                        "metrics": [{"name": "mean_reward", "score": score, "num": 90}]}}}),
         encoding="utf-8")
@@ -585,11 +586,14 @@ def test_credentials_are_masked():
                          ("key sk-abcdefghijklmnopqrstu here", "sk-abcdefghijklmnopqrstu"),
                          ('{"password": "correct horse battery staple"}', "horse battery staple"),
                          ('["--api-key", "two words"]', "two words"),
-                         ('{"password": "abc\\"VERYSECRET"}', "VERYSECRET")):
+                         ('{"password": "abc\\"VERYSECRET"}', "VERYSECRET"),
+                         ('{"aws_secret_access_key": "AKIAxyz"}', "AKIAxyz"),
+                         ("secret_key: s3cr3tvalue", "s3cr3tvalue")):
         masked, count = hub_card.redact(text)
         assert secret not in masked and hub_card.SECRET_MARK in masked and count >= 1, (text, masked)
-    kept, count = hub_card.redact("max_new_tokens: 512 and https://example.org/v1")
-    assert kept == "max_new_tokens: 512 and https://example.org/v1" and count == 0
+    kept_text = "max_new_tokens: 512, tokenizer: x, pad_token_id: 0 and https://example.org/v1"
+    kept, count = hub_card.redact(kept_text)
+    assert kept == kept_text and count == 0
 
 
 def test_a_record_with_a_masked_quoted_secret_still_parses():
@@ -610,3 +614,13 @@ def test_masked_records_stay_valid_json():
         masked, _ = hub_card.redact(text)
         parsed = json.loads(masked)
         assert parsed["n"] == 1 and "VERYSECRET" not in masked and 123 not in parsed.values()
+
+
+def test_private_endpoint_hosts_are_masked_and_public_links_kept():
+    """PR #556 review round 23: a server on another machine names that machine in its endpoint."""
+    for url in ("http://192.168.1.20:8000/v1", "http://gpu-box:8000/v1", "http://ws3.internal/v1",
+                "http://localhost:8000/v1", "http://[fe80::1]:8000/v1"):
+        masked, count = hub_card.redact(f"endpoint: {url}")
+        assert count == 1 and hub_card.HOST_MARK in masked, (url, masked)
+    for url in ("https://huggingface.co/org/model", "https://github.com/yasutoshi-lab/ablator"):
+        assert hub_card.redact(url) == (url, 0)
