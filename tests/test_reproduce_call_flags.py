@@ -192,7 +192,8 @@ def test_an_old_edit_record_is_reproduced_on_the_formula_the_record_ran():
     # A record that put the rule keeps the mode the record named.
     newer = {"model": "m", "edit": {"targets": "out+qkv", "input_gain_rule": INPUT_GAIN_RULE,
                                     "input_gain": {"mode": "auto"}},
-             "events": [{"event": "edit", "status": "ok", "details": {"seed": 3}}]}
+             "events": [{"event": "edit", "status": "ok",
+                         "details": {"seed": 3, "call_flags": {"input_gain": "auto"}}}]}
     plan = reproduce_mod.resolve(newer, "edit", {"model": "m"}, used_by("edit"))
     assert {name: item["value"] for name, item in plan["values"].items()}["input_gain"] == "auto"
 
