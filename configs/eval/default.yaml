@@ -90,6 +90,23 @@ capability:
     # bf16 stays bf16: the arms answer through the same server the other benchmarks are read through, and when the
     # weights do not fit on a card the arms answer offloaded on CPU, since a quantized arm is not the same
     # measurement as an unquantized one (issues #8, #19, #91).
+  # IFBench (issue #559): 300 prompts with verifiable instructions the model has not been tuned on, scored by the
+  # harness's own checks. It needs no judge and no sandbox. The primary metric is `prompt_level_strict`. lm-eval has
+  # no task for it, so the official harness is launched as an external process (4.3.1).
+  instruction_following:
+    enabled: false
+    harness: evalscope
+    benchmark: ifbench
+  # MMMU Pro (issue #559): 1,730 questions that come with images, so only a model whose config names a vision tower
+  # is read; any other model is refused before the harness is launched. The three formats ask the same questions in
+  # different shapes and are not one measurement, so the run names the one it reads and the record keeps it.
+  multimodal:
+    enabled: false
+    harness: evalscope
+    benchmark: mmmu_pro
+    # `standard (4 options)`, `standard (10 options)` or `vision` (the question itself shown as an image). The
+    # harness reads 4 options when none is named; 10 options is the standard setting the dataset was published for.
+    dataset_format: "standard (10 options)"
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci

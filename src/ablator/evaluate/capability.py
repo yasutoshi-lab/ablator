@@ -539,6 +539,10 @@ def run_agentic(
         # Every benchmark the run submitted is recorded, not only the first one it was handed: a run that asked for
         # two benchmarks cannot keep one of their results and lose the other (issue #90, issue #92).
         result["benchmarks"] = {benchmark: benchmark_record(benchmark) for benchmark in benchmarks}
+        for benchmark in benchmarks:
+            fmt = dataset_format(benchmark, dataset_args)
+            if fmt:
+                result["benchmarks"][benchmark]["dataset_format"] = fmt
         scores: dict[str, Any] = {}
         items: dict[str, Any] = {}
         checks: dict[str, Any] = {}
@@ -883,6 +887,44 @@ TERMINAL_BENCH = {
     "trials_per_task": 5,
 }
 
+# IFBench (issue #559). The facts are the record's provenance, read from the primary sources on 2026-12-09: the
+# dataset card (row count, license) and the official adapter (the benchmark name, the evaluation version it
+# declares, the metric it names as primary). The dataset has one split, which the adapter reads as its test set.
+IFBENCH = {
+    "harness": "evalscope",
+    "benchmark": "ifbench",
+    "evaluation_version": "v1.5",
+    "dataset": "allenai/IFBench_test",
+    "split": "train",
+    "license": "odc-by-1.0",
+    "items": 300,
+    "primary_metric": "prompt_level_strict",
+    "source": "https://huggingface.co/datasets/allenai/IFBench_test",
+    "revision": "ed7c12452594b7028b15807b86d3938150b663ae",
+}
+
+# MMMU Pro (issue #559), read from the same kind of sources on 2026-12-09. Every question comes with images, so a
+# model that takes no image input has nothing to answer. The three formats ask the same 1,730 questions in
+# different shapes (4 or 10 options beside the images, or the question itself shown as an image), so a rate on one
+# is not a rate on another and the record names the format the run read.
+MMMU_PRO = {
+    "harness": "evalscope",
+    "benchmark": "mmmu_pro",
+    "evaluation_version": "v1.1",
+    "dataset": "MMMU/MMMU_Pro",
+    "split": "test",
+    "license": "apache-2.0",
+    "items": 1730,
+    "formats": ("standard (4 options)", "standard (10 options)", "vision"),
+    # The format the adapter reads when the run names none.
+    "harness_default_format": "standard (4 options)",
+    "primary_metric": "acc",
+    "input": "image",
+    "source": "https://huggingface.co/datasets/MMMU/MMMU_Pro",
+    "paper": "arxiv:2409.02813",
+    "revision": "0d7426df4ccb3d8704a992fe6850abee7c262127",
+}
+
 # What a trial can be read as. The harness's own rule is that an exception whose policy has no valid reward does
 # not carry a score, so a trial that errored is named and not read as a zero (docs/evaluation.md 7-A-5, issue #8,
 # issue #91).
@@ -907,7 +949,7 @@ SCORING_PATH = {AA_LCR["benchmark"]: "judge", SCICODE["benchmark"]: "sandbox",
 # record has no provenance for is named only as what the run asked for, so no other dataset's license or count is
 # written under its name (issue #90, issue #92).
 PROVENANCE = {AA_LCR["benchmark"]: AA_LCR, SCICODE["benchmark"]: SCICODE,
-              "terminal_bench": TERMINAL_BENCH}
+              "terminal_bench": TERMINAL_BENCH, IFBENCH["benchmark"]: IFBENCH, MMMU_PRO["benchmark"]: MMMU_PRO}
 
 
 def benchmark_record(benchmark: str) -> dict[str, Any]:
@@ -938,7 +980,51 @@ def benchmark_record(benchmark: str) -> dict[str, Any]:
         record["trials_per_task_named"] = facts["trials_per_task"]
     else:
         record["items_named"] = facts["items"]
+        if "primary_metric" in facts:
+            record["primary_metric"] = facts["primary_metric"]
+        if benchmark == MMMU_PRO["benchmark"]:
+            record["formats_named"] = list(facts["formats"])
+            record["input_named"] = facts["input"]
     return record
+
+
+def takes_image_input(model: str | None) -> bool | None:
+    """Whether the model the run names reads images, from its own config: `None` when the config cannot be read
+    here (issue #559).
+
+    A model whose config names a vision tower reads the images MMMU Pro asks about; one whose config names none
+    has nothing to read them with, so the run is refused instead of printing a rate on questions the model could
+    not see. A model this machine has no config for is not refused on a guess, and the record says so.
+    """
+    if not model:
+        return None
+    path = Path(model) / "config.json"
+    if not path.is_file():
+        try:
+            from huggingface_hub import try_to_load_from_cache
+            cached = try_to_load_from_cache(str(model), "config.json")
+        except Exception:  # noqa: BLE001 - a hub id this machine cannot resolve is read as unknown
+            cached = None
+        if not isinstance(cached, str):
+            return None
+        path = Path(cached)
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return isinstance(config, dict) and isinstance(config.get("vision_config"), dict)
+
+
+def dataset_format(benchmark: str, dataset_args: dict[str, Any] | None) -> str | None:
+    """The format a run read MMMU Pro in: the one it handed the harness, or the harness's own default (issue #559).
+
+    The formats are not one measurement, so a run that named none is recorded as reading the adapter's default
+    rather than as reading no format.
+    """
+    if benchmark != MMMU_PRO["benchmark"]:
+        return None
+    named = (((dataset_args or {}).get(benchmark) or {}).get("extra_params") or {}).get("dataset_format")
+    return named or MMMU_PRO["harness_default_format"]
 
 # What the harness can say about a subproblem: the code ran and its tests answered, or the code never ran.
 # The adapter counts a run that errored as 0, so a rate the harness printed includes subproblems the sandbox

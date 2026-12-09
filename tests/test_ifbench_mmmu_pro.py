@@ -1,0 +1,99 @@
+"""IFBench and MMMU Pro read through the official harness (issue #559).
+
+Both are scored by the harness's own checks, so a run names no judge and no sandbox. MMMU Pro's questions come with
+images and its formats are not one measurement, so the record names the format the run read, and a model that takes
+no image input is refused before the harness is launched.
+
+`subprocess.run` is patched: what is under test is what the command records, not whether evalscope is installed.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import yaml
+
+from ablator import hub_card
+from ablator.cli import main
+from ablator.evaluate import capability
+from ablator.manifest import init_manifest
+
+
+def _config_root(tmp_path: Path, blocks: dict) -> Path:
+    root = tmp_path / "configs"
+    (root / "eval").mkdir(parents=True, exist_ok=True)
+    (root / "eval" / "default.yaml").write_text(yaml.safe_dump({"capability": blocks}), encoding="utf-8")
+    return root
+
+
+def _model(tmp_path: Path, vision: bool) -> Path:
+    model = tmp_path / ("vl" if vision else "text")
+    model.mkdir(parents=True, exist_ok=True)
+    config = {"model_type": "fixture", **({"vision_config": {"depth": 2}} if vision else {})}
+    (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return model
+
+
+def _agentic(tmp_path, monkeypatch, blocks: dict, model: Path, tasks: str) -> tuple[int, list, Path]:
+    root = _config_root(tmp_path, blocks)
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    code = main(["agentic", "--model", str(model), "--run-dir", str(run_dir), "--runner", "evalscope",
+                 "--tasks", tasks, "--config-root", str(root)])
+    return code, calls, run_dir
+
+
+def test_mmmu_pro_reads_the_format_the_config_names(tmp_path, monkeypatch):
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, {"multimodal": {"enabled": True}},
+                                    _model(tmp_path, vision=True), "mmmu_pro")
+    assert code == 0
+    args = calls[0][calls[0].index("--dataset-args") + 1]
+    assert json.loads(args) == {"mmmu_pro": {"extra_params": {"dataset_format": "standard (10 options)"}}}
+    record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    named = record["benchmarks"]["mmmu_pro"]
+    assert named["dataset_format"] == "standard (10 options)"
+    assert named["items_named"] == 1730 and named["primary_metric"] == "acc" and named["input_named"] == "image"
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert event["details"]["takes_image_input"] is True
+
+
+def test_mmmu_pro_is_refused_for_a_model_that_takes_no_images(tmp_path, monkeypatch):
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, {"multimodal": {"enabled": True}},
+                                    _model(tmp_path, vision=False), "mmmu_pro")
+    assert code == 1 and not calls
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert event["status"] == "error" and "vision tower" in event["details"]["error"]
+    assert event["details"]["takes_image_input"] is False
+
+
+def test_a_model_whose_config_cannot_be_read_is_not_refused_on_a_guess(tmp_path):
+    assert capability.takes_image_input(str(tmp_path / "nowhere")) is None
+
+
+def test_ifbench_needs_no_judge_or_sandbox(tmp_path, monkeypatch):
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, {"instruction_following": {"enabled": True}},
+                                    _model(tmp_path, vision=False), "ifbench")
+    assert code == 0 and "--dataset-args" not in calls[0] and "--judge" not in calls[0]
+    record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    named = record["benchmarks"]["ifbench"]
+    assert named["items_named"] == 300 and named["primary_metric"] == "prompt_level_strict"
+    assert named["license"] == "odc-by-1.0" and "dataset_format" not in named
+
+
+def test_a_benchmark_left_off_in_the_config_is_not_read(tmp_path, monkeypatch):
+    code, calls, _ = _agentic(tmp_path, monkeypatch, {}, _model(tmp_path, vision=False), "ifbench")
+    assert code == 1 and not calls
+
+
+def test_the_card_names_them_as_they_are_published():
+    assert hub_card.benchmark_name("ifbench") == "IFBench"
+    assert hub_card.benchmark_name("mmmu_pro") == "MMMU Pro"

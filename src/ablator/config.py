@@ -211,6 +211,13 @@ CAPABILITY_BLOCKS = {
                           "names": ("agent", "environment"),
                           "missing": "the agent implementation and the environment the run read the tasks through "
                                      "(issue #91)"},
+    # IFBench (issue #559): verifiable instructions the model has not been tuned on, scored by the harness's own
+    # checks. It needs no judge and no sandbox, so the block names nothing a run has to add.
+    "instruction_following": {"enabled": False, "harness": "evalscope", "benchmark": "ifbench"},
+    # MMMU Pro (issue #559): questions that come with images, so only a model that takes image input can answer
+    # them. The dataset has three formats that are not one measurement, so the block names the one the run reads.
+    "multimodal": {"enabled": False, "harness": "evalscope", "benchmark": "mmmu_pro",
+                   "dataset_format": "standard (10 options)"},
 }
 # Which block a benchmark is read under, so the run and the config cannot disagree about the toggle.
 BLOCK_FOR = {block["benchmark"]: name for name, block in CAPABILITY_BLOCKS.items()}
