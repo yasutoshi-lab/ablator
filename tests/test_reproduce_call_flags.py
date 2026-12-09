@@ -172,3 +172,34 @@ def test_an_old_edit_that_chose_nothing_is_read_from_its_own_event_not_an_earlie
     manifest["edit"]["kl_budget"] = 0.5
     plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"}, used_by("edit"))
     assert "kl_budget" not in plan["values"]
+
+
+def test_an_old_edit_record_is_reproduced_on_the_formula_the_record_ran():
+    """A record made before the input-gain rule ran the formula issue #144 wrote, so a reproduce call that names no
+    flag there reads `ignore`, not this code's `auto` default: the weights it writes would be the ones the record
+    does not name (issue #508, review round 9)."""
+    from ablator.edit.input_gain import INPUT_GAIN_RULE
+
+    manifest = {"model": "m", "edit": {"targets": "out+qkv"},
+                "events": [{"event": "edit", "status": "ok", "details": {"seed": 3}}]}
+    plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"}, used_by("edit"))
+    values = {name: item["value"] for name, item in plan["values"].items()}
+    assert values["input_gain"] == "ignore"
+    assert "no input-gain rule" in plan["values"]["input_gain"]["read_from"]
+    # The path check is this code's reading, so a record that named nothing there is named as the parser's default.
+    assert "no_input_path_check" in plan["read_the_parser_default"]
+
+    # A record that put the rule keeps the mode the record named.
+    newer = {"model": "m", "edit": {"targets": "out+qkv", "input_gain_rule": INPUT_GAIN_RULE,
+                                    "input_gain": {"mode": "auto"}},
+             "events": [{"event": "edit", "status": "ok", "details": {"seed": 3}}]}
+    plan = reproduce_mod.resolve(newer, "edit", {"model": "m"}, used_by("edit"))
+    assert {name: item["value"] for name, item in plan["values"].items()}["input_gain"] == "auto"
+
+    # A record that named `ignore` with the rule is read as the mode the flag put.
+    named = {"model": "m", "edit": {"targets": "out+qkv", "input_gain_rule": INPUT_GAIN_RULE,
+                                    "input_gain": {"mode": "ignore"}},
+             "events": [{"event": "edit", "status": "ok", "details": {"seed": 3,
+                                                                      "call_flags": {"input_gain": "ignore"}}}]}
+    plan = reproduce_mod.resolve(named, "edit", {"model": "m"}, used_by("edit"))
+    assert {name: item["value"] for name, item in plan["values"].items()}["input_gain"] == "ignore"
