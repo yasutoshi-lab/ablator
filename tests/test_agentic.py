@@ -117,10 +117,20 @@ def test_a_side_writes_its_own_record_and_ties_it_to_the_event(monkeypatch, tmp_
     monkeypatch.setattr(subprocess, "run",
                         lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))
     for side in ("base", "edited"):
-        assert main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl",
-                     "--side", side, "--tasks", "no_function"]) == 0
+        assert main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "evalscope",
+                     "--side", side, "--tasks", "other_benchmark"]) == 0
         event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
-        record = json.loads((run_dir / "agentic" / side / "agentic_bfcl.json").read_text(encoding="utf-8"))
+        record = json.loads((run_dir / "agentic" / side / "agentic_evalscope.json").read_text(encoding="utf-8"))
         assert event["details"]["side"] == side and event["details"]["model"] == "fixture"
         assert record["record_id"] == event["details"]["record_id"] and record["side"] == side
-    assert not (run_dir / "agentic" / "agentic_bfcl.json").exists()
+    assert not (run_dir / "agentic" / "agentic_evalscope.json").exists()
+
+
+def test_a_side_is_refused_for_a_runner_that_records_no_scores(tmp_path):
+    """PR #556 review round 26: BFCL and tau2 write no scores into the record, so no side of theirs is compared."""
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    for runner in ("bfcl", "tau2"):
+        assert main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", runner,
+                     "--side", "base"]) == 1
+    assert not (run_dir / "agentic").exists()

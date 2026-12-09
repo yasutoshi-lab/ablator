@@ -6417,6 +6417,12 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               # review round 19).
               "harness_args": shlex.split(args.harness_args or "")}
     side = getattr(args, "side", None)
+    if side and args.runner not in ("evalscope", "harbor"):
+        # The card compares the scores a side's record carries, and only these runners read their scores into the
+        # record; a side of another runner would never reach the card (PR #556 review round 26).
+        print(f"--side reads the scores a runner writes into its record, and the {args.runner} runner writes none; "
+              "use --side with evalscope or harbor (issue #547)", file=sys.stderr)
+        return 1
     agentic_dir = run_dir / "agentic" / side if side else run_dir / "agentic"
 
     # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
@@ -8126,7 +8132,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--runner", choices=["bfcl", "tau2", "evalscope", "harbor"], required=True)
     p.add_argument("--side", choices=["base", "edited"], default=None,
                    help="the side this call scores: `base` with --model naming the base, `edited` with --model naming "
-                        "the run's artifacts. The hub card compares the two sides of a runner (issue #547)")
+                        "the run's artifacts. The hub card compares the two sides of a runner; evalscope and "
+                        "harbor only, since they read their scores into the record (issue #547)")
     p.add_argument("--config-root", default="configs",
                    help="where configs/eval/default.yaml is. The `capability.long_context` block decides whether "
                         "AA-LCR is read at all, and names the judge and the context length the run reads under "
