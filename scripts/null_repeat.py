@@ -68,10 +68,11 @@ LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_w
 # is not the same measurement read twice (issue #68, PR #80 review rounds 7 and 9; issues #90 and #91). For a
 # benchmark read trial by trial the agent implementation and the environment are part of it for the same reason,
 # and so is the number of trials per task, since the value kept for an item is the share over that many trials. The
-# agent's version and the dataset revision the run resolved to are part of it too (issue #91).
+# agent's version and the dataset revision the run resolved to are part of it too (issue #91). MMMU Pro's format is
+# part of it as well, since its formats ask different questions under the same ids (PR #561 review round 4).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
-                   "environment", "n_attempts", "dataset", "dataset_ref")
+                   "environment", "n_attempts", "dataset", "dataset_ref", "dataset_format")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:

@@ -170,3 +170,18 @@ def test_two_mmmu_pro_formats_are_not_paired(tmp_path):
 def test_the_record_names_the_mirror_the_harness_reads():
     named = capability.benchmark_record("mmmu_pro")
     assert named["dataset"] == "AI-ModelScope/MMMU_Pro" and named["hf_dataset"] == "MMMU/MMMU_Pro"
+
+
+def test_a_null_repeat_across_mmmu_pro_formats_is_not_one_measurement(tmp_path):
+    """PR #561 review round 4: the format is part of what makes two reads the same measurement."""
+    import importlib
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    nr = importlib.import_module("null_repeat")
+    ten = capability.run_identity(Path(_mmmu_run(tmp_path / "a", "standard (10 options)")), "mmmu_pro")
+    vision = capability.run_identity(Path(_mmmu_run(tmp_path / "b", "vision")), "mmmu_pro")
+    again = capability.run_identity(Path(_mmmu_run(tmp_path / "c", "standard (10 options)")), "mmmu_pro")
+    assert ten["dataset_format"] == "standard (10 options)"
+    assert any(part.startswith("dataset_format") for part in nr.identity_mismatch(ten, vision))
+    assert nr.identity_mismatch(ten, again) == []
