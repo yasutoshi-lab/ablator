@@ -42,7 +42,7 @@ def applied(monkeypatch):
     monkeypatch.setattr(cli, "same_base_as_recorded", lambda loaded, edit_cfg, prov: True)
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: torch.arange(16.0).reshape(4, 4))
     monkeypatch.setattr(cli, "find_edit_modules",
-                        lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [],
+                        lambda model, moe_experts="shared", targets="out", **path_read: {"attn": [], "mlp": [], "fused": [],
                                                                             "attn_in": [],
                                                             "moe_experts": moe_experts, "targets": targets})
     monkeypatch.setattr("ablator.edit.search.apply_final_edit",

@@ -324,7 +324,8 @@ def hyper_connection_streams(config) -> int | None:
 
 
 def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
-                      mhc_block_input: bool = False) -> dict[str, Any]:
+                      mhc_block_input: bool = False, input_gain_mode: str = "auto",
+                      path_check: bool = True) -> dict[str, Any]:
     """Locate the modules and the fused parameters the edit reaches, by name (issue #132, issue #66).
 
     Returns `attn` and `mlp` as before, plus `fused`: parameters that hold several experts' down_proj in one
@@ -334,6 +335,11 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
     A model that put no config, or put no expert count, is a run that cannot match a shape against the count, so
     the axis is named as not decided instead of read as the first dim. The scope is checked against the names the
     issue lists: a scope the run did not name is not read as `shared`.
+
+    `input_gain` names the path each input-side module reads through, so the record can say which formula the edit
+    ran on it (issue #508). A run that read no input side names no path, which is not read as a path that was read
+    and found nothing. `path_check` is the one forward the classification runs to see whether the module's input is
+    the tensor the norm answered; a run that named no check is named as no check, not as a check that passed.
     """
     if targets not in TARGETS:
         raise ValueError(f"The target {targets!r} is not one of {TARGETS}, so no module can be read as named "
@@ -465,6 +471,16 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
     if targets == "out+qkv":
         output_layers = {_decoder_layer_number(name) for name in attn} - {None}
         layers_without_input = sorted(output_layers - input_layers)
+    # The path the input side reads through, per module (issue #508). A run that read no input side names no path,
+    # so the block is put as it was not read, not as a classification that found nothing.
+    from .input_gain import INPUT_GAIN_RULE, input_gain_record
+
+    input_gain_block: dict[str, Any] | None = None
+    if targets == "out+qkv" and attn_in:
+        width, _ = hidden_size_from(model.config)
+        if width is not None:
+            input_gain_block = input_gain_record(model, attn_in, int(width), mode=input_gain_mode,
+                                                 verify=path_check)
     return {"attn": attn, "mlp": mlp, "fused": fused, "moe_experts": moe_experts,
             "fused_note": fused_note, "excluded": excluded,
             # The input side the run named, and the name family each module came from (issue #144). A run that
@@ -481,6 +497,14 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
             "layers_without_input_side": layers_without_input,
             "streams": multi_stream,
             "block_input_mode": mhc_block_input,
+            # The path the input side reads through, per module, with the rule this code put (issue #508). A run
+            # that read no input side puts no block, which is not read as a classification that found no module.
+            "input_gain": input_gain_block,
+            "input_gain_rule": INPUT_GAIN_RULE if input_gain_block else (
+                "no input side was read, so no path was classified (issue #508)"),
+            "input_gain_named_by": ("the classification this code read per module (issue #508)" if input_gain_block
+                                    else "no input-side module was named by the target the run chose, so no path was "
+                                         "read"),
         }
 
 
@@ -498,6 +522,31 @@ def refuse_empty_input_side(modules: dict) -> None:
     raise ValueError("the run named the input side (out+qkv), but no projection in the text decoder carries a name "
                      f"the input side reads as q, k or v ({', '.join(INPUT_ATTENTION_SUFFIXES)}) at the residual "
                      f"width. Projections left out: {left_out[:6]} (issue #485)")
+
+
+def refuse_input_gain_modules(modules: dict, can_edit: set[str] | None = None) -> None:
+    """Raise when the run read the input side under `auto` and the classification refused a module it named (issue
+    #508).
+
+    A run that named `ignore` runs the formula issue #144 wrote for comparison, so it is not refused here: the
+    record names the mode the flag put, and a refused reading is named as the classification's decision, not as an
+    edit that ran on a gain it could not read.
+
+    `can_edit` names the modules the run can put an input strength on. A module outside that set writes nothing, so
+    its refused reading is named in the record without stopping a run that edits the output side only (issue #508,
+    review round 7). None means every module the classification named can be edited.
+    """
+    block = modules.get("input_gain") or {}
+    refused = block.get("refused") or {}
+    if not refused:
+        return
+    if can_edit is not None:
+        refused = {n: r for n, r in refused.items() if n in can_edit}
+        if not refused:
+            return
+    names = sorted(refused)
+    raise ValueError("the run read the input side under `auto`, and the classification refused "
+                     f"{len(names)} module(s) it named ({', '.join(names[:6])}): {refused[names[0]]} (issue #508)")
 
 
 def _decoder_layer_number(name: str) -> int | None:
@@ -1111,7 +1160,8 @@ def project_out_columns(W: torch.Tensor, r: torch.Tensor, alpha: float) -> torch
 
 
 def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch.Tensor | None,
-                    norm_mode: str, side: str = "out") -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+                    norm_mode: str, side: str = "out",
+                    input_gain: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """The weight one tensor gets, the column norms, the base the projection read, and the rescale factor.
 
     The whole-model path and the shard path have to write the same numbers, so the arithmetic lives here once
@@ -1126,20 +1176,30 @@ def edit_one_tensor(W: torch.Tensor, r: torch.Tensor, alpha: float, gamma: torch
     `side` names which side the projection acts on: `out` is the row (the residual side the edit writes), `in` is
     the column the module reads (issue #144). The energy is read on the side the edit actually took.
 
+    `input_gain` is the diagonal gain the classification read between the residual and the module's input (issue
+    #508). The `gamma` argument is the post-norm gain the output side passes, so it is not read here: on the input
+    side the gain is the one the module reads through, and a run that named `ignore`, or a module the residual
+    reaches with no norm in between, hands `None` and gets the formula issue #144 wrote.
+
     The arithmetic runs in the precision `projection_compute_dtype` names — float32 for a bf16 weight — and the
     weight is put back into its own dtype once, at the return (issue #299). The base is returned in that
     precision, so the energy a row takes is measured on the same reading the edit used.
     """
-    dtype = projection_compute_dtype(W, gamma)
+    dtype = projection_compute_dtype(W, gamma if gamma is not None else input_gain)
     W_orig = W.detach()
     W_base = W_orig.to(dtype)
     # The factor is read on the projection as the edit computed it, before the storage rounding, so
     # the rescale is not decided on a copy the write would have rounded (issue #299).
     if side == "in":
-        # The input side reads the residual on the way in, so no post-norm gain sits between the projection and
-        # the residual: the gain belongs to the output side, and a run that names `in` is recorded without it
-        # (issue #144, issue #244).
-        W_new = project_out_columns(W_base, r, alpha)
+        # The gain here is the one the module reads through, not the post-norm gain the output side passes: a run
+        # that names `in` on a pre-norm model reads the norm's answer, so the projection has to put the gain back on
+        # the columns it divides (issue #508). With no gain named the read is the one issue #144 wrote (issue #244).
+        if input_gain is not None:
+            from .input_gain import project_in_columns
+
+            W_new = project_in_columns(W_base, r, alpha, input_gain)
+        else:
+            W_new = project_out_columns(W_base, r, alpha)
         col_norms = _col_norms(W_orig)
         return W_new.to(W.dtype), W_base, col_norms, None
     W_new = project_out_rows(W_base, r, alpha, gamma, cast=False)
@@ -1223,6 +1283,13 @@ def apply_edit(
     # input side wrote nothing there, which is not read as an input side that measured zero.
     input_modules: list[str] | None = None,
     input_alphas: dict[int, float] | None = None,
+    # The gain the classification read between the residual and each input-side module's input (issue #508). A
+    # module the residual reaches with no norm in between carries nothing here, so the projection is the one issue
+    # #144 wrote, which is not read as a gain read as zero.
+    input_gains: dict[str, torch.Tensor] | None = None,
+    # The classification entry the record puts per input-side module (issue #508), so the number the edit ran on is
+    # named from the reading that decided it.
+    input_gain_by_name: dict[str, dict] | None = None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1421,8 +1488,10 @@ def apply_edit(
             # A per-layer acquisition reads each module against the row of the layer its name puts, not against
             # every row of the stack (issue #140).
             read_rows, row_numbers = rows_for(layer)
-            # The input side has no post-norm gain between the projection and the residual (issue #144).
-            gain = None if side == "in" else (gammas.get(kind, {}) or {}).get(layer)
+            # The input side has no post-norm gain between the projection and the residual, but the classification can
+            # name a gain the module reads through: that one is put here from the reading the record names, not from
+            # the output side's gammas (issue #144, issue #508).
+            gain = (input_gains or {}).get(name) if side == "in" else (gammas.get(kind, {}) or {}).get(layer)
             # The edit reads the gain at its own precision, and the row at the precision the projection runs in:
             # rounding the row to the weight's dtype before the projection loses bits the edit does not lose
             # (PR #304 review round 1, issue #299, review round 1).
@@ -1433,7 +1502,12 @@ def apply_edit(
             W_orig = W.detach().clone()
             # The same arithmetic the shard path runs, so the two paths cannot write different numbers for the
             # same tensor (issue #151, PR #161 rule).
-            W_new, W_base, col_norms, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode, side=side)
+            # The input side's gain is `input_gain`, not the post-norm `gamma`: passing it in the position the output
+            # side uses would leave the input-side branch with no gain and write the formula issue #144 wrote while
+            # the record names the path the classification read (issue #508, review round 1).
+            W_new, W_base, col_norms, factor = edit_one_tensor(
+                W_orig, r_read, alpha, (None if side == "in" else gain), norm_mode, side=side,
+                input_gain=(gain if side == "in" else None))
             with torch.no_grad():
                 W.copy_(W_new.to(W.dtype))
             # The projection is measured on the base the edit actually used, at the precision the edit computes
@@ -1453,9 +1527,17 @@ def apply_edit(
                 # made is `W r_j` per row. `r_j W` is the output side's product: on a square weight it measures a
                 # different projection, and on a grouped-query `k_proj` or `v_proj` the residual width is not the
                 # second axis, so it cannot be formed at all (issue #144, review round 1).
-                left_all = r_read
-                # `proj_all` stays row-major, the shape the row list is read on: one value per basis row.
-                proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
+                if gain_read is not None:
+                    # The gain the classification read sits on the columns the module reads, so the component the
+                    # projection takes out is `R diag(1/g) z` and the weight term is `W diag(g) R^T`. The row's factor
+                    # is read divided and the projection on the gained side: this is not the output side's
+                    # `gain_projection`, which sums over the rows of the weight (issue #508, issue #258).
+                    left_all = r_read / safe_gain(gain_read)
+                    proj_all = (W_base.to(compute) @ (gain_read.unsqueeze(0) * r_read.to(compute)).T).T
+                else:
+                    left_all = r_read
+                    # `proj_all` stays row-major, the shape the row list is read on: one value per basis row.
+                    proj_all = (W_base.to(compute) @ r_read.to(compute).T).T
             else:
                 left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
                 # The rows are read in the precision the projection runs in, not in the weight's dtype: the edit
@@ -1509,6 +1591,15 @@ def apply_edit(
                 "removed_energy_unattributed_to_rows": round(unattributed, 6),
             }
             if side == "in":
+                gain_entry = (input_gain_by_name or {}).get(name)
+                if gain_entry is not None:
+                    # The number this edit ran on is named from the path the classification read, not from the value
+                    # the module was handed at the forward (issue #508).
+                    stats[kind][name]["input_gain"] = dict(gain_entry)
+                    stats[kind][name]["gain_read_by"] = ("the classification this code put for this module (issue "
+                                                         "#508)" if gain is not None
+                                                         else "the classification read no gain for this module, so the "
+                                                              "formula issue #144 wrote is what ran (issue #508)")
                 stats[kind][name]["rescale_read_as"] = ("the input side is not rescaled. The norm rule reads the "
                                                         "output columns, and this edit took a column out on the side "
                                                         "the module reads, so the row list is the whole change this "

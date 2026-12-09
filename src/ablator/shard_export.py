@@ -27,6 +27,7 @@ from .artifacts import artifact_hashes
 from .provenance import CHECKPOINT_ORDER
 from .edit.weights import (
     ATTENTION_SUFFIXES,
+    INPUT_ATTENTION_SUFFIXES,
     MLP_SUFFIXES,
     POSTNORM_ARCHS,
     POSTNORM_MARKERS,
@@ -113,7 +114,7 @@ def leaf_of(tensor_name: str) -> str:
     return parts[-2] if parts[-1] in ("weight", "bias") else parts[-1]
 
 
-def kind_of(tensor_name: str, moe_experts: str = "shared") -> str | None:
+def kind_of(tensor_name: str, moe_experts: str = "shared", edit_targets: str = "out") -> str | None:
     """Which side of the edit a tensor belongs to, read on the scope the record named (issue #151, #132).
 
     The scope `shared` leaves routed experts untouched, which is what the path did before the scope existed; the
@@ -126,6 +127,12 @@ def kind_of(tensor_name: str, moe_experts: str = "shared") -> str | None:
     leaf = leaf_of(tensor_name)
     if leaf.endswith("_bias") and leaf[:-len("_bias")] in MLP_SUFFIXES:
         leaf = leaf[:-len("_bias")]
+    if edit_targets == "out+qkv" and leaf in INPUT_ATTENTION_SUFFIXES and not is_bias(tensor_name):
+        # The side the record named: on `out+qkv` these are the projections the module reads, so the path writes the
+        # column projection, not the row one (issue #144, issue #508). A bias the projection holds is not read as
+        # part of that side: the input-side projection acts on the columns of the weight, and the bias term passes
+        # unchanged, so the path copies it as it is stored (issue #262, issue #508, review round 1).
+        return "attn_in"
     if leaf in ATTENTION_SUFFIXES:
         return "attn"
     if leaf in MLP_SUFFIXES and reaches(classify_expert(tensor_name), moe_experts):
@@ -243,7 +250,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     router_entries: dict[str, dict[int, float]] | None = None,
                     transplant_tensors: dict[str, dict] | None = None,
                     stages: list[tuple[torch.Tensor, dict[int, float], dict[int, float]]] | None = None,
-                    edit_targets: str = "out", input_alphas: dict[int, float] | None = None
+                    edit_targets: str = "out", input_alphas: dict[int, float] | None = None,
+                    # The classification the record put for the input side, and the rule version it carried. A record
+                    # with no rule version was written with the formula issue #144 wrote, so this path writes that
+                    # formula and not the one its own table would put (issue #508, review round 1).
+                    input_gain_block: dict | None = None, input_gain_rule: str | None = None
                     ) -> dict[str, Any]:
     """Write the edited weights one shard at a time and name what the run read from where (issue #151).
 
@@ -303,17 +314,42 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         layer = decoder_layer_of(name, prefix)
         return layer is not None and (layer_count is None or layer < layer_count)
 
-    targets = {name: kind_of(name, moe_experts) for name in mapping
-               if kind_of(name, moe_experts) and in_decoder(name)}
+    targets = {name: kind_of(name, moe_experts, edit_targets) for name in mapping
+               if kind_of(name, moe_experts, edit_targets) and in_decoder(name)}
+    # The input side is read only on projections that take the residual width, as the whole-model path reads them
+    # (issue #485): a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is named as not reached, so the path
+    # does not put a shorter axis through the column multiplication (issue #508, review round 3).
+    from safetensors import safe_open
+
+    input_not_reached: dict[str, str] = {}
+    if edit_targets == "out+qkv":
+        for name in sorted(targets):
+            if targets[name] != "attn_in":
+                continue
+            with safe_open(artifact / mapping[name], framework="pt") as f:
+                shape = list(f.get_slice(name).get_shape())
+            if len(shape) != 2 or int(shape[1]) != int(rows.shape[-1]):
+                input_not_reached[name] = (f"the tensor carries {shape}, so its input axis is not the "
+                                           f"{int(rows.shape[-1])} the direction carries (issue #485, issue #508, "
+                                           "review round 3)")
+        targets = {k: v for k, v in targets.items() if k not in input_not_reached}
+
+    # A record that puts a strength on the input side is written by this path on the side the record named: the
+    # classification reads the path from the names the checkpoint holds, so a family the tables do not name is not
+    # guessed and the record names the reason the write stopped (issue #144, review round 3, issue #508). A record
+    # with no rule version is written with the formula issue #144 wrote.
+    from .edit.input_gain import (ATTENTION_INPUT_NORMS, ATTENTION_INPUT_NORM_FORMS, INPUT_GAIN_RULE,
+                                  classify_input_path_from_names, input_norm_name)
+
     if edit_targets == "out+qkv" and any(v for _, _, _, i in passes for v in i.values()):
         from .edit.weights import INPUT_ATTENTION_SUFFIXES
         reached = sorted(name for name in mapping if leaf_of(name) in INPUT_ATTENTION_SUFFIXES and in_decoder(name))
-        if reached:
-            # Only the text decoder is read as reached, as on the rest of this path (issue #260).
+        if reached and (model_type or "").lower() not in ATTENTION_INPUT_NORMS:
             return {"path": str(out), "streamed": False,
-                    "reason": f"the record puts a strength on the input side ({reached[0]} and others), and this "
-                              "path replays the projection on the output side only, so a streamed artifact would "
-                              "hold weights the run did not write (issue #144, review round 3)"}
+                    "reason": (f"the record puts a strength on the input side ({reached[0]} and others), and the "
+                               f"family table this code puts names no path for {model_type or 'this family'}, so the "
+                               "shard path cannot read which formula the run ran (issue #144, review round 3, issue "
+                               "#508)")}
     left_outside = sorted(name for name in mapping if kind_of(name, moe_experts) and not in_decoder(name))
     post_norm = model_type in POSTNORM_ARCHS
     # The same refusals as the whole-model path: a post-norm the family table does not name, or a Gemma 4 MoE layer
@@ -331,24 +367,54 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                      if f".{marker}." in name and in_decoder(name)}
     # The family names which axis of a fused slice is its output side, as on the whole-model path (issue #261).
     side, side_named_by = fused_output_side([model_type])
-    gains = ({name: gain_name(name, set(mapping), targets[name], model_type) for name in targets}
-             if post_norm else {})
+
+    def layer_path_of(name: str) -> str:
+        parts = name.split(".")
+        return ".".join(parts[:parts.index("layers") + 2])
+
+    # The gain each side reads through: the output side passes the norm the family names for that side, and the
+    # input side passes the norm the module reads through, read from the names the checkpoint holds (issue #151,
+    # #243, #508). The names here are the ones the checkpoint carries, so the write loop reads the vector from the
+    # shard the same way the output side reads it (issue #151, review round 1).
+    def input_gain_name(name: str) -> str | None:
+        leaf = input_norm_name(model_type, layer_path_of(name), set(mapping))[0]
+        return f"{layer_path_of(name)}.{leaf}.weight" if leaf else None
+
+    gains = {name: (input_gain_name(name) if targets[name] == "attn_in"
+                    else (gain_name(name, set(mapping), targets[name], model_type) if post_norm else None))
+             for name in targets}
+    # The mode the record named, read through the same rule the eval and the adapter path use: a record with no
+    # rule version is written with the formula issue #144 wrote (issue #508, review round 1).
+    from .edit.input_gain import rebuild_mode
+
+    input_gain_mode = rebuild_mode({"input_gain": input_gain_block, "input_gain_rule": input_gain_rule})
+    input_bias_kept: dict[str, str] = {}
+    # The input-side biases this path copied, named apart from the weights it wrote (issue #262, issue #508, review
+    # round 1). A name the run read as the input side but that carries no strength is not read as edited.
+    for name in sorted(mapping):
+        if (edit_targets == "out+qkv" and is_bias(name) and leaf_of(name) in INPUT_ATTENTION_SUFFIXES
+                and in_decoder(name) and any(v for _, _, _, i in passes for v in i.values())):
+            input_bias_kept[name] = ("the input-side projection reads the columns of the weight, not the bias term "
+                                     "the linear adds after them, so this path copied the bias as it is stored "
+                                     "(issue #262, issue #508, review round 1)")
 
     by_shard: dict[str, list[str]] = {}
     for name, shard in mapping.items():
         by_shard.setdefault(shard, []).append(name)
 
-    def alpha_of(name: str, attn: dict[int, float], mlp: dict[int, float]) -> float:
+    def alpha_of(name: str, attn: dict[int, float], mlp: dict[int, float], inp: dict[int, float]) -> float:
         kind = targets.get(name)
+        if kind == "attn_in":
+            return (inp or {}).get(_layer_index(name), 0.0)
         return ((attn if kind == "attn" else mlp).get(_layer_index(name), 0.0)) if kind else 0.0
 
     def passes_on(name: str) -> list[tuple[torch.Tensor, float]]:
         """The rows and the strength of each pass that reaches the tensor, in the order they are applied.
 
-        The input side is not read here: a record that puts a strength on it is refused above, so a pass on this
-        path reaches a tensor through the side it replays (issue #144, review round 7).
+        The input side is read on the strength the record named for it, so a pass that put a strength there is
+        written on that side, not on the output side (issue #144, review round 7, issue #508).
         """
-        return [(r, alpha_of(name, a, m)) for r, a, m, _ in passes if alpha_of(name, a, m) != 0.0]
+        return [(r, alpha_of(name, a, m, i)) for r, a, m, i in passes if alpha_of(name, a, m, i) != 0.0]
 
     # The MLP side of a Gemma 4 MoE layer passes a norm of the dense MLP's and the experts' outputs summed, so an
     # edit that reaches it is refused; the attention side of the same layer is exact (issue #380, PR #418 review
@@ -389,6 +455,31 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         # through the write loop (issue #151, PR #162 review round 2).
         del loaded
 
+    # The input-side classification is read before anything is written, so a module the reading refuses stops the
+    # streamed export instead of leaving the artifact with a tensor the recorded edit wrote missing (issue #508,
+    # review round 3). The width is checked here too: the whole-model path reads the input side only on projections
+    # that read the residual width (issue #485), so a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is not
+    # read as part of the input side and is not put through a multiplication that cannot name its axis.
+    from safetensors import safe_open
+    input_entries: dict[str, dict] = {}
+    for name in sorted(n for n in targets if targets[n] == "attn_in" and passes_on(n)):
+        norm_name, path_read_from, state = input_norm_name(model_type, layer_path_of(name), set(mapping))
+        held_norm = retained.get(gains.get(name))
+        input_entries[name] = classify_input_path_from_names(
+            model_type, layer_path_of(name), norm_name,
+            held_norm.to(torch.bfloat16) if held_norm is not None else None, int(rows.shape[-1]), path_read_from,
+            state)
+    if input_gain_mode == "auto":
+        refused = sorted(n for n, e in input_entries.items() if e["reading"] in ("centered", "unreadable"))
+        if refused:
+            return {"path": str(out), "streamed": False,
+                    "reason": (f"the classification refused {refused[0]} ({input_entries[refused[0]]['read_as']}), "
+                               "so the streamed artifact would hold a tensor the recorded edit did not write (issue "
+                               "#508, review round 3)"),
+                    "input_not_read": {k: input_entries[k]["read_as"] for k in refused},
+                    "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
+                    "input_gain_mode": input_gain_mode}
+
     read_shards: list[str] = []
     written: list[str] = []
     router_rows_written: dict[str, dict[str, list[int]]] = {}
@@ -400,6 +491,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     experts_not_read: dict[str, str] = {}
     changed: dict[str, list[str]] = {}
     mixed: dict[str, dict] = {}
+    # The input side is written on the path the classification read from the names the checkpoint holds, and a
+    # module that reading refuses is named as not written rather than read as a projection that ran (issue #508).
+    input_gain_written: dict[str, dict] = {}
+    input_not_read: dict[str, str] = {}
     for shard in sorted(set(mapping.values())):
         held = by_shard[shard]
         # A router row the record names lives on a shard this path would otherwise copy, because the strengths do
@@ -450,13 +545,52 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         for name in sorted(held):
             if targets.get(name) is None or not passes_on(name):
                 continue
+            tensor = tensors[name].to(torch.bfloat16)
+            # The post-norm gain is read for the output side only: the input side reads the gain the classification
+            # put on the norm it named, and the write below does not take `gamma` (issue #144, issue #508).
             gamma = retained.get(gains.get(name))
             # The checkpoint holds the norm's stored weight; the gain the forward applies is read from it the way
             # the whole-model path reads it (issue #243): the weight in the bf16 the model is loaded in first, so a
             # float32 checkpoint does not hand this path a gain the loaded model does not apply (PR #304 review
             # round 2).
             gamma = norm_gain(gamma.to(torch.bfloat16), model_type) if gamma is not None else None
-            tensor = tensors[name].to(torch.bfloat16)
+            if targets[name] == "attn_in":
+                # The column projection the record names, read on the path the classification put (issue #508). The
+                # path is read from the names the checkpoint holds, not from a forward this path cannot run, and a
+                # record with no rule version is written with the formula issue #144 wrote.
+                # The classification was read before the write loop, so a refused module stops the export there
+                # rather than leaving this tensor as a copy the path made (issue #508, review round 3). The gain is
+                # read from the norm's stored weight once, not from a `gamma` that already passed through
+                # `norm_gain`: for the families whose gain is one plus the weight, reading it twice puts `2 + weight`
+                # on the projection and writes a tensor the whole-model edit did not (issue #243, PR #304 review
+                # round 2, issue #508 review round 2).
+                entry = input_entries.get(name)
+                if entry is None:
+                    continue
+                if input_gain_mode == "ignore":
+                    # The record named `ignore`, or carries no rule version, so the streamed tensor is the one the
+                    # formula issue #144 wrote. That formula reads no norm, so a centered path or a norm the
+                    # checkpoint does not hold is still written here; the refusal belongs to `auto` (issue #508,
+                    # review rounds 1 and 2).
+                    entry["applied"] = False
+                    entry["read_as"] += (f". The mode this path read from the record is `ignore` ({'the record '
+                                         'carried no rule version' if input_gain_rule != INPUT_GAIN_RULE else
+                                         'the record named the mode'}), so the streamed tensor is the one the formula "
+                                         "issue #144 wrote (issue #508, review round 1)")
+                elif entry["reading"] in ("centered", "unreadable"):
+                    input_not_read[name] = entry["read_as"]
+                    continue
+                new = tensor
+                for r, alpha in passes_on(name):
+                    new, _, _, _ = edit_one_tensor(new, r, alpha, None, norm_mode, side="in",
+                                                   input_gain=(entry["gain"] if entry["applied"] else None))
+                tensors[name] = new
+                wrote.append(name)
+                input_gain_written[name] = {"reading": entry["reading"], "read_from": entry["read_from"],
+                                            "gain_min": entry["gain_min"], "gain_max": entry["gain_max"],
+                                            "condition": entry["condition"], "applied": entry["applied"],
+                                            "read_as": entry["read_as"]}
+                continue
             if is_bias(name):
                 # The bias takes `D^-1 (I - alpha r r^T) D b`, the projection the hook applies to the output it is
                 # part of. A fused one holds a bias per expert on the axis the expert count names (issue #262).
@@ -675,6 +809,27 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
             "transplant_not_put_back": sorted(name for name in (transplant_tensors or {}) if name not in mapping),
             "transplant_skipped": transplant_skipped,
             "tensors_the_edit_lands_on": sorted(targets),
+            # The path each input-side tensor was read on, and the tensors the reading refused, so a streamed
+            # artifact names the formula it ran (issue #508). A run that named no input side names no path.
+            "input_gain_written": {k: input_gain_written[k] for k in sorted(input_gain_written)},
+            "input_not_read": {k: input_not_read[k] for k in sorted(input_not_read)},
+            # The names the input side reads as its own suffixes but that are not reached: the width the module
+            # reads is not the residual width, so the whole-model path wrote nothing there (issue #485, issue #508,
+            # review round 3).
+            "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
+            "input_bias_kept": {k: input_bias_kept[k] for k in sorted(input_bias_kept)},
+            # The mode this path wrote on, and what decided it: the record's own mode, or the formula issue #144
+            # wrote for a record that carries no rule version (issue #508, review round 1).
+            "input_gain_mode": input_gain_mode,
+            "input_gain_mode_named_by": (
+                "the mode the record put" if input_gain_block and input_gain_mode == (input_gain_block.get("mode") or
+                                                                                      "auto")
+                else "the record carried no rule version, so this path read the formula issue #144 wrote (issue "
+                     "#508, review round 1)"),
+            "input_gain_named_by": ("the classification this code read from the names the checkpoint holds, not from "
+                                    "a forward this path cannot run (issue #508)"
+                                    if input_gain_written or input_not_read
+                                    else "the record named no input side, so no path was read (issue #508)"),
             # The decoder the edit reads, and the projections outside it (a vision tower, a layer past the layer
             # count) the edit does not write, as the whole-model path does not. Their dtype on write follows the
             # shard they sit in, named by `source_dtypes_mixed_on_write` (issue #260, PR #328 review round 1).

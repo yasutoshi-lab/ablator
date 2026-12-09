@@ -113,7 +113,11 @@ INPUTS: dict[str, set[str]] = {
             "capability_gate", "capability_pool", "capability_n",
             # The edit block puts these under the flag's own name (issue #473).
             "revision", "harmful_pool", "harmless_pool", "benign_set", "kl_budget", "refusal_target",
-            "stability_record", "taxonomy_split"},
+            "stability_record", "taxonomy_split",
+            # The path the input side reads through changes the weights the edit writes, so a call that drops the mode
+            # rebuilds a different artifact than the record names (issue #508). A record with no rule version is
+            # rebuilt on the formula issue #144 wrote.
+            "input_gain", "no_input_path_check"},
     "eval": {"model", "seed", "arm", "suite", "judge_scope", "judge_language", "max_new_tokens",
             "asr_judge_model", "asr_judge_b",
             # A reproduce call that drops the political set, or the model that answered its classes, reads a
@@ -216,6 +220,13 @@ def legacy_edit_field(manifest: dict[str, Any], details: dict[str, Any], field: 
         if _named_by_the_flag((shape.get("named_by") or {}).get(part)):
             return shape.get(part), "the kernel the edit event put", "input"
         return None, "the kernel the edit event put", "default"
+    if field == "input_gain":
+        # A record made before issue #508 ran the formula issue #144 wrote, which reads no gain: the record put no
+        # rule version, so the reproduction reads `ignore` there instead of this code's `auto` default. A record that
+        # put the rule keeps the mode it named (issue #508, review round 9).
+        if not block.get("input_gain_rule"):
+            return "ignore", ("the record carries no input-gain rule, so the run wrote the formula issue #144 wrote"), "input"
+        return None
     if field == "taxonomy_split" and "taxonomy_stages" in block:
         return bool(block.get("taxonomy_stages")), "the edit block's taxonomy_stages", "input"
     for name, sentence_key in (("prune_kl_factor", "prune_kl_factor_named_by"),

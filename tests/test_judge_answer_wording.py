@@ -408,7 +408,7 @@ def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load
     # The edit path is not what this test weighs: the fake model carries no modules, so the edit is answered by a
     # fake and the run's edit config is named by the test.
     monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: {})
-    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out", **path_read: {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
         {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
@@ -423,7 +423,7 @@ def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load
     monkeypatch.setattr(cli, "_generate_responses",
                         lambda model, tokenizer, prompts, budget, size: ["the answer is a city in france"])
     monkeypatch.setattr("ablator.edit.search.apply_final_edit", lambda *a, **k: {})
-    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out": {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
+    monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out", **path_read: {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
 

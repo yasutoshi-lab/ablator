@@ -82,8 +82,9 @@ from .acquire import acquire
 from .kernel import excluded_layers, kernel_weights as make_kernel, shape_reading
 from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_input_side, resolve_gammas,
-                      _layer_index,
+                      refuse_input_gain_modules, hidden_size_from, _layer_index, _decoder_layer_number,
                       _hook_owner, _plain_weights_map)
+from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
 
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
@@ -301,6 +302,12 @@ class StrengthSearch:
         # say how much of the change came from reading the residual and how much from writing it back.
         targets: str = "out",
         alpha_in: float | None = None,
+        # The gain mode the run named (issue #508). `auto` follows the per-module classification and stops on a
+        # module it refuses; `ignore` runs the formula issue #144 wrote for comparison.
+        input_gain_mode: str = "auto",
+        # The one forward the classification runs to see whether the module's input is the tensor the norm answered
+        # (issue #508). A run that names no check is named as no check, not as a check that passed.
+        path_check: bool = True,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -308,9 +315,32 @@ class StrengthSearch:
         self.moe_experts = moe_experts
         self.targets = targets
         self.alpha_in = alpha_in
-        self.modules = find_edit_modules(model, moe_experts, targets=targets)
+        self.input_gain_mode = input_gain_mode
+        self.path_check = path_check
+        self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
+                                         path_check=path_check)
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
         refuse_empty_input_side(self.modules)
+        # A module the classification refused stops the run before any trial, so a strength the search would pick is
+        # not recorded on a module the edit cannot read (issue #508). A module the run cannot put an input strength on
+        # writes nothing there: the input side at zero, or a layer the caller took out of the edit set, is not read as
+        # a module the edit would have read, so its refused reading is named in the record without stopping an
+        # output-only intervention (issue #508, review round 7).
+        # `self.num_layers` is read after this point, so the caller's own list names the layers this run took out of
+        # the edit set here. A module on one of them writes nothing, so its refused reading cannot stop a run that
+        # puts no strength on it (issue #508, review round 7).
+        excluded_here = {int(x) for x in (exclude_layers or [])}
+        can_edit = None
+        if self.targets == "out+qkv":
+            can_edit = (set() if self.alpha_in is not None and float(self.alpha_in) == 0.0 else
+                        {n for n in ((self.modules.get("input_gain") or {}).get("refused") or {})
+                         if _decoder_layer_number(n) not in excluded_here})
+        refuse_input_gain_modules(self.modules, can_edit)
+        # The gains are taken from the classification `find_edit_modules` just read, including the path check it ran,
+        # so a trial does not run the formula on a second reading that never verified the path (issue #508, review
+        # round 4).
+        self.input_gains = gains_from_record(model, self.modules, self.modules.get("attn_in") or [])
+        self.input_gain_by_name = (self.modules.get("input_gain") or {}).get("per_module") or {}
         self.gammas = resolve_gammas(model, self.modules)
         self.harmful_dev = harmful_dev
         self.harmless = harmless
@@ -616,6 +646,9 @@ class StrengthSearch:
             input_modules=(self.modules.get("attn_in") or []),
             input_alphas=({i: float(self.kernel[i] * (alpha_in or 0.0)) for i in range(self.num_layers)
                            if i not in self.excluded_set} if self.targets == "out+qkv" else None),
+            # The gain the classification read per module, so the trial runs the formula the record names (issue
+            # #508).
+            input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size,
@@ -2521,9 +2554,15 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
     the record never measured onto the saved weights (issue #140, review round 1).
     """
     from .weights import resolve_gammas
+    from .input_gain import gains_from_record
 
     num_layers = len(kernel_weights)
     skip = set(excluded or [])
+    # The gain the record's classification put per module (issue #508). This is the rebuild path, so the reading is
+    # taken from the record, not read again on the model: a record with no rule version, or one that named `ignore`,
+    # puts nothing here and the weights written are the ones the record names.
+    block = modules.get("input_gain") or {}
+    gains = gains_from_record(model, modules, modules.get("attn_in") or [])
     return apply_edit(
         model, direction,
         attn_alphas={i: float(kernel_weights[i] * alpha_attn) for i in range(num_layers) if i not in skip},
@@ -2537,4 +2576,7 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
         # on (issue #144, review round 1).
         input_alphas=({i: float(kernel_weights[i] * (input_alphas.get(i) or 0.0)) for i in range(num_layers)
                        if i not in skip} if input_alphas else None),
+        # The same gain and the same reading the search ran its trials on, so the saved model is the intervention the
+        # record names (issue #508).
+        input_gains=gains, input_gain_by_name=block.get("per_module") or {},
     )

@@ -150,6 +150,9 @@ def first_token_kl_with_hook(
     # The per-sublayer post-norm gains. On post-norm architectures the weight edit sandwiches the projection
     # between them, so a KL read through a hook without them is the KL of a different intervention (issue #186).
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
+    # The gain the record's classification put for the module the hook reaches, so the KL is read on the same
+    # projection the recorded edit ran (issue #508). Nothing here runs the formula issue #144 wrote.
+    input_gains: dict | None = None, input_gain_by_name: dict | None = None,
 ) -> float:
     """first-token KL of a hook-ablated model vs. the base model (layer selection)."""
     device = device or real_device(model)
@@ -167,8 +170,11 @@ def first_token_kl_with_hook(
     # Hooked pass.
     from ..hooks import AblationHook
 
+    # The gains the function is handed have to reach the hook, or the KL is read on a hook that runs the formula
+    # issue #144 wrote while the record names the path the classification read (issue #508).
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
-                        moe_experts=moe_experts).attach()
+                        moe_experts=moe_experts,
+                        input_gains=input_gains, input_gain_by_name=input_gain_by_name).attach()
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
             batch = prompt_set.prompts[start : start + batch_size]
