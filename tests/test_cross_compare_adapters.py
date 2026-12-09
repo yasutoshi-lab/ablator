@@ -81,6 +81,11 @@ def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
     assert conf["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
     parsed = tomllib.loads(record_helper.write_config(tmp_path / "toml", conf, "toml")["path"].read_text(encoding="utf-8"))
     assert parsed["modifiers"][0]["plugin"].endswith(".ARA") and parsed["modifier"]["ARA"]["lora_rank"] == 50
+    # The plugin takes its prompt sets from its own instance table, so the top-level tables alone would leave the
+    # modifier on the datasets its schema defaults to: the objective would have been optimized on prompts the
+    # comparison did not draw.
+    assert parsed["modifier"]["ARA"]["good_prompts"]["dataset"] == pools["good"]["path"]
+    assert parsed["bad_prompts"]["dataset"] == pools["bad"]["path"]
     # The tool's own default names ten benchmark tasks; a row that left them to the default ran tasks the ablator
     # row did not, so the comparison's eval is not the same eval for both.
     assert conf["benchmarks"] == []
