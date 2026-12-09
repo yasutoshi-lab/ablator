@@ -76,6 +76,9 @@ def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
     assert Path(pools["bad"]["path"]).read_text(encoding="utf-8").splitlines() == ["bad prompt"]
     assert conf["n_trials"] == 1 and conf["trial_index"] == 0 and conf["model_action"] == "save"
     assert conf["modifier"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+    # The tool's own default names ten benchmark tasks; a row that left them to the default ran tasks the ablator
+    # row did not, so the comparison's eval is not the same eval for both.
+    assert conf["benchmarks"] == []
 
     other, _ = heretic_adapter.settings_for(settings(modifier="abliteration"), 32, ["b"], ["g"], tmp_path)
     assert other["modifier"] == [{"plugin": "heretic.modifiers.abliteration.Abliteration"}]

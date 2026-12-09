@@ -125,8 +125,9 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
     return {
         "key_names": ("the key names are the ones this tool's settings shape reads, checked against the clone at "
                       "commit cd315cb (issue #138): the model, the dtype list, the seed, the trial count, the "
-                      "prompt-set tables, the modifier plugin table, and the export. A name the adapter invented "
-                      "would leave the tool reading its own default for the value the record claims the adapter put"),
+                      "prompt-set tables, the modifier plugin table, the benchmark list the adapter put empty, and "
+                      "the export. A name the adapter invented would leave the tool reading its own default for "
+                      "the value the record claims the adapter put"),
         "optimizer_settings": (f"the table `modifier.{PLUGIN[args.modifier].rsplit('.', 1)[1]}` carries the values "
                                "the adapter put, and the tool reads that table only for the plugin it loads: a "
                                "field the plugin's own schema does not have is ignored, so a row is read on the "
