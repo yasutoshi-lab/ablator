@@ -652,3 +652,12 @@ def test_a_staged_manifest_masks_a_judge_key(tmp_path):
     run(tmp_path, events=events)
     staged = (tmp_path / "hub_records" / "records" / "manifest.yaml").read_text(encoding="utf-8")
     assert "sk-live-secret-value" not in staged and "two words here" not in staged
+
+
+def test_masked_json_records_parse_whatever_their_strings_hold():
+    """PR #556 review round 25: a string that looks like a field, or a null host, does not break the record."""
+    record = {"note": "password: abc", "hostname": None, "host": "gpu-box", "path": "/home/someone/x", "n": 1}
+    masked, _ = hub_card.redact_record(json.dumps(record), "json")
+    parsed = json.loads(masked)
+    assert parsed["n"] == 1 and parsed["hostname"] is None and parsed["host"] == hub_card.HOST_MARK
+    assert "abc" not in parsed["note"] and "/home/someone" not in masked
