@@ -51,10 +51,11 @@ SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # answers differently on the same task, and the number kept per item is the share over the trials the run made. The
 # version the harness recorded for the agent and the revision the run resolved the dataset to are conditions too,
 # since the same task read by another build of the agent or on another revision of the dataset is not one
-# measurement read twice (issue #91).
+# measurement read twice (issue #91). MMMU Pro's format is one of them, since its formats ask different questions
+# under the same ids (PR #561 review round 6).
 CONDITION_FIELDS = ("model", "model_backend", "model_loading", "set", "tasks", "seed", "generation_budget",
                     "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
-                    "environment", "n_attempts", "dataset", "dataset_ref")
+                    "environment", "n_attempts", "dataset", "dataset_ref", "dataset_format")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
 # its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.

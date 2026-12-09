@@ -577,11 +577,16 @@ def main() -> None:
             # (issue #68, PR #80 review round 3), and the arm's own record names its seed and its budget, so the
             # decision reads the sample the current arm answered, not the last one the loop saw (issue #68, PR #80
             # review rounds 4 and 5; issue #91).
+            # MMMU Pro's format is named for its own task, so a repeat read in another format is not this
+            # comparison's noise (PR #561 review round 6).
+            arm_dir = r.get("_dir")
+            arm_flag = _flag_for(args.no_timestamp, r["arm"])
+            fmt = (read_format(Path(arm_dir), task, arm_flag)
+                   if arm_dir is not None else None)
             noise = null_repeat_record(getattr(args, "noise_record", None), task,
                                        dict(run_conditions(args, r["generation_budget"], tasks,
-                                                          arm_dir=r.get("_dir"),
-                                                          no_timestamp=_flag_for(args.no_timestamp, r["arm"])),
-                                       names=cell.get("_names")))
+                                                          arm_dir=arm_dir, no_timestamp=arm_flag),
+                                       names=cell.get("_names"), **({"dataset_format": fmt} if fmt else {})))
             cell["noise_repeat"] = noise
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold

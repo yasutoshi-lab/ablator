@@ -2182,13 +2182,7 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
     # (issue #92, issue #119).
     snapshot = evalscope_snapshot(arm_dir, benchmark, no_timestamp)
     if snapshot:
-        settings = evalscope_settings(snapshot)
-        # MMMU Pro's formats are different questions under the same ids, so the format the snapshot names is part
-        # of what makes two reads one measurement (PR #561 review round 4).
-        fmt = read_format(arm_dir, benchmark, no_timestamp)
-        if fmt:
-            settings["dataset_format"] = fmt
-        return settings
+        return evalscope_settings(snapshot)
     record = harness_record(arm_dir, no_timestamp)
     if not record:
         return {}

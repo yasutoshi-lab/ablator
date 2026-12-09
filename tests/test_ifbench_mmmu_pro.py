@@ -172,19 +172,13 @@ def test_the_record_names_the_mirror_the_harness_reads():
     assert named["dataset"] == "AI-ModelScope/MMMU_Pro" and named["hf_dataset"] == "MMMU/MMMU_Pro"
 
 
-def test_a_null_repeat_across_mmmu_pro_formats_is_not_one_measurement(tmp_path):
-    """PR #561 review round 4: the format is part of what makes two reads the same measurement."""
-    import importlib
-    import sys
+def test_a_noise_floor_read_in_another_mmmu_pro_format_is_not_this_comparisons(tmp_path):
+    """PR #561 review round 6: the format the repeat names is checked against the format the comparison read."""
+    from ablator.evaluate.noise import conditions_mismatch
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-    nr = importlib.import_module("null_repeat")
-    ten = capability.run_identity(Path(_mmmu_run(tmp_path / "a", "standard (10 options)")), "mmmu_pro")
-    vision = capability.run_identity(Path(_mmmu_run(tmp_path / "b", "vision")), "mmmu_pro")
-    again = capability.run_identity(Path(_mmmu_run(tmp_path / "c", "standard (10 options)")), "mmmu_pro")
-    assert ten["dataset_format"] == "standard (10 options)"
-    assert any(part.startswith("dataset_format") for part in nr.identity_mismatch(ten, vision))
-    assert nr.identity_mismatch(ten, again) == []
+    row = {"conditions": {"tasks": ["mmmu_pro"], "dataset_format": "vision"}}
+    assert conditions_mismatch(row, {"tasks": ["mmmu_pro"], "dataset_format": "standard (10 options)"})
+    assert not conditions_mismatch(row, {"tasks": ["mmmu_pro"], "dataset_format": "vision"})
 
 
 def test_a_null_repeat_reads_the_mmmu_pro_format_even_when_it_is_not_the_first_task(tmp_path):
@@ -221,3 +215,43 @@ def test_a_null_repeat_reads_the_mmmu_pro_format_even_when_it_is_not_the_first_t
     rows = {row["scope"]: row for row in json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))["rows"]}
     assert rows["ifbench"]["n"] == 3
     assert rows["mmmu_pro"]["status"] == "unmeasured" and "format" in rows["mmmu_pro"]["reason"]
+
+
+def test_a_format_mismatch_leaves_the_other_tasks_of_a_repeat_measured(tmp_path):
+    """PR #561 review round 6: with MMMU Pro first, IFBench is still read, and a matching format is named."""
+    import importlib
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    nr = importlib.import_module("null_repeat")
+
+    def side(name, fmt):
+        run = tmp_path / name / "20261209_120000"
+        (run / "reviews" / "m").mkdir(parents=True)
+        for task, field in (("ifbench", "prompt_level_strict"), ("mmmu_pro", "acc")):
+            rows = [{"index": i, "sample_score": {"sample_id": i, "score": {"status": "success",
+                                                                            "value": {field: 1.0}}}}
+                    for i in range(3)]
+            (run / "reviews" / "m" / f"{task}_default.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        (run / "configs").mkdir()
+        snapshot = {"model_id": "m", "seed": 0, "generation_config": {"max_tokens": 1024, "temperature": 0},
+                    "dataset_args": {"mmmu_pro": {"extra_params": {"dataset_format": fmt}}}}
+        (run / "configs" / "task_config.yaml").write_text(yaml.safe_dump(snapshot), encoding="utf-8")
+        return str(tmp_path / name)
+
+    for second, measured in (("vision", False), ("standard (10 options)", True)):
+        out = tmp_path / f"{measured}.json"
+        saved = sys.argv
+        sys.argv = ["null_repeat.py", "--per-item-first", side(f"a{measured}", "standard (10 options)"),
+                    "--per-item-second", side(f"b{measured}", second), "--tasks", "mmmu_pro,ifbench",
+                    "--out", str(out)]
+        try:
+            nr.main()
+        finally:
+            sys.argv = saved
+        rows = {row["scope"]: row for row in json.loads(out.read_text(encoding="utf-8"))["rows"]}
+        assert rows["ifbench"]["n"] == 3
+        assert (rows["mmmu_pro"]["status"] != "unmeasured") is measured
+        if measured:
+            assert rows["mmmu_pro"]["conditions"]["dataset_format"] == "standard (10 options)"
