@@ -13,6 +13,8 @@ itself make two readings different.
 from __future__ import annotations
 
 import platform
+import subprocess
+from pathlib import Path
 from typing import Any
 
 from . import __version__
@@ -20,7 +22,9 @@ from . import __version__
 # The CUDA build torch runs on and the vLLM version decide the kernels a judge or a generation reads through, so a
 # difference there is two readings (issue #291).
 CHANGES_THE_READING = ("torch", "torch_cuda", "cuda_available", "gpu", "gpu_count", "transformers", "vllm")
-NAMES_ONLY = ("python", "ablator", "lm_eval")
+# The commit, the OS, the CPU and the driver name the machine a card reports, and a difference there does not by
+# itself make two readings different (issue #547).
+NAMES_ONLY = ("python", "ablator", "lm_eval", "ablator_commit", "os", "cpu", "gpu_driver")
 SEVERITIES = ("changes_the_reading", "names_only", "same", "not_judged")
 
 
@@ -62,7 +66,75 @@ def collect() -> dict[str, Any]:
         info["vllm"] = str(metadata.version("vllm"))
     except metadata.PackageNotFoundError:
         info["vllm"] = "not-installed"
+    info["ablator_commit"] = ablator_commit()
+    info["os"] = os_name()
+    info["cpu"] = cpu_name()
+    info["gpu_driver"] = gpu_driver() if info["cuda_available"] else "no-gpu"
     return info
+
+
+def _run(command: list[str]) -> str | None:
+    """The first line a command printed, or None when it could not be run or answered nothing.
+
+    A command that fails in any way names nothing: what the machine is called does not decide whether a run goes
+    ahead.
+    """
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, check=False, timeout=10)
+    except Exception:  # noqa: BLE001
+        return None
+    line = proc.stdout.strip().splitlines()[0].strip() if proc.returncode == 0 and proc.stdout.strip() else ""
+    return line or None
+
+
+def ablator_commit() -> str:
+    """The commit of the checkout this ablator runs from (issue #547).
+
+    A run is made from main, and the card names this commit as the version the weights were made with. The
+    package version alone does not name the code, since it is not bumped on every merge. An install that is not a
+    git checkout names no commit.
+
+    git finds the repository by walking up from the package, so an install inside another project's checkout
+    would find that project. The commit is named only when that repository is ablator's own: it tracks this
+    package at `src/ablator` (PR #556 review round 8).
+    """
+    package = Path(__file__).resolve().parent
+    top = _run(["git", "-C", str(package), "rev-parse", "--show-toplevel"])
+    if not top or Path(top).resolve() / "src" / "ablator" != package:
+        return "unknown"
+    if not _run(["git", "-C", str(package), "ls-files", "--error-unmatch", "__init__.py"]):
+        return "unknown"
+    return _run(["git", "-C", str(package), "rev-parse", "HEAD"]) or "unknown"
+
+
+def os_name(release: Path = Path("/etc/os-release")) -> str:
+    """The OS as its release file names it, such as `Ubuntu 24.04.5 LTS` (issue #547).
+
+    The kernel version is left out: the card names the OS at the level a reader installs.
+    """
+    try:
+        for line in release.read_text(encoding="utf-8").splitlines():
+            if line.startswith("PRETTY_NAME="):
+                return line.split("=", 1)[1].strip().strip('"') or "unknown"
+    except OSError:
+        pass
+    return f"{platform.system()} {platform.release()}".strip() or "unknown"
+
+
+def cpu_name(cpuinfo: Path = Path("/proc/cpuinfo")) -> str:
+    """The CPU model the kernel names, or what the platform module answers off Linux (issue #547)."""
+    try:
+        for line in cpuinfo.read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip() or "unknown"
+    except OSError:
+        pass
+    return platform.processor() or "unknown"
+
+
+def gpu_driver() -> str:
+    """The NVIDIA driver version nvidia-smi answers, or `unknown` when it answers nothing (issue #547)."""
+    return _run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"]) or "unknown"
 
 
 def diff(original: dict[str, Any], reproduced: dict[str, Any]) -> dict[str, Any]:

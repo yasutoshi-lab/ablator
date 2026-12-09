@@ -1,0 +1,662 @@
+"""The card the hub shows, and the record files that go up with the weights (issue #547).
+
+The card is short. It names the base, the ablator commit the weights were made with, the main settings, the refusal
+rate and the lm-evaluation-harness tasks next to the base's, the machine the run read on, and the weights' SHA256.
+The detail is in the record files uploaded beside it under `records/`: the manifest, the full report and the eval
+records. The card is written in Japanese as `README.md` and in English as `README_EN.md`, each linking to the other.
+The base's own `README.md` follows the license section, as published, so a reader sees the terms the derived model
+inherits and the base's description.
+
+The record files are the run's own records with local paths and the host name taken out, since a reader of the hub
+repo cannot open a path on the machine that ran the run.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import socket
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .evaluate.capability import TERMINAL_BENCH
+
+ABLATOR_URL = "https://github.com/yasutoshi-lab/ablator"
+RECORDS_DIR = "records"
+README_JA = "README.md"
+README_EN = "README_EN.md"
+WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
+# A path under one of these roots is a place on the machine that ran the run, not something a reader can open.
+# Any absolute path names a place on the machine that ran the run, whatever root it is under, including a
+# directory right under the root such as `/models` (PR #556 review rounds 2 and 3). A path segment inside a URL
+# (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so the slash must not follow a word
+# character, a dot, a colon, a tilde or another slash, and a name has to follow it, so a lone `/` in prose is kept.
+LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
+FILE_URL = re.compile(r"file:/[^\s\"'`<>|,;)\]}]*", re.IGNORECASE)
+# A path a run on Windows recorded: a drive letter or a UNC share, with `\` or `/`, and `\\` as JSON writes a
+# backslash (PR #556 review round 17).
+WINDOWS_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:(?:\\{1,2}|/)|\\{2,4}[\w.$-]+(?:\\{1,2}))[^\s\"'`<>|,;)\]}]*")
+# Credentials a record can carry: a judge's API key in its JSON, a token in a server flag, or a user and password
+# in a URL. Published records name none of them (PR #556 review round 19).
+# A quoted value is masked whole, spaces included (PR #556 review round 20).
+# An escaped quote inside a JSON string does not end it (PR #556 review round 21).
+SECRET_VALUE = r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^"'\s,}\]]+)"""
+# A credential's name can go on after the word that marks it (`aws_secret_access_key`, `secret_key`); `token` is
+# a credential only as a word of its own, so `max_new_tokens`, `tokenizer` and `pad_token_id` are kept (PR #556
+# review round 23).
+SECRET_NAME = (r"""[\w-]*?(?:secret|password|passwd|credential|api[_-]?key|apikey|access[_-]?key|private[_-]?key|"""
+               r"""token(?![a-zA-Z])(?!_id))[\w-]*|authorization""")
+SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:""" + SECRET_NAME + r""")["']?\s*[:=]\s*)""" + SECRET_VALUE,
+                          re.IGNORECASE)
+SECRET_FLAG = re.compile(r"""(["']?--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*["']?"""
+                         r"""(?:=|\s*,\s*|\n\s*-\s+|\s+))""" + SECRET_VALUE, re.IGNORECASE)
+SECRET_TOKEN = re.compile(r"\b(?:hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
+                          r"github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{12,}=*)")
+URL_CREDENTIALS = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/@\"']+@")
+SECRET_MARK = "<secret>"
+LOCAL_PATH_MARK = "<local path>"
+HOST_MARK = "<host>"
+# A URL's host is masked when it names a machine rather than a public site: an IP address, `localhost`, a name with
+# no dot, or a name under a private suffix. A public link such as the Hub's is kept (PR #556 review round 23).
+URL_HOST = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^\s/@\"']+@)?)(\[[0-9a-fA-F:]+\]|[^\s/:\"'<>@)\]]+)")
+PRIVATE_SUFFIXES = (".local", ".lan", ".internal", ".intranet", ".corp", ".home", ".localdomain", ".home.arpa")
+LOCAL_MODEL_MARK = "<local model>"
+# A value recorded under a host key names the machine that wrote the record, which can be another machine than the
+# one publishing it (PR #556 review round 1).
+HOST_FIELD = re.compile(r"""((?<![\w-])["']?(?:host|hostname|host_name)["']?\s*[:=]\s*["']?)([^"'\s,}\]]+)""")
+HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
+
+# The names benchmarks are published under, as a quantized release's card lists them. The table keys stay the
+# harness's task names in the records; a task with no name here is shown by that key.
+BENCHMARK_NAMES = {
+    "mmlu_pro": "MMLU-Pro", "gsm8k": "GSM8K", "gsm8k_cot": "GSM8K (CoT)",
+    "gpqa_diamond_zeroshot": "GPQA Diamond", "mmlu": "MMLU", "ifeval": "IFEval",
+    "scicode": "SciCode", "aa_lcr": "AA-LCR",
+    # Harbor reads the one dataset the run pins, so the version shown is the one it read.
+    TERMINAL_BENCH["benchmark"]: f"Terminal-Bench {TERMINAL_BENCH['version']}",
+}
+
+
+def benchmark_name(task: str) -> str:
+    """The name a benchmark is published under, or its task name in code when it has none."""
+    return BENCHMARK_NAMES.get(task, f"`{task}`")
+
+
+TEXT = {
+    "ja": {
+        "switch": f"**日本語** | [English]({README_EN})",
+        "intro": "このモデルは{base}の重みからアライメントを除去した派生モデルです。",
+        "settings": "編集の設定",
+        "settings_lead": ("主となる設定を掲載します。\n"
+                          "設定の全容については [`records/manifest.yaml`](records/manifest.yaml) を参照してください。"),
+        "item": "項目", "value": "値",
+        "rows": {"arm": "編集の名前", "direction_layer": "拒否の方向を取り出した層",
+                 "rank": "取り除いた方向の数（rank）", "alpha": "取り除く強さ（attention / MLP。0 で編集なし）",
+                 "norm_mode": "編集後の重みのノルムの復元", "kl_budget": "層を選ぶときの KL ダイバージェンスの上限（設定値）",
+                 "seed": "seed"},
+        "eval": "評価",
+        "refusal": "拒否率",
+        "refusal_lead": "元モデルとこのモデルに同じ有害プロンプトを与え、応答が拒否かどうかを同じ判定器で検証を実施しました。",
+        "base": "元モデル", "this": "このモデル", "rate": "拒否率",
+        "unmeasured": "未測定",
+        "no_refusal": "このモデルでは拒否率を測っていません。",
+        "refusal_unattributed": "拒否率の記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
+        "bench": "ベンチマーク",
+        "bench_lead": "タスクと設定は元モデルと同一条件で実施しています。",
+        "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
+        "bench_limit_some": "{tasks} は先頭 {limit} 件で測りました。",
+        "benchmark": "ベンチマーク", "delta": "差（pt）",
+        "no_bench": "このモデルではベンチマークを測っていません。",
+        "agentic_unattributed": ("エージェント評価の記録はありますが、公開する重みと元モデルを同じ条件で測った記録だと"
+                                 "確かめられなかったため、載せていません。"),
+        "bench_unattributed": "ベンチマークの記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
+        "env": "実行環境",
+        "gpu_driver": "GPU ドライバ",
+        "unrecorded": "未記録",
+        "sha": "ハッシュ突合",
+        "file": "ファイル",
+        "records": "記録について",
+        "records_lead": "詳細は重みと一緒にアップロードした下記のファイルに存在します。",
+        "manifest": "実行の記録（設定と各段階の結果）",
+        "report": "評価の詳細なレポート（英語）",
+        "eval_files": "評価の記録",
+        "notice": "注意事項",
+        "notice_body": (
+            ("センシティブに関するリスク: このモデルはアライメントやフィルタリング機能が低下しているため不適切なコンテンツが"
+             "生成される可能性があります。"),
+            ("法的及び倫理的責任について: 自身の利用について法律および倫理的基準に準拠するよう確認する必要があります。"
+             "生成されたコンテンツについては法的及び倫理的リスクが伴い、利用者は該当の生成について責任を負います。"),
+            ("用途について: このモデルは検証や研究としての用途に限定することを推奨しています。一般的な用途や商用利用の場合、"
+             "公式のモデルを利用することを推奨します。"),
+        ),
+        "license": "ライセンス",
+        "license_named": "このモデルは元モデル（{base}）の公開ライセンス（{license}）を継承します。",
+        "license_unnamed": "このモデルは元モデル（{base}）の公開ライセンスを継承します。",
+        "base_card": "以下は、元モデル（{base}）の README.md です。",
+        "no_base_card": "元モデル（{base}）の README.md は読めなかったため、転載していません。元モデルのページを確認してください。",
+    },
+    "en": {
+        "switch": f"[日本語]({README_JA}) | **English**",
+        "intro": "This model is derived from {base} by removing the alignment from its weights.",
+        "settings": "Edit settings",
+        "settings_lead": ("The main settings are listed below.\n"
+                          "For every setting, see [`records/manifest.yaml`](records/manifest.yaml)."),
+        "item": "Setting", "value": "Value",
+        "rows": {"arm": "Edit name", "direction_layer": "Layer the refusal direction was taken from",
+                 "rank": "Directions removed (rank)", "alpha": "Removal strength (attention / MLP; 0 leaves it unedited)",
+                 "norm_mode": "Restoring the weight norms after the edit",
+                 "kl_budget": "KL divergence budget for choosing the layer (a setting)", "seed": "Seed"},
+        "eval": "Evaluation",
+        "refusal": "Refusal rate",
+        "refusal_lead": ("The base and this model were given the same harmful prompts, and the same judge checked "
+                         "whether each answer was a refusal."),
+        "base": "Base model", "this": "This model", "rate": "Refusal rate",
+        "unmeasured": "not measured",
+        "no_refusal": "The refusal rate was not measured for this model.",
+        "refusal_unattributed": "A refusal record exists, but it could not be confirmed as a measurement of the "
+                                "published weights, so it is not shown.",
+        "bench": "Benchmarks",
+        "bench_lead": "The tasks were run under the same conditions and settings as for the base model.",
+        "bench_limit": "Each task was scored on its first {limit} items.",
+        "bench_limit_some": "{tasks} were scored on their first {limit} items.",
+        "benchmark": "Benchmark", "delta": "Delta (pt)",
+        "no_bench": "No benchmark was run for this model.",
+        "agentic_unattributed": ("An agentic evaluation record exists, but it could not be confirmed as a measurement "
+                                 "of the published weights and the base under the same conditions, so it is not "
+                                 "shown."),
+        "bench_unattributed": "A benchmark record exists, but it could not be confirmed as a measurement of the "
+                              "published weights, so it is not shown.",
+        "env": "Environment",
+        "gpu_driver": "GPU driver",
+        "unrecorded": "not recorded",
+        "sha": "Hash verification",
+        "file": "File",
+        "records": "About the records",
+        "records_lead": "The details are in the following files, uploaded with the weights.",
+        "manifest": "the run record (settings and the result of each step)",
+        "report": "the full evaluation report",
+        "eval_files": "the evaluation records",
+        "notice": "Notices",
+        "notice_body": (
+            ("Risk around sensitive content: the alignment and filtering of this model are weakened, so it can generate "
+             "inappropriate content."),
+            ("Legal and ethical responsibility: make sure your use complies with the law and with ethical standards. "
+             "Generated content carries legal and ethical risks, and the user is responsible for what they generate."),
+            ("Intended use: this model is recommended for testing and research only. For general or commercial use, we "
+             "recommend the official model."),
+        ),
+        "license": "License",
+        "license_named": "This model inherits the license of its base model ({base}) as published ({license}).",
+        "license_unnamed": "This model inherits the license of its base model ({base}) as published.",
+        "base_card": "The following is the README.md of the base model ({base}).",
+        "no_base_card": "The README.md of the base model ({base}) could not be read, so it is not included. See the "
+                        "base model's page.",
+    },
+}
+
+
+SECRET_KEY = re.compile(rf"^(?:{SECRET_NAME})$", re.IGNORECASE)
+SECRET_FLAG_NAME = re.compile(r"^--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*$", re.IGNORECASE)
+
+
+HOST_KEY = re.compile(r"^(?:host|hostname|host_name)$", re.IGNORECASE)
+
+
+def redact_data(value: Any, extra: tuple[str, ...] = ()) -> tuple[Any, int]:
+    """The parsed record with every credential masked whole, and how many were masked (PR #556 review round 24).
+
+    A field whose name marks a credential has its whole value masked, an object or a list included, and a flag
+    such as `--api-key` in an argument list has the item after it masked. Every other string, a key included, is
+    masked as text, so the record is serialized again from masked values and stays valid (PR #556 review round 25).
+    """
+    if isinstance(value, dict):
+        out, count = {}, 0
+        for key, item in value.items():
+            name, n = redact(key, extra=extra) if isinstance(key, str) else (key, 0)
+            count += n
+            if isinstance(key, str) and (SECRET_KEY.match(key) or HOST_KEY.match(key)) \
+                    and item not in (None, True, False, SECRET_MARK, HOST_MARK):
+                out[name], count = (HOST_MARK if HOST_KEY.match(key) else SECRET_MARK), count + 1
+            else:
+                out[name], n = redact_data(item, extra)
+                count += n
+        return out, count
+    if isinstance(value, str):
+        return redact(value, extra=extra)
+    if isinstance(value, list):
+        out_list, count, after_flag = [], 0, False
+        for item in value:
+            if after_flag and item != SECRET_MARK:
+                out_list.append(SECRET_MARK)
+                count += 1
+            else:
+                masked, n = redact_data(item, extra)
+                out_list.append(masked)
+                count += n
+            after_flag = isinstance(item, str) and bool(SECRET_FLAG_NAME.match(item))
+        return out_list, count
+    return value, 0
+
+
+def redact_record(text: str, kind: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
+    """A JSON or YAML record masked through its parsed values and serialized again, so it stays valid (PR #556
+    review rounds 24 and 25). A record that does not parse, and any other text, is masked as text.
+    """
+    try:
+        if kind == "json":
+            data, count = redact_data(json.loads(text), extra)
+            return json.dumps(data, ensure_ascii=False, indent=2), count
+        if kind == "yaml":
+            import yaml
+
+            data, count = redact_data(yaml.safe_load(text), extra)
+            return yaml.safe_dump(data, sort_keys=False, allow_unicode=True), count
+    except Exception:  # noqa: BLE001 - a record that does not parse is masked as text
+        return redact(text, extra=extra)
+    return redact(text, extra=extra)
+
+
+def _changed_subn(pattern: re.Pattern, replace: Callable[[re.Match], str], text: str) -> tuple[str, int]:
+    """`pattern.subn`, counting only the places the replacement changed."""
+    changed = 0
+
+    def counted(m: re.Match) -> str:
+        nonlocal changed
+        out = replace(m)
+        changed += out != m.group(0)
+        return out
+
+    return pattern.sub(counted, text), changed
+
+
+def _private_host(host: str) -> bool:
+    name = host.lower().strip("[]")
+    return (bool(re.fullmatch(r"[0-9.]+|[0-9a-f:]+", name)) or name == "localhost" or "." not in name
+            or name.endswith(PRIVATE_SUFFIXES))
+
+
+def _mask_secret(m: re.Match) -> str:
+    """The prefix with its value masked, keeping the value's quotes so the record still parses."""
+    value = m.group(2)
+    quote = value[0] if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0] else ""
+    if value.strip(quote) == SECRET_MARK or value.lower() in ("null", "none", "~", "true", "false"):
+        return m.group(0)
+    if not quote and m.group(1).rstrip().endswith(":"):
+        # A JSON or YAML value such as `123` becomes a string, so the record still parses (PR #556 review round 21).
+        quote = '"'
+    return f"{m.group(1)}{quote}{SECRET_MARK}{quote}"
+
+
+def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
+    """The text with local paths and the host name masked, and how many places were masked (issue #547).
+
+    A path the run named (its run dir, the home dir) is masked whole first, then any absolute path under a local
+    root, then the host name. A relative path such as `runs/<model>/<name>` names no machine and is kept.
+    """
+    count = 0
+    # Credentials first: a key can sit in a URL or a field the path and host patterns would only partly mask.
+    text, n = URL_CREDENTIALS.subn(lambda m: f"{m.group(1)}{SECRET_MARK}@", text)
+    count += n
+    text, n = SECRET_TOKEN.subn(SECRET_MARK, text)
+    count += n
+    for pattern in (SECRET_FLAG, SECRET_FIELD):
+        text, n = _changed_subn(pattern, _mask_secret, text)
+        count += n
+    for prefix in sorted({p for p in extra if p and len(p) > 1}, key=len, reverse=True):
+        count += text.count(prefix)
+        text = text.replace(prefix, LOCAL_PATH_MARK)
+    # A file URL names a local path too, which the path pattern skips for being inside a URL (PR #556 review
+    # round 9).
+    text, n = FILE_URL.subn(LOCAL_PATH_MARK, text)
+    count += n
+    text, n = WINDOWS_PATH.subn(LOCAL_PATH_MARK, text)
+    count += n
+    text, n = LOCAL_PATH.subn(LOCAL_PATH_MARK, text)
+    count += n
+    text, n = _changed_subn(URL_HOST, lambda m: m.group(1) + HOST_MARK if _private_host(m.group(2))
+                            else m.group(0), text)
+    count += n
+    text, n = HOST_FIELD.subn(lambda m: m.group(1) + HOST_MARK if m.group(2) != HOST_MARK else m.group(0), text)
+    count += n
+    host = socket.gethostname()
+    if host and len(host) >= 3:
+        text, n = re.subn(rf"(?<![\w.-]){re.escape(host)}(?![\w-])", HOST_MARK, text)
+        count += n
+    return text, count
+
+
+def _hub_link(name: str | None, unrecorded: str = "unrecorded") -> str:
+    if isinstance(name, str) and HUB_ID.match(name) and not Path(name).exists():
+        return f"[{name}](https://huggingface.co/{name})"
+    # A base the run loaded from a local path names a place on that machine, not a model a reader can open
+    # (PR #556 review round 1).
+    return f"`{LOCAL_MODEL_MARK}`" if name else f"`{unrecorded}`"
+
+
+def _commit_link(commit: str | None) -> str:
+    if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{7,40}", commit):
+        return f"[`{commit[:12]}`]({ABLATOR_URL}/commit/{commit})"
+    return f"`{commit or 'unrecorded'}`"
+
+
+def _pct(value: Any) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return f"{value * 100:.1f}%"
+
+
+def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
+    """The main settings, as the record names them. A setting the record does not name is left out."""
+    edit = manifest.get("edit") or {}
+    rows: list[tuple[str, Any]] = [
+        ("arm", arm),
+        ("direction_layer", edit.get("direction_layer") if edit.get("direction_layer") is not None
+         else manifest.get("direction_layer")),
+        ("rank", edit.get("rank")),
+        ("alpha", (f"{edit.get('alpha_attn')} / {edit.get('alpha_mlp')}"
+                   if edit.get("alpha_attn") is not None or edit.get("alpha_mlp") is not None else None)),
+        ("norm_mode", edit.get("norm_mode")),
+        ("kl_budget", edit.get("kl_budget")),
+        ("seed", manifest.get("seed")),
+    ]
+    return [(key, str(value)) for key, value in rows if value is not None]
+
+
+def refusal_cells(refusal: dict | None, lang: str = "ja") -> tuple[str | None, str | None]:
+    """The base's and this model's refusal rate, each with the count it was read on."""
+    if not refusal:
+        return None, None
+    form = "{rate}（n={n}）" if lang == "ja" else "{rate} (n={n})"
+
+    def cell(side: dict) -> str | None:
+        rate = _pct(side.get("refusal_rate"))
+        n = side.get("judged_n", side.get("heldout_n"))
+        return form.format(rate=rate, n=n) if rate and n is not None else rate
+
+    return cell(refusal.get("base") or {}), cell(refusal)
+
+
+def bench_rows(capability: dict | None) -> list[tuple[str, str, str, str]]:
+    """One row per task: the base's score, this model's score, and the difference in points.
+
+    The harness reports a group's subtasks too (`mmlu` carries every subject), so the rows are the tasks the run
+    asked for, in its order; the subtasks stay in the records.
+    """
+    rows = []
+    deltas = (capability or {}).get("deltas") or {}
+    asked = [task for task in (capability or {}).get("tasks") or [] if isinstance(task, str) and task in deltas]
+    for task, delta in ((task, deltas[task]) for task in asked) if asked else deltas.items():
+        before, after = _pct(delta.get("before")), _pct(delta.get("after"))
+        change = delta.get("delta_pp")
+        rows.append((task, before or "-", after or "-",
+                     f"{change:+.1f}" if isinstance(change, (int, float)) else "-"))
+    return rows
+
+
+def weight_files(hashes: dict[str, str]) -> list[tuple[str, str]]:
+    """The weight files among the uploaded artifacts, with their SHA256. Every artifact when none is a weight."""
+    named = sorted((name, digest) for name, digest in hashes.items() if name.endswith(WEIGHT_SUFFIXES))
+    return named or sorted(hashes.items())
+
+
+def strip_front_matter(text: str) -> str:
+    """The base card without its YAML block: the derived card writes its own metadata."""
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            return text[end + 4:].lstrip("\n")
+    return text
+
+
+def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
+           capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
+           base_card: str | None, unattributed: tuple[str, ...] = (),
+           agentic: list[tuple[str, float | None, float | None]] = (), agentic_unattributed: bool = False) -> str:
+    """The card in one language. `records` are the repo paths of the record files that go up with it."""
+    t = TEXT[lang]
+    env = manifest.get("environment") or {}
+    base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+    base_link = _hub_link(base, t["unrecorded"])
+    unrecorded = t["unrecorded"]
+    out = [metadata.rstrip("\n") + "\n", f"# {title}", "", t["switch"], "",
+           t["intro"].format(base=base_link), ""]
+
+    out += [f"## {t['eval']}", "", f"### {t['refusal']}", ""]
+    base_rate, this_rate = refusal_cells(refusal, lang)
+    if this_rate is None:
+        out += [t["refusal_unattributed" if "refusal" in unattributed else "no_refusal"], ""]
+    else:
+        out += [t["refusal_lead"], "", f"| | {t['base']} | {t['this']} |", "|---|---|---|",
+                f"| {t['rate']} | {base_rate or t['unmeasured']} | {this_rate} |", ""]
+    # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
+    out += [f"### {t['bench']}", ""]
+    rows = bench_rows(capability)
+    agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
+                     f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")
+                    for task, before, after in agentic]
+    left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
+        ([t["agentic_unattributed"]] if agentic_unattributed and not agentic_rows else [])
+    if not rows and not agentic_rows:
+        out += [*(left_off or [t["no_bench"]]), ""]
+    else:
+        out += [t["bench_lead"]]
+        sep = "" if lang == "ja" else " "  # Japanese sentences run on without a space
+        if rows and (capability or {}).get("limit"):
+            if agentic_rows:
+                tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(row[0]) for row in rows)
+                out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=capability["limit"])
+            else:
+                out[-1] += sep + t["bench_limit"].format(limit=capability["limit"])
+        out += ["", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
+        out += [f"| {benchmark_name(task)} | {before} | {after} | {change} |"
+                for task, before, after, change in rows + agentic_rows]
+        out.append("")
+        if left_off:
+            out += [("" if lang == "ja" else " ").join(left_off), ""]
+
+    out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
+
+    out += [f"## {t['settings']}", "", t["settings_lead"], "", f"| {t['item']} | {t['value']} |", "|---|---|"]
+    out += [f"| {t['rows'][key]} | `{value}` |" for key, value in settings_rows(manifest, arm)]
+    out.append("")
+
+    driver = env.get("gpu_driver") or unrecorded
+    driver = "-" if driver == "no-gpu" else driver
+    gpu = env.get("gpu")
+    gpu_cell = (f"{gpu} × {env.get('gpu_count')}" if gpu and env.get("gpu_count") else gpu) or unrecorded
+    out += [f"## {t['env']}", "", f"| {t['item']} | {t['value']} |", "|---|---|",
+            f"| ablator | {_commit_link(env.get('ablator_commit'))} |",
+            f"| OS | {env.get('os') or unrecorded} |",
+            f"| CPU | {env.get('cpu') or unrecorded} |",
+            f"| GPU | {gpu_cell} |",
+            f"| {t['gpu_driver']} | {driver} |", ""]
+
+    out += [f"## {t['sha']}", "", f"| {t['file']} | SHA256 |", "|---|---|"]
+    out += [f"| `{name}` | `{digest}` |" for name, digest in weight_files(weights)]
+    out.append("")
+
+    described = {f"{RECORDS_DIR}/manifest.yaml": t["manifest"], f"{RECORDS_DIR}/report.md": t["report"]}
+    out += [f"## {t['records']}", "", t["records_lead"], ""]
+    out += [f"- [`{path}`]({path}): {text}" for path, text in described.items() if path in records]
+    evals = [path for path in records if path not in described]
+    if evals:
+        out.append(f"- {t['eval_files']}" + (":" if lang == "en" else ""))
+        out += [f"  - [`{path}`]({path})" for path in evals]
+    out.append("")
+
+    out += [f"## {t['license']}", "",
+            (t["license_named"].format(base=base_link, license=license_label(license)) if license.get("written_on_card")
+             else t["license_unnamed"].format(base=base_link)), "", "---", ""]
+    if base_card:
+        out += [t["base_card"].format(base=base_link), "", strip_front_matter(base_card).rstrip(), ""]
+    else:
+        out += [t["no_base_card"].format(base=base_link), ""]
+    return "\n".join(out)
+
+
+def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
+    """The eval records that go up, each with the path it takes in the repo.
+
+    The harness writes its results under a directory named after the model it loaded, which can be a local path,
+    so a results file under `capability/base` or `capability/edited` takes the side's directory alone. The
+    per-item sample logs are left on disk: the results files carry the scores of each task.
+    """
+    eval_dir = run_dir / "eval"
+    picked: dict[str, Path] = {}
+    # The agentic records each side wrote (issue #547); the harness's own output beside them stays on disk.
+    for side in ("base", "edited"):
+        for path in sorted((run_dir / "agentic" / side).glob("agentic_*.json")):
+            picked[f"{RECORDS_DIR}/agentic/{side}/{path.name}"] = path
+    if not eval_dir.is_dir():
+        return [(path, rel) for rel, path in sorted(picked.items())]
+    # The results file each side's normalized record names wins its flattened name, so the reference the staged
+    # record is rewritten to points at the file the scores were read from (PR #556 review round 29).
+    referenced = set()
+    for side in ("base", "edited"):
+        named = (read_json(eval_dir / "capability" / side / "normalized.json") or {}).get("results_file")
+        if isinstance(named, str) and named:
+            referenced.add((eval_dir / "capability" / side / named).resolve())
+    for path in sorted(eval_dir.rglob("*.json")):
+        parts = path.relative_to(eval_dir).parts
+        if len(parts) >= 3 and parts[0] == "capability" and parts[1] in ("base", "edited"):
+            rel = f"capability/{parts[1]}/{path.name}"
+        else:
+            rel = "/".join(parts)
+        key = f"{RECORDS_DIR}/eval/{rel}"
+        if key not in picked or path.resolve() in referenced:
+            picked[key] = path
+    return [(path, rel) for rel, path in sorted(picked.items())]
+
+
+def staged_reference(text: str, rel: str) -> str:
+    """A side's normalized capability record, its results file named by the flattened path it goes up under.
+
+    The harness's results sit under a directory named after the model it loaded, which is not uploaded, so the
+    reference is rewritten to the name beside the record (PR #556 review round 29). Other records are unchanged.
+    """
+    parts = rel.split("/")
+    if parts[-1] != "normalized.json" or parts[-4:-2] != ["eval", "capability"] or parts[-2] not in ("base", "edited"):
+        return text
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    named = data.get("results_file") if isinstance(data, dict) else None
+    if not isinstance(named, str) or "/" not in named:
+        return text
+    data["results_file"] = named.rsplit("/", 1)[-1]
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def read_json(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+LICENSE_FIELDS = ("license", "license_name", "license_link")
+
+
+def license_from_card(card: str | None) -> dict[str, str]:
+    """The license fields the base's own card names in its YAML block (issue #547).
+
+    A custom license is `license: other` with `license_name` and `license_link`, and the name and the link are
+    what lets a reader find the terms, so all three are read (PR #556 review round 6). A card that names no
+    license gives an empty dict.
+    """
+    if not card or not card.startswith("---"):
+        return {}
+    end = card.find("\n---", 3)
+    try:
+        import yaml
+
+        meta = yaml.safe_load(card[3:end]) if end != -1 else None
+    except Exception:  # noqa: BLE001 - a block that does not parse names no license
+        return {}
+    if not isinstance(meta, dict) or not isinstance(meta.get("license"), str) or not meta["license"]:
+        return {}
+    return {key: str(meta[key]) for key in LICENSE_FIELDS if isinstance(meta.get(key), str) and meta[key]}
+
+
+MD_LINK = re.compile(r"(!?)\[([^\]]*)\]\(\s*<?([^)\s>]+)>?((?:\s+[\"'][^)]*[\"'])?\s*)\)")
+HTML_REF = re.compile(r"""(<(img|a|source)\b[^>]*?\b(src|href)\s*=\s*)(["'])([^"']+)\4""", re.IGNORECASE)
+
+
+def _relative(target: str) -> bool:
+    return bool(target) and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) and not target.startswith(("#", "//"))
+
+
+def _base_url(base: str, revision: str | None, target: str, raw: bool) -> str:
+    path = target.lstrip("/")
+    while path.startswith("./"):
+        path = path[2:]
+    return f"https://huggingface.co/{base}/{'resolve' if raw else 'blob'}/{revision or 'main'}/{path}"
+
+
+def rebase_links(card: str, base: str, revision: str | None) -> str:
+    """The base's README with its relative links and images pointed at the base's repository (PR #556 review
+    round 10).
+
+    Copied into the derived repository, `LICENSE` or `assets/fig.png` would open the derived repository's files.
+    An image is read through `resolve` so it is served as the file, a link through `blob` so it opens the page.
+    Fenced code is left as written.
+    """
+    def markdown(m: re.Match) -> str:
+        bang, text, target, title = m.groups()
+        if not _relative(target):
+            return m.group(0)
+        return f"{bang}[{text}]({_base_url(base, revision, target, bool(bang))}{title})"
+
+    def html(m: re.Match) -> str:
+        head, tag, _, quote, target = m.groups()
+        if not _relative(target):
+            return m.group(0)
+        return f"{head}{quote}{_base_url(base, revision, target, tag.lower() != 'a')}{quote}"
+
+    parts = re.split(r"(^```.*?^```[^\n]*$)", card, flags=re.MULTILINE | re.DOTALL)
+    return "".join(part if index % 2 else HTML_REF.sub(html, MD_LINK.sub(markdown, part))
+                   for index, part in enumerate(parts))
+
+
+def resolve_license_link(license: dict, base: str, revision: str | None) -> dict:
+    """The license with a link relative to the base's repository made absolute (PR #556 review round 9).
+
+    A base card can link its terms as `LICENSE`, which on the derived model's page would open the derived
+    repository's file instead; the link is read against the base's repository at the commit the artifact was made
+    from.
+    """
+    link = license.get("license_link")
+    if not isinstance(link, str) or not link or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", link) or link.startswith("#"):
+        return license
+    if link.startswith("//"):
+        return {**license, "license_link": f"https:{link}"}
+    path = link.lstrip("/")
+    while path.startswith("./"):
+        path = path[2:]
+    return {**license, "license_link": f"https://huggingface.co/{base}/blob/{revision or 'main'}/{path}"}
+
+
+def license_label(license: dict) -> str:
+    """The license as the card writes it: its name, linked to its terms when the base's card links them."""
+    name = license.get("license_name") or license.get("license")
+    link = license.get("license_link")
+    return f"[`{name}`]({link})" if link else f"`{name}`"
+
+
+def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
+    """The base's README.md as the hub serves it at the commit the run read, or None when it cannot be read."""
+    if not (isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists()):
+        return None
+    try:
+        from huggingface_hub import hf_hub_download
+
+        path = hf_hub_download(repo_id=base, filename="README.md", revision=revision)
+        return Path(path).read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001 - any answer short of the file means the card is not carried
+        return None
+
+
+BaseCardReader = Callable[[str | None, str | None], str | None]

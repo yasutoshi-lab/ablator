@@ -171,6 +171,13 @@ uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> 
     --tasks terminal_bench --noise-record <null repeat record>
 ```
 
+Hub のカードのベンチマークの表にエージェント評価の値を載せるには、同じ run dir で `--side base` と `--side edited` の 2 回を、同じ設定で実行します。
+`--side` を使えるのは、スコアを記録に書く `evalscope` と `harbor` の runner だけです。
+`--side base` では `--model` に元モデルを、`--side edited` では `--model` に `$RUN/artifacts` を指定します。
+`--side base` のサーバーは、重みを作ったときの元モデルの commit を `--revision` で指定して起動し、`--server-args` にもその `--revision` を書きます。
+結果は `$RUN/agentic/base/` と `$RUN/agentic/edited/` に分かれて残ります（[#547](https://github.com/yasutoshi-lab/ablator/issues/547)）。
+`paired_compare.py` でこの結果を読むときは、`--arm ours=$RUN/agentic/edited` のように側の dir を指定します。
+
 evalscope の runner で `--no-timestamp` を付けると、`agentic` と `paired_compare.py` はその呼び出しが書いた dir だけを読みます。
 付けないと、同じ work dir に残った前の run を読むことがあります。
 harbor の runner では、この flag は出力先を決めません。

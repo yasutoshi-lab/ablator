@@ -33,9 +33,10 @@ from typing import Any
 
 import yaml
 
+from . import hub_card
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, _applied_edit, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
+from .report import CRITERION_BY_SECTION, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
 
 # docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -46,9 +47,29 @@ CARD_NAME = "model_card.md"
 REPO_CARD_NAME = "README.md"
 
 
-def repo_path(path: Path) -> str:
-    """The path a file this call hands over takes in the repo: the card goes up as the repo's card (issue #391)."""
-    return REPO_CARD_NAME if path.name == CARD_NAME else path.name
+# The English card, written beside the Japanese one and linked from it (issue #547).
+CARD_NAME_EN = "model_card_en.md"
+# Where the record files that go up with the weights are staged on disk, masked (issue #547).
+RECORDS_STAGING = "hub_records"
+
+
+def repo_path(item: Path | tuple[Path, str]) -> str:
+    """The path a file this call hands over takes in the repo: the card goes up as the repo's card (issue #391).
+
+    A record file is handed with the path it takes in the repo, since its name alone does not say where it goes
+    (issue #547).
+    """
+    if isinstance(item, tuple):
+        return item[1]
+    if item.name == CARD_NAME:
+        return REPO_CARD_NAME
+    if item.name == CARD_NAME_EN:
+        return hub_card.README_EN
+    return item.name
+
+
+def local_path(item: Path | tuple[Path, str]) -> Path:
+    return item[0] if isinstance(item, tuple) else item
 
 
 # The metric each section writes, so a section the run called unmeasured can still be matched to the criterion
@@ -526,13 +547,15 @@ def card_metadata(manifest: dict, license: dict) -> str:
     meta: dict[str, Any] = {"library_name": "transformers"}
     if license.get("written_on_card"):
         meta["license"] = str(license["license"])
+        # A custom license is found by its name and link, so they are kept with it (PR #556 review round 6).
+        meta.update({key: str(license[key]) for key in ("license_name", "license_link") if license.get(key)})
     base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
     if isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists():
         meta["base_model"] = base
     return "---\n" + yaml.safe_dump(meta, sort_keys=True, allow_unicode=True) + "---\n\n"
 
 
-def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None = None) -> dict[str, Any]:
+def hub_publish(repo: str, files: list[Path | tuple[Path, str]], *, public: bool, api: Any | None = None) -> dict[str, Any]:
     """The upload, and what the hub answered about it (issue #148, PR #166 review round 2).
 
     The visibility is asked for as private unless the flag named it public, and the repo's own visibility is read
@@ -571,7 +594,8 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
     taken, commit = [], None
     for path in files:
         try:
-            result = api.upload_file(path_or_fileobj=str(path), path_in_repo=repo_path(path), repo_id=repo)
+            result = api.upload_file(path_or_fileobj=str(local_path(path)), path_in_repo=repo_path(path),
+                                     repo_id=repo)
         except (AttributeError, OSError, ValueError, RuntimeError) as error:
             return {"failed": True,
                     "reason": f"the hub answered nothing to this call ({type(error).__name__})",
@@ -594,13 +618,333 @@ def hub_publish(repo: str, files: list[Path], *, public: bool, api: Any | None =
             "files_taken": taken}
 
 
+def stage_records(run_dir: Path, manifest: dict, report: str) -> tuple[list[tuple[Path, str]], dict[str, int]]:
+    """The record files that go up with the weights, masked and staged on disk (issue #547).
+
+    The manifest, the full report and the eval records go up under `records/`, so the short card can point to the
+    detail. Each is the run's own text with local paths and the host name masked, and the count masked in each
+    file is kept in the record.
+    """
+    staging = run_dir / RECORDS_STAGING
+    extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
+    sources: list[tuple[str, str]] = []
+    manifest_file = run_dir / "manifest.yaml"
+    manifest_text = (manifest_file.read_text(encoding="utf-8") if manifest_file.exists()
+                     else yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True))
+    sources.append((f"{hub_card.RECORDS_DIR}/manifest.yaml", manifest_text))
+    sources.append((f"{hub_card.RECORDS_DIR}/report.md", report))
+    for path, rel in hub_card.eval_records(run_dir):
+        sources.append((rel, hub_card.staged_reference(path.read_text(encoding="utf-8"), rel)))
+    staged, masked = [], {}
+    for rel, text in sources:
+        out = staging / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        kind = {".json": "json", ".yaml": "yaml", ".yml": "yaml"}.get(Path(rel).suffix, "text")
+        clean, count = hub_card.redact_record(text, kind, extra=extra)
+        out.write_text(clean, encoding="utf-8")
+        staged.append((out, rel))
+        masked[rel] = count
+    return staged, masked
+
+
+def artifact_base(manifest: dict) -> tuple[str | None, str | None]:
+    """The base the artifact was made from and the commit it was read at (PR #556 review round 2).
+
+    The save or export that wrote the artifact records the model and the commit it read when it names a model,
+    the way the capability path reads them. An export streamed shard by shard names only the directory it read,
+    so the base is not verified and none is named (PR #556 review round 3). A writer that names neither leaves the
+    run's provenance as the base.
+    """
+    producer = next(((e.get("details") or {}) for e in reversed(manifest.get("events", []) or [])
+                     if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                     and (e.get("details") or {}).get("format") != "adapter"), None) or {}
+    provenance = manifest.get("provenance") or {}
+    if producer.get("model"):
+        revision = producer.get("resolved_revision")
+        return producer["model"], revision if revision != "local" else None
+    if producer.get("read_from"):
+        return None, None
+    return manifest.get("model") or provenance.get("source"), provenance.get("revision")
+
+
+def artifact_commit(manifest: dict) -> str | None:
+    """The ablator commit that wrote the artifact, as the save or export that wrote it recorded it.
+
+    The run's environment block is read when the run is initialized, and the checkout can move before the edit or
+    the export, so the card names the writer's commit; a writer that recorded none leaves it unrecorded rather
+    than naming the initialization's (PR #556 review round 7).
+    """
+    producer = next(((e.get("details") or {}) for e in reversed(manifest.get("events", []) or [])
+                     if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                     and (e.get("details") or {}).get("format") != "adapter"), None) or {}
+    commit = producer.get("ablator_commit")
+    return commit if isinstance(commit, str) and commit else None
+
+
+def base_verified(details: dict, base: str | None, revision: str | None) -> bool:
+    """Whether the base a capability run scored is the artifact's base, by name and by commit."""
+    return bool(base and revision and details.get("model") == base and details.get("resolved_revision") == revision)
+
+
+def card_evidence(manifest: dict, arm: str | None, capability_record: dict | None = None,
+                  refusal_record: dict | None = None) -> dict[str, dict[str, Any]]:
+    """Whether the refusal and the capability records measured the weights that go up (PR #556 review round 1).
+
+    The refusal section is read the way the gate reads it: the event that wrote it has to have measured the edit
+    the artifact holds. The capability run records whether the weights it scored are the run's own artifacts; it
+    also has to come after the save or export that wrote them, since a later write replaces what it scored. A
+    record that cannot be attributed is left off the card.
+    """
+    all_events = manifest.get("events", []) or []
+    evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
+    present = True
+    refusal = attribute_arm(evals, "refusal", arm, (manifest.get("edit") or {}).get("arm"),
+                            edit_event=current_edit_event(manifest, arm, present), all_events=all_events)
+    written = max((i for i, e in enumerate(all_events)
+                   if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                   and (e.get("details") or {}).get("format") != "adapter"), default=None)
+    # The refusal record is also read against the last write: a save or export after the eval, even of the same
+    # edit, can write other weights than the ones it measured (PR #556 review round 12).
+    producer = section_producer(evals, "refusal")
+    measured_at = next((i for i, e in enumerate(all_events) if e is producer), None)
+    if refusal.get("matched") and (written is None or measured_at is None or measured_at < written):
+        refusal = {**refusal, "matched": False,
+                   "read_as": "the refusal eval came before the save or export that wrote the artifact"}
+    # The record names the position its writer stood at. The first eval at or after it is the event that wrote the
+    # record; a later call can write the record and stop before its event (PR #556 review round 14).
+    position = ((refusal_record or {}).get("measured_by") or {}).get("events_before")
+    writer = next((i for i, e in enumerate(all_events) if isinstance(position, int) and i >= position
+                   and e.get("event") == "eval"), None) if isinstance(position, int) else None
+    if refusal.get("matched") and (writer is None or writer != measured_at
+                                   or all_events[writer].get("status") != "ok"):
+        refusal = {**refusal, "matched": False,
+                   "read_as": "the refusal record is not the one the last refusal eval wrote"}
+    scored = max((i for i, e in enumerate(all_events)
+                  if e.get("event") == "capability" and e.get("status") == "ok"), default=None)
+    details = (all_events[scored].get("details") or {}) if scored is not None else {}
+    if scored is None:
+        capability = {"matched": False, "read_as": "no capability event wrote the record"}
+    elif details.get("edited_weights_attributed"):
+        capability = {"matched": False, "read_as": details["edited_weights_attributed"]}
+    elif not details.get("record_id") or (capability_record or {}).get("record_id") != details["record_id"]:
+        # A later call can write the record and stop before its event, so the record has to name the event that
+        # wrote it (PR #556 review round 13).
+        capability = {"matched": False, "read_as": "the capability record is not the one the last capability event "
+                                                    "wrote"}
+    elif written is None or scored < written:
+        capability = {"matched": False,
+                      "read_as": "the capability run came before the save or export that wrote the artifact"}
+    elif not base_verified(details, *artifact_base(manifest)):
+        # The base side is compared on the card as the artifact's base, so it has to be that model at the commit
+        # the artifact was made from; a base with no recorded commit cannot be checked (PR #556 review round 15).
+        capability = {"matched": False,
+                      "read_as": "the capability run's base is not verified as the artifact's base"}
+    else:
+        capability = {"matched": True, "read_as": "the capability run scored the artifact the last write produced"}
+    return {"refusal": refusal, "capability": capability}
+
+
+# The settings both sides of an agentic comparison have to share: the same benchmark read under another agent,
+# environment, judge, sandbox or budget is not the same measurement (issue #547).
+AGENTIC_SETTINGS = ("tasks", "agent", "environment", "trials_per_task", "gen_kwargs", "judge", "sandbox",
+                    "dataset_args", "max_context", "seed", "agent_kwargs", "harness_args", "harness",
+                    "harness_version", "no_timestamp", "eval_batch_size", "n_concurrent")
+# The conditions the harness itself reports in each side's record: Harbor's job settings, the agent's version and
+# the dataset it read, and the judge's version (PR #556 review round 22).
+AGENTIC_REPORTED = ("settings", "agent_version", "dataset_ref", "judge_version")
+
+
+def score_metric(report: dict) -> str | None:
+    """The name of the metric `report_score` reads from a report: the primary one, else the first numeric one."""
+    metrics = [metric for metric in (report.get("metrics") or []) if isinstance(metric, dict)
+               and isinstance(metric.get("score"), (int, float)) and not isinstance(metric.get("score"), bool)]
+    named = (report.get("primary_metric_identity") or {}).get("name")
+    if any(metric.get("name") == named for metric in metrics):
+        return str(named)
+    return str(metrics[0].get("name")) if metrics else None
+
+
+def reported(record: dict, key: str) -> Any:
+    """A condition the harness reported, apart from the model name each side was asked to score: that one differs
+    by design and is checked against the side's own model (PR #556 review round 23)."""
+    value = record.get(key)
+    if key == "settings" and isinstance(value, dict):
+        return {name: setting for name, setting in value.items() if name != "model"}
+    return value
+
+
+def served_revision(details: dict) -> str | None:
+    """The commit the server was started at, as its recorded `--revision` flag names it."""
+    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    for index, arg in enumerate(args):
+        if arg == "--revision" and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--revision="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def server_settings(details: dict) -> list[str]:
+    """The server's flags apart from the commit it loaded, which only the base side names."""
+    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    kept, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--revision":
+            skip = True
+        elif not arg.startswith("--revision="):
+            kept.append(arg)
+    return kept
+
+
+def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
+                     revision: str | None = None) -> dict[str, Any]:
+    """The agentic benchmarks the card compares, read per runner from the last call on each side (issue #547).
+
+    A runner is shown when its base side scored the artifact's base by name and its edited side scored the run's
+    artifacts after the last write that produced them, both records are the ones their events wrote, and the two
+    calls read under the same settings. The server is started outside ablator, so the model each side names is the
+    one the call was told it scored.
+    """
+    from .evaluate.capability import report_score
+
+    events = manifest.get("events", []) or []
+    written = max((i for i, e in enumerate(events)
+                   if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                   and (e.get("details") or {}).get("format") != "adapter"), default=None)
+    artifacts = (run_dir / "artifacts").resolve()
+    runners = sorted({(e.get("details") or {}).get("runner") for e in events
+                      if e.get("event") == "agentic" and (e.get("details") or {}).get("side")} - {None})
+    rows: list[tuple[str, float | None, float | None]] = []
+    read_as: dict[str, str] = {}
+    for runner in runners:
+        last = {}
+        for index, e in enumerate(events):
+            details = e.get("details") or {}
+            if e.get("event") == "agentic" and details.get("runner") == runner and details.get("side"):
+                last[details["side"]] = (index, e)
+        if set(last) != {"base", "edited"}:
+            read_as[runner] = "the runner was not scored on both sides"
+            continue
+        (_, b_event), (e_at, e_event) = last["base"], last["edited"]
+        b_details, e_details = b_event.get("details") or {}, e_event.get("details") or {}
+        records = {side: hub_card.read_json(run_dir / "agentic" / side / f"agentic_{runner}.json")
+                   for side in ("base", "edited")}
+        if b_event.get("status") != "ok" or e_event.get("status") != "ok":
+            read_as[runner] = "the last call on a side did not finish"
+        elif any(not (records[side] or {}).get("record_id")
+                 or records[side]["record_id"] != details.get("record_id")
+                 for side, details in (("base", b_details), ("edited", e_details))):
+            read_as[runner] = "a record is not the one its last event wrote"
+        elif not base or b_details.get("model") != base:
+            read_as[runner] = "the base side did not score the artifact's base"
+        elif not revision or served_revision(b_details) != revision:
+            # The server loads the hub's default branch unless it is told a commit, and the branch can have moved
+            # since the artifact was made; the base side has to name the artifact's commit (PR #556 review round 21).
+            read_as[runner] = "the base side's server did not name the commit the artifact was made from"
+        elif not (e_details.get("model_path") or e_details.get("model")) or \
+                Path(str(e_details.get("model_path") or e_details["model"])).resolve() != artifacts:
+            read_as[runner] = "the edited side did not score the run's artifacts"
+        elif written is None or e_at < written:
+            read_as[runner] = "the edited side came before the save or export that wrote the artifact"
+        elif any((details.get("server") or {}).get("model_id") != details.get("model")
+                 for details in (b_details, e_details)):
+            # The harness asks the server for the served model, so a side that served another name than the
+            # model it names cannot be read as that model (PR #556 review round 19).
+            read_as[runner] = "a side asked the server for another model than the one it names"
+        elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
+                server_settings(b_details) != server_settings(e_details) or \
+                any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
+            read_as[runner] = "the two sides did not read under the same settings"
+        else:
+            before = records["base"].get("scores") or {}
+            after = records["edited"].get("scores") or {}
+            order = [task for task in e_details.get("tasks") or [] if task in before and task in after] or \
+                sorted(set(before) & set(after))
+            # A score is compared only on the same metric: a report can name another primary metric after an
+            # upgrade (PR #556 review round 20).
+            order = [task for task in order if score_metric(before[task]) is not None
+                     and score_metric(before[task]) == score_metric(after[task])]
+            for task in order:
+                rows.append((task, report_score(before[task]), report_score(after[task])))
+            read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
+    return {"rows": rows, "read_as": read_as,
+            "unattributed": bool(runners) and not rows}
+
+
+def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
+                artifact_hashes: dict[str, str], records: list[str],
+                read_base_card: hub_card.BaseCardReader | None) -> tuple[Path, Path, dict, dict]:
+    """The Japanese and English cards the hub shows (issue #547)."""
+    base, revision = artifact_base(manifest)
+    # The card names the base the artifact was made from, which a later edit or export can record apart from the
+    # run's provenance (PR #556 review round 2).
+    recorded_base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
+    # The card and its metadata read the base from the model and the provenance, so both name the artifact's base,
+    # and an unverified one is not filled in from the run's provenance (PR #556 review round 4).
+    # The settings are the edit that wrote the artifact, as the report reads them: a later edit that did not save
+    # replaces the manifest's block but not the weights (PR #556 review round 5).
+    # The commit the card names is the one that wrote the weights (PR #556 review round 7).
+    manifest = {**manifest, "model": base, "provenance": {**(manifest.get("provenance") or {}), "source": base},
+                "edit": edit_record(manifest, arm, True),
+                "environment": {**(manifest.get("environment") or {}), "ablator_commit": artifact_commit(manifest)}}
+    if base is None:
+        # A base the record cannot verify has no license the card can say the model inherits.
+        license = {"read_as": "the artifact names no verified base", "written_on_card": False}
+    elif base != recorded_base:
+        # The license the run recorded is its own base's. Another base's terms are read from that base's card.
+        license = {"read_as": "the run's license names another base than the artifact's", "written_on_card": False}
+    base_card = read_base_card(base, revision) if read_base_card and base is not None else None
+    named = hub_card.license_from_card(base_card)
+    if base_card and base is not None:
+        base_card = hub_card.rebase_links(base_card, base, revision)
+    if named:
+        named = hub_card.resolve_license_link(named, base, revision)
+    if not license.get("written_on_card") and named:
+        # The run named no license, and the base's own card does: that is the license the derived model inherits
+        # (issue #547).
+        license = {**named, "read_from": "the base's README.md", "inherits_from": base, "written_on_card": True}
+    elif license.get("written_on_card") and named.get("license") == str(license.get("license")):
+        # The same license, with the name and the link to the terms the base's card gives (PR #556 review round 6).
+        license = {**license, **named}
+    read = {"refusal": hub_card.read_json(run_dir / "eval" / "refusal.json"),
+            "capability": hub_card.read_json(run_dir / "eval" / "capability" / "capability.json")}
+    evidence = card_evidence(manifest, arm, read["capability"], read["refusal"])
+    if read["refusal"] is not None and (read["refusal"].get("measured_by") or {}).get("verified_base") is not True:
+        # The base side was read from a model the record cannot tie to the artifact's base, so the card leaves the
+        # comparison out and shows this model's rate alone (PR #556 review round 13).
+        read["refusal"] = {key: value for key, value in read["refusal"].items() if key != "base"}
+        evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
+    shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
+    unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
+    agentic = agentic_evidence(run_dir, manifest, base, revision)
+    evidence["agentic"] = {"read_as": agentic["read_as"]}
+    common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
+              "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
+              "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
+              "unattributed": unattributed, "agentic": agentic["rows"],
+              "agentic_unattributed": agentic["unattributed"]}
+    ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
+    # The cards are masked as the records are: a value the run recorded can name a place on its machine.
+    extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
+    ja.write_text(hub_card.redact(hub_card.render("ja", **common), extra=extra)[0], encoding="utf-8")
+    en.write_text(hub_card.redact(hub_card.render("en", **common), extra=extra)[0], encoding="utf-8")
+    base_read = {"read": base_card is not None, "base": base, "revision": revision,
+                 "evidence": evidence}
+    return ja, en, base_read, license
+
+
 def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
            hub: Callable[..., dict], existing: list[str] | None = None,
-           arm: str | None = None, agreement_floor: float | None = None) -> dict[str, Any]:
-    """Write the card, hand the files to the hub, and record what this call put where (issue #148).
+           arm: str | None = None, agreement_floor: float | None = None,
+           read_base_card: hub_card.BaseCardReader | None = None) -> dict[str, Any]:
+    """Write the cards and the records, hand them to the hub with the weights, and record what this call put where
+    (issue #148, #547).
 
     A repo whose content the listing read is refused before anything is written. A repo the run could not list
-    is named as not read, and the upload goes ahead on the reading the record can support.
+    is named as not read, and the upload goes ahead on the reading the record can support. `read_base_card` reads
+    the base's README.md for the card to carry; a call that names none carries no base card.
     """
     if existing:
         return {"refused": True,
@@ -611,23 +955,30 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
         # the reason, instead of a FileNotFoundError traceback after it (issue #193).
         return {"refused": True, "reason": f"the run has no artifacts dir at {run_dir / 'artifacts'}, so there is "
                                            "nothing to publish"}
-    card, license = build_card(run_dir, manifest, arm, agreement_floor)
-    out = run_dir / CARD_NAME
-    out.write_text(card, encoding="utf-8")
     # A card the artifacts carry (a base's README.md an earlier export copied along) would go up under the name
     # the card this call writes takes, and the repo page would show it instead. The artifact gate has already
     # read it against the record, so it stays on disk and is left out of the upload rather than refusing a run
     # whose recorded files are what they should be (issue #391, PR #430 review round 2).
-    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir()
-                      if p.is_file() and p.name in (CARD_NAME, REPO_CARD_NAME))
+    taken_names = (CARD_NAME, CARD_NAME_EN, REPO_CARD_NAME, hub_card.README_EN, hub_card.RECORDS_DIR)
+    clashing = sorted(p.name for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name in taken_names)
     files = sorted(p for p in (run_dir / "artifacts").iterdir() if p.is_file() and p.name not in clashing)
-    handed = [out, *files]
+    artifact_hashes = {p.name: hash_file(p) for p in files}
+    # The full report is the card the run wrote before issue #547. It goes up as a record file, so the short card
+    # can leave the detail to it.
+    report, license = build_card(run_dir, manifest, arm, agreement_floor)
+    records, masked = stage_records(run_dir, manifest, report)
+    ja, en, base_read, license = write_cards(run_dir, manifest, repo, arm, license, artifact_hashes,
+                                    [rel for _, rel in records], read_base_card)
+    handed: list[Path | tuple[Path, str]] = [ja, en, *files, *records]
     result = hub(repo, handed, public=public)
     # Keyed by the path each file takes in the repo, so the card is named as the README.md the hub shows.
-    hashes = {repo_path(p): hash_file(p) for p in handed}
+    hashes = {repo_path(p): artifact_hashes.get(local_path(p).name) if local_path(p) in files
+              else hash_file(local_path(p)) for p in handed}
     out_record = {"repo": repo, "listing_read": (existing is not None),
                   "files_written_by_this_call": sorted(repo_path(p) for p in handed),
-                  "sha256": hashes, "card_written_to": str(out), "card_put_in_the_repo_as": REPO_CARD_NAME,
+                  "sha256": hashes, "card_written_to": str(ja), "card_put_in_the_repo_as": REPO_CARD_NAME,
+                  "english_card_written_to": str(en), "english_card_put_in_the_repo_as": hub_card.README_EN,
+                  "records_masked": masked, "base_card": base_read,
                   "artifact_cards_left_out_of_the_upload": clashing,
                   "license": license}
     if result.get("refused"):
@@ -646,6 +997,39 @@ def upload(run_dir: Path, repo: str, *, public: bool, manifest: dict,
     return {**out_record, "refused": False, "hub": result, "uploaded": uploaded,
             "read_as": ("the hub took the files this call wrote" if uploaded == sorted(hashes)
                         else "the hub took fewer files than this call handed over")}
+
+
+# The reader the command hands the upload; a test replaces it so no call reaches the hub (issue #547).
+read_base_card: hub_card.BaseCardReader = hub_card.base_card_from_hub
+
+
+REPO_SUFFIX = "-abliterated"
+GGUF_SUFFIX = "-GGUF"
+
+
+def default_repo(base: str | None, account: str | None, *, gguf: bool = False) -> str | None:
+    """The repo a publish without `--repo` uploads to: `<account>/<base name>-abliterated`, with `-GGUF` after it
+    for GGUF files, so `Qwen/Qwen4-35B-A3B` goes up as `<account>/Qwen4-35B-A3B-abliterated`.
+
+    A base that is not a hub id (a local path, or none the record verified) and an account the hub did not name
+    give no default, and the call has to name the repo.
+    """
+    if not account or not isinstance(base, str) or not hub_card.HUB_ID.match(base) or Path(base).exists():
+        return None
+    return f"{account}/{base.split('/')[-1]}{REPO_SUFFIX}{GGUF_SUFFIX if gguf else ''}"
+
+
+def hub_account(api: Any | None = None) -> str | None:
+    """The account the hub token is for, or None when the hub library or the token cannot name one."""
+    try:
+        if api is None:
+            import huggingface_hub
+
+            api = huggingface_hub.HfApi()
+        name = (api.whoami() or {}).get("name")
+    except Exception:  # noqa: BLE001 - no account named is the answer for any failure
+        return None
+    return name if isinstance(name, str) and name else None
 
 
 def list_repo(repo: str, api: Any | None = None) -> list[str] | None:

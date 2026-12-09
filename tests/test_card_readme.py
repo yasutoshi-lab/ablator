@@ -4,7 +4,7 @@ import json
 
 import torch
 from safetensors.torch import save_file
-from test_publish_gate import FakeApi, hub_for, manifest, write_manifest
+from test_publish_gate import FakeApi, handed, hub_for, manifest, write_manifest
 
 from ablator import publish
 from ablator.shard_export import export_by_shard
@@ -35,7 +35,7 @@ def test_a_card_in_the_artifacts_is_left_out_of_the_upload(tmp_path):
                             hub=hub_for(api, False), existing=[])
     assert result["refused"] is False
     assert result["artifact_cards_left_out_of_the_upload"] == ["README.md"]
-    assert sorted(api.took) == ["README.md", "config.json"]
+    assert sorted(api.took) == handed("config.json")
     assert result["sha256"]["README.md"] == publish.hash_file(tmp_path / publish.CARD_NAME)
     assert base_card.exists()
 

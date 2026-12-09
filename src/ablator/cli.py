@@ -5987,6 +5987,8 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     complete = check["ok"] and not unreadable and not arm_incomplete and not transplant_incomplete
     manifest_mod.append_event(run_dir, manifest, "export", status="ok" if complete else "error", arm=arm,
                               **loaded,
+                              # The commit that wrote the weights, for the hub card (PR #556 review round 7).
+                              ablator_commit=environment.ablator_commit(),
                               reason=("the shard path could not put back rows the record named: "
                                       f"{replayed_arm['not_replayed']}") if arm_incomplete else
                                       ("the shard path could not put back tensors the transplant record named: "
@@ -6454,13 +6456,30 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
               # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the
               # run read under, not as a path detail (issue #119).
-              "no_timestamp": args.no_timestamp}
+              "no_timestamp": args.no_timestamp,
+              # The side the call scored and the model it names, so the hub card can pair the base with the
+              # artifact under the same settings (issue #547).
+              "side": getattr(args, "side", None), "model": args.model,
+              # A local path as this call read it, so a later publish run from another directory reads the same
+              # weights (PR #556 review round 27).
+              "model_path": str(Path(args.model).resolve()) if Path(args.model).exists() else None,
+              # The harness's own flags can change what it scores, so a paired comparison reads them too (PR #556
+              # review round 19).
+              "harness_args": shlex.split(args.harness_args or "")}
+    side = getattr(args, "side", None)
+    if side and args.runner not in ("evalscope", "harbor"):
+        # The card compares the scores a side's record carries, and only these runners read their scores into the
+        # record; a side of another runner would never reach the card (PR #556 review round 26).
+        print(f"--side reads the scores a runner writes into its record, and the {args.runner} runner writes none; "
+              "use --side with evalscope or harbor (issue #547)", file=sys.stderr)
+        return 1
+    agentic_dir = run_dir / "agentic" / side if side else run_dir / "agentic"
 
     # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
     # committed report reads. The check is read before the harness is invoked: a check read after its result
     # lands cannot protect a record it already overwrote (issue #49).
     guard = _retention_guard(args, run_dir, "agentic",
-                             writes=[f"agentic/agentic_{args.runner}.json"])
+                             writes=[f"agentic/{side + '/' if side else ''}agentic_{args.runner}.json"])
     if guard:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
@@ -6494,7 +6513,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                                       "run cannot attribute the score it prints")
             if unreadable:
                 raise RuntimeError("; ".join(unreadable))
-        result = run_agentic(args.runner, args.endpoint, run_dir / "agentic", tasks=tasks,
+        result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks,
                              extra_args=shlex.split(args.harness_args or ""), model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
                              eval_batch_size=args.eval_batch_size, max_context=max_context,
@@ -6508,7 +6527,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)
         return 1
 
-    manifest_mod.append_event(run_dir, manifest, "agentic", status="ok",
+    # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
+    # record an event for is not read as this one's (issue #547).
+    record_id = os.urandom(8).hex()
+    written = agentic_dir / f"agentic_{args.runner}.json"
+    if written.is_file():
+        payload = json.loads(written.read_text(encoding="utf-8"))
+        payload.update(record_id=record_id, side=side)
+        written.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest_mod.append_event(run_dir, manifest, "agentic", status="ok", record_id=record_id,
                               harness=result.get("harness") or args.runner,
                               harness_version=result.get("harness_version"), **record,
                               # The dir this run's numbers came from, and what decided it. An earlier run's
@@ -6518,7 +6545,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                               layout_flag_applied=result.get("layout_flag_applied"),
                               run_dir_resolved_from=result.get("run_dir_resolved_from"),
                               runs_in_the_dir_not_read=result.get("runs_in_the_dir_not_read"),
-                              out=str(run_dir / "agentic"))
+                              out=str(agentic_dir))
     print(f"agentic: {args.runner} against {args.endpoint} "
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
     print(f"server: {server['model_id']} {' '.join(server['args'])} (recorded, not started by ablator)")
@@ -6921,7 +6948,11 @@ def cmd_capability(args: argparse.Namespace) -> int:
     comparison = compare(base_results, edited_results,
                          base_dir=eval_dir / "base", edited_dir=eval_dir / "edited",
                          seed=seed, n_resamples=n_resamples, method=rules["benchmark_deltas"])
+    # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
+    # record an event for is not read as the earlier event's (PR #556 review round 13).
+    record_id = os.urandom(8).hex()
     payload = {
+        "record_id": record_id,
         "lm_eval_version": base_results["lm_eval_version"],
         "tasks": tasks,
         "limit": args.limit,
@@ -6949,7 +6980,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     (eval_dir / "capability.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    manifest_mod.append_event(run_dir, manifest, "capability",
+    manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
                               gen_kwargs=gen_kwargs, generation_budget=budget, **loaded)
@@ -7255,6 +7286,15 @@ def cmd_publish(args: argparse.Namespace) -> int:
     arm = getattr(args, "arm", None) or (manifest.get("edit") or {}).get("arm")
     # What the audit gate guarantees is the count the cross-check was measured on. A standard for the
     # agreement value enters the decision only when this call names one (issue #303).
+    if not args.repo:
+        # Without `--repo` the repo is named from the base the artifact was made from (issue #547).
+        base, _ = publish.artifact_base(manifest)
+        args.repo = publish.default_repo(base, publish.hub_account())
+        if not args.repo:
+            print("REFUSED: no --repo was given, and no default could be named: the artifact's base is not a hub "
+                  "id, or the hub token names no account")
+            return 1
+        print(f"repo: {args.repo} (named from the base {base}; give --repo to choose another)")
     read = publish.gates(run_dir, manifest, arm, getattr(args, "agreement_floor", None))
     if not read["passed"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
@@ -7267,7 +7307,8 @@ def cmd_publish(args: argparse.Namespace) -> int:
     existing = publish.list_repo(args.repo)
     result = publish.upload(run_dir, args.repo, public=args.public, manifest=manifest,
                             hub=publish.hub_publish, existing=existing, arm=arm,
-                            agreement_floor=getattr(args, "agreement_floor", None))
+                            agreement_floor=getattr(args, "agreement_floor", None),
+                            read_base_card=publish.read_base_card)
     if result["refused"]:
         manifest_mod.append_event(run_dir, manifest, "publish", status="refused", repo=args.repo, arm=arm,
                                   reason=result["reason"])
@@ -8147,6 +8188,10 @@ def build_parser() -> argparse.ArgumentParser:
                                        "server (4.3.1, issues #15, #92, #90 and #91)")
     add_common(p)
     p.add_argument("--runner", choices=["bfcl", "tau2", "evalscope", "harbor"], required=True)
+    p.add_argument("--side", choices=["base", "edited"], default=None,
+                   help="the side this call scores: `base` with --model naming the base, `edited` with --model naming "
+                        "the run's artifacts. The hub card compares the two sides of a runner; evalscope and "
+                        "harbor only, since they read their scores into the record (issue #547)")
     p.add_argument("--config-root", default="configs",
                    help="where configs/eval/default.yaml is. The `capability.long_context` block decides whether "
                         "AA-LCR is read at all, and names the judge and the context length the run reads under "
@@ -8411,7 +8456,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
     add_common(p)
-    p.add_argument("--repo", required=True, help="the HF repo id to upload to")
+    p.add_argument("--repo", default=None,
+                   help="the HF repo id to upload to. Without it the repo is `<account>/<base name>-abliterated`, "
+                        "named from the artifact's base and the account the hub token is for (issue #547)")
     p.add_argument("--public", action="store_true",
                    help="publish as a public repo. Without the flag the repo stays private, because an upload "
                         "is hard to take back (issue #148)")

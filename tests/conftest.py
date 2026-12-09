@@ -135,3 +135,11 @@ def tiny_model_and_tokenizer(tmp_path_factory):
     model.save_pretrained(out_dir)
     tokenizer.save_pretrained(out_dir)
     return out_dir
+
+
+@pytest.fixture(autouse=True)
+def _no_base_card_from_the_hub(monkeypatch):
+    """The publish command reads the base's README.md from the hub. No test reaches the hub for it (issue #547)."""
+    from ablator import publish
+
+    monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
