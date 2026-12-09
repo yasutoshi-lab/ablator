@@ -497,7 +497,16 @@ def main() -> None:
                 continue
             # MMMU Pro's formats ask the same questions in different shapes, so rows that share an id across two
             # formats are not one item read twice (PR #561 review round 2).
+            # A side whose snapshot names no format could have read any of them, so it is not paired either
+            # (PR #561 review round 3).
             arm_format = read_format(read_from, task, no_timestamp)
+            if task == "mmmu_pro" and (arm_format is None or base_cell.get("_format") is None):
+                row[task] = {"error": f"a side wrote no snapshot naming the {task} format it read (base "
+                                      f"{base_cell.get('_format')!r}, this arm {arm_format!r}), so the two cannot be "
+                                      "told to be the same questions"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
+                continue
             if arm_format != base_cell.get("_format"):
                 row[task] = {"error": f"the base read {task} in the format {base_cell.get('_format')!r} and this arm "
                                       f"in {arm_format!r}, so their items are not the same questions"}

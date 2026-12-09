@@ -31,7 +31,7 @@ def _config_root(tmp_path: Path, blocks: dict) -> Path:
 def _model(tmp_path: Path, vision: bool) -> Path:
     model = tmp_path / ("vl" if vision else "text")
     model.mkdir(parents=True, exist_ok=True)
-    config = {"model_type": "fixture", "architectures": ["FixtureForCausalLM"],
+    config = {"model_type": "llama", "architectures": ["LlamaForCausalLM"],
               **({"vision_config": {"depth": 2}} if vision else {})}
     (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
     return model
@@ -85,7 +85,9 @@ def test_a_vision_tower_named_another_way_is_not_refused(tmp_path):
     for name, config, expected in (
             ("llava", {"architectures": ["LlavaLlamaForCausalLM"], "mm_vision_tower": "openai/clip"}, True),
             ("unknown", {"architectures": ["SomethingNew"]}, None),
-            ("text", {"architectures": ["LlamaForCausalLM"]}, False)):
+            ("phi3v", {"model_type": "phi3_v", "architectures": ["Phi3VForCausalLM"], "img_processor": {}}, None),
+            ("remote", {"model_type": "llama", "architectures": ["LlamaForCausalLM"], "auto_map": {"x": "y"}}, None),
+            ("text", {"model_type": "llama", "architectures": ["LlamaForCausalLM"]}, False)):
         model = tmp_path / name
         model.mkdir()
         (model / "config.json").write_text(json.dumps(config), encoding="utf-8")
@@ -123,7 +125,7 @@ def test_the_card_names_them_as_they_are_published():
     assert hub_card.benchmark_name("mmmu_pro") == "MMMU Pro"
 
 
-def _mmmu_run(root: Path, fmt: str | None) -> str:
+def _mmmu_run(root: Path, fmt: str | None, snapshot: bool = True) -> str:
     """An MMMU Pro run as evalscope wrote it: the rows and the snapshot naming the format it read."""
     run = root / "20261209_120000"
     (run / "reviews" / "m").mkdir(parents=True)
@@ -131,6 +133,8 @@ def _mmmu_run(root: Path, fmt: str | None) -> str:
             for i in range(3)]
     (run / "reviews" / "m" / "mmmu_pro_Art.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
                                                               encoding="utf-8")
+    if not snapshot:
+        return str(root)
     (run / "configs").mkdir()
     args = {"mmmu_pro": {"extra_params": {"dataset_format": fmt}}} if fmt else {}
     (run / "configs" / "task_config.yaml").write_text(yaml.safe_dump({"dataset_args": args}), encoding="utf-8")
@@ -144,11 +148,13 @@ def test_two_mmmu_pro_formats_are_not_paired(tmp_path):
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
     pc = importlib.import_module("paired_compare")
-    base = _mmmu_run(tmp_path / "base", "standard (10 options)")
-    for name, fmt, paired in (("same", "standard (10 options)", True), ("vision", "vision", False),
-                              ("unnamed", None, False)):
+    for name, fmt, paired, snapshot in (("same", "standard (10 options)", True, True),
+                                        ("vision", "vision", False, True), ("unnamed", None, False, True),
+                                        ("no_snapshot", None, False, False)):
+        base = _mmmu_run(tmp_path / f"base_{name}", "standard (10 options)", snapshot)
         saved = sys.argv
-        sys.argv = ["paired_compare.py", "--base-dir", base, "--arm", f"ours={_mmmu_run(tmp_path / name, fmt)}",
+        sys.argv = ["paired_compare.py", "--base-dir", base, "--arm",
+                    f"ours={_mmmu_run(tmp_path / name, fmt, snapshot)}",
                     "--tasks", "mmmu_pro", "--out", str(tmp_path / f"{name}.json")]
         try:
             pc.main()

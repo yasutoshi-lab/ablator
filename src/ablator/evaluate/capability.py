@@ -998,10 +998,10 @@ def takes_image_input(model: str | None) -> bool | None:
     here (issue #559).
 
     A model whose config names a vision tower reads the images MMMU Pro asks about. A model whose config names
-    nothing for images and whose architectures are all text-only causal LMs has nothing to read them with, so the
-    run is refused instead of printing a rate on questions the model could not see. A config that names neither
-    (an architecture this check does not know, or a vision tower named in a field it does not list) is read as
-    unknown and not refused on a guess (PR #561 review round 1).
+    nothing for images and that transformers registers as a text-only causal LM has nothing to read them with, so
+    the run is refused instead of printing a rate on questions the model could not see. A config that is neither
+    (an architecture the library does not register, or a vision tower named in a field this check does not list)
+    is read as unknown and not refused on a guess (PR #561 review rounds 1 and 3).
     """
     if not model:
         return None
@@ -1023,10 +1023,29 @@ def takes_image_input(model: str | None) -> bool | None:
         return None
     if any(config.get(key) for key in IMAGE_CONFIG_KEYS):
         return True
-    architectures = config.get("architectures") or []
-    if architectures and all(isinstance(name, str) and name.endswith("ForCausalLM") for name in architectures):
+    return False if text_only_config(config) else None
+
+
+def text_only_config(config: dict) -> bool:
+    """Whether transformers itself registers this config as a text-only causal LM (PR #561 review round 3).
+
+    A class name ending in `ForCausalLM` does not say the model reads no images (Phi-3 Vision is
+    `Phi3VForCausalLM`), so the decision is read from the library's own tables: the model type has a causal-LM
+    class, no image-text class, the config names only that class, and it loads no remote code. Anything else is
+    not called text-only.
+    """
+    try:
+        from transformers.models.auto.modeling_auto import (
+            MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
+            MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
+        )
+    except ImportError:
         return False
-    return None
+    model_type = config.get("model_type")
+    causal = MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.get(model_type) if isinstance(model_type, str) else None
+    architectures = config.get("architectures") or []
+    return bool(causal and model_type not in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES and not config.get("auto_map")
+                and architectures and all(name == causal for name in architectures))
 
 
 # Fields a config names an image path under: a nested vision config, the tower a LLaVA-style config names, or
