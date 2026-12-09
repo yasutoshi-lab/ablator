@@ -283,7 +283,8 @@ def test_a_list_of_tables_is_written_the_way_a_toml_parser_reads_it(tmp_path):
     """
     conf = record_helper.write_config(tmp_path, {"scorers": [{"plugin": "a.B", "optimization": "minimize"}]}, "toml")
     text = conf["path"].read_text(encoding="utf-8")
-    assert "= {" in text and '"plugin":' not in text
+    # The array holds inline tables, so the file says `[{plugin = ...`, not `[{"plugin": ...`.
+    assert "{plugin =" in text and '"plugin":' not in text
     parsed = tomllib.loads(text)
     assert parsed["scorers"][0]["plugin"] == "a.B"
 
