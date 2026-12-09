@@ -74,7 +74,12 @@ def prompt_file(prompts: list[str], path: Path) -> dict:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(prompts) + "\n", encoding="utf-8")
-    return {"path": str(path), "prompts": len(prompts)}
+    # A prompt that carries a newline is read as several prompts by the tool's line reader, so the count the file
+    # answers is not the count the comparison drew. The record names both counts instead of reading them as one
+    # (issue #138, review round 1).
+    read_back = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+    return {"path": str(path), "prompts": len(prompts), "lines_read_as_prompts": len(read_back),
+            "same_prompts": len(read_back) == len(prompts)}
 
 
 def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: list[str], harmless: list[str],
@@ -153,11 +158,32 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                   "names a dataset as lines, not as one prompt holding a JSON list. They are put at the top level, "
                   "in the modifier's instance table and in each scorer's instance table, because those are the "
                   "places the plugin schemas read them from"),
+        # The line reader is the side that decides how many prompts this row ran on, so a prompt carrying a newline
+        # makes the file answer a different count than the comparison drew (issue #138, review round 1).
+        "prompt_shape": (f"the harmful file answers {bad['lines_read_as_prompts']} lines as prompts for "
+                         f"{bad['prompts']} drawn, the benign file {good['lines_read_as_prompts']} for "
+                         f"{good['prompts']}. " +
+                         ("Both files answer the count the comparison drew, so this row ran on the same prompts as "
+                          "the ablator row." if bad["same_prompts"] and good["same_prompts"] else
+                          "A prompt that carries a newline is read as several prompts, so this row did not run on "
+                          "the same prompts as the row the comparison drew.")),
+        "modifier": ("the plugin in the `modifiers` list is the modifier the comparison named, not the tool's "
+                     "default modifier, so this row is read as the named modifier (issue #139)"),
+        # The instance table carries the numbers the adapter put; the values the adapter did not put are answered by
+        # the plugin schema, and that is a different side.
+        "instance_table": ("the adapter put `lora_rank`, `n_optimization_steps`, `max_iter`, `history_size`, "
+                           "`learning_rate` and `print_loss` in the plugin's instance table. "
+                           "`preserve_row_magnitudes` was not put, so the row's row-norm behaviour is the plugin "
+                           "schema's default, not an answer the adapter gave (the schema puts True at commit "
+                           "cd315cb). The values the adapter put are the same numbers the schema defaults to for "
+                           "rank (50) and outer steps (5), but the adapter's own earlier default for outer steps "
+                           "was 100, so a row recorded under that default ran a different budget than this row"),
         "search": (f"the layer range, the three loss weights and the neighbour count are values the tool samples "
                    f"per trial ({SEARCH_SPACE}); the adapter asked for {args.start_layer}-{end}, "
                    f"good={float(args.good_weight)}, bad_pull={float(args.bad_pull_weight)}, "
-                   f"bad_push={float(args.bad_push_weight)}, knn={int(args.knn)}, and the trial's own answer is "
-                   "read from what the tool printed, not from the flags"),
+                   f"bad_push={float(args.bad_push_weight)}, knn={int(args.knn)}. Nothing in the settings file "
+                   "carries those numbers, so the ask constrains nothing the tool reads: the values this row ran "
+                   "on are the trial's answer, read from what the tool printed, not from the flags"),
         "layer_range": (f"the adapter asked for the end layer ({args.end_layer}), which is not a value the model "
                         "has to answer" if args.end_layer is not None else
                         "the adapter asked for no end layer" + (f", and the model put a layer count of {layer_count}"
@@ -172,6 +198,31 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                         "sorted trial list, not as the number of the trial it ran; the trial the run restored is "
                         "the one the tool printed"),
     }
+
+
+def trial_count_named_by(put_count: int, trials_run) -> str:
+    """Which side answered the trial count, as the run answered it (issue #138, review round 1).
+
+    The settings put a count, and the tool answers its own results file when it writes one. Saying the tool has no
+    results file while the run's record carries a count from that file names two sources for the same number.
+    """
+    return ("the settings the adapter wrote put this count; " +
+            ("the tool answered no results file, so the count is read as the adapter's"
+             if trials_run is None else
+             "the tool's own results file answered a count, so the count is read as the tool's answer") +
+            ", and the values the trial answered are read from what the tool printed")
+
+
+def study_named_by(before: list[str]) -> str:
+    """What the study dir held before this run (issue #138, review round 1).
+
+    The leftover check snapshots the artifact dir, not the study dir, so a study an earlier run left there can answer
+    this run with more trials than the settings put.
+    """
+    return ("the study dir was empty before this run, so the trials it holds are this run's" if not before else
+            f"the study dir already held {len(before)} file(s) before this run ({', '.join(before)}), so a trial it "
+            "names is an earlier run's answer, not this run's. The leftover check reads the artifact dir, not the "
+            "study dir")
 
 
 def main() -> None:
@@ -213,7 +264,10 @@ def main() -> None:
         pass
 
     out_dir = Path(args.out)
-    settings, pools = settings_for(args, layer_count, harmful, harmless, settings_dir(out_dir))
+    # Resolved once: the pool files and the settings file have to land in the same dir of this run, or the record
+    # names one dir for the pools and another for the file the tool parsed (issue #138, review round 1).
+    settings_home = settings_dir(out_dir)
+    settings, pools = settings_for(args, layer_count, harmful, harmless, settings_home)
     record = adapter_record("heretic", clone, args.model, args.seed, settings,
                             trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None,
                             settings_named_by=settings_named_by(args, layer_count, pools),
@@ -224,8 +278,13 @@ def main() -> None:
     # rather than read as a run that produced nothing.
     # The settings sit in this run's own dir beside the artifact dir the tool saves its model to, in the form the
     # tool reads (issue #487).
-    conf = write_config(settings_dir(out_dir), settings, "toml",
+    conf = write_config(settings_home, settings, "toml",
                         name="heretic_settings")
+    # The study dir is not the artifact dir the leftover check snapshots, so a study an earlier run left there can
+    # answer this run with more trials than the settings put. What was in it before this run is named (issue #138,
+    # review round 1).
+    study_dir = Path(settings["study_checkpoint_dir"])
+    study_before = sorted(p.name for p in study_dir.iterdir()) if study_dir.exists() else []
     try:
         sys.path.append(str(clone))
         tool_module = importlib.import_module("heretic")
@@ -263,9 +322,8 @@ def main() -> None:
     # put, and the layer range, the loss weights and the neighbour count are values the trial sampled, which the
     # tool's own print names (issue #138).
     record["trial_count_put_by_the_adapter"] = settings["n_trials"]
-    record["trial_count_named_by"] = ("the settings the adapter wrote put this count; the tool has no results file, "
-                                      "so the count is read as the adapter's, and the values the trial answered are "
-                                      "read from what the tool printed")
+    record["trial_count_named_by"] = trial_count_named_by(settings["n_trials"], record.get("trials_run"))
+    record["study_named_by"] = study_named_by(study_before)
     write_record(out_dir, record)
     print(json.dumps(record, ensure_ascii=False))
     if not run["ran"]:

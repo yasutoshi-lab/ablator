@@ -375,3 +375,77 @@ def test_the_comparison_refuses_a_row_that_still_depends_on_leftovers():
     # A row that wrote the whole set itself is read on its own settings.
     assert compare.adapter_rejection("heretic", {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
                                                  "artifacts_left_by_an_earlier_run": []}) is None
+def test_a_prompt_that_carries_a_newline_is_not_read_as_one_prompt(tmp_path):
+    # The tool reads a file that names a dataset line by line, so a prompt carrying a newline answers more prompts
+    # than the comparison drew. The record has to name both counts (issue #138, review round 1).
+    pools = heretic_adapter.prompt_file(["single line", "two\nlines"], tmp_path / "p.txt")
+    assert pools["prompts"] == 2 and pools["lines_read_as_prompts"] == 3
+    assert not pools["same_prompts"]
+
+    notes = heretic_adapter.settings_named_by(settings(), 32, {"good": pools, "bad": pools})
+    assert "did not run on the same prompts" in notes["prompt_shape"]
+
+    same = heretic_adapter.prompt_file(["a", "b"], tmp_path / "q.txt")
+    assert same["same_prompts"] and "the same prompts as the ablator row" in \
+        heretic_adapter.settings_named_by(settings(), 32, {"good": same, "bad": same})["prompt_shape"]
+
+
+def test_a_value_that_answers_nothing_inside_an_inline_table_is_not_written_as_null(tmp_path):
+    # TOML has no null, so a nested value that answers nothing makes the settings file the record claims the
+    # adapter put unparseable (issue #138, review round 1).
+    conf = record_helper.write_config(tmp_path, {"scorer.KeywordRate": {"prompts": {"dataset": None}}}, "toml")
+    text = conf["path"].read_text(encoding="utf-8")
+    assert "null" not in text and "scorer.KeywordRate" not in text
+    assert conf["answered_nothing_and_were_not_written"] == ["prompts"]
+
+    # A table that can carry its other members still goes to the file.
+    conf = record_helper.write_config(tmp_path, {"scorer.KeywordRate": {"threshold": 0.5}}, "toml")
+    parsed = tomllib.loads(conf["path"].read_text(encoding="utf-8"))
+    assert parsed["scorer"]["KeywordRate"]["threshold"] == 0.5
+
+
+def test_the_fallback_text_of_a_run_that_never_started_is_named_as_the_adapters_own(tmp_path):
+    run = {"exit_code": None, "command": [], "cwd_named_by": "", "code_ran_on": {},
+           "artifacts_written": [], "artifacts_left_by_an_earlier_run": [], "artifacts_named_by": "",
+           "trials_run": None, "trial_chosen": None, "trials_named_by": "", "ran": False,
+           "output": "", "output_tail": "the tool could not be launched: timed out", "stderr": ""}
+    fields = record_helper.run_fields(run)
+    assert "the adapter's own sentence" in fields["tool_output_named_by"]
+    # A run that started but only its end is kept is not the same reading.
+    run2 = dict(run, exit_code=0, output="", output_tail="the last line the child printed")
+    assert "only the end of the print" in record_helper.run_fields(run2)["tool_output_named_by"]
+
+
+def test_the_print_carried_in_the_record_names_the_size_it_was_cut_at(tmp_path):
+    run = {"exit_code": 0, "command": [], "cwd_named_by": "", "code_ran_on": {},
+           "artifacts_written": [], "artifacts_left_by_an_earlier_run": [], "artifacts_named_by": "",
+           "trials_run": None, "trial_chosen": None, "trials_named_by": "", "ran": True,
+           "output": "x" * record_helper.OUTPUT_CAP, "output_truncated": True,
+           "output_tail": "tail", "stderr": ""}
+    assert f"up to {record_helper.OUTPUT_CAP} chars" in record_helper.run_fields(run)["tool_output_named_by"]
+    run_full = dict(run, output="y", output_truncated=False)
+    assert "up to" not in record_helper.run_fields(run_full)["tool_output_named_by"]
+
+
+def test_the_trial_count_note_follows_what_the_run_answered():
+    # The same record cannot say the tool has no results file and read a count from that file.
+    assert "read as the adapter's" in heretic_adapter.trial_count_named_by(8, None)
+    assert "read as the tool's answer" in heretic_adapter.trial_count_named_by(8, 3)
+
+
+def test_the_study_dir_what_an_earlier_run_left_is_named():
+    # The leftover check reads the artifact dir, not the study dir, so a study an earlier run left can answer this
+    # run with more trials than the settings put (issue #138, review round 1).
+    assert "empty before this run" in heretic_adapter.study_named_by([])
+    assert "an earlier run's answer" in heretic_adapter.study_named_by(["study.db"])
+
+
+def test_the_record_names_the_modifier_as_the_adapter_s_put():
+    notes = heretic_adapter.settings_named_by(settings(), 32, {
+        "good": {"path": "/tmp/g", "prompts": 1, "lines_read_as_prompts": 1, "same_prompts": True},
+        "bad": {"path": "/tmp/b", "prompts": 1, "lines_read_as_prompts": 1, "same_prompts": True}})
+    assert "not the tool's default modifier" in notes["modifier"]
+    # The ask the flags put constrains nothing the tool reads, and the row-norm behaviour is the schema's answer,
+    # not the adapter's.
+    assert "constrains nothing the tool reads" in notes["search"]
+    assert "preserve_row_magnitudes" in notes["instance_table"] and "not put" in notes["instance_table"]
