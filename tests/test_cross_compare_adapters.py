@@ -19,6 +19,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "scripts" / "tool_adapters"))
 import argparse
 import json
 import subprocess
+import tomllib
 from pathlib import Path
 
 from ablator import compare
@@ -227,7 +228,8 @@ def test_the_print_a_tool_gives_travels_with_the_record_as_its_own_answer(tmp_pa
            "code_ran_on": {"resolved": None, "named_by": "the child answered no resolved module path"},
            "command": ["python", "-c", "…"], "cwd_named_by": "run from outside the clone",
            "output": "Running trial 1 of 1… step 3 loss 0.4167 converged=True",
-           "output_tail": "step 3 loss 0.4167 converged=True"}
+           "output_tail": "step 3 loss 0.4167 converged=True",
+           "stderr": "TOMLDecodeError: Expected '=' after a key in a key/value pair"}
     record = record_helper.run_fields(run)
     # The trial names the values it sampled at its start, so cutting the print to its end loses them.
     assert "Running trial 1 of 1" in record["tool_output"] and "whole print" in record["tool_output_named_by"]
@@ -236,6 +238,10 @@ def test_the_print_a_tool_gives_travels_with_the_record_as_its_own_answer(tmp_pa
     partial = record_helper.run_fields({**run, "output": ""})
     assert "Running trial 1 of 1" not in partial["tool_output"]
     assert "only the end of the print" in partial["tool_output_named_by"]
+
+    # A tool that stops writes its reason to stderr; a record that keeps only the print names no reason.
+    assert "TOMLDecodeError" in record["tool_stderr"]
+    assert "the tool's own failure" in record["tool_stderr_named_by"]
 
 
 def test_the_settings_file_carries_the_inputs_the_tool_needs(tmp_path):
@@ -267,6 +273,23 @@ def test_the_config_file_writes_its_top_level_keys_before_its_tables(tmp_path):
     assert "null" not in text
     assert "layer_range" in conf["answered_nothing_and_were_not_written"]
     assert "named in the record as answering nothing" in conf["skipped_named_by"]
+
+
+def test_a_list_of_tables_is_written_the_way_a_toml_parser_reads_it(tmp_path):
+    """JSON is not TOML: an inline table in TOML is `{ key = value }` (issue #138).
+
+    The scorer list and the plugin list are lists of tables, so the JSON spelling (`"key": value`) is not read by
+    the tool's parser, and the run fails on the settings the record claims the adapter put.
+    """
+    conf = record_helper.write_config(tmp_path, {"scorers": [{"plugin": "a.B", "optimization": "minimize"}]}, "toml")
+    text = conf["path"].read_text(encoding="utf-8")
+    assert "= {" in text and '"plugin":' not in text
+    parsed = tomllib.loads(text)
+    assert parsed["scorers"][0]["plugin"] == "a.B"
+
+    # A YAML writer takes the JSON spelling, so the same settings are written as they are read there.
+    yaml_conf = record_helper.write_config(tmp_path / "y", {"scorers": [{"plugin": "a.B"}]}, "yaml")
+    assert "plugin: a.B" in yaml_conf["path"].read_text(encoding="utf-8")
 
 
 def test_the_record_names_which_copy_of_the_tool_the_child_ran(tmp_path):

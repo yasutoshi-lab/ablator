@@ -302,6 +302,9 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             # L-BFGS steps come between that and the end, so cutting to the tail loses the numbers the record needs.
             "output": out_text,
             "output_tail": tail,
+            # A tool that fails writes its reason to stderr, and a record that keeps only the print says nothing
+            # about why the run stopped.
+            "stderr": (proc.stderr or "") if exit_code is not None else "",
             }
 
 
@@ -329,6 +332,11 @@ def run_fields(run: dict) -> dict:
             "tool_output_named_by": ("the whole print the child gave, so the values named in it are the tool's "
                                      "answer, not the adapter's" if run.get("output") else
                                      "only the end of the print, so a value named earlier in it is not carried"),
+            # The tool writes what it ran to stdout and why it stopped to stderr; a record that keeps only the print
+            # names no reason for a run that stopped.
+            "tool_stderr": run.get("stderr", ""),
+            "tool_stderr_named_by": ("what the child wrote to stderr, so the reason named in it is the tool's own "
+                                     "failure, not the adapter's reading of it"),
             "read_as": ("the tool ran and wrote the artifact files its own output put; the trial count and the trial "
                         "it picked are the tool's answer, and the files it did not write are named as not this "
                         "run's (issue #139, review round 2)"
@@ -403,6 +411,21 @@ def abliterix_settings(settings: dict, out: Path) -> dict:
             "datasets": settings.get("datasets") or {}}
 
 
+def toml_value(value) -> str:
+    """A value written the way a TOML parser reads it (issue #138).
+
+    `json.dumps` puts `:` between a key and its value, which is JSON, not TOML: an inline table in TOML is
+    `{ key = value }`. The scorer list and the plugin list are lists of tables, so a file written with the JSON
+    spelling is not read by the tool's parser at all, and the run fails on the settings the record claims the
+    adapter put.
+    """
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k} = {toml_value(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    return json.dumps(value)
+
+
 def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") -> dict:
     """The settings file the tool reads, in the format the adapter wrote it in (issue #139).
 
@@ -421,12 +444,14 @@ def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") ->
     written: list[str] = []
     skipped: list[str] = []
     lines: list[str] = []
+    # The JSON spelling is what a YAML writer takes; a TOML writer needs its own (issue #138).
+    render = toml_value if fmt == "toml" else json.dumps
     for key, value in plain.items():
         if answers_nothing(value):
             skipped.append(key)
             continue
         written.append(key)
-        lines.append(f"{key} = {json.dumps(value)}")
+        lines.append(f"{key} = {render(value)}")
     for name, table in tables.items():
         entries = {k: v for k, v in table.items() if not answers_nothing(v)}
         skipped.extend(k for k, v in table.items() if answers_nothing(v))
@@ -435,7 +460,7 @@ def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") ->
         lines.append(f"[{name}]")
         for k, v in entries.items():
             written.append(k)
-            lines.append(f"{k} = {json.dumps(v)}")
+            lines.append(f"{k} = {render(v)}")
     if fmt == "toml":
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     elif fmt == "yaml":
