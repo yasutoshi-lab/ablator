@@ -107,7 +107,10 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         "benchmarks": [],
         "good_prompts": {"dataset": good["path"]},
         "bad_prompts": {"dataset": bad["path"]},
-        "modifier": [{"plugin": PLUGIN[args.modifier]}],
+        # The field the settings shape reads is `modifiers` (the plugin list); `modifier` is the namespace the
+        # instance table below sits under. Writing the list under the same name the table uses makes the file say
+        # the same key twice, which the parser rejects.
+        "modifiers": [{"plugin": PLUGIN[args.modifier]}],
         f"modifier.{PLUGIN[args.modifier].rsplit('.', 1)[1]}": {
             "lora_rank": int(args.rank), "n_optimization_steps": int(args.max_iterations),
             "max_iter": int(args.inner_iterations), "history_size": int(args.history_size),

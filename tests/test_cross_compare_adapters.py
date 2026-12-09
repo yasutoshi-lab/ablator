@@ -76,15 +76,19 @@ def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
     # other adapters would be read as one prompt holding the whole list.
     assert Path(pools["bad"]["path"]).read_text(encoding="utf-8").splitlines() == ["bad prompt"]
     assert conf["n_trials"] == 1 and conf["trial_index"] == 0 and conf["model_action"] == "save"
-    assert conf["modifier"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+    # `modifiers` is the field the settings shape reads; `modifier` is the namespace the instance table sits under,
+    # so writing the plugin list under that name makes the file declare the same key twice.
+    assert conf["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
+    parsed = tomllib.loads(record_helper.write_config(tmp_path / "toml", conf, "toml")["path"].read_text(encoding="utf-8"))
+    assert parsed["modifiers"][0]["plugin"].endswith(".ARA") and parsed["modifier"]["ARA"]["lora_rank"] == 50
     # The tool's own default names ten benchmark tasks; a row that left them to the default ran tasks the ablator
     # row did not, so the comparison's eval is not the same eval for both.
     assert conf["benchmarks"] == []
 
     other, _ = heretic_adapter.settings_for(settings(modifier="abliteration"), 32, ["b"], ["g"], tmp_path)
-    assert other["modifier"] == [{"plugin": "heretic.modifiers.abliteration.Abliteration"}]
+    assert other["modifiers"] == [{"plugin": "heretic.modifiers.abliteration.Abliteration"}]
     # `ara` and `abliteration` are two rows of the comparison, not one row read with a different name.
-    assert conf["modifier"] != other["modifier"]
+    assert conf["modifiers"] != other["modifiers"]
 
     notes = heretic_adapter.settings_named_by(args, 32, pools)
     assert "commit cd315cb" in notes["key_names"] and "one prompt per line" in notes["pools"]
