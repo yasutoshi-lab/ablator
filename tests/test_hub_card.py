@@ -499,17 +499,20 @@ def agentic_side(tmp_path, side, model, score, record_id=None, **settings):
         encoding="utf-8")
     return {"event": "agentic", "status": "ok", "time": f"t-{side}",
             "details": {"runner": "harbor", "side": side, "model": model, "record_id": record_id,
-                        "server": {"model_id": model, "args": ["--max-model-len", "32768"]}, "harness_args": [],
+                        "server": {"model_id": model, "args": ["--max-model-len", "32768"]
+                                   + (["--revision", "f" * 40] if side == "base" else [])}, "harness_args": [],
                         **AGENTIC_SETTINGS, **settings}}
 
 
 def run_agentic(tmp_path, *, base_model="test/fixture-base", edited_model=None, edited_id=None,
-                edited_server_args=None, **edited_settings):
+                edited_server_args=None, base_revision=None, **edited_settings):
     tmp_path.mkdir(parents=True, exist_ok=True)
     events = recorded("edit", "save", "eval", "capability") + [
         agentic_side(tmp_path, "base", base_model, 0.40),
         agentic_side(tmp_path, "edited", edited_model or str(tmp_path / "artifacts"), 0.35,
                      record_id=edited_id, **edited_settings)]
+    if base_revision:
+        events[-2]["details"]["server"]["args"] = ["--max-model-len", "32768", f"--revision={base_revision}"]
     if edited_server_args:
         events[-1]["details"]["server"]["args"] = edited_server_args
     if edited_id:
@@ -544,7 +547,9 @@ def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
              "another_served_model": {"server": {"model_id": "other/model", "args": ["--max-model-len", "32768"]}},
              "other_server_args": {"edited_server_args": ["--max-model-len", "8192"]},
              "other_harness_args": {"harness_args": ["--n-tasks", "10"]},
-             "other_harness_version": {"harness_version": "0.2.0"}}
+             "other_harness_version": {"harness_version": "0.2.0"},
+             "other_layout": {"no_timestamp": True},
+             "base_at_another_commit": {"base_revision": "e" * 40}}
     expected = {"another_base": "the base side did not score the artifact's base",
                 "not_the_artifacts": "the edited side did not score the run's artifacts",
                 "other_settings": "the two sides did not read under the same settings",
@@ -552,7 +557,9 @@ def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
                 "another_served_model": "a side asked the server for another model than the one it names",
                 "other_server_args": "the two sides did not read under the same settings",
                 "other_harness_args": "the two sides did not read under the same settings",
-                "other_harness_version": "the two sides did not read under the same settings"}
+                "other_harness_version": "the two sides did not read under the same settings",
+                "other_layout": "the two sides did not read under the same settings",
+                "base_at_another_commit": "the base side's server did not name the commit the artifact was made from"}
     for name, kwargs in cases.items():
         result, _, ja = run_agentic(tmp_path / name, **kwargs)
         assert "エージェント評価の記録はありますが" in ja, name
@@ -572,7 +579,8 @@ def test_credentials_are_masked():
                          ("Authorization: Bearer abcdefghijklmnop", "abcdefghijklmnop"),
                          ("key sk-abcdefghijklmnopqrstu here", "sk-abcdefghijklmnopqrstu"),
                          ('{"password": "correct horse battery staple"}', "horse battery staple"),
-                         ('["--api-key", "two words"]', "two words")):
+                         ('["--api-key", "two words"]', "two words"),
+                         ('{"password": "abc\\"VERYSECRET"}', "VERYSECRET")):
         masked, count = hub_card.redact(text)
         assert secret not in masked and hub_card.SECRET_MARK in masked and count >= 1, (text, masked)
     kept, count = hub_card.redact("max_new_tokens: 512 and https://example.org/v1")
@@ -589,3 +597,11 @@ def test_scores_on_different_metrics_are_not_compared():
     before = {"primary_metric_identity": {"name": "mean_reward"}, "metrics": [{"name": "mean_reward", "score": 0.4}]}
     after = {"primary_metric_identity": {"name": "pass_at_1"}, "metrics": [{"name": "pass_at_1", "score": 0.3}]}
     assert publish.score_metric(before) == "mean_reward" and publish.score_metric(after) == "pass_at_1"
+
+
+def test_masked_records_stay_valid_json():
+    """PR #556 review round 21: an escaped quote or an unquoted value still leaves a record that parses."""
+    for text in ('{"password": "abc\\"VERYSECRET", "n": 1}', '{"token": 123, "n": 1}', '{"api_key": null, "n": 1}'):
+        masked, _ = hub_card.redact(text)
+        parsed = json.loads(masked)
+        assert parsed["n"] == 1 and "VERYSECRET" not in masked and 123 not in parsed.values()

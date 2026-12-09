@@ -747,7 +747,7 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
 # environment, judge, sandbox or budget is not the same measurement (issue #547).
 AGENTIC_SETTINGS = ("tasks", "agent", "environment", "trials_per_task", "gen_kwargs", "judge", "sandbox",
                     "dataset_args", "max_context", "seed", "agent_kwargs", "harness_args", "harness",
-                    "harness_version")
+                    "harness_version", "no_timestamp")
 
 
 def score_metric(report: dict) -> str | None:
@@ -760,7 +760,33 @@ def score_metric(report: dict) -> str | None:
     return str(metrics[0].get("name")) if metrics else None
 
 
-def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[str, Any]:
+def served_revision(details: dict) -> str | None:
+    """The commit the server was started at, as its recorded `--revision` flag names it."""
+    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    for index, arg in enumerate(args):
+        if arg == "--revision" and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith("--revision="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def server_settings(details: dict) -> list[str]:
+    """The server's flags apart from the commit it loaded, which only the base side names."""
+    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    kept, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--revision":
+            skip = True
+        elif not arg.startswith("--revision="):
+            kept.append(arg)
+    return kept
+
+
+def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
+                     revision: str | None = None) -> dict[str, Any]:
     """The agentic benchmarks the card compares, read per runner from the last call on each side (issue #547).
 
     A runner is shown when its base side scored the artifact's base by name and its edited side scored the run's
@@ -800,6 +826,10 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[st
             read_as[runner] = "a record is not the one its last event wrote"
         elif not base or b_details.get("model") != base:
             read_as[runner] = "the base side did not score the artifact's base"
+        elif not revision or served_revision(b_details) != revision:
+            # The server loads the hub's default branch unless it is told a commit, and the branch can have moved
+            # since the artifact was made; the base side has to name the artifact's commit (PR #556 review round 21).
+            read_as[runner] = "the base side's server did not name the commit the artifact was made from"
         elif not e_details.get("model") or Path(str(e_details["model"])).resolve() != artifacts:
             read_as[runner] = "the edited side did not score the run's artifacts"
         elif written is None or e_at < written:
@@ -810,7 +840,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[st
             # model it names cannot be read as that model (PR #556 review round 19).
             read_as[runner] = "a side asked the server for another model than the one it names"
         elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
-                (b_details.get("server") or {}).get("args") != (e_details.get("server") or {}).get("args"):
+                server_settings(b_details) != server_settings(e_details):
             read_as[runner] = "the two sides did not read under the same settings"
         else:
             before = records["base"].get("scores") or {}
@@ -873,7 +903,7 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
     shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
     unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
-    agentic = agentic_evidence(run_dir, manifest, base)
+    agentic = agentic_evidence(run_dir, manifest, base, revision)
     evidence["agentic"] = {"read_as": agentic["read_as"]}
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
               "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],

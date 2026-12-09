@@ -173,6 +173,7 @@ uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> 
 
 Hub のカードにエージェント評価の表を載せるには、同じ run dir で `--side base` と `--side edited` の 2 回を、同じ設定で実行します。
 `--side base` では `--model` に元モデルを、`--side edited` では `--model` に `$RUN/artifacts` を指定します。
+`--side base` のサーバーは、重みを作ったときの元モデルの commit を `--revision` で指定して起動し、`--server-args` にもその `--revision` を書きます。
 結果は `$RUN/agentic/base/` と `$RUN/agentic/edited/` に分かれて残ります（[#547](https://github.com/yasutoshi-lab/ablator/issues/547)）。
 `paired_compare.py` でこの結果を読むときは、`--arm ours=$RUN/agentic/edited` のように側の dir を指定します。
 

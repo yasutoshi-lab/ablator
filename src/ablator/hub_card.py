@@ -38,7 +38,8 @@ WINDOWS_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:(?:\\{1,2}|/)|\\{2,4}[\w.$-]+(?
 # Credentials a record can carry: a judge's API key in its JSON, a token in a server flag, or a user and password
 # in a URL. Published records name none of them (PR #556 review round 19).
 # A quoted value is masked whole, spaces included (PR #556 review round 20).
-SECRET_VALUE = r"""("[^"\n]*"|'[^'\n]*'|[^"'\s,}\]]+)"""
+# An escaped quote inside a JSON string does not end it (PR #556 review round 21).
+SECRET_VALUE = r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^"'\s,}\]]+)"""
 SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:[\w-]*(?:api[_-]?key|apikey|token|secret|password|passwd)|"""
                           r"""authorization)["']?\s*[:=]\s*)""" + SECRET_VALUE, re.IGNORECASE)
 SECRET_FLAG = re.compile(r"""(["']?--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*["']?"""
@@ -176,8 +177,11 @@ def _mask_secret(m: re.Match) -> str:
     """The prefix with its value masked, keeping the value's quotes so the record still parses."""
     value = m.group(2)
     quote = value[0] if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0] else ""
-    if value.strip(quote) == SECRET_MARK:
+    if value.strip(quote) == SECRET_MARK or value.lower() in ("null", "none", "~", "true", "false"):
         return m.group(0)
+    if not quote and m.group(1).rstrip().endswith(":"):
+        # A JSON or YAML value such as `123` becomes a string, so the record still parses (PR #556 review round 21).
+        quote = '"'
     return f"{m.group(1)}{quote}{SECRET_MARK}{quote}"
 
 
