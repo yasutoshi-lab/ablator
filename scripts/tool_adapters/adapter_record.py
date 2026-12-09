@@ -31,10 +31,12 @@ from typing import Any
 
 REPORT_MARKER = "ablator-adapter-resolved-module:"
 # The whole print is carried so the values the tool names at the start of a trial survive, but a multi-trial run
-# prints the L-BFGS steps per module, which is megabytes. The record keeps the head of it up to this size and
-# names that as a cut, so a number the record claims to carry is a number the reader can actually find (issue
-# #138, review round 1).
-OUTPUT_CAP = 60000
+# prints the L-BFGS steps per module, which grows with the module count and the trial count. On ws2-arc an 8-trial
+# run put 108,633 chars of print into the record (31,765 for a 1-trial run), so the cap has to sit above that size:
+# a cut at 60,000 would have dropped the scores of the later trials, which are the values the record needs. The
+# record keeps the head up to this size and names that as a cut, so a number the record claims to carry is a
+# number the reader can actually find (issue #138, review round 1).
+OUTPUT_CAP = 200000
 
 
 def head_commit(clone: Path) -> dict[str, Any]:
