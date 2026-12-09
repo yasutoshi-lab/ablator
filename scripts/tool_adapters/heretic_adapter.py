@@ -159,6 +159,12 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                         ", so the end of the range answers nothing"),
         "menu": "not used: the export strategy, the trial index and where the model goes were put in the settings "
                 "the adapter wrote, so the run did not go through the menu (issue #139)",
+        # The number the settings put is resolved through the tool's own sorted trial list, so index 0 is the trial
+        # its objective ranked first, not the first trial it ran. Which trial was restored is read from what the
+        # tool printed (issue #138, on ws2-arc: the run printed `Restoring model from trial 2`).
+        "trial_index": (f"the settings put {int(args.trial_index)}, which this tool reads as an entry of its own "
+                        "sorted trial list, not as the number of the trial it ran; the trial the run restored is "
+                        "the one the tool printed"),
     }
 
 

@@ -100,6 +100,9 @@ def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
 
     notes = heretic_adapter.settings_named_by(args, 32, pools)
     assert "commit cd315cb" in notes["key_names"] and "one prompt per line" in notes["pools"]
+    # The number the settings put is read by the tool as an entry of its own sorted trial list, so index 0 is not
+    # the first trial it ran; which trial was restored is the tool's print.
+    assert "its own sorted trial list" in notes["trial_index"] and "the tool printed" in notes["trial_index"]
     # Headless: the menu is not the run the record describes, so the export strategy, the trial index and the
     # output dir are in the settings the adapter wrote.
     assert "did not go through the menu" in notes["menu"]
