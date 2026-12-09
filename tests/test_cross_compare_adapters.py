@@ -86,6 +86,10 @@ def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
     # comparison did not draw.
     assert parsed["modifier"]["ARA"]["good_prompts"]["dataset"] == pools["good"]["path"]
     assert parsed["bad_prompts"]["dataset"] == pools["bad"]["path"]
+    # Each scorer reads its own instance table, so the top-level evaluation prompt sets are not what the objective
+    # scored on: the run loaded 100 prompts per scorer while the modifier loaded the 8 the comparison drew.
+    assert parsed["scorer"]["KeywordRate"]["prompts"]["dataset"] == pools["bad"]["path"]
+    assert parsed["scorer"]["KLDivergence"]["prompts"]["dataset"] == pools["good"]["path"]
     # The tool's own default names ten benchmark tasks; a row that left them to the default ran tasks the ablator
     # row did not, so the comparison's eval is not the same eval for both.
     assert conf["benchmarks"] == []

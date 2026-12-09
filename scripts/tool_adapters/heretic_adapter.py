@@ -114,6 +114,11 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         "bad_prompts": {"dataset": bad["path"]},
         "good_evaluation_prompts": {"dataset": good["path"]},
         "bad_evaluation_prompts": {"dataset": bad["path"]},
+        # Each scorer reads its own instance table, so putting the prompts only at the top level left the objective
+        # scored on the datasets the plugin schema defaults to (the run on ws2-arc loaded 100 prompts per scorer
+        # while the modifier loaded the 8 this comparison drew).
+        "scorer.KeywordRate": {"prompts": {"dataset": bad["path"]}},
+        "scorer.KLDivergence": {"prompts": {"dataset": good["path"]}},
         # The field the settings shape reads is `modifiers` (the plugin list); `modifier` is the namespace the
         # instance table below sits under. Writing the list under the same name the table uses makes the file say
         # the same key twice, which the parser rejects.
@@ -145,8 +150,9 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                                "settings the schema answered (checked against the clone at commit cd315cb)"),
         "pools": (f"{good['prompts']} prompts on the benign side and {bad['prompts']} on the harmful side, written "
                   "as one prompt per line in the files this adapter wrote, because this tool reads a file that "
-                  "names a dataset as lines, not as one prompt holding a JSON list. They are put at the top level "
-                  "and in the plugin's instance table, which is where the modifier reads them"),
+                  "names a dataset as lines, not as one prompt holding a JSON list. They are put at the top level, "
+                  "in the modifier's instance table and in each scorer's instance table, because those are the "
+                  "places the plugin schemas read them from"),
         "search": (f"the layer range, the three loss weights and the neighbour count are values the tool samples "
                    f"per trial ({SEARCH_SPACE}); the adapter asked for {args.start_layer}-{end}, "
                    f"good={float(args.good_weight)}, bad_pull={float(args.bad_pull_weight)}, "
