@@ -106,3 +106,21 @@ def test_the_command_line_cannot_ask_for_an_unknown_runner():
     parser = build_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["agentic", "--model", "m", "--run-dir", "r", "--runner", "swe_bench"])
+
+
+def test_a_side_writes_its_own_record_and_ties_it_to_the_event(monkeypatch, tmp_path):
+    """Issue #547: each side keeps its record, and the record names the event that wrote it."""
+    import json
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    monkeypatch.setattr(subprocess, "run",
+                        lambda cmd, **kwargs: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""))
+    for side in ("base", "edited"):
+        assert main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl",
+                     "--side", side, "--tasks", "no_function"]) == 0
+        event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+        record = json.loads((run_dir / "agentic" / side / "agentic_bfcl.json").read_text(encoding="utf-8"))
+        assert event["details"]["side"] == side and event["details"]["model"] == "fixture"
+        assert record["record_id"] == event["details"]["record_id"] and record["side"] == side
+    assert not (run_dir / "agentic" / "agentic_bfcl.json").exists()

@@ -481,3 +481,64 @@ def test_windows_paths_are_masked():
         assert count == 1
     kept, count = hub_card.redact("ratio 3:1 at https://example.org/a and time 12:30")
     assert count == 0 and kept == "ratio 3:1 at https://example.org/a and time 12:30"
+
+
+AGENTIC_SETTINGS = {"tasks": ["terminal_bench"], "agent": {"name": "terminus-2"}, "environment": {"type": "docker"},
+                    "trials_per_task": 1, "gen_kwargs": "temperature=0"}
+
+
+def agentic_side(tmp_path, side, model, score, record_id=None, **settings):
+    """The record and the event one `ablator agentic --side` call writes."""
+    record_id = record_id or f"{side}-id"
+    folder = tmp_path / "agentic" / side
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "agentic_harbor.json").write_text(json.dumps(
+        {"record_id": record_id, "side": side, "run_dir": "/home/someone/harbor/job",
+         "scores": {"terminal_bench": {"name": "terminal_bench", "primary_metric_identity": {"name": "mean_reward"},
+                                       "metrics": [{"name": "mean_reward", "score": score, "num": 90}]}}}),
+        encoding="utf-8")
+    return {"event": "agentic", "status": "ok", "time": f"t-{side}",
+            "details": {"runner": "harbor", "side": side, "model": model, "record_id": record_id,
+                        **AGENTIC_SETTINGS, **settings}}
+
+
+def run_agentic(tmp_path, *, base_model="test/fixture-base", edited_model=None, edited_id=None, **edited_settings):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", base_model, 0.40),
+        agentic_side(tmp_path, "edited", edited_model or str(tmp_path / "artifacts"), 0.35,
+                     record_id=edited_id, **edited_settings)]
+    if edited_id:
+        (tmp_path / "agentic" / "edited" / "agentic_harbor.json").write_text(
+            json.dumps({"record_id": "another-call", "scores": {}}), encoding="utf-8")
+    result, api, _ = run(tmp_path, events=events)
+    return result, api, (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+
+
+def test_the_agentic_table_compares_the_base_and_the_artifact(tmp_path):
+    result, api, ja = run_agentic(tmp_path)
+    assert "### エージェント評価" in ja
+    assert "| `terminal_bench` | 40.0% | 35.0% | -5.0 |" in ja
+    assert "records/agentic/base/agentic_harbor.json" in api.took
+    assert "/home/someone" not in (tmp_path / "hub_records" / "records" / "agentic" / "edited" /
+                                   "agentic_harbor.json").read_text(encoding="utf-8")
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "### Agentic evaluation" in en
+
+
+def test_no_agentic_run_leaves_the_table_out(tmp_path):
+    run(tmp_path)
+    assert "エージェント評価" not in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+
+
+def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
+    cases = {"another_base": {"base_model": "other/model"},
+             "not_the_artifacts": {"edited_model": "/elsewhere/weights"},
+             "other_settings": {"trials_per_task": 3},
+             "overwritten_record": {"edited_id": "edited-id"}}
+    for name, kwargs in cases.items():
+        result, _, ja = run_agentic(tmp_path / name, **kwargs)
+        assert "エージェント評価の記録はありますが" in ja, name
+        assert "| `terminal_bench` |" not in ja, name
+        assert result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"] != "shown", name

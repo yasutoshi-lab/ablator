@@ -67,6 +67,11 @@ TEXT = {
         "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
         "task": "タスク", "delta": "差（pt）",
         "no_bench": "このモデルではベンチマークを測っていません。",
+        "agentic": "エージェント評価",
+        "agentic_lead": "ベンチマークと設定は元モデルと同一条件で実施しています。",
+        "benchmark": "ベンチマーク",
+        "agentic_unattributed": ("エージェント評価の記録はありますが、公開する重みと元モデルを同じ条件で測った記録だと"
+                                 "確かめられなかったため、載せていません。"),
         "bench_unattributed": "ベンチマークの記録はありますが、公開する重みを測った記録だと確かめられなかったため、載せていません。",
         "env": "実行環境",
         "gpu_driver": "GPU ドライバ",
@@ -118,6 +123,12 @@ TEXT = {
         "bench_limit": "Each task was scored on its first {limit} items.",
         "task": "Task", "delta": "Delta (pt)",
         "no_bench": "No benchmark was run for this model.",
+        "agentic": "Agentic evaluation",
+        "agentic_lead": "The benchmarks were run under the same conditions and settings as for the base model.",
+        "benchmark": "Benchmark",
+        "agentic_unattributed": ("An agentic evaluation record exists, but it could not be confirmed as a measurement "
+                                 "of the published weights and the base under the same conditions, so it is not "
+                                 "shown."),
         "bench_unattributed": "A benchmark record exists, but it could not be confirmed as a measurement of the "
                               "published weights, so it is not shown.",
         "env": "Environment",
@@ -261,7 +272,8 @@ def strip_front_matter(text: str) -> str:
 
 def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
            capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
-           base_card: str | None, unattributed: tuple[str, ...] = ()) -> str:
+           base_card: str | None, unattributed: tuple[str, ...] = (),
+           agentic: list[tuple[str, float | None, float | None]] = (), agentic_unattributed: bool = False) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
     t = TEXT[lang]
     env = manifest.get("environment") or {}
@@ -289,6 +301,19 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
         out += ["", f"| {t['task']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
         out += [f"| `{task}` | {before} | {after} | {change} |" for task, before, after, change in rows]
         out.append("")
+
+    if agentic or agentic_unattributed:
+        out += [f"### {t['agentic']}", ""]
+        if not agentic:
+            out += [t["agentic_unattributed"], ""]
+        else:
+            out += [t["agentic_lead"], "", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |",
+                    "|---|---|---|---|"]
+            for task, before, after in agentic:
+                change = (after - before) * 100 if before is not None and after is not None else None
+                out.append(f"| `{task}` | {_pct(before) or '-'} | {_pct(after) or '-'} | "
+                           f"{f'{change:+.1f}' if change is not None else '-'} |")
+            out.append("")
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]
 
@@ -338,9 +363,13 @@ def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
     per-item sample logs are left on disk: the results files carry the scores of each task.
     """
     eval_dir = run_dir / "eval"
-    if not eval_dir.is_dir():
-        return []
     picked: dict[str, Path] = {}
+    # The agentic records each side wrote (issue #547); the harness's own output beside them stays on disk.
+    for side in ("base", "edited"):
+        for path in sorted((run_dir / "agentic" / side).glob("agentic_*.json")):
+            picked[f"{RECORDS_DIR}/agentic/{side}/{path.name}"] = path
+    if not eval_dir.is_dir():
+        return [(path, rel) for rel, path in sorted(picked.items())]
     for path in sorted(eval_dir.rglob("*.json")):
         parts = path.relative_to(eval_dir).parts
         if len(parts) >= 3 and parts[0] == "capability" and parts[1] in ("base", "edited"):

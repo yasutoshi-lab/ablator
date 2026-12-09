@@ -6409,13 +6409,18 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
               # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the
               # run read under, not as a path detail (issue #119).
-              "no_timestamp": args.no_timestamp}
+              "no_timestamp": args.no_timestamp,
+              # The side the call scored and the model it names, so the hub card can pair the base with the
+              # artifact under the same settings (issue #547).
+              "side": getattr(args, "side", None), "model": args.model}
+    side = getattr(args, "side", None)
+    agentic_dir = run_dir / "agentic" / side if side else run_dir / "agentic"
 
     # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
     # committed report reads. The check is read before the harness is invoked: a check read after its result
     # lands cannot protect a record it already overwrote (issue #49).
     guard = _retention_guard(args, run_dir, "agentic",
-                             writes=[f"agentic/agentic_{args.runner}.json"])
+                             writes=[f"agentic/{side + '/' if side else ''}agentic_{args.runner}.json"])
     if guard:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
@@ -6449,7 +6454,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                                       "run cannot attribute the score it prints")
             if unreadable:
                 raise RuntimeError("; ".join(unreadable))
-        result = run_agentic(args.runner, args.endpoint, run_dir / "agentic", tasks=tasks,
+        result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks,
                              extra_args=shlex.split(args.harness_args or ""), model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
                              eval_batch_size=args.eval_batch_size, max_context=max_context,
@@ -6463,7 +6468,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"AGENTIC: {exc} (issue #15)", file=sys.stderr)
         return 1
 
-    manifest_mod.append_event(run_dir, manifest, "agentic", status="ok",
+    # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
+    # record an event for is not read as this one's (issue #547).
+    record_id = os.urandom(8).hex()
+    written = agentic_dir / f"agentic_{args.runner}.json"
+    if written.is_file():
+        payload = json.loads(written.read_text(encoding="utf-8"))
+        payload.update(record_id=record_id, side=side)
+        written.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest_mod.append_event(run_dir, manifest, "agentic", status="ok", record_id=record_id,
                               harness=result.get("harness") or args.runner,
                               harness_version=result.get("harness_version"), **record,
                               # The dir this run's numbers came from, and what decided it. An earlier run's
@@ -6473,7 +6486,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                               layout_flag_applied=result.get("layout_flag_applied"),
                               run_dir_resolved_from=result.get("run_dir_resolved_from"),
                               runs_in_the_dir_not_read=result.get("runs_in_the_dir_not_read"),
-                              out=str(run_dir / "agentic"))
+                              out=str(agentic_dir))
     print(f"agentic: {args.runner} against {args.endpoint} "
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
     print(f"server: {server['model_id']} {' '.join(server['args'])} (recorded, not started by ablator)")
@@ -8108,6 +8121,9 @@ def build_parser() -> argparse.ArgumentParser:
                                        "server (4.3.1, issues #15, #92, #90 and #91)")
     add_common(p)
     p.add_argument("--runner", choices=["bfcl", "tau2", "evalscope", "harbor"], required=True)
+    p.add_argument("--side", choices=["base", "edited"], default=None,
+                   help="the side this call scores: `base` with --model naming the base, `edited` with --model naming "
+                        "the run's artifacts. The hub card compares the two sides of a runner (issue #547)")
     p.add_argument("--config-root", default="configs",
                    help="where configs/eval/default.yaml is. The `capability.long_context` block decides whether "
                         "AA-LCR is read at all, and names the judge and the context length the run reads under "

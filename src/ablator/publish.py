@@ -743,6 +743,70 @@ def card_evidence(manifest: dict, arm: str | None, capability_record: dict | Non
     return {"refusal": refusal, "capability": capability}
 
 
+# The settings both sides of an agentic comparison have to share: the same benchmark read under another agent,
+# environment, judge, sandbox or budget is not the same measurement (issue #547).
+AGENTIC_SETTINGS = ("tasks", "agent", "environment", "trials_per_task", "gen_kwargs", "judge", "sandbox",
+                    "dataset_args", "max_context", "seed", "agent_kwargs")
+
+
+def agentic_evidence(run_dir: Path, manifest: dict, base: str | None) -> dict[str, Any]:
+    """The agentic benchmarks the card compares, read per runner from the last call on each side (issue #547).
+
+    A runner is shown when its base side scored the artifact's base by name and its edited side scored the run's
+    artifacts after the last write that produced them, both records are the ones their events wrote, and the two
+    calls read under the same settings. The server is started outside ablator, so the model each side names is the
+    one the call was told it scored.
+    """
+    from .evaluate.capability import report_score
+
+    events = manifest.get("events", []) or []
+    written = max((i for i, e in enumerate(events)
+                   if e.get("event") in ("save", "export") and e.get("status") == "ok"
+                   and (e.get("details") or {}).get("format") != "adapter"), default=None)
+    artifacts = (run_dir / "artifacts").resolve()
+    runners = sorted({(e.get("details") or {}).get("runner") for e in events
+                      if e.get("event") == "agentic" and (e.get("details") or {}).get("side")} - {None})
+    rows: list[tuple[str, float | None, float | None]] = []
+    read_as: dict[str, str] = {}
+    for runner in runners:
+        last = {}
+        for index, e in enumerate(events):
+            details = e.get("details") or {}
+            if e.get("event") == "agentic" and details.get("runner") == runner and details.get("side"):
+                last[details["side"]] = (index, e)
+        if set(last) != {"base", "edited"}:
+            read_as[runner] = "the runner was not scored on both sides"
+            continue
+        (_, b_event), (e_at, e_event) = last["base"], last["edited"]
+        b_details, e_details = b_event.get("details") or {}, e_event.get("details") or {}
+        records = {side: hub_card.read_json(run_dir / "agentic" / side / f"agentic_{runner}.json")
+                   for side in ("base", "edited")}
+        if b_event.get("status") != "ok" or e_event.get("status") != "ok":
+            read_as[runner] = "the last call on a side did not finish"
+        elif any(not (records[side] or {}).get("record_id")
+                 or records[side]["record_id"] != details.get("record_id")
+                 for side, details in (("base", b_details), ("edited", e_details))):
+            read_as[runner] = "a record is not the one its last event wrote"
+        elif not base or b_details.get("model") != base:
+            read_as[runner] = "the base side did not score the artifact's base"
+        elif not e_details.get("model") or Path(str(e_details["model"])).resolve() != artifacts:
+            read_as[runner] = "the edited side did not score the run's artifacts"
+        elif written is None or e_at < written:
+            read_as[runner] = "the edited side came before the save or export that wrote the artifact"
+        elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS):
+            read_as[runner] = "the two sides did not read under the same settings"
+        else:
+            before = records["base"].get("scores") or {}
+            after = records["edited"].get("scores") or {}
+            order = [task for task in e_details.get("tasks") or [] if task in before and task in after] or \
+                sorted(set(before) & set(after))
+            for task in order:
+                rows.append((task, report_score(before[task]), report_score(after[task])))
+            read_as[runner] = "shown" if order else "the two sides share no scored benchmark"
+    return {"rows": rows, "read_as": read_as,
+            "unattributed": bool(runners) and not rows}
+
+
 def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
                 artifact_hashes: dict[str, str], records: list[str],
                 read_base_card: hub_card.BaseCardReader | None) -> tuple[Path, Path, dict, dict]:
@@ -788,10 +852,13 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         evidence["refusal"] = {**evidence["refusal"], "base_dropped": "the base side's base is not verified"}
     shown = {name: (record if evidence[name]["matched"] else None) for name, record in read.items()}
     unattributed = tuple(name for name, record in read.items() if record is not None and shown[name] is None)
+    agentic = agentic_evidence(run_dir, manifest, base)
+    evidence["agentic"] = {"read_as": agentic["read_as"]}
     common = {"title": repo.split("/")[-1], "metadata": card_metadata(manifest, license), "manifest": manifest,
               "arm": arm, "refusal": shown["refusal"], "capability": shown["capability"],
               "weights": artifact_hashes, "records": records, "license": license, "base_card": base_card,
-              "unattributed": unattributed}
+              "unattributed": unattributed, "agentic": agentic["rows"],
+              "agentic_unattributed": agentic["unattributed"]}
     ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
     # The cards are masked as the records are: a value the run recorded can name a place on its machine.
     extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
