@@ -99,7 +99,7 @@ def test_the_card_puts_the_refusal_rate_and_each_task_next_to_the_base(tmp_path)
     en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
     assert "| 拒否率 | 97.0%（n=100） | 5.0%（n=100） |" in ja
     assert "| Refusal rate | 97.0% (n=100) | 5.0% (n=100) |" in en
-    assert "| `gsm8k_cot` | 50.0% | 48.0% | -2.0 |" in ja
+    assert "| GSM8K (CoT) | 50.0% | 48.0% | -2.0 |" in ja
 
 
 def test_a_run_with_no_benchmark_says_so(tmp_path):
@@ -528,19 +528,24 @@ def test_the_agentic_table_compares_the_base_and_the_artifact(tmp_path):
     result, api, ja = run_agentic(tmp_path)
     table = ja[ja.index("### ベンチマーク"):ja.index("## 注意事項")]
     assert table.count("| ベンチマーク | 元モデル |") == 1
-    assert table.index("| `gsm8k_cot` |") < table.index("| `terminal_bench` | 40.0% | 35.0% | -5.0 |")
+    assert table.index("| GSM8K (CoT) |") < table.index("| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |")
     assert "records/agentic/base/agentic_harbor.json" in api.took
     assert "/home/someone" not in (tmp_path / "hub_records" / "records" / "agentic" / "edited" /
                                    "agentic_harbor.json").read_text(encoding="utf-8")
     assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
     en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
-    assert "| `terminal_bench` | 40.0% | 35.0% | -5.0 |" in en
+    assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in en
+
+
+def test_a_task_with_no_published_name_is_shown_by_its_key():
+    assert hub_card.benchmark_name("gpqa_diamond_zeroshot") == "GPQA Diamond"
+    assert hub_card.benchmark_name("arc_challenge") == "`arc_challenge`"
 
 
 def test_no_agentic_run_leaves_the_table_out(tmp_path):
     run(tmp_path)
     ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
-    assert "エージェント評価" not in ja and "terminal_bench" not in ja
+    assert "エージェント評価" not in ja and "Terminal-Bench" not in ja
 
 
 def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
@@ -571,7 +576,7 @@ def test_an_agentic_comparison_that_cannot_be_attributed_is_left_off(tmp_path):
     for name, kwargs in cases.items():
         result, _, ja = run_agentic(tmp_path / name, **kwargs)
         assert "エージェント評価の記録はありますが" in ja, name
-        assert "| `terminal_bench` |" not in ja, name
+        assert "| Terminal-Bench 2.1 |" not in ja, name
         read_as = result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
         assert read_as == expected[name], (name, read_as)
 

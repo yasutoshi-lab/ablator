@@ -20,6 +20,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .evaluate.capability import TERMINAL_BENCH
+
 ABLATOR_URL = "https://github.com/yasutoshi-lab/ablator"
 RECORDS_DIR = "records"
 README_JA = "README.md"
@@ -64,6 +66,22 @@ LOCAL_MODEL_MARK = "<local model>"
 # one publishing it (PR #556 review round 1).
 HOST_FIELD = re.compile(r"""((?<![\w-])["']?(?:host|hostname|host_name)["']?\s*[:=]\s*["']?)([^"'\s,}\]]+)""")
 HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
+
+# The names benchmarks are published under, as a quantized release's card lists them. The table keys stay the
+# harness's task names in the records; a task with no name here is shown by that key.
+BENCHMARK_NAMES = {
+    "mmlu_pro": "MMLU-Pro", "gsm8k": "GSM8K", "gsm8k_cot": "GSM8K (CoT)",
+    "gpqa_diamond_zeroshot": "GPQA Diamond", "mmlu": "MMLU", "ifeval": "IFEval",
+    "scicode": "SciCode", "aa_lcr": "AA-LCR",
+    # Harbor reads the one dataset the run pins, so the version shown is the one it read.
+    TERMINAL_BENCH["benchmark"]: f"Terminal-Bench {TERMINAL_BENCH['version']}",
+}
+
+
+def benchmark_name(task: str) -> str:
+    """The name a benchmark is published under, or its task name in code when it has none."""
+    return BENCHMARK_NAMES.get(task, f"`{task}`")
+
 
 TEXT = {
     "ja": {
@@ -426,13 +444,13 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
         sep = "" if lang == "ja" else " "  # Japanese sentences run on without a space
         if rows and (capability or {}).get("limit"):
             if agentic_rows:
-                tasks = "、".join(f"`{row[0]}`" for row in rows) if lang == "ja" else \
-                    ", ".join(f"`{row[0]}`" for row in rows)
+                tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(row[0]) for row in rows)
                 out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=capability["limit"])
             else:
                 out[-1] += sep + t["bench_limit"].format(limit=capability["limit"])
         out += ["", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
-        out += [f"| `{task}` | {before} | {after} | {change} |" for task, before, after, change in rows + agentic_rows]
+        out += [f"| {benchmark_name(task)} | {before} | {after} | {change} |"
+                for task, before, after, change in rows + agentic_rows]
         out.append("")
         if left_off:
             out += [("" if lang == "ja" else " ").join(left_off), ""]
