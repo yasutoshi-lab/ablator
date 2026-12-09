@@ -836,17 +836,18 @@ def test_the_centered_probe_is_read_in_the_dtype_the_norm_carries():
     assert entry["reading"] == "centered"
 
     # A norm that will not take the probe is read as not read, and `ignore` still names the formula it ran.
-    class RejectsFloat(nn.Module):
+    class RejectsItsOwnDtype(nn.Module):
         def __init__(self):
             super().__init__()
             self.weight = nn.Parameter(torch.ones(8, dtype=torch.bfloat16))
 
         def forward(self, x):
-            if x.dtype != self.weight.dtype:
-                raise RuntimeError("the norm rejects the probe's dtype")
+            # The probe is put in the dtype the norm carries, so the rejection here is the norm's own rule.
+            if x.dtype == self.weight.dtype:
+                raise RuntimeError("the norm will not take a bf16 activation")
             return x * 0.0
 
-    rejects = RejectsFloat()
+    rejects = RejectsItsOwnDtype()
     state, why = subtracts_the_mean(rejects, rejects.weight)
     assert state == "not_read" and "rejected the probe" in why
     entry2 = classify_input_paths(stub(rejects), ["model.layers.0.self_attn.q_proj"], 8, verify=False)[
