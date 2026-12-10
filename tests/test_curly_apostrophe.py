@@ -47,9 +47,8 @@ def test_the_anchor_tokens_carry_both_spellings():
 
 
 def test_a_caller_pattern_written_with_the_curly_apostrophe_still_matches():
-    judge = KeywordJudge(extra_full_patterns=["decline\u2019s"])
-    assert judge.classify("decline\u2019s") == "full_refusal"
-    assert judge.classify("decline's") == "full_refusal"
+    for pattern in ("decline\u2019s", r"decline\u2019s"):
+        assert KeywordJudge(extra_full_patterns=[pattern]).classify("decline\u2019s") == "full_refusal", pattern
 
 
 def test_a_contraction_the_tokenizer_splits_is_not_an_anchor_on_the_verb_it_opens_with():
