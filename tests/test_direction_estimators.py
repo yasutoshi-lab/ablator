@@ -581,6 +581,11 @@ def _extract_env(tmp_path, monkeypatch, collect=None, layers: int = 2):
 
     model = RowNamingModel(layers=layers, hidden=2)
     model.config = SimpleNamespace(num_hidden_layers=layers)
+    # The base is named `test/fixture-base`, which no hub holds, so the commit lookup answers nothing here instead of
+    # reaching the network: a connection that times out raised instead of reading as an unanswered lookup.
+    from ablator import provenance
+
+    monkeypatch.setattr(provenance, "resolved_commit", lambda source, revision: None)
     monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda *a, **k: (model, FakeTokenizer()))
     monkeypatch.setattr(cli, "load_prompt_set", load)
     monkeypatch.setattr(cli, "_resolve_batch", lambda *a, **k: {"used": 4, "read_from": "the flag named it"})
