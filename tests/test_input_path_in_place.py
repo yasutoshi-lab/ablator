@@ -94,3 +94,24 @@ def test_two_names_for_one_module_leave_the_model_as_it_was():
     before = attn.q_proj.__dict__.get("forward")
     input_gain_record(model, [Q, "model.layers.0.self_attn.q_alias"], 16)
     assert attn.q_proj.__dict__.get("forward") is before is None
+
+
+def test_an_activation_moved_to_another_device_is_named_and_does_not_stop_the_check():
+    """A copy on another device between the norm and the projection is not the norm's tensor, and its values are not
+    compared across devices (issue #586, review round 3). The other device is `meta`, so no card is needed."""
+    model = _model()
+    seen = {}
+
+    def moved(_m, args):
+        seen["moved"] = True
+        return (args[0].to("meta"),)
+
+    module = model.get_submodule(Q)
+    module.register_forward_pre_hook(moved)
+    # The projection answers on the CPU whatever device its input is on, so the forward runs to the end and the two
+    # sides are compared.
+    module.forward = lambda x: torch.zeros(*x.shape[:-1], module.out_features)
+    entry = _entry(model)
+    assert seen.get("moved")
+    assert "not the tensor" in entry["path_read_as"]
+    assert entry["reading"] == "unreadable" and entry["applied"] is False

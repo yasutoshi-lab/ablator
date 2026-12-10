@@ -440,7 +440,11 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             # The same object is not the same values: a change made in place between the norm and the module leaves
             # the object and changes what the module reads, so the values the two sides held are compared too
             # (issue #586).
-            same_values = (answered is not None and read is not None and answered.shape == read.shape
+            # Values are compared only for the same object: a different object is already not a direct path, and
+            # the copy of an activation moved to another device between the two sides cannot be compared there
+            # (issue #586, review round 3). One object holds one device, so the copies taken of it share it.
+            same_values = (same_object and answered is not None and read is not None
+                           and answered.shape == read.shape and answered.device == read.device
                            and bool(torch.equal(answered, read)))
             matched = bool(same_object and same_values)
             if matched:
