@@ -419,6 +419,10 @@ def main() -> None:
         parser.error("need --base-dir and --arm (harness mode), or --responses with --a and --b")
 
     tasks = [t for t in args.tasks.split(",") if t in METRICS]
+    # A task with no per-item field is named rather than dropped without a word (issue #576).
+    dropped = [t for t in args.tasks.split(",") if t and t not in METRICS]
+    if dropped:
+        print(f"not read: {', '.join(dropped)} (no per-item field is known for these tasks)", file=sys.stderr)
     base_dir = Path(args.base_dir)
 
     rows = []
