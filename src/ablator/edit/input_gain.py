@@ -588,34 +588,54 @@ def gains_from_record(model, edit_cfg: dict, names: list[str] | None = None) -> 
     A record with no rule version, or one that named `ignore`, puts nothing here: the rebuild runs the formula issue
     #144 wrote, which is the weights the record names. A module the classification refused is not read again here;
     the record names the reason it put.
+
+    A module the record names as read through a gain and applied has to be read again: a rebuild that could not
+    read it would write the formula issue #144 wrote while the record names the gain, so the rebuild is refused
+    with each module and its reason instead (issue #568).
     """
     from .weights import hidden_size_from
 
     block = (edit_cfg or {}).get("input_gain") or {}
     if not block or (edit_cfg or {}).get("input_gain_rule") != INPUT_GAIN_RULE or block.get("mode") != "auto":
         return {}
-    width = hidden_size_from(getattr(model, "config", None))[0]
-    if width is None:
-        return {}
-    gains: dict[str, torch.Tensor] = {}
     per_module = block.get("per_module") or {}
-    for name in sorted(names or per_module):
-        entry = per_module.get(name)
-        if not entry or entry.get("reading") != "rms_gain" or not entry.get("applied"):
+    applied = [name for name in sorted(names or per_module)
+               if (entry := per_module.get(name)) and entry.get("reading") == "rms_gain" and entry.get("applied")]
+    if not applied:
+        return {}
+    width = hidden_size_from(getattr(model, "config", None))[0]
+    gains: dict[str, torch.Tensor] = {}
+    failed: dict[str, str] = {}
+    for name in applied:
+        norm_name = per_module[name].get("norm_name")
+        if width is None:
+            failed[name] = "the model's config names no hidden size to read the gain against"
             continue
-        norm_name = entry.get("norm_name")
         layer_path = decoder_layer_path(name)
         if layer_path is None:
+            failed[name] = "the name puts no decoder layer this code can read"
             continue
         try:
-            norm = getattr(model.get_submodule(layer_path), norm_name, None)
+            norm = getattr(model.get_submodule(layer_path), norm_name, None) if norm_name else None
         except AttributeError:
-            continue
+            norm = None
         if norm is None:
+            failed[name] = f"the model holds no norm {layer_path}.{norm_name}"
             continue
-        gain, _ = read_norm_gain(model, f"{layer_path}.{norm_name}", norm, int(width))
-        if gain is not None and int(gain.shape[0]) == int(width):
-            gains[name] = gain
+        gain, read_from = read_norm_gain(model, f"{layer_path}.{norm_name}", norm, int(width))
+        if gain is None:
+            failed[name] = read_from
+            continue
+        if int(gain.shape[0]) != int(width):
+            failed[name] = f"the gain carries {int(gain.shape[0])} entries, not the hidden size {int(width)}"
+            continue
+        gains[name] = gain
+    if failed:
+        listed = "; ".join(f"{name}: {why}" for name, why in failed.items())
+        raise ValueError(f"The record names {len(failed)} input-side module(s) as read through the norm's gain, and "
+                         f"the rebuild could not read that gain again ({listed}). Writing them with the formula "
+                         "issue #144 wrote would not be the edit the record names, so the rebuild is refused (issue "
+                         "#568).")
     return gains
 
 
