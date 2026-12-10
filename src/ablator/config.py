@@ -229,9 +229,13 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
         # does not say what the request decoded with (PR #628 review round 5).
         return None
     temperature = gen.get("temperature")
-    # vLLM and the API backends drop `do_sample` and decode by the temperature alone (PR #628 review round 5).
-    if not (api_backend(backend) or str(backend).startswith("vllm")) and gen.get("do_sample") is not None:
-        return gen.get("do_sample") is False
+    # `do_sample` named false sets the temperature to 0 before vLLM drops `do_sample`; the API backends drop it
+    # without reading it (PR #628 review rounds 5 and 7).
+    if not api_backend(backend) and gen.get("do_sample") is False:
+        return True
+    # vLLM decodes by the temperature alone, so `do_sample` named true samples only on the Hugging Face backend.
+    if not (api_backend(backend) or str(backend).startswith("vllm")) and gen.get("do_sample") is True:
+        return False
     if temperature is None:
         return True if complete else None
     return temperature in (0, 0.0)

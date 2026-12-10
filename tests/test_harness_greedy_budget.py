@@ -59,7 +59,8 @@ def test_the_merged_config_each_task_ran_under_is_read_first():
     read = harness_settings(record)
     assert read["generation_budget"] == 1280 and read["greedy"] is True
     record["configs"]["gsm8k"] = {"generation_kwargs": {"max_new_tokens": 1024, "do_sample": False}}
-    assert harness_settings(record)["generation_budget"] == {"gsm8k": 1024, "ifeval": 1280}
+    read = harness_settings(record)
+    assert read["generation_budget"] is None and read["decoding"]["cap_by_task"] == {"gsm8k": 1024, "ifeval": 1280}
     record["configs"]["arc"] = {"generation_kwargs": {"until": []}}
     assert harness_settings(record)["generation_budget"] is None
 
@@ -69,6 +70,7 @@ def test_an_api_backend_is_read_the_way_it_reads_the_config():
     assert settings("max_gen_toks=512,max_tokens=256", backend="local-completions")["generation_budget"] == 256
     assert settings("do_sample=False,temperature=0.7", backend="local-chat-completions")["greedy"] is False
     assert settings("do_sample=True,temperature=0", backend="vllm")["greedy"] is True
+    assert settings("do_sample=False,temperature=0.7", backend="vllm")["greedy"] is True
     assert settings("temperature=0", backend="openai-chat-completions")["greedy"] is None
 
 

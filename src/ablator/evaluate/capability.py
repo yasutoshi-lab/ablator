@@ -2169,23 +2169,26 @@ def harness_settings(record: dict) -> dict:
     merged = {task: config["generation_kwargs"] for task, config in sorted((record.get("configs") or {}).items())
               if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)}
     if merged:
-        # Tasks that ran under different values are named per task, so two records whose tasks differ are not
-        # read as one condition through two missing values (PR #628 review round 5).
+        # The budget is one number, as every reader of it takes it. Tasks that ran under different caps, or a task
+        # whose merged config names none (it ran under the backend's own default, which the record does not name),
+        # leave it unestablished. The per-task caps are kept in the decoding, so two records whose tasks ran under
+        # different caps are not read as one condition through two missing budgets (PR #628 review rounds 5 to 7).
         caps = {task: read_cap(config, backend) for task, config in merged.items()}
-        # A task whose merged config names no cap ran under the backend's own default, which the record does not
-        # name, so the run's budget is not established (PR #628 review round 6).
-        budget = (None if any(cap is None for cap in caps.values())
-                  else next(iter(caps.values())) if len({repr(v) for v in caps.values()}) == 1 else caps)
+        one_cap = len({repr(value) for value in caps.values()}) == 1 and None not in caps.values()
+        budget = next(iter(caps.values())) if one_cap else None
         reads = {task: greedy_from(config, backend, complete=True) for task, config in merged.items()}
-        greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else reads
+        greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else None
+        task_conditions = ({"cap_by_task": caps} if not one_cap else {}) | (
+            {"greedy_by_task": reads} if greedy is None and len(set(reads.values())) > 1 else {})
     else:
         budget, greedy = read_cap(gen, backend), greedy_from(gen, backend)
+        task_conditions = {}
     settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,
                 "generation_budget": budget,
                 "generation_batch_size": source.get("batch_size"),
                 "greedy": greedy,
                 # Every key the harness takes a cap under is left out: the cap is compared as the budget.
-                "decoding": {key: value for key, value in gen.items() if key not in BUDGET_KEYS}}
+                "decoding": {key: value for key, value in gen.items() if key not in BUDGET_KEYS} | task_conditions}
     return settings
 
 
