@@ -117,6 +117,7 @@ def run_lm_eval(
     ]
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
+    requested_cap = None
     if extra_args:
         extra = list(extra_args)
         if "--gen_kwargs" in extra:
@@ -125,6 +126,7 @@ def run_lm_eval(
             start = extra.index("--gen_kwargs") + 1
             end = next((i for i in range(start, len(extra)) if extra[i].startswith("--")), len(extra))
             extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
+            requested_cap = read_cap(parse_gen_kwargs(" ".join(extra[start:end])), model_backend or "hf")
         cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
@@ -154,6 +156,18 @@ def run_lm_eval(
     chosen = latest_record(written)
     with open(chosen, encoding="utf-8") as f:
         raw = json.load(f)
+
+    # An API backend reads a task's own `max_tokens` before the `max_gen_toks` the cap is handed under, and handing it
+    # under both keys would send the leftover one to the endpoint, so a task whose merged config still runs under
+    # another cap is named here rather than read as a run under the one this call named (PR #628 review round 9).
+    if requested_cap is not None:
+        other = {task: cap for task, config in (raw.get("configs") or {}).items()
+                 if (cap := read_cap((config or {}).get("generation_kwargs") or {}, model_backend or "hf")) is not None
+                 and str(cap) != str(requested_cap)}
+        if other:
+            raise RuntimeError(f"the cap named for this run is {requested_cap!r}, but under the {model_backend or 'hf'} "
+                               f"backend these tasks ran under their own: {other}; the harness's results stay in "
+                               f"{chosen} and are not read as a run under the named cap")
 
     results = raw.get("results", raw)
     normalized = {

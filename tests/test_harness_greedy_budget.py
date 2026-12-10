@@ -93,3 +93,40 @@ def test_the_cap_is_handed_under_the_key_the_backend_keeps(tmp_path, monkeypatch
         capability.run_lm_eval(str(tmp_path / "missing"), tmp_path / "out",
                                extra_args=["--gen_kwargs", "temperature=0,max_new_tokens=1024"])
     assert seen and seen[0][seen[0].index("--gen_kwargs") + 1] == "temperature=0,max_gen_toks=1024"
+
+
+@pytest.mark.parametrize("backend,task_gen,fails", [
+    # An API backend reads the task's own `max_tokens` before the `max_gen_toks` the cap is handed under.
+    ("local-completions", {"max_tokens": 512, "max_gen_toks": 1024}, True),
+    ("local-completions", {"max_gen_toks": 1024}, False),
+    # The Hugging Face backend reads `max_gen_toks` first, so the handed cap is the one the task ran under.
+    ("hf", {"max_tokens": 512, "max_gen_toks": 1024}, False),
+])
+def test_a_task_that_ran_under_its_own_cap_is_not_read_as_a_run_under_the_named_one(
+        tmp_path, monkeypatch, backend, task_gen, fails):
+    import json
+    import subprocess
+
+    from ablator.evaluate import capability
+
+    out = tmp_path / "out"
+
+    def fake_run(cmd, **kwargs):
+        record = {"results": {"ifeval": {"acc,none": 0.5}},
+                  "configs": {"ifeval": {"generation_kwargs": task_gen}}}
+        (out / "m").mkdir(parents=True, exist_ok=True)
+        (out / "m" / "lm_eval_results_2026-12-11T00-00-00.json").write_text(json.dumps(record), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(capability.subprocess, "run", fake_run)
+    # The harness is not installed on every runner; the version the record names is not what is under test.
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
+    def call():
+        return capability.run_lm_eval("m", out, tasks=["ifeval"], model_backend=backend, model_args="pretrained=m",
+                                      extra_args=["--gen_kwargs", "max_new_tokens=1024"])
+
+    if fails:
+        with pytest.raises(RuntimeError, match="ran under their own"):
+            call()
+    else:
+        assert call()["scores"] == {"ifeval": {"acc,none": 0.5}}
