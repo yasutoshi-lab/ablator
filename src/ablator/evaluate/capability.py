@@ -21,7 +21,7 @@ from typing import Any
 import yaml
 
 from ..artifacts import check_message
-from ..config import BUDGET_KEYS, greedy_from, hand_cap_to_backend, parse_gen_kwargs, read_cap
+from ..config import BUDGET_KEYS, cap_keys, greedy_from, hand_cap_to_backend, parse_gen_kwargs, read_cap
 from .stats import bootstrap_ci
 
 
@@ -2180,6 +2180,12 @@ def harness_settings(record: dict) -> dict:
     # task ran under: a task can name its own cap (PR #628 review round 4). A record with no merged config is read
     # from the CLI's (issue #575).
     backend = source.get("model")
+    # A record that names no backend ran on the harness's default one, so it is read by the Hugging Face rule (PR #628
+    # review round 18). The record still names only what it named.
+    rule = backend or "hf"
+    # A cap is compared as the budget only where the backend's cap rule is read; under another backend the keys it
+    # was named under stay in the decoding, so runs under different caps are not read as one (PR #628 review round 18).
+    left_out = BUDGET_KEYS if cap_keys(rule) else ()
     merged = {task: config["generation_kwargs"] for task, config in sorted((record.get("configs") or {}).items())
               if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)}
     # A record of several tasks is read over all of them, not for the one task a caller names: the noise and paired
@@ -2190,26 +2196,26 @@ def harness_settings(record: dict) -> dict:
         # whose merged config names none (it ran under the backend's own default, which the record does not name),
         # leave it unestablished. The per-task caps are kept in the decoding, so two records whose tasks ran under
         # different caps are not read as one condition through two missing budgets (PR #628 review rounds 5 to 7).
-        caps = {task: read_cap(config, backend) for task, config in merged.items()}
+        caps = {task: read_cap(config, rule) for task, config in merged.items()}
         one_cap = len({repr(value) for value in caps.values()}) == 1 and None not in caps.values()
         budget = next(iter(caps.values())) if one_cap else None
-        reads = {task: greedy_from(config, backend, complete=True) for task, config in merged.items()}
+        reads = {task: greedy_from(config, rule, complete=True) for task, config in merged.items()}
         greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else None
         task_conditions = ({"cap_by_task": caps} if not one_cap else {}) | (
             {"greedy_by_task": reads} if greedy is None and len(set(reads.values())) > 1 else {})
         # A task's own decoding settings (a temperature of 0.7 or 0.9 both read as sampling) are part of what it ran
         # under, so the merged settings each task ran under are kept, the cap aside (PR #628 review round 10).
         task_conditions["by_task"] = {task: {key: value for key, value in sorted(config.items())
-                                             if key not in BUDGET_KEYS} for task, config in merged.items()}
+                                             if key not in left_out} for task, config in merged.items()}
     else:
-        budget, greedy = read_cap(gen, backend), greedy_from(gen, backend)
+        budget, greedy = read_cap(gen, rule), greedy_from(gen, rule)
         task_conditions = {}
     settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,
                 "generation_budget": budget,
                 "generation_batch_size": source.get("batch_size"),
                 "greedy": greedy,
-                # Every key the harness takes a cap under is left out: the cap is compared as the budget.
-                "decoding": {key: value for key, value in gen.items() if key not in BUDGET_KEYS} | task_conditions}
+                # Every key the harness takes a cap under is left out where the cap is compared as the budget.
+                "decoding": {key: value for key, value in gen.items() if key not in left_out} | task_conditions}
     return settings
 
 

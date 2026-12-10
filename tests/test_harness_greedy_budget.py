@@ -212,3 +212,21 @@ def test_greedy_is_not_read_where_the_backend_sets_the_temperature_or_its_rule_i
     from ablator.config import greedy_from
 
     assert greedy_from({"temperature": 0, "max_gen_toks": 1024}, backend, complete=True) is greedy
+
+
+def test_a_cap_whose_backend_rule_is_not_read_stays_in_the_decoding():
+    def under(cap: int) -> dict:
+        return harness_settings({"config": {"model": "sglang", "model_args": "pretrained=m"},
+                                 "configs": {"gsm8k": {"generation_kwargs": {"max_gen_toks": cap}}}})
+
+    assert under(512)["generation_budget"] is None
+    assert under(512)["decoding"] != under(1024)["decoding"]
+
+
+def test_a_record_that_names_no_backend_is_read_by_the_default_backend_rule():
+    def read(gen: dict) -> dict:
+        return harness_settings({"config": {"model_args": "pretrained=m"},
+                                 "configs": {"gsm8k": {"generation_kwargs": gen}}})
+
+    assert read({"max_gen_toks": 256})["greedy"] is True
+    assert read({"max_gen_toks": 256, "do_sample": True, "temperature": 0})["greedy"] is False
