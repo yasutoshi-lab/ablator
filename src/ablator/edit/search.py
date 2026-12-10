@@ -1424,13 +1424,15 @@ class StrengthSearch:
 
         self.base_model = base
         device = _model_device(base)
-        for start in range(0, len(self.harmless.prompts), self.batch_size):
-            batch = self.harmless.prompts[start:start + self.batch_size]
-            _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
-        if self.capability is not None:
-            self._capability_values()
-        if self.degeneration_gate is not None:
-            self._base_degeneration_reference()
+        # The readings are taken without a graph, as the first-token KL they stand in for is (PR #627 review round 1).
+        with torch.no_grad():
+            for start in range(0, len(self.harmless.prompts), self.batch_size):
+                batch = self.harmless.prompts[start:start + self.batch_size]
+                _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
+            if self.capability is not None:
+                self._capability_values()
+            if self.degeneration_gate is not None:
+                self._base_degeneration_reference()
 
     def _base_reference_nll(self) -> float:
         """The base model's own NLL on its reference continuations, computed once.

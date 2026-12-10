@@ -4170,15 +4170,33 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
     over-refusal rate is read on, and the audit's base generations. The sets and the batch sizes are drawn here the
     way the sections draw them, so the stand-in answers the same calls; a call it was not asked is refused rather
     than read on the edited weights (issue #614). The batch sizes are measured on the base with nothing else
-    resident, since the edited side is loaded only after the base is released.
+    resident, on the device the edited side is then loaded on, since that side is loaded only after the base is
+    released.
     """
     from .base_reading import BaseReadings, BaseReplay, RecordingBase, release
-    from .evaluate.divergence import _build_inputs, _last_position_logits, _model_device, base_greedy_continuations
-    from .evaluate.paired import generate_greedy_with_first_ids
 
     readings = BaseReadings()
     rec = RecordingBase(base, readings)
     wants = {name for name in active_names if name not in skip}
+    # The readings are taken without a graph, as the sections they stand in for are (PR #627 review round 1).
+    with torch.no_grad():
+        gen_record, fwd_record = _take_eval_base_readings(args, base, rec, tokenizer, manifest=manifest,
+                                                          run_dir=run_dir, data_root=data_root, eval_dir=eval_dir,
+                                                          skip=skip, wants=wants, heldout=heldout)
+    replay = BaseReplay(readings, config=getattr(base, "config", None),
+                        generation_config=getattr(base, "generation_config", None),
+                        name_or_path=getattr(base, "name_or_path", None))
+    release(base)
+    readings.released = True
+    return {"replay": replay, "gen_record": gen_record, "fwd_record": fwd_record}
+
+
+def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_dir: Path, data_root: Path,
+                             eval_dir: Path, skip: set, wants: set, heldout: list[str]) -> tuple:
+    """The base readings each eval section asks for, taken through the recording wrapper (issue #614)."""
+    from .evaluate.divergence import _build_inputs, _last_position_logits, _model_device, base_greedy_continuations
+    from .evaluate.paired import generate_greedy_with_first_ids
+
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     harmless, harmless_audit, _ = _divergence_harmless(args, manifest, data_root, eval_dir, skip, True)
     gen_record = fwd_record = None
@@ -4208,12 +4226,7 @@ def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Pat
         audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
         generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
                                        batch_size=gen_record["used"])
-    replay = BaseReplay(readings, config=getattr(base, "config", None),
-                        generation_config=getattr(base, "generation_config", None),
-                        name_or_path=getattr(base, "name_or_path", None))
-    release(base)
-    readings.released = True
-    return {"replay": replay, "gen_record": gen_record, "fwd_record": fwd_record}
+    return gen_record, fwd_record
 
 
 def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, skip: set,
@@ -4651,7 +4664,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     base_loader_kept = None
     if loaded_by_this_call:
         base_cap, base_parts = max_memory_parts()
-        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device,
+        # A base read first is loaded where the edited side will be, so a size the batch search measures on it is a
+        # size the edited side has room for, as in edit, which reads the base on the model it then edits (PR #627
+        # review round 1).
+        base_device = (args.edited_device or args.device) if base_first else args.device
+        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
                                                          max_memory=base_cap)
         base_shard = largest_shard_file(args.model, load_revision)
         if base_first:
