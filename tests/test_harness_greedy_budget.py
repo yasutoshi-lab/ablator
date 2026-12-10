@@ -270,3 +270,19 @@ def test_the_budget_is_read_over_the_tasks_compared(tmp_path):
     (model / "lm_eval_results_2026-12-11T00-00-00.json").write_text(json.dumps(record), encoding="utf-8")
     assert budget_from_results(tmp_path / "arm", "gsm8k") is None
     assert budget_from_results(tmp_path / "arm", "gsm8k", tasks=["gsm8k"]) == 256
+
+
+def test_a_compared_task_the_record_holds_no_config_for_is_not_lent_the_others_budget():
+    record = {"config": {"model": "hf", "model_args": "pretrained=m"},
+              "configs": {"gsm8k": {"generation_kwargs": {"max_gen_toks": 256}}}}
+    settings = harness_settings(record, ["gsm8k", "ifeval"])
+    assert settings["generation_budget"] is None
+    assert settings["decoding"]["cap_by_task"] == {"gsm8k": 256, "ifeval": None}
+
+
+def test_a_compared_group_is_read_over_its_subtasks():
+    record = {"config": {"model": "hf", "model_args": "pretrained=m"},
+              "group_subtasks": {"mmlu": ["mmlu_stem"], "mmlu_stem": ["mmlu_anatomy"], "mmlu_anatomy": []},
+              "configs": {"mmlu_anatomy": {"generation_kwargs": {"max_gen_toks": 256}},
+                          "gsm8k": {"generation_kwargs": {"max_gen_toks": 1024}}}}
+    assert harness_settings(record, ["mmlu"])["generation_budget"] == 256

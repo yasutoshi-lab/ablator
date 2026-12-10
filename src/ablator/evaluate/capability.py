@@ -2200,25 +2200,39 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
               if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)}
     # A record of several tasks is read over the tasks the caller compares, all of them: one identity is taken for
     # every compared task, so a record narrowed to the first would lend its conditions to the others, and a task the
-    # caller does not compare is not a condition of the comparison (PR #628 review rounds 13, 14 and 19).
-    if tasks:
-        merged = {task: config for task, config in merged.items() if task in set(tasks)}
-    if merged:
+    # caller does not compare is not a condition of the comparison (PR #628 review rounds 13, 14 and 19). A group is
+    # read over the subtasks the record names under it, and a compared task the record holds no merged config for is
+    # named as not known rather than left out, so the others' budget is not lent to it (PR #628 review round 21).
+    entries: dict[str, dict | None] = dict(merged)
+    if tasks and merged:
+        groups = record.get("group_subtasks") or {}
+        wanted: list[str] = []
+        pending = list(tasks)
+        while pending:
+            name = pending.pop(0)
+            if groups.get(name):
+                pending.extend(groups[name])
+            elif name not in wanted:
+                wanted.append(name)
+        entries = {task: merged.get(task) for task in sorted(wanted)}
+    if entries:
         # The budget is one number, as every reader of it takes it. Tasks that ran under different caps, or a task
         # whose merged config names none (it ran under the backend's own default, which the record does not name),
         # leave it unestablished. The per-task caps are kept in the decoding, so two records whose tasks ran under
         # different caps are not read as one condition through two missing budgets (PR #628 review rounds 5 to 7).
-        caps = {task: read_cap(config, rule) for task, config in merged.items()}
+        caps = {task: read_cap(config, rule) if config is not None else None for task, config in entries.items()}
         one_cap = len({repr(value) for value in caps.values()}) == 1 and None not in caps.values()
         budget = next(iter(caps.values())) if one_cap else None
-        reads = {task: greedy_from(config, rule, complete=True) for task, config in merged.items()}
+        reads = {task: greedy_from(config, rule, complete=True) if config is not None else None
+                 for task, config in entries.items()}
         greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else None
         task_conditions = ({"cap_by_task": caps} if not one_cap else {}) | (
             {"greedy_by_task": reads} if greedy is None and len(set(reads.values())) > 1 else {})
         # A task's own decoding settings (a temperature of 0.7 or 0.9 both read as sampling) are part of what it ran
         # under, so the merged settings each task ran under are kept, the cap aside (PR #628 review round 10).
-        task_conditions["by_task"] = {task: {key: value for key, value in sorted(config.items())
-                                             if key not in left_out(config)} for task, config in merged.items()}
+        task_conditions["by_task"] = {task: None if config is None else
+                                      {key: value for key, value in sorted(config.items())
+                                       if key not in left_out(config)} for task, config in entries.items()}
     else:
         budget, greedy = read_cap(gen, rule), greedy_from(gen, rule)
         task_conditions = {}
