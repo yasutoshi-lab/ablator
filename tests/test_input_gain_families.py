@@ -25,6 +25,12 @@ HIDDEN = 64
 
 
 def tiny(model_type: str):
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    if model_type not in CONFIG_MAPPING:
+        # The dependency range allows a transformers that does not register the newer families (PR #605 review
+        # round 1).
+        pytest.skip(f"this transformers does not register {model_type}")
     kw = dict(hidden_size=HIDDEN, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
               intermediate_size=128, vocab_size=128, head_dim=16)
     if model_type.startswith("qwen3_5") or model_type == "qwen3_next":
