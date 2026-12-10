@@ -82,7 +82,10 @@ def prompt_file(prompts: list[str], path: Path) -> dict:
     # read with the newline taken off, one that carries leading or trailing whitespace is read as the stripped
     # prompt, and one that is only whitespace is dropped. The counts can agree while the prompts the tool reads do
     # not, so `same_prompts` is the content the reader answers, not the count (issue #138, review rounds 1-4).
-    read_back = [s for s in (line.strip() for line in path.read_text(encoding="utf-8").splitlines()) if s]
+    # Read the file the way the tool iterates it: a text-mode file object splits on the newlines universal-newline
+    # reading puts (`\n`), not on a Unicode line separator such as U+2028, which the tool keeps inside a prompt.
+    # `splitlines()` would cut there and reject a pool the tool reads correctly (issue #138, review round 5).
+    read_back = [s for s in (line.strip() for line in path.read_text(encoding="utf-8").split("\n")) if s]
     return {"path": str(path), "prompts": len(prompts), "lines_read_as_prompts": len(read_back),
             "same_prompts": read_back == prompts, "prompts_read_back": read_back,
             "prompts_with_newline": [p for p in prompts if "\n" in p],
@@ -244,7 +247,9 @@ def trial_count_named_by(put_count: int, trials_run) -> str:
             ("the tool answered no results file, so the count is read as the adapter's"
              if trials_run is None else
              "the tool's own results file answered a count, so the count is read as the tool's answer") +
-            ", and the values the trial answered are read from what the tool printed")
+            ", and the values the trial answered are read from what the tool printed. The per-trial lines are "
+            "carried from the whole print, not from the capped copy, so a trial past the record cap is still named "
+            "(issue #138, review round 5)")
 
 
 def study_named_by(before: list[str]) -> str:

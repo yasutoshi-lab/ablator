@@ -224,6 +224,17 @@ def resolve_named_by(clone: Path, resolved: str | None, who: str = "the child") 
                                                "the installed copy")}
 
 
+def trial_summaries(text: str) -> list[str]:
+    """The lines the tool printed per trial, taken from the whole print (issue #138, review round 5).
+
+    The record carries the print up to `OUTPUT_CAP`, so a long run loses the trials past that point — the values
+    each trial sampled and the trial the run exported. This tool writes no results file, so those numbers exist
+    only in the print, and they have to survive the cap.
+    """
+    return [line for line in text.split("\n")
+            if "Refusals:" in line or "KL divergence:" in line or "Restoring" in line]
+
+
 def snapshot(out: Path) -> dict[str, int]:
     """What was in the artifact dir before the run started (issue #139, review round 2).
 
@@ -264,6 +275,19 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
                    if name.endswith(".safetensors") and (name not in before or after[name] != before[name]))
     left = sorted(name for name in before if name.endswith(".safetensors") and name in after
                   and after[name] == before[name])
+
+    # The print past the cap is not in the record, so the whole print goes to a file of this invocation beside the
+    # settings file the tool read, and the per-trial lines are taken from the whole print before the cut
+    # (issue #138, review round 5).
+    summaries = trial_summaries(out_text)
+    full_path = Path(config_path).parent / "stdout.txt"
+    try:
+        full_path.write_text(out_text, encoding="utf-8")
+        full_named_by = ("the whole print the child gave, written by this invocation beside the settings file the "
+                         "tool read, so a value the tool printed past the record cap can still be read from this "
+                         "run's own file")
+    except OSError as exc:
+        full_path, full_named_by = None, f"the whole print could not be written by this invocation: {exc}"
 
     results = Path(out) / "results.json"
     trials_run, trial_chosen = None, None
@@ -309,6 +333,9 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             # L-BFGS steps come between that and the end, so cutting to the tail loses the numbers the record needs.
             "output": out_text[:OUTPUT_CAP],
             "output_truncated": len(out_text) > OUTPUT_CAP,
+            "trial_summaries": summaries,
+            "full_output_file": str(full_path) if full_path is not None else None,
+            "full_output_named_by": full_named_by,
             "output_tail": tail,
             # A tool that fails writes its reason to stderr, and a record that keeps only the print says nothing
             # about why the run stopped.
@@ -346,6 +373,13 @@ def run_fields(run: dict) -> dict:
                 ("the adapter's own sentence about why the child could not be launched, not a print the tool gave"
                  if run["exit_code"] is None else
                  "only the end of the print, so a value named earlier in it is not carried")),
+            # The per-trial values are read from the whole print, not from the capped copy, so a run that printed
+            # past the cap still names the trials it ran (issue #138, review round 5).
+            "trial_summaries": run.get("trial_summaries", []),
+            "trial_summaries_named_by": ("the lines the child printed for each trial, taken from the whole print "
+                                         "before the cut, so a trial past the record cap is still named here"),
+            "full_output_file": run.get("full_output_file"),
+            "full_output_named_by": run.get("full_output_named_by"),
             # The tool writes what it ran to stdout and why it stopped to stderr; a record that keeps only the print
             # names no reason for a run that stopped.
             "tool_stderr": run.get("stderr", ""),

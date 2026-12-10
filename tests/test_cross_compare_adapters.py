@@ -427,6 +427,39 @@ def test_a_pool_the_line_reader_answers_as_another_count_is_refused_before_runni
     assert compare.adapter_rejection("heretic", dict(row, pools={"shapes": {"good": good, "bad": good}})) is None
 
 
+def test_a_unicode_line_separator_is_not_a_line_boundary_for_the_tools_reader(tmp_path):
+    # The tool iterates the file, so U+2028 stays inside a prompt. `splitlines()` cuts there and would reject a
+    # pool the tool reads as one prompt (issue #138, review round 5).
+    sep = heretic_adapter.prompt_file(["a b"], tmp_path / "u.txt")
+    assert sep["lines_read_as_prompts"] == 1 and sep["same_prompts"]
+    assert heretic_adapter.pool_rejection({"good": sep, "bad": sep}) is None
+    # A newline the tool's iterator does take is still a different prompt.
+    cut = heretic_adapter.prompt_file(["a\nb"], tmp_path / "c.txt")
+    assert not cut["same_prompts"] and cut["lines_read_as_prompts"] == 2
+
+
+def test_the_per_trial_values_survive_the_cut_at_the_print_cap(tmp_path, monkeypatch):
+    # A run past the cap loses the trials it printed after the cut, and this tool writes no results file, so the
+    # per-trial lines have to be read from the whole print and the whole print has to be written by this
+    # invocation (issue #138, review round 5).
+    def fake_run(cmd, **kwargs):
+        out = Path(kwargs["env"]["HERETIC_CONFIG_FILE"]).parent
+        (out / "model.safetensors").write_text("artifact", encoding="utf-8")
+        text = ("  * Refusals: 1/8\n" + "x" * (record_helper.OUTPUT_CAP + 200) +
+                "\n  * Refusals: 100/100\n  * Restoring model from trial 100")
+        return subprocess.CompletedProcess(cmd, 0, text, "")
+
+    monkeypatch.setattr(record_helper.subprocess, "run", fake_run)
+    run = record_helper.run_tool("heretic", tmp_path / "clone", tmp_path / "config.toml", tmp_path, 60, "cpu")
+    assert len(run["output"]) == record_helper.OUTPUT_CAP and run["output_truncated"]
+    assert run["trial_summaries"][0] == "  * Refusals: 1/8"
+    assert any("100/100" in line for line in run["trial_summaries"])
+    written = Path(run["full_output_file"])
+    assert written.parent == tmp_path and written.name == "stdout.txt"
+    assert "100/100" in written.read_text(encoding="utf-8")
+    assert "before the cut" in record_helper.run_fields(run)["trial_summaries_named_by"]
+
+
 def test_a_value_that_answers_nothing_inside_an_inline_table_is_not_written_as_null(tmp_path):
     # TOML has no null, so a nested value that answers nothing makes the settings file the record claims the
     # adapter put unparseable (issue #138, review round 1).
