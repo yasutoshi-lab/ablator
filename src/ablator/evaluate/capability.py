@@ -1961,7 +1961,8 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     if field is None:
         # The filter comes with the field: GSM8K CoT writes a row per filter, and the score is read on one of them
         # (issue #576).
-        field, filter_name = HARNESS_FIELDS.get(task, (None, None))
+        field, default_filter = HARNESS_FIELDS.get(task, (None, None))
+        filter_name = filter_name if filter_name is not None else default_filter
     if field is None:
         return {}
     entries = item_entries(arm_dir, task, field, no_timestamp)
@@ -1979,8 +1980,9 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
         grouped: dict[str | int, bool] = {}
         for leaf in leaves:
             leaf_log = sample_log(arm_dir, leaf, no_timestamp)
-            leaf_items = _log_items(leaf_log, field, filter_name) if leaf_log is not None else {}
-            # A subtask whose log holds no row on the filter read is not read either (issue #576).
+            leaf_items = _log_items(leaf_log, field, filter_name, strict=True) if leaf_log is not None else {}
+            # A subtask whose log holds no row on the filter read, or a row with no value on the metric, is not read
+            # either: its items would be read as wrong answers (issue #576).
             if not leaf_items:
                 return {}
             grouped.update({f"{leaf}/{key}": value for key, value in leaf_items.items()})
@@ -1991,8 +1993,9 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     return _log_items(log, field, filter_name)
 
 
-def _log_items(log: Path, field: str, filter_name: str | None) -> dict[str | int, bool]:
-    """doc_id -> correctness from one per-item log, on the metric and filter named."""
+def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = False) -> dict[str | int, bool]:
+    """doc_id -> correctness from one per-item log, on the metric and filter named. With `strict`, a row on the
+    filter that names no value on the metric leaves the log unread (empty) rather than read as a wrong answer."""
     out: dict[str | int, bool] = {}
     for line in log.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -2000,6 +2003,8 @@ def _log_items(log: Path, field: str, filter_name: str | None) -> dict[str | int
         rec = json.loads(line)
         if filter_name is not None and rec.get("filter") != filter_name:
             continue
+        if strict and rec.get(field) is None:
+            return {}
         out[rec["doc_id"]] = bool(rec.get(field))
     return out
 

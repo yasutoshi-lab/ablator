@@ -118,3 +118,18 @@ def test_the_paired_table_reads_a_group_from_its_subtasks_logs(tmp_path, monkeyp
     pc.main()
     rows = {row["arm"]: row for row in json.loads((tmp_path / "paired.json").read_text(encoding="utf-8"))["rows"]}
     assert "error" not in rows["edited"]["mmlu"]
+
+
+def test_a_filter_the_caller_names_is_kept(tmp_path):
+    rows = [{"doc_id": 0, "filter": "flexible-extract", "exact_match": 1.0},
+            {"doc_id": 0, "filter": "strict-match", "exact_match": 0.0}]
+    arm = _arm(tmp_path / "base", {"gsm8k_cot": {"exact_match,flexible-extract": 1.0}}, {"gsm8k_cot": []},
+               {"gsm8k_cot": rows})
+    assert per_item_scores(arm, "gsm8k_cot", filter_name="strict-match") == {0: False}
+
+
+def test_a_group_whose_subtask_rows_name_no_value_on_the_metric_is_not_read(tmp_path):
+    arm = _mmlu_arm(tmp_path / "base", {"mmlu_anatomy": [0], "mmlu_virology": [0]})
+    log = next((arm / "m").glob("samples_mmlu_virology_*"))
+    log.write_text(json.dumps({"doc_id": 0, "filter": "none"}) + "\n", encoding="utf-8")
+    assert per_item_scores(arm, "mmlu") == {}
