@@ -307,3 +307,20 @@ def test_a_named_max_new_tokens_is_refused_before_evalscope_runs(tmp_path, monke
     with pytest.raises(RuntimeError, match="max_new_tokens"):
         capability.run_agentic("evalscope", "http://x", tmp_path, tasks=["ifbench"], gen_kwargs="max_new_tokens=64")
     assert calls == []
+
+
+def test_a_json_config_with_spaces_is_read_whole_for_evalscope(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    with pytest.raises(RuntimeError, match="max_new_tokens"):
+        capability.run_agentic("evalscope", "http://x", tmp_path, tasks=["ifbench"], gen_kwargs='{"max_new_tokens": 64}')
+    assert capability.evalscope_generation_config('{"max_tokens": 64, "temperature": 0}') == {"max_tokens": 64,
+                                                                                               "temperature": 0}
+
+
+def test_a_translated_json_default_records_its_budget(tmp_path, monkeypatch):
+    blocks = {"gen_kwargs": '{"max_new_tokens":2048}', "instruction_following": {"enabled": True}}
+    code, _, run_dir = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
+    record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    assert code == 0 and record["generation_budget"] == 2048

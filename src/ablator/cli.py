@@ -6746,7 +6746,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             # A default written as JSON is handed on as JSON (PR #626 review round 1).
             if _gen_kwargs_json(str(gen_kwargs)) is not None:
                 gen_kwargs = json.dumps({("max_tokens" if key == "max_new_tokens" else key): value
-                                         for key, value in parsed_default.items()})
+                                         for key, value in parsed_default.items()}, separators=(",", ":"))
             else:
                 gen_kwargs = re.sub(r"(?<![\w])max_new_tokens=", "max_tokens=", str(gen_kwargs))
             gen_kwargs_read_as += ("; its `max_new_tokens` was handed to evalscope as `max_tokens`, the key evalscope "
