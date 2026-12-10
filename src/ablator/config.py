@@ -186,12 +186,17 @@ def generation_budget(gen_kwargs: str) -> int | None:
 # #575).
 BUDGET_KEYS = ("max_gen_toks", "max_new_tokens", "max_tokens", "max_completion_tokens")
 # The backends are named by what lm-eval 0.4.13 registers, and each family reads the config its own way
-# (`lm_eval/models/`; PR #628 review rounds 4 and 16). The OpenAI-style API backends, LiteLLM's among them, read
-# `max_tokens`, then `max_gen_toks`, and nothing else; the Anthropic ones read `max_gen_toks` alone. Both drop
-# `do_sample` and send a temperature of 0 when the config names none.
+# (`lm_eval/models/`; PR #628 review rounds 4, 16 and 17). The Hugging Face and vLLM backends read the cap through
+# `normalize_gen_kwargs`, under any alias in `BUDGET_KEYS`' order. The OpenAI-style API backends (LiteLLM's and
+# SGLang's generate API among them) read `max_tokens`, then `max_gen_toks`, and nothing else; the Anthropic ones read
+# `max_gen_toks` alone. The API backends drop `do_sample` and send a temperature of 0 when the config names none.
+# The other backends each read the config their own way (watsonx decodes greedily whenever `do_sample` is not named,
+# whatever the temperature), so their cap and decoding are not read here.
+HF_BACKENDS = frozenset({"hf", "huggingface", "hf-auto"})
+VLLM_BACKENDS = frozenset({"vllm", "vllm-vlm"})
 OPENAI_STYLE_BACKENDS = frozenset({"local-completions", "local-chat-completions", "openai-completions",
                                    "openai-chat-completions", "azure-openai-chat-completions", "litellm",
-                                   "litellm-chat", "litellm-chat-completions"})
+                                   "litellm-chat", "litellm-chat-completions", "sglang-generate"})
 ANTHROPIC_BACKENDS = frozenset({"anthropic-completions", "anthropic-chat", "anthropic-chat-completions"})
 # The OpenAI chat backend, and the Azure one built on it, send a temperature of 1 to the reasoning models whatever the
 # config names, so the config does not say what the request decoded with (PR #628 review rounds 5 and 16).
@@ -204,25 +209,25 @@ def api_backend(backend: str | None) -> bool:
     return str(backend or "") in OPENAI_STYLE_BACKENDS | ANTHROPIC_BACKENDS
 
 
-def _hf_backend(backend: str | None) -> bool:
-    return str(backend or "").startswith(("hf", "huggingface"))
-
-
-def _vllm_backend(backend: str | None) -> bool:
-    return str(backend or "").startswith("vllm")
-
-
 def cap_keys(backend: str | None) -> tuple[str, ...]:
-    """The keys the backend reads the cap from, in the order it keeps one by."""
-    if str(backend or "") in OPENAI_STYLE_BACKENDS:
+    """The keys the backend reads the cap from, in the order it keeps one by; none for a backend whose rule is not
+    read here."""
+    if backend is None:
+        # A record that names no backend was run on the harness's default one, the Hugging Face backend.
+        return BUDGET_KEYS
+    name = str(backend)
+    if name in OPENAI_STYLE_BACKENDS:
         return API_BUDGET_KEYS
-    if str(backend or "") in ANTHROPIC_BACKENDS:
+    if name in ANTHROPIC_BACKENDS:
         return ("max_gen_toks",)
-    return BUDGET_KEYS
+    if name in HF_BACKENDS | VLLM_BACKENDS:
+        return BUDGET_KEYS
+    return ()
 
 
 def read_cap(gen: dict, backend: str | None) -> Any:
-    """The cap the backend runs under, from the keys it reads; None when none of them is named."""
+    """The cap the backend runs under, from the keys it reads; None when none of them is named, or when the backend's
+    rule is not read here."""
     return next((gen[key] for key in cap_keys(backend) if gen.get(key) is not None), None)
 
 
@@ -236,19 +241,19 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
     and sample at any temperature above 0. The Hugging Face backends sample when `do_sample` is true, decode greedily
     when it is false, and set it from the temperature when it is not named. vLLM decodes by the temperature, which
     `do_sample` named false sets to 0. A temperature not named is 0 to the Hugging Face and API backends, while vLLM,
-    handed none, samples at its own default. A backend whose rule is not read here is read by what the config names
-    alone, as an endpoint's config is. The
+    handed none, samples at its own default. A backend whose rule is not read here is not known to be either. The
     config the CLI named is merged into the task's own, so a config read from the CLI alone is not known to be
-    either; `complete` says the config is the merged one the task ran under (PR #628 review rounds 3, 4 and 16).
+    either; `complete` says the config is the merged one the task ran under (PR #628 review rounds 3, 4, 16 and 17).
     """
-    api, hf, vllm = api_backend(backend), _hf_backend(backend), _vllm_backend(backend)
-    if backend is None or not (api or hf or vllm or str(backend) in TEMPERATURE_SET_BY_BACKEND):
+    if backend is None:
         if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
             return True
         if gen.get("temperature") is not None or gen.get("do_sample") is not None:
             return False
         return None
-    if str(backend) in TEMPERATURE_SET_BY_BACKEND:
+    name = str(backend)
+    api, hf, vllm = api_backend(name), name in HF_BACKENDS, name in VLLM_BACKENDS
+    if name in TEMPERATURE_SET_BY_BACKEND or not (api or hf or vllm):
         return None
     temperature = gen.get("temperature")
     # `do_sample` named false sets the temperature to 0 before vLLM drops `do_sample`; the API backends drop it

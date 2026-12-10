@@ -386,7 +386,7 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
         d.mkdir()
         args = {}
         if budget is not None:
-            args = {"model": model, "seed": seed,
+            args = {"model": "hf", "model_args": f"pretrained={model}", "seed": seed,
                     "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
@@ -436,7 +436,7 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
     # The per-item path names what the harness record named; it read no prompt set, so the decision names none
     # either (issue #68, PR #80 review round 10).
     # The harness record names the backend it ran through, so the decision has to name it too.
-    same = {"model": "M1", "model_backend": "M1", "tasks": ["gsm8k"], "seed": 0, "greedy": True,
+    same = {"model": "M1", "model_backend": "hf", "tasks": ["gsm8k"], "seed": 0, "greedy": True,
             "generation_budget": 256, "decoding": {"do_sample": False},
             "names": [str(i) for i in range(20)]}
     assert null_repeat_record(str(out), "gsm8k", same)["status"] == "measured"
@@ -689,7 +689,7 @@ def test_a_repeat_scored_under_other_decoding_settings_is_not_one_read_twice(tmp
 
     def write(d, gen_kwargs):
         d.mkdir()
-        args = {"model": "M1", "seed": 0, "gen_kwargs": gen_kwargs}
+        args = {"model": "hf", "model_args": "pretrained=M1", "seed": 0, "gen_kwargs": gen_kwargs}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
         (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
