@@ -49,20 +49,42 @@ def test_the_reading_decided_is_the_edited_side():
     assert report.decided_reading("overrefusal", {"base": {"n": 2, "refusal_rate": 0.1}}) == {}
 
 
-def test_the_summary_reads_the_seed_spread_the_card_reads(tmp_path):
+def _sweep(tmp_path, rates, gate):
     runs = []
-    for seed, rate in ((0, 0.12), (1, 0.02), (2, 0.22)):
+    for seed, rate in enumerate(rates):
         run = tmp_path / f"sweep-seed{seed}"
         (run / "eval").mkdir(parents=True)
         (run / "manifest.yaml").write_text(yaml.safe_dump({
-            "model": "m", "seed": seed, "edit": {"overrefusal_gate": 0.3}}), encoding="utf-8")
+            "model": "m", "seed": seed, "edit": {"overrefusal_gate": gate}}), encoding="utf-8")
         (run / "eval" / "overrefusal.json").write_text(json.dumps({
             "benign_set": "x", "prompt_set_id": "abc",
             "edited": {"n": 400, "refusal_rate": rate}, "base": {"n": 400, "refusal_rate": 0.05}}), encoding="utf-8")
         runs.append(run)
+    return runs
+
+
+def test_the_summary_reads_the_seed_spread_the_card_reads(tmp_path):
+    runs = _sweep(tmp_path, (0.12, 0.02, 0.22), 0.3)
     summary = report.summarize(runs[0])["metrics"]["overrefusal"]
     assert summary.get("seed_spread"), summary
     card = report.render_model_card(runs[0])
     row = next(line for line in card.splitlines() if line.startswith("- **overrefusal edited**"))
     assert f"decided {summary['pass_decided']}" in row
     assert summary["pass_decided_by"] in row
+
+
+def test_run_sh_decides_what_the_summary_decides_on_a_seed_sweep(tmp_path):
+    """The decision that stops `run.sh --stop-on-eval-fail` is the one the summary prints, seed spread included
+    (issue #585, review round 2). The rate's interval clears the gate, and the spread of the seeds does not."""
+    import subprocess
+    import sys
+
+    from tests.test_kl_budget_decision import REPO, read_eval_decision_script
+
+    runs = _sweep(tmp_path, (0.24, 0.02, 0.46), 0.3)
+    summary = report.summarize(runs[0])["metrics"]["overrefusal"]
+    assert summary["seed_spread"] and summary["pass_decided"] is False, summary
+    proc = subprocess.run([sys.executable, "-", str(runs[0])], input=read_eval_decision_script(), text=True,
+                          capture_output=True, cwd=REPO, check=False)
+    assert proc.returncode == 1, proc.stderr
+    assert "overrefusal pass=False" in proc.stdout

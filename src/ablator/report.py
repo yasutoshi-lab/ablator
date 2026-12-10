@@ -1077,6 +1077,22 @@ def load_eval_results(run_dir: Path) -> dict[str, Any]:
     return results
 
 
+def section_decision(run_dir: Path, key: str, payload: dict, crit: dict) -> dict:
+    """The pass decision on one section, read on the edited model's reading with the seed spread the card reads
+    (issue #585).
+
+    The summary and `run.sh` both read the decision from here, so the report a reader sees and the decision that stops
+    a run are the same decision.
+    """
+    reading = decided_reading(key, payload)
+    rate_key = _rate_key(reading)
+    nested = EDITED_READING_KEY.get(key) if reading is not payload else None
+    # The decision reads the seed spread the card reads, so the summary and the card cannot decide one rate two ways
+    # (issue #585, review round 1).
+    pool = seed_pool(run_dir, key, rate_key, nested) if rate_key else {"values": None, "conditions": None}
+    return decision_fields(reading, crit.get(criterion_key(key, rate_key)), pool["values"], pool["conditions"])
+
+
 def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     """Aggregate one run into a summary dict (the model-card data source)."""
     manifest = load_manifest(run_dir)
@@ -1100,15 +1116,10 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
             if flat:
+                d = section_decision(run_dir, key, payload, crit)
                 reading = decided_reading(key, payload)
                 rate_key = _rate_key(reading)
                 nested = EDITED_READING_KEY.get(key) if reading is not payload else None
-                # The decision reads the seed spread the card reads, so the summary and the card cannot decide one
-                # rate two ways (issue #585, review round 1).
-                pool = (seed_pool(run_dir, key, rate_key, nested) if rate_key
-                        else {"values": None, "conditions": None})
-                d = decision_fields(reading, crit.get(criterion_key(key, rate_key)), pool["values"],
-                                    pool["conditions"])
                 if nested and rate_key:
                     # The rate the decision is read on, next to it: the edited side is nested, so the flat copy
                     # above does not carry it (issue #585, review round 1).
