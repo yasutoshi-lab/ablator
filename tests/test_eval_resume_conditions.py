@@ -231,3 +231,23 @@ def test_rows_an_earlier_call_could_not_finish_do_not_stop_a_call_that_writes_it
     assert written not in (None, cli.UNRESOLVED_CONDITION)
     assert cli._audit_prompts_identity(args, run_dir, data, audit_written_by_this_call=False) == \
         cli.UNRESOLVED_CONDITION
+
+
+def test_the_transplant_tensors_and_the_run_seed_are_conditions(tmp_path, monkeypatch):
+    """The reconstruction reads a blended transplant's tensors from the file the edit names, and an older manifest's
+    harmless contrast is redrawn from the run's seed (PR #603 review round 5)."""
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "resolved_revision": "c1"}, "c1"))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    (run_dir / "transplant.safetensors").write_bytes(b"one")
+    manifest = {"events": [], "seed": 0, "edit": {"transplant_arm": {"tensors_file": "transplant.safetensors"}}}
+    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir)])
+    first = cli.eval_resume_conditions(args, run_dir, manifest)["divergence"]
+    (run_dir / "transplant.safetensors").write_bytes(b"restored")
+    assert _resume_conditions_disagree({"resume_conditions": first},
+                                       cli.eval_resume_conditions(args, run_dir, manifest)["divergence"]) == [
+        "edited_side"]
+    (run_dir / "transplant.safetensors").write_bytes(b"one")
+    assert _resume_conditions_disagree({"resume_conditions": first}, cli.eval_resume_conditions(
+        args, run_dir, {**manifest, "seed": 1})["divergence"]) == ["run_seed"]

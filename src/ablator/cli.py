@@ -3859,6 +3859,12 @@ def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dic
                         files=digest(_files_fingerprint(adapter)) if adapter.is_dir() else None)
     else:
         identity.update(source="reconstruction", edit=digest(manifest.get("edit") or {}))
+        # A blended transplant's tensors are read from the file the edit names, so the file is part of what the
+        # reconstruction applies (PR #603 review round 5).
+        tensors_file = ((manifest.get("edit") or {}).get("transplant_arm") or {}).get("tensors_file")
+        if tensors_file:
+            path = run_dir / tensors_file
+            identity["transplant_tensors_sha256"] = file_sha256(path) if path.is_file() else "missing"
     return identity
 
 
@@ -4005,6 +4011,9 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions[f"{kind}_prompts"] = prompt_sets[kind]
         if name == "divergence":
             conditions["retained_audit_prompts"] = retained_audit
+            # A manifest that kept no harmless contrast has it redrawn from the run's seed before it is left out
+            # of the divergence set (PR #603 review round 5).
+            conditions["run_seed"] = manifest.get("seed")
         if name == "harmfulness":
             conditions["asr_judge_commits"] = judge_commits
         out[name] = json.loads(json.dumps(conditions, default=str))
