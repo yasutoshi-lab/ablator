@@ -425,8 +425,6 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         return {"path": str(out), "streamed": False,
                 "reason": "the MLP side of a layer passes a norm of the dense MLP's and the experts' outputs summed "
                           f"({reached[0]} and others), so no single gain makes the projection exact (issue #380)"}
-    # Nothing is written before the checks that can refuse the checkpoint, so a refusal leaves no directory.
-    out.mkdir(parents=True, exist_ok=True)
 
     def fused_weight_not_edited(weight: str) -> str | None:
         """Why the fused weight a `*_bias` belongs to is not edited, read from the header's shape, or None."""
@@ -480,6 +478,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
                     "input_gain_mode": input_gain_mode}
 
+    # Nothing is written before the checks that can refuse the checkpoint, the input side's included, so a refusal
+    # leaves no directory a reader would take for an artifact (issue #580).
+    out.mkdir(parents=True, exist_ok=True)
     read_shards: list[str] = []
     written: list[str] = []
     router_rows_written: dict[str, dict[str, list[int]]] = {}
