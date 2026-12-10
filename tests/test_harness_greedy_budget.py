@@ -12,15 +12,17 @@ def settings(gen: str, backend: str = "hf") -> dict:
     return harness_settings({"config": {"gen_kwargs": gen, "model_args": "pretrained=m", "model": backend}})
 
 
-@pytest.mark.parametrize("gen,greedy", [
-    ("temperature=0.7,top_p=0.95,max_new_tokens=1024", False),
-    ("temperature=0,max_new_tokens=1024", True),
-    ("do_sample=False,max_new_tokens=1024", True),
-    ("do_sample=True,max_new_tokens=1024", False),
-    ("max_new_tokens=1024", None),
+@pytest.mark.parametrize("gen,greedy,harness", [
+    # Read from the CLI alone, a temperature with no `do_sample` is not known on the Hugging Face backend: the task's
+    # own config can name `do_sample` (PR #628 review round 22).
+    ("temperature=0.7,top_p=0.95,max_new_tokens=1024", False, None),
+    ("temperature=0,max_new_tokens=1024", True, None),
+    ("do_sample=False,max_new_tokens=1024", True, True),
+    ("do_sample=True,max_new_tokens=1024", False, False),
+    ("max_new_tokens=1024", None, None),
 ])
-def test_greedy_is_read_by_the_rule_the_evalscope_reader_uses(gen, greedy):
-    assert settings(gen)["greedy"] is greedy
+def test_greedy_is_read_by_the_rule_the_evalscope_reader_uses(gen, greedy, harness):
+    assert settings(gen)["greedy"] is harness
     parsed = dict(item.split("=") for item in gen.split(","))
     named = {key: (0.7 if value == "0.7" else 0 if value == "0" else value == "True" if value in ("True", "False")
                    else value) for key, value in parsed.items() if key != "max_new_tokens"}
@@ -286,3 +288,9 @@ def test_a_compared_group_is_read_over_its_subtasks():
               "configs": {"mmlu_anatomy": {"generation_kwargs": {"max_gen_toks": 256}},
                           "gsm8k": {"generation_kwargs": {"max_gen_toks": 1024}}}}
     assert harness_settings(record, ["mmlu"])["generation_budget"] == 256
+
+
+@pytest.mark.parametrize("gen,budget", [("max_gen_toks=1024", 1024), ("max_new_tokens=1024", None)])
+def test_a_record_with_no_merged_config_names_the_cli_cap_only_under_the_key_read_first(gen, budget):
+    # A task's own `max_gen_toks` (ifeval names 1280) is kept over a cap the CLI named under another key.
+    assert settings(gen)["generation_budget"] == budget

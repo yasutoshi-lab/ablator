@@ -412,10 +412,10 @@ def test_the_paired_table_records_the_budget_it_compared(tmp_path):
     arm_dir = tmp_path / "arm"
     arm_dir.mkdir()
     (arm_dir / "results.json").write_text(json.dumps(
-        {"args": {"gen_kwargs": {"max_new_tokens": 1024}}}), encoding="utf-8")
+        {"args": {"gen_kwargs": {"max_gen_toks": 1024}}}), encoding="utf-8")
     assert pc._budget_from_results(arm_dir) == 1024
     (arm_dir / "results.json").write_text(json.dumps(
-        {"args": {"gen_kwargs": "max_new_tokens=256"}}), encoding="utf-8")
+        {"args": {"gen_kwargs": "max_gen_toks=256"}}), encoding="utf-8")
     assert pc._budget_from_results(arm_dir) == 256
     assert pc._budget_from_results(tmp_path / "missing") is None
 

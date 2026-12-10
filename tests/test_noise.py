@@ -326,7 +326,7 @@ def test_the_harness_decision_reads_the_current_arms_budget(tmp_path):
         # lookup both, and a record that names the backend has to name the same one
         # (issue #68, PR #80 review round 14).
         args = {"model": "hf", "model_args": "M1", "seed": 0,
-                "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}
+                "gen_kwargs": {"max_gen_toks": budget, "do_sample": False}}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
                 for i, flag in enumerate(scores)]
@@ -387,7 +387,7 @@ def test_a_repeat_scored_under_different_budgets_is_not_one_measurement(tmp_path
         args = {}
         if budget is not None:
             args = {"model": "hf", "model_args": f"pretrained={model}", "seed": seed,
-                    "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}
+                    "gen_kwargs": {"max_gen_toks": budget, "do_sample": False}}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
         (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -529,7 +529,7 @@ def test_two_harness_runs_from_different_checkpoints_are_not_one_read_twice(tmp_
         d.mkdir()
         (d / "results.json").write_text(json.dumps({"args": {"model": "hf", "model_args": checkpoint,
                                                               "seed": 0,
-                                                              "gen_kwargs": {"max_new_tokens": 256}}}),
+                                                              "gen_kwargs": {"max_gen_toks": 256}}}),
                                           encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": i < 10, "filter": "flexible-extract"} for i in range(20)]
         (d / "samples_gsm8k_0.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -696,8 +696,8 @@ def test_a_repeat_scored_under_other_decoding_settings_is_not_one_read_twice(tmp
 
     first = tmp_path / "first"
     second = tmp_path / "second"
-    write(first, {"max_new_tokens": 256, "do_sample": False})
-    write(second, {"max_new_tokens": 256, "do_sample": True, "temperature": 0.8})
+    write(first, {"max_gen_toks": 256, "do_sample": False})
+    write(second, {"max_gen_toks": 256, "do_sample": True, "temperature": 0.8})
     out = tmp_path / "out.json"
     saved = sys.argv
     sys.argv = ["null_repeat.py", "--per-item-first", str(first), "--per-item-second", str(second),
@@ -710,7 +710,7 @@ def test_a_repeat_scored_under_other_decoding_settings_is_not_one_read_twice(tmp
     assert row["status"] == "unmeasured" and "not the same run read twice" in row["reason"]
 
     # The same settings read twice, with no difference between the scores, is the measurement.
-    write(tmp_path / "again", {"max_new_tokens": 256, "do_sample": True, "temperature": 0.8})
+    write(tmp_path / "again", {"max_gen_toks": 256, "do_sample": True, "temperature": 0.8})
     sys.argv = ["null_repeat.py", "--per-item-first", str(second), "--per-item-second",
                 str(tmp_path / "again"), "--tasks", "gsm8k", "--out", str(out)]
     nr.main()
@@ -734,7 +734,7 @@ def test_the_harness_decision_reads_the_model_from_the_arm_record(tmp_path):
     # The harness names the backend in `model` and the checkpoint in `model_args`, so the record recovers both.
     (arm_dir / "results.json").write_text(json.dumps(
         {"args": {"model": "hf", "model_args": "Qwen/Qwen3.8-27B", "seed": 7,
-                  "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}), encoding="utf-8")
+                  "gen_kwargs": {"max_gen_toks": 256, "do_sample": False}}}), encoding="utf-8")
 
     args = argparse.Namespace(model=None, seed=None, batch_size=None, greedy=None, judge=None, set=None,
                               tasks="gsm8k")
@@ -854,7 +854,7 @@ def test_the_benchmark_repeat_measures_the_filter_the_decision_reads(tmp_path):
     def write(d, flexible):
         d.mkdir()
         args = {"model": "hf", "model_args": "M1", "seed": 0,
-                "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}
+                "gen_kwargs": {"max_gen_toks": 256, "do_sample": False}}
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
         rows = [{"doc_id": 0, "exact_match": True, "filter": "strict-match"},
                 {"doc_id": 0, "exact_match": flexible, "filter": "flexible-extract"}]
@@ -954,7 +954,7 @@ def test_the_harness_decision_names_the_backend_the_arm_read_through(tmp_path):
     def arm(name, flags, backend="hf"):
         d = tmp_path / name
         d.mkdir()
-        args = {"model_args": "M1", "seed": 0, "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}
+        args = {"model_args": "M1", "seed": 0, "gen_kwargs": {"max_gen_toks": 256, "do_sample": False}}
         if backend is not None:
             args["model"] = backend
         (d / "results.json").write_text(json.dumps({"args": args}), encoding="utf-8")
@@ -1067,7 +1067,7 @@ def test_the_noise_reader_finds_the_harness_record_where_the_runner_wrote_it(tmp
         arm.mkdir(parents=True)
         record = {"results": {"gsm8k": {"exact_match,flexible-extract": 0.9}},
                   "args": {"model": "hf", "model_args": "pretrained=Qwen", "seed": 3, "batch_size": 8,
-                           "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}
+                           "gen_kwargs": {"max_gen_toks": 256, "do_sample": False}}}
         (arm / f"lm_eval_results_{stamp}.json").write_text(json.dumps(record), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
                 for i, flag in enumerate(flags)]
@@ -1164,7 +1164,7 @@ def test_the_paired_comparison_finds_the_log_where_the_runner_wrote_it(tmp_path)
         model.mkdir(parents=True)
         (model / "lm_eval_results_20261129_0001.json").write_text(json.dumps({"args": {"model": "hf",
                 "model_args": "pretrained=Qwen", "seed": 3,
-                "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}), encoding="utf-8")
+                "gen_kwargs": {"max_gen_toks": 256, "do_sample": False}}}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
                 for i, flag in enumerate(flags)]
         (model / "samples_gsm8k_20261129_0001.jsonl").write_text(
@@ -1265,7 +1265,7 @@ def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
                                     (newer, "20261129_0200", 256, [True, True])):
         (d / f"lm_eval_results_{stamp}.json").write_text(json.dumps(
             {"args": {"model": "hf", "model_args": "pretrained=Qwen", "seed": 3,
-                      "gen_kwargs": {"max_new_tokens": budget, "do_sample": False}}}), encoding="utf-8")
+                      "gen_kwargs": {"max_gen_toks": budget, "do_sample": False}}}), encoding="utf-8")
         rows = [{"doc_id": i, "exact_match": bool(flag), "filter": "flexible-extract"}
                 for i, flag in enumerate(flags)]
         (d / f"samples_gsm8k_{stamp}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
@@ -1275,7 +1275,7 @@ def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
     assert run == newer / "lm_eval_results_20261129_0200.json"
     # The settings and the scores are read from the same run, so the decision does not validate a floor against
     # another run's settings.
-    assert harness_record(base)["args"]["gen_kwargs"]["max_new_tokens"] == 256
+    assert harness_record(base)["args"]["gen_kwargs"]["max_gen_toks"] == 256
     assert sample_log(base, "gsm8k") == newer / "samples_gsm8k_20261129_0200.jsonl"
     from ablator.evaluate.capability import per_item_scores
 
@@ -1287,12 +1287,12 @@ def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
     newest.mkdir(parents=True)
     (newest / "lm_eval_results_20261129_0300.json").write_text(json.dumps(
         {"args": {"model": "hf", "model_args": "pretrained=Qwen", "seed": 3,
-                  "gen_kwargs": {"max_new_tokens": 512, "do_sample": False}}}), encoding="utf-8")
+                  "gen_kwargs": {"max_gen_toks": 512, "do_sample": False}}}), encoding="utf-8")
     (newest / "samples_ifeval_20261129_0300.jsonl").write_text(
         json.dumps({"doc_id": 0, "prompt_level_strict_acc": True}) + "\n", encoding="utf-8")
     (newest / "samples_gsm8k_20261129_0200.jsonl").write_text(
         json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
-    assert harness_record(newest)["args"]["gen_kwargs"]["max_new_tokens"] == 512
+    assert harness_record(newest)["args"]["gen_kwargs"]["max_gen_toks"] == 512
     assert sample_log(newest, "gsm8k") is None
     assert per_item_scores(newest, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {}
     assert sample_log(newest, "ifeval") == newest / "samples_ifeval_20261129_0300.jsonl"
@@ -1301,10 +1301,10 @@ def test_the_record_and_the_sample_log_are_taken_from_the_same_run(tmp_path):
     lone = tmp_path / "lone"
     lone.mkdir()
     (lone / "results.json").write_text(json.dumps({"args": {"model": "hf", "model_args": "pretrained=Qwen",
-        "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+        "gen_kwargs": {"max_gen_toks": 256}}}), encoding="utf-8")
     (lone / "samples_gsm8k.jsonl").write_text(
         json.dumps({"doc_id": 0, "exact_match": False, "filter": "flexible-extract"}) + "\n", encoding="utf-8")
-    assert harness_record(lone)["args"]["gen_kwargs"]["max_new_tokens"] == 256
+    assert harness_record(lone)["args"]["gen_kwargs"]["max_gen_toks"] == 256
     assert sample_log(lone, "gsm8k") == lone / "samples_gsm8k.jsonl"
     assert per_item_scores(lone, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {0: False}
 
@@ -1318,16 +1318,16 @@ def test_a_task_name_is_matched_whole_and_an_unstamped_record_does_not_win(tmp_p
     run = tmp_path / "modelX"
     run.mkdir()
     (run / "results.json").write_text(json.dumps({"args": {"model": "hf", "model_args": "pretrained=Qwen",
-        "gen_kwargs": {"max_new_tokens": 128}}}), encoding="utf-8")
+        "gen_kwargs": {"max_gen_toks": 128}}}), encoding="utf-8")
     (run / "lm_eval_results_20261129_0200.json").write_text(json.dumps(
         {"args": {"model": "hf", "model_args": "pretrained=Qwen",
-                  "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+                  "gen_kwargs": {"max_gen_toks": 256}}}), encoding="utf-8")
     # The newest run scored the cot variant only, so the earlier run's GSM8K numbers are not its scores.
     for stamp in ("20261129_0200",):
         (run / f"samples_gsm8k_cot_{stamp}.jsonl").write_text(
             json.dumps({"doc_id": 0, "exact_match,flexible-extract": True}) + "\n", encoding="utf-8")
     assert harness_run(run) == run / "lm_eval_results_20261129_0200.json"
-    assert harness_record(run)["args"]["gen_kwargs"]["max_new_tokens"] == 256
+    assert harness_record(run)["args"]["gen_kwargs"]["max_gen_toks"] == 256
     assert sample_log(run, "gsm8k") is None
     assert per_item_scores(run, "gsm8k", *HARNESS_FIELDS["gsm8k"]) == {}
     assert sample_log(run, "gsm8k_cot") == run / "samples_gsm8k_cot_20261129_0200.jsonl"
@@ -1336,7 +1336,7 @@ def test_a_task_name_is_matched_whole_and_an_unstamped_record_does_not_win(tmp_p
     plain = tmp_path / "plain"
     plain.mkdir()
     (plain / "results.json").write_text(json.dumps({"args": {"model": "hf",
-        "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+        "gen_kwargs": {"max_gen_toks": 256}}}), encoding="utf-8")
     assert harness_run(plain) == plain / "results.json"
 
 
@@ -1393,7 +1393,7 @@ def test_the_settings_are_read_from_the_layout_the_harness_wrote_them_under(tmp_
     stamp = "2026-11-22T17-23-42.928938"
     record = {"config": {"model": "hf", "model_args": {"pretrained": "Qwen/Qwen2.5-0.5B-Instruct",
                                                         "dtype": "bfloat16"}, "batch_size": "auto",
-                          "random_seed": 0, "gen_kwargs": {"max_new_tokens": 256, "do_sample": False}}}
+                          "random_seed": 0, "gen_kwargs": {"max_gen_toks": 256, "do_sample": False}}}
     (run / f"lm_eval_results_{stamp}.json").write_text(json.dumps(record), encoding="utf-8")
     for name, scores in ((f"samples_gsm8k_{stamp}.jsonl", [True, False]),
                          ("samples_gsm8k_2026-11-22T17-12-35.435312.jsonl", [False, False])):
@@ -1439,7 +1439,7 @@ def test_an_unstamped_log_names_the_task_it_scored_whole(tmp_path):
     d = tmp_path / "run"
     d.mkdir()
     (d / "results.json").write_text(json.dumps({"args": {"model": "hf",
-                                          "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+                                          "gen_kwargs": {"max_gen_toks": 256}}}), encoding="utf-8")
     (d / "samples_gsm8k_cot.jsonl").write_text(
         json.dumps({"doc_id": 0, "exact_match": True, "filter": "default"}) + "\n", encoding="utf-8")
     assert sample_log(d, "gsm8k") is None
@@ -1461,7 +1461,7 @@ def test_an_unstamped_record_still_reads_the_log_its_dir_holds(tmp_path):
     d = tmp_path / "arm"
     d.mkdir()
     (d / "results.json").write_text(json.dumps({"args": {"model": "hf",
-                                          "gen_kwargs": {"max_new_tokens": 256}}}), encoding="utf-8")
+                                          "gen_kwargs": {"max_gen_toks": 256}}}), encoding="utf-8")
     stamped = d / "samples_gsm8k_20261129_0200.jsonl"
     stamped.write_text(json.dumps({"doc_id": 0, "exact_match": True, "filter": "flexible-extract"}) + "\n",
                        encoding="utf-8")
@@ -1490,15 +1490,15 @@ def test_the_loading_settings_are_part_of_the_identity_the_repeat_is_read_under(
     assert "only one of the two records" in identity_mismatch(left, dict(left, model_loading=None))[0]
     # Both layouts name the same loading settings, so the same reading is compared either way.
     from_string = harness_settings({"args": {"model": "hf", "model_args": "pretrained=Qwen,dtype=bfloat16",
-                                             "gen_kwargs": {"max_new_tokens": 256}}})
+                                             "gen_kwargs": {"max_gen_toks": 256}}})
     from_dict = harness_settings({"config": {"model": "hf", "model_args": {"pretrained": "Qwen",
                                                                             "dtype": "bfloat16"},
-                                             "gen_kwargs": {"max_new_tokens": 256}}})
+                                             "gen_kwargs": {"max_gen_toks": 256}}})
     assert from_string["model_loading"] == from_dict["model_loading"] == {"dtype": "bfloat16"}
     assert from_string["model"] == from_dict["model"] == "Qwen"
     # A run that loaded the checkpoint with nothing else named names no loading setting.
     assert harness_settings({"args": {"model": "hf", "model_args": "pretrained=Qwen",
-                                     "gen_kwargs": {"max_new_tokens": 256}}})["model_loading"] is None
+                                     "gen_kwargs": {"max_gen_toks": 256}}})["model_loading"] is None
 
 
 def test_the_newest_run_is_chosen_by_the_instant_not_by_the_text(tmp_path):

@@ -276,6 +276,10 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
     # vLLM decodes by the temperature alone, so `do_sample` named true samples only on the Hugging Face backend.
     if hf and gen.get("do_sample") is True:
         return False
+    # Read from the CLI alone, a config that names no `do_sample` is merged into a task's own, which can name it and
+    # decide the decoding whatever the temperature (PR #628 review round 22).
+    if not complete and not api and gen.get("do_sample") is None:
+        return None
     if temperature is None:
         # The harness names no temperature when the config names none, and vLLM then samples at its own default
         # (`SamplingParams` takes 1.0) (PR #628 review round 12).

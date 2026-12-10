@@ -2234,7 +2234,13 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
                                       {key: value for key, value in sorted(config.items())
                                        if key not in left_out(config)} for task, config in entries.items()}
     else:
-        budget, greedy = read_cap(gen, rule), greedy_from(gen, rule)
+        # With no merged config, the CLI's cap is the one a task ran under only when it was named under the key the
+        # backend reads first: the CLI's config is merged into the task's own, and a task that names its cap under
+        # that key (ifeval names `max_gen_toks: 1280`) keeps it over a cap named under another (PR #628 review round
+        # 22).
+        keys = cap_keys(rule)
+        budget = read_cap(gen, rule) if keys and gen.get(keys[0]) is not None else None
+        greedy = greedy_from(gen, rule)
         task_conditions = {}
     settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,
                 "generation_budget": budget,
