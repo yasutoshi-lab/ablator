@@ -2163,16 +2163,18 @@ def harness_settings(record: dict) -> dict:
     loading = {key: value for key, value in sorted(parts.items()) if key != "pretrained"} or None
     # The cap and the decoding are read the way the backend reads them (lm-eval 0.4.13). The config the CLI named is
     # merged into each task's own, and the record keeps the merged one per task under `configs`, so that is what the
-    # task ran under: a task can name its own cap (PR #628 review round 4). Tasks that ran under different caps, or
-    # decoded differently, name no one value; a record with no merged config is read from the CLI's (issue #575).
+    # task ran under: a task can name its own cap (PR #628 review round 4). A record with no merged config is read
+    # from the CLI's (issue #575).
     backend = source.get("model")
-    merged = [config["generation_kwargs"] for config in (record.get("configs") or {}).values()
-              if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)]
+    merged = {task: config["generation_kwargs"] for task, config in sorted((record.get("configs") or {}).items())
+              if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)}
     if merged:
-        caps = {repr(read_cap(config, backend)) for config in merged}
-        budget = read_cap(merged[0], backend) if len(caps) == 1 else None
-        greedy_reads = {greedy_from(config, backend, complete=True) for config in merged}
-        greedy = next(iter(greedy_reads)) if len(greedy_reads) == 1 else None
+        # Tasks that ran under different values are named per task, so two records whose tasks differ are not
+        # read as one condition through two missing values (PR #628 review round 5).
+        caps = {task: read_cap(config, backend) for task, config in merged.items()}
+        budget = next(iter(caps.values())) if len({repr(v) for v in caps.values()}) == 1 else caps
+        reads = {task: greedy_from(config, backend, complete=True) for task, config in merged.items()}
+        greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else reads
     else:
         budget, greedy = read_cap(gen, backend), greedy_from(gen, backend)
     settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,

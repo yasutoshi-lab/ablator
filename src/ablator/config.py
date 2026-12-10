@@ -224,17 +224,21 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
         if gen.get("temperature") is not None or gen.get("do_sample") is not None:
             return False
         return None
+    if str(backend).startswith("openai-"):
+        # lm-eval sets the temperature itself for some hosted models (it sends 1 to the reasoning ones), so the config
+        # does not say what the request decoded with (PR #628 review round 5).
+        return None
     temperature = gen.get("temperature")
-    if not api_backend(backend):
-        if gen.get("do_sample") is not None:
-            return gen.get("do_sample") is False
+    # vLLM and the API backends drop `do_sample` and decode by the temperature alone (PR #628 review round 5).
+    if not (api_backend(backend) or str(backend).startswith("vllm")) and gen.get("do_sample") is not None:
+        return gen.get("do_sample") is False
     if temperature is None:
         return True if complete else None
     return temperature in (0, 0.0)
 
 
 def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
-    """The `--gen_kwargs` tokens with the cap renamed to the key the backend keeps over the others.
+    """The `--gen_kwargs` tokens with the cap renamed to `max_gen_toks`, the key the task's own cap is named under.
 
     The CLI's config is merged into the task's own, and a task can name its cap itself (ifeval names
     `max_gen_toks: 1280`), so a cap handed under a key of lower priority is not the one the task runs under. The cap
@@ -243,7 +247,11 @@ def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     """
     import json
 
-    top = cap_keys(backend)[0]
+    # `max_gen_toks` is the key every backend reads when the config names no `max_tokens`, and it is the key a task
+    # names its own cap under, so handing the cap under it replaces the task's in the merged config. Handed as
+    # `max_tokens` to an API backend, the task's `max_gen_toks` would stay in the merged config and be sent to the
+    # endpoint as a parameter it may refuse (PR #628 review round 5).
+    top = "max_gen_toks"
     text = " ".join(tokens)
     as_json = _gen_kwargs_json(text)
     if as_json is not None:
