@@ -136,9 +136,11 @@ def test_the_edited_side_is_named_by_the_source_the_eval_reads(tmp_path):
     assert first["source"] == "adapter" and cli._edited_side_identity(adapter_args, bare, manifest) != first
 
 
-def test_the_conditions_name_the_model_and_the_prompts_the_sets_resolve_to(tmp_path):
+def test_the_conditions_name_the_model_and_the_prompts_the_sets_resolve_to(tmp_path, monkeypatch):
     """Another model, or a set of the same name that holds other prompts, is another measurement (PR #603 review
     round 1)."""
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "resolved_revision": "c1"}, "c1"))
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     for root, prompt in ((tmp_path / "one", "a"), (tmp_path / "two", "b")):
@@ -190,3 +192,28 @@ def test_the_conditions_name_the_resolved_commits_and_the_retained_audit(tmp_pat
     (run_dir / "eval" / "paired" / "pairs.jsonl").write_text(json.dumps({"prompt": "b"}) + "\n", encoding="utf-8")
     assert _resume_conditions_disagree({"resume_conditions": first["divergence"]},
                                        conditions()["divergence"]) == ["retained_audit_prompts"]
+
+
+def test_an_unresolved_base_never_matches_and_a_local_base_is_named_by_its_files(tmp_path, monkeypatch):
+    """A base nobody could resolve cannot be shown to be the weights a section was read on, and a local dir has no
+    commit, so the files it holds name it (PR #603 review round 3)."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    local = tmp_path / "model"
+    local.mkdir()
+    (local / "model.safetensors").write_bytes(b"one")
+    resolved = {"value": None}
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "resolved_revision": resolved["value"]}, None))
+
+    def refusal(model: str) -> dict:
+        args = cli.build_parser().parse_args(["eval", "--model", model, "--run-dir", str(run_dir)])
+        return cli.eval_resume_conditions(args, run_dir, {"events": []})["refusal"]
+
+    unresolved = refusal("org/name")
+    assert _resume_conditions_disagree({"resume_conditions": unresolved}, unresolved) == ["base_commit"]
+    resolved["value"] = "local"
+    first = refusal(str(local))
+    assert _resume_conditions_disagree({"resume_conditions": first}, refusal(str(local))) == []
+    (local / "model.safetensors").write_bytes(b"replaced weights")
+    assert _resume_conditions_disagree({"resume_conditions": first}, refusal(str(local))) == ["base_commit"]

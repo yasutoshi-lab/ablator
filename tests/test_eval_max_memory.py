@@ -205,8 +205,9 @@ def test_an_eval_that_loaded_nothing_names_no_cap(tmp_path, monkeypatch, resume_
                           ("paired", "paired_metrics.json")):
         record = {**written[section], "resume_conditions": resume_conditions(argv, section)}
         (run / "eval" / name).write_text(json.dumps(record), encoding="utf-8")
+    # The base resolves to a commit, so a resumed section can be shown to be read on it (PR #603 review round 3).
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
-        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+        {"model": model, "requested_revision": revision, "resolved_revision": "base-commit"}, None))
     monkeypatch.setenv("ABULATOR_MAX_MEMORY", '{"0": "20GiB", "cpu": "64GiB"}')
     monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(provenance.torch.cuda, "mem_get_info", lambda idx=0: (8 * GIB, 24 * GIB))

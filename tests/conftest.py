@@ -146,14 +146,19 @@ def _no_base_card_from_the_hub(monkeypatch):
 
 
 @pytest.fixture
-def resume_conditions():
+def resume_conditions(monkeypatch):
     """The conditions an eval call compares a resumed section against, for a record a test writes by hand.
 
     A section a resumed eval reuses has to carry the conditions it was written under (issue #562), so a test that
-    places a section on disk names them for the eval call it is about to run.
+    places a section on disk names them for the eval call it is about to run. A base nobody could resolve is never
+    read as the same base (PR #603 review round 3), so the base resolves to a commit here; a test that stubs the
+    lookup itself names its own commit. No test reaches the hub for it.
     """
     from ablator import cli
     from ablator import manifest as manifest_mod
+
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "requested_revision": revision, "resolved_revision": "base-commit"}, revision))
 
     def conditions(argv: list[str], section: str) -> dict:
         args = cli.build_parser().parse_args(argv)

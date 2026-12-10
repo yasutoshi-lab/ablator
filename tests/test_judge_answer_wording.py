@@ -156,8 +156,9 @@ def test_the_event_names_the_answers_it_could_not_read(tmp_path, monkeypatch, st
     from ablator import manifest as manifest_mod
     from ablator.cli import main
 
+    # The base resolves to a commit, so a resumed section can be shown to be read on it (PR #603 review round 3).
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
-        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+        {"model": model, "requested_revision": revision, "resolved_revision": "base-commit"}, None))
 
     # The judges resolve to a commit, so the section read under them is the reading a resume can reuse (PR #603
     # review round 2). No test reaches the hub for it.

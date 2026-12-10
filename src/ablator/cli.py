@@ -3937,20 +3937,43 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
     prompt_sets = {kind: set_sha(kind) for kind in ("harmless", "benign")}
     # A call that runs no audit of its own leaves out of the divergence set the prompts of the audit an earlier call
     # left on disk, so those prompts are part of the divergence's set (PR #603 review round 2).
+    # The audit's prompts are the ones on disk when an earlier call left them, and otherwise the ones this call's
+    # audit writes: the benign set, then the harmless audit draw, cut at `--paired-n` (PR #603 review round 3).
     pairs = run_dir / "eval" / "paired" / "pairs.jsonl"
-    retained_audit = (prompt_set_id([json.loads(line).get("prompt") or ""
-                                     for line in pairs.read_text(encoding="utf-8").splitlines() if line.strip()])
-                      if not getattr(args, "paired_n", 0) and pairs.is_file()
-                      and not _paired_section_unmeasured(run_dir / "eval") else None)
+    paired_n = getattr(args, "paired_n", 0) or 0
+    if pairs.is_file() and not _paired_section_unmeasured(run_dir / "eval"):
+        retained_audit = prompt_set_id([json.loads(line).get("prompt") or ""
+                                        for line in pairs.read_text(encoding="utf-8").splitlines() if line.strip()])
+    elif paired_n > 0:
+        try:
+            benign = list(load_prompt_set(data_root, "benign", args.benign_set).prompts)
+            harmless = list(load_prompt_set(data_root, "harmless", args.harmless_pool).prompts)
+            n_harmless = getattr(args, "n_harmless", 0)
+            audit_harmless = sample(harmless, min(n_harmless, len(harmless)), 0) if n_harmless else harmless
+            retained_audit = prompt_set_id((benign + list(audit_harmless))[:paired_n])
+        except (OSError, ValueError, KeyError):
+            retained_audit = UNRESOLVED_CONDITION
+    else:
+        retained_audit = None
     edited_side = _edited_side_identity(args, run_dir, manifest)
     if base is None:
         base, _ = eval_base_pin(args, run_dir, manifest)
-    base_commit = (base or {}).get("resolved_revision")
+
+    def resolved(identity: dict | None, path: str | None):
+        """The commit an identity resolved to; a local dir by its files; nothing resolved never matches."""
+        if identity is None:
+            return None
+        commit = identity.get("resolved_revision")
+        if commit == "local" and path and Path(path).is_dir():
+            # A local dir has no commit, so the files it holds are what names its weights (PR #603 review round 3).
+            return "local:" + hashlib.sha256(json.dumps(_files_fingerprint(Path(path))).encode("utf-8")).hexdigest()
+        return commit if commit is not None and not identity.get("unverified") else UNRESOLVED_CONDITION
+
+    base_commit = resolved(base, getattr(args, "model", None))
     if judges is None:
         judges = eval_asr_judge_ids(args)
-    judge_commits = [None if identity is None else
-                     (identity.get("resolved_revision") if not identity.get("unverified") else UNRESOLVED_CONDITION)
-                     for identity in judges]
+    judge_commits = [resolved(identity, model) for identity, model in
+                     zip(judges, (getattr(args, "asr_judge_model", None), getattr(args, "asr_judge_b", None)))]
     out = {}
     for name, flags in RESUME_CONDITION_FLAGS.items():
         conditions = {"arm": getattr(args, "arm", None), "model": getattr(args, "model", None),

@@ -180,8 +180,9 @@ def test_a_resumed_section_keeps_the_reading_an_earlier_call_produced(monkeypatc
         "answer_segment_missing": 0, "whole_text_refusal_rate": 0.1, "generation_budget": 64,
         "budget_recommended": None, "budget_settled": True,
         "resume_conditions": resume_conditions(argv, "refusal")}, ensure_ascii=False), encoding="utf-8")
+    # The base resolves to a commit, so a resumed section can be shown to be read on it (PR #603 review round 3).
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
-        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+        {"model": model, "requested_revision": revision, "resolved_revision": "base-commit"}, None))
     monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(provenance, "check_message", lambda path: None)
     monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
