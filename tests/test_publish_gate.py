@@ -965,8 +965,9 @@ def test_the_card_prints_the_over_refusal_gate_next_to_the_over_refusal_rate(tmp
 
     assert criterion_key("overrefusal", "refusal_rate") == "overrefusal_rate"
     assert criterion_key("refusal", "refusal_rate") == "refusal_rate"
-    # A KL budget is not a rate, so the divergence section keeps the field it carries.
-    assert criterion_key("divergence", None) is None
+    # A KL budget is not a rate: the divergence section, which carries no rate, is read against the budget on the
+    # point estimate (issue #570).
+    assert criterion_key("divergence", None) == "first_token_kl"
 
 
 def test_a_divergence_record_without_a_kl_is_not_read_through_another_rate(tmp_path):
