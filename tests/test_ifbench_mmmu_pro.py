@@ -353,3 +353,11 @@ def test_a_task_with_no_block_config_is_compared_on_the_default_it_reads(tmp_pat
     assert code == 0 and calls[0][calls[0].index("--generation-config") + 1] == "max_tokens=1024"
     event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
     assert "ifbench" in event["details"]["gen_kwargs_read_as"]
+
+
+def test_only_the_cap_key_is_renamed_not_the_same_text_in_another_value(tmp_path, monkeypatch):
+    blocks = {"gen_kwargs": "temperature=0,max_new_tokens=1024 stop=max_new_tokens=",
+              "instruction_following": {"enabled": True}}
+    code, calls, _ = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
+    assert code == 0
+    assert calls[0][calls[0].index("--generation-config") + 1] == "temperature=0,max_tokens=1024 stop=max_new_tokens="

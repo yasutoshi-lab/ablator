@@ -6669,6 +6669,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     from .config import (
         BLOCK_FOR,
         CAPABILITY_BLOCKS,
+        _gen_kwargs_items,
         capability_block,
         generation,
         parse_gen_kwargs,
@@ -6751,7 +6752,16 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         if str(text).lstrip().startswith("{"):
             return json.dumps({("max_tokens" if key == "max_new_tokens" else key): value
                                for key, value in parsed.items()}, separators=(",", ":")), True
-        return re.sub(r"(?<![\w])max_new_tokens=", "max_tokens=", str(text)), True
+        # Only an item whose key is `max_new_tokens` is renamed, in place: the same text inside another setting's value
+        # (a stop sequence) is that setting's value (PR #626 review round 5).
+        out, pos = str(text), 0
+        for item in _gen_kwargs_items(out):
+            at = out.index(item, pos)
+            if item.split("=", 1)[0] == "max_new_tokens":
+                item = "max_tokens" + item[len("max_new_tokens"):]
+                out = out[:at] + item + out[at + len("max_new_tokens") + len(item) - len("max_tokens"):]
+            pos = at + len(item)
+        return out, True
 
     default_gen = generation(config_root)["gen_kwargs"]
     from_block = {benchmark: (blocks.get(benchmark) or {}).get("gen_kwargs") for benchmark in tasks}
