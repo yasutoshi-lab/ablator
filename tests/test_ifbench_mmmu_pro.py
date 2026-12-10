@@ -361,3 +361,12 @@ def test_only_the_cap_key_is_renamed_not_the_same_text_in_another_value(tmp_path
     code, calls, _ = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
     assert code == 0
     assert calls[0][calls[0].index("--generation-config") + 1] == "temperature=0,max_tokens=1024 stop=max_new_tokens="
+
+
+def test_a_quoted_default_is_not_rewritten_but_refused_and_recorded(tmp_path, monkeypatch):
+    blocks = {"gen_kwargs": 'stop="hello max_new_tokens=world" max_new_tokens=1024',
+              "instruction_following": {"enabled": True}}
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
+    assert code == 1 and not [call for call in calls if call and call[0] == "evalscope"]
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert event["status"] == "error" and "max_tokens" in event["details"]["error"]

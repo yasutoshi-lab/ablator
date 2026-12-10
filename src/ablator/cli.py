@@ -6753,7 +6753,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             return json.dumps({("max_tokens" if key == "max_new_tokens" else key): value
                                for key, value in parsed.items()}, separators=(",", ":")), True
         # Only an item whose key is `max_new_tokens` is renamed, in place: the same text inside another setting's value
-        # (a stop sequence) is that setting's value (PR #626 review round 5).
+        # (a stop sequence) is that setting's value (PR #626 review round 5). A quoted value can hold white space that
+        # the item split does not keep whole, so a config with quotes is not rewritten: it is handed on as named and
+        # `run_agentic` refuses it before the harness starts, naming the key to use (PR #626 review round 6).
+        if any(quote in str(text) for quote in "\"'"):
+            return text, False
         out, pos = str(text), 0
         for item in _gen_kwargs_items(out):
             at = out.index(item, pos)
