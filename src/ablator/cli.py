@@ -1078,6 +1078,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if num_layers is None:
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
                          "count as nothing put, not as a count of zero (issue #209)")
+    # `--layer` names the row after that layer in the hidden-state stack: row 0 is the embedding output and the last
+    # row is the state after the final norm, not a residual (issue #249). A layer outside 0..L-2 names one of those
+    # rows or no row at all, so the run stops here, before the generations and the hidden-state pass it would
+    # otherwise finish first (issue #582). A run that selects the layer stores the row the selection chose and does
+    # not read `--layer` (issue #143), so the check is on the runs that store the layer named.
+    if args.layer is not None and not args.select_layer and not 0 <= args.layer <= num_layers - 2:
+        raise SystemExit(f"--layer {args.layer} is outside the layers a direction is read on: the model has "
+                         f"{num_layers} layers ({layers_named_by}), and a direction is read on the residual after "
+                         f"layers 0 to {num_layers - 2}. Layer {num_layers - 1} would read the state after the final "
+                         "norm, and a negative layer the embedding output or no row (issue #582)")
 
     # [1] Contrast sets: separate pools, topic diversity kept (no topic matching).
     harmful_pool = load_prompt_set(data_root, "harmful", args.harmful_pool)
