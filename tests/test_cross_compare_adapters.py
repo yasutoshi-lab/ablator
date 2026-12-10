@@ -63,16 +63,18 @@ def test_a_clone_that_is_not_a_checkout_answers_no_commit(tmp_path):
 
 
 def settings(modifier="ara", end_layer=None, trials=1, trial_index=0, out="/tmp/out", start_layer=None, knn=None,
-            good_weight=None, bad_pull_weight=None, bad_push_weight=None):
+            good_weight=None, bad_pull_weight=None, bad_push_weight=None, rank=None, max_iterations=None,
+            inner_iterations=None, history_size=None, learning_rate=None, print_loss=True):
     # The search values are None when the caller did not name them: naming one is an ask the settings file cannot
     # carry, so the adapter refuses it rather than reporting a run that ran on the trial's own answer (issue #138,
     # review round 6).
     return argparse.Namespace(model="test/fixture-model", out=out, harmful="/tmp/harmful.json",
-                              harmless="/tmp/harmless.json", seed=0, modifier=modifier, rank=50,
+                              harmless="/tmp/harmless.json", seed=0, modifier=modifier, rank=rank,
                               start_layer=start_layer, end_layer=end_layer, knn=knn, good_weight=good_weight,
                               bad_pull_weight=bad_pull_weight, bad_push_weight=bad_push_weight,
-                              max_iterations=5, inner_iterations=20, history_size=10,
-                              learning_rate=1.0, export_strategy="merge", trials=trials, trial_index=trial_index)
+                              max_iterations=max_iterations, inner_iterations=inner_iterations,
+                              history_size=history_size, learning_rate=learning_rate, print_loss=print_loss,
+                              export_strategy="merge", trials=trials, trial_index=trial_index)
 
 
 def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
@@ -91,7 +93,14 @@ def test_heretic_writes_the_key_names_the_tool_reads(tmp_path):
     # so writing the plugin list under that name makes the file declare the same key twice.
     assert conf["modifiers"] == [{"plugin": "heretic.modifiers.ara.ARA"}]
     parsed = tomllib.loads(record_helper.write_config(tmp_path / "toml", conf, "toml")["path"].read_text(encoding="utf-8"))
-    assert parsed["modifiers"][0]["plugin"].endswith(".ARA") and parsed["modifier"]["ARA"]["lora_rank"] == 50
+    assert parsed["modifiers"][0]["plugin"].endswith(".ARA")
+    # The table carries only the fields this plugin's schema has and only the values this adapter was given, so a row
+    # that was not given a rank is read on the schema's 50, not on a value the adapter put (issue #138, review
+    # round 8).
+    assert "lora_rank" not in parsed["modifier"]["ARA"] and parsed["modifier"]["ARA"]["print_loss"] is True
+    given, given_pools = heretic_adapter.settings_for(settings(rank=50, out=str(tmp_path / "artifacts")), 32,
+                                                       ["bad prompt"], ["good prompt"], tmp_path)
+    assert given["modifier.ARA"]["lora_rank"] == 50
     # The plugin takes its prompt sets from its own instance table, so the top-level tables alone would leave the
     # modifier on the datasets its schema defaults to: the objective would have been optimized on prompts the
     # comparison did not draw.
@@ -441,6 +450,51 @@ def test_a_unicode_line_separator_is_not_a_line_boundary_for_the_tools_reader(tm
     # A newline the tool's iterator does take is still a different prompt.
     cut = heretic_adapter.prompt_file(["a\nb"], tmp_path / "c.txt")
     assert not cut["same_prompts"] and cut["lines_read_as_prompts"] == 2
+
+
+def test_the_instance_table_carries_only_fields_the_plugin_this_row_loads_has(tmp_path):
+    # Pydantic ignores a field its schema does not have, so writing ARA's names into the Abliteration table would
+    # let the record claim values the tool never read (issue #138, review round 8).
+    ara = settings(modifier="ara", rank=50, learning_rate=1.0)
+    conf_ara, _ = heretic_adapter.settings_for(ara, 32, ["b"], ["g"], tmp_path)
+    table_ara = conf_ara["modifier.ARA"]
+    assert table_ara["lora_rank"] == 50 and table_ara["learning_rate"] == 1.0 and table_ara["print_loss"] is True
+
+    abl = settings(modifier="abliteration", rank=40)
+    conf_abl, pools_abl = heretic_adapter.settings_for(abl, 32, ["b"], ["g"], tmp_path)
+    table_abl = conf_abl["modifier.Abliteration"]
+    assert table_abl == {"full_normalization_lora_rank": 40,
+                         "good_prompts": {"dataset": pools_abl["good"]["path"]},
+                         "bad_prompts": {"dataset": pools_abl["bad"]["path"]}}
+    assert "max_iter" not in table_abl and "history_size" not in table_abl
+
+    # A value named for a flag this plugin's schema has no field for is refused before the tool runs.
+    assert "no field for" in heretic_adapter.modifier_rejection(settings(modifier="abliteration", inner_iterations=7))
+    assert heretic_adapter.modifier_rejection(settings(modifier="abliteration")) is None
+    assert heretic_adapter.modifier_rejection(settings(modifier="ara", inner_iterations=7)) is None
+    notes = heretic_adapter.settings_named_by(settings(modifier="abliteration"), 32, {
+        "good": {"path": "/tmp/g", "prompts": 1, "lines_read_as_prompts": 1, "same_prompts": True},
+        "bad": {"path": "/tmp/b", "prompts": 1, "lines_read_as_prompts": 1, "same_prompts": True}})
+    assert "full_normalization_lora_rank" in notes["instance_table"] and "not put" in notes["instance_table"]
+
+
+def test_the_whole_print_this_invocation_wrote_stays_in_its_own_dir(tmp_path, monkeypatch):
+    # A repeated run into the same output dir shares the settings parent, so an earlier record's `full_output_file`
+    # would point at the later run's print (issue #138, review round 8).
+    def fake_run(cmd, **kwargs):
+        out = Path(kwargs["env"]["HERETIC_CONFIG_FILE"]).parent
+        (out / "model.safetensors").write_text("artifact", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "  * Refusals: 1/8", "")
+
+    monkeypatch.setattr(record_helper.subprocess, "run", fake_run)
+    out = tmp_path / "artifacts"
+    first = record_helper.settings_dir(out, "111")
+    run = record_helper.run_tool("heretic", tmp_path / "clone", first / "config.toml", out, 60, "cpu")
+    assert Path(run["full_output_file"]).parent == first
+    second = record_helper.settings_dir(out, "222")
+    run2 = record_helper.run_tool("heretic", tmp_path / "clone", second / "config.toml", out, 60, "cpu")
+    assert first != second and Path(run2["full_output_file"]).parent == second
+    assert record_helper.settings_dir(out) != record_helper.settings_dir(out)
 
 
 def test_the_startup_period_the_tool_reads_is_not_put_as_the_trial_count(tmp_path):

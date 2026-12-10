@@ -26,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -417,18 +418,28 @@ def answers_nothing(value) -> bool:
     return False
 
 
-def settings_dir(out: Path) -> Path:
-    """Where the adapter writes the tool's settings: a dir of this run's own beside the dir the tool saves its model
-    to (issue #487).
+def new_invocation_name() -> str:
+    """A name only this invocation holds (issue #138, review round 7).
+
+    A process id can be answered the same way by separate containers that each run as PID 1, so two invocations can
+    resolve the same dir: the second writes over the first's files, or reads the first's study as its own trials.
+    The name is generated here, not read from the process.
+    """
+    return uuid.uuid4().hex[:12]
+
+
+def settings_dir(out: Path, invocation: str | None = None) -> Path:
+    """Where the adapter writes the tool's settings: a dir of this invocation's own beside the dir the tool saves
+    its model to (issue #487, issue #138 review round 8).
 
     The artifact dir is the one the eval reads as the model, and a saved HF model puts its own `config.json` there,
     so a settings file written there is either overwritten by the model's or read by the eval as the model's
-    config. The dir is named after the output dir, so two runs that share their pools but write to other dirs do
-    not write one settings file, and it sits where the adapter can already write, not beside pools that may be
-    read-only (review round 1).
+    config. The dir is named for the output dir and for this invocation, so a repeated run into the same output dir
+    does not write over the files an earlier record points at, and the whole print this invocation wrote stays
+    where that record says it is.
     """
     out = Path(out).resolve()
-    preferred = out.parent / "_settings" / out.name
+    preferred = out.parent / "_settings" / out.name / f"invocation_{invocation or new_invocation_name()}"
     try:
         preferred.mkdir(parents=True, exist_ok=True)
         # A dir that already exists but this user cannot write to is not one the settings can go to either

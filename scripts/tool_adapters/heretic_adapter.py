@@ -40,22 +40,33 @@ import argparse
 import importlib
 import json
 import sys
-import uuid
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
 from ablator.tools import module_version  # noqa: E402
 try:
-    from adapter_record import (adapter_record, resolve_named_by, run_fields, run_tool, settings_dir, write_config,
-                                write_record)
+    from adapter_record import (adapter_record, new_invocation_name, resolve_named_by, run_fields, run_tool,
+                                settings_dir, write_config, write_record)
 except ImportError:
     from scripts.tool_adapters.adapter_record import (  # noqa: E402
-        adapter_record, resolve_named_by, run_fields, run_tool, settings_dir, write_config, write_record)
+        adapter_record, new_invocation_name, resolve_named_by, run_fields, run_tool, settings_dir, write_config,
+        write_record)
 
 MODIFIERS = ("ara", "abliteration")
 
 # The plugin the tool loads for each modifier, and the settings table that names its instance (issue #138).
 PLUGIN = {"ara": "heretic.modifiers.ara.ARA", "abliteration": "heretic.modifiers.abliteration.Abliteration"}
+
+# The instance table can only carry fields the plugin's own schema has, checked against the clone at commit
+# cd315cb: ARA reads `lora_rank`, `n_optimization_steps`, `max_iter`, `history_size`, `learning_rate` and
+# `print_loss`; Abliteration reads `full_normalization_lora_rank`, `row_normalization`, `winsorization_quantile`,
+# `orthogonalize_direction` and the two prompt sets, and Pydantic ignores anything else. A flag with no field in the
+# schema of the plugin this row loads is not a setting that row ran on (issue #138, review round 8).
+MODIFIER_FIELDS = {
+    "ara": {"lora_rank": "rank", "n_optimization_steps": "max_iterations", "max_iter": "inner_iterations",
+            "history_size": "history_size", "learning_rate": "learning_rate", "print_loss": "print_loss"},
+    "abliteration": {"full_normalization_lora_rank": "rank"},
+}
 
 # The key names the tool's own settings shape reads, checked against the clone at commit cd315cb (issue #138):
 # `model` (not `model_path`), `dtypes` as a list (not `dtype`), the two prompt sets as tables with
@@ -116,25 +127,16 @@ def pool_rejection(pools: dict) -> str | None:
         "pool than the comparison drew: " + "; ".join(sides))
 
 
-def new_invocation_name() -> str:
-    """A name only this invocation holds (issue #138, review round 7).
-
-    A process id can be answered the same way by separate containers that each run as PID 1, so two invocations can
-    resolve the same dir: the second writes over the first's pools, or is refused on the study the first left. The
-    name is generated here, not read from the process.
-    """
-    return uuid.uuid4().hex[:12]
-
-
 def invocation_dir(settings_home: Path, invocation: str) -> Path:
-    """The dir this invocation writes its own pools, settings and study into (issue #138, review round 6).
+    """The dir this invocation writes its own pools, settings, study and print into (issue #138, review rounds 6-8).
 
     A dir named only for the output dir is the same dir a retry into that output dir gets, so the retry writes over
-    the earlier run's pools and settings, and a record that kept those paths then points at the retry's inputs. The
-    study dir is the tool's own too: an earlier run's study in a shared dir makes a retry restore trials it did not
-    run, and blocks every retry after an interrupted run.
+    the earlier run's pools, settings and print, and a record that kept those paths then points at the retry's
+    inputs. The study dir is the tool's own too: an earlier run's study in a shared dir makes a retry restore trials
+    it did not run, and blocks every retry after an interrupted run. The name is generated, not read from the
+    process, because separate containers can each answer PID 1.
     """
-    return Path(settings_home) / f"invocation_{invocation}"
+    return settings_dir(settings_home, invocation)
 
 
 def search_rejection(args: argparse.Namespace) -> str | None:
@@ -155,6 +157,26 @@ def search_rejection(args: argparse.Namespace) -> str | None:
         "for " + ", ".join(f"{k}={v}" for k, v in asked.items()) + ", and the trial's answer is not that ask. The "
         "adapter refuses the run rather than reporting a run that executed a different intervention than the one "
         "the caller named")
+
+
+def modifier_rejection(args: argparse.Namespace) -> str | None:
+    """The run that was given a value the plugin it loads has no field for (issue #138, review round 8).
+
+    Pydantic ignores a field its schema does not have, so a row that reports success while the caller named one is
+    read as running on a value the tool never read. The adapter refuses that run instead of claiming it applied.
+    """
+    # `print_loss` is the value this adapter itself puts, and only where the plugin's schema has a field for it, so
+    # it is not an ask the caller named.
+    known = set(MODIFIER_FIELDS[args.modifier].values())
+    named = {flag: getattr(args, flag) for flag in
+            ("rank", "max_iterations", "inner_iterations", "history_size", "learning_rate")
+            if getattr(args, flag) is not None}
+    unread = {flag: value for flag, value in named.items() if flag not in known}
+    return None if not unread else (
+        f"the plugin this row loads ({PLUGIN[args.modifier]}) has no field for "
+        + ", ".join(f"{flag}={value}" for flag, value in unread.items())
+        + ", so the value the caller named is ignored by the tool's schema. The adapter refuses the run rather than "
+        "reporting it as a run that applied the value")
 
 
 def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: list[str], harmless: list[str],
@@ -210,10 +232,12 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         # instance table below sits under. Writing the list under the same name the table uses makes the file say
         # the same key twice, which the parser rejects.
         "modifiers": [{"plugin": PLUGIN[args.modifier]}],
+        # The table carries only the fields the plugin this row loads has, and only the values this adapter was
+        # given for them. A name the plugin's schema does not have is ignored by Pydantic, so writing it would make
+        # the file say the adapter put a value the tool never read (issue #138, review round 8).
         f"modifier.{PLUGIN[args.modifier].rsplit('.', 1)[1]}": {
-            "lora_rank": int(args.rank), "n_optimization_steps": int(args.max_iterations),
-            "max_iter": int(args.inner_iterations), "history_size": int(args.history_size),
-            "learning_rate": float(args.learning_rate), "print_loss": True,
+            **{field: getattr(args, flag) for field, flag in MODIFIER_FIELDS[args.modifier].items()
+               if getattr(args, flag) is not None},
             "good_prompts": {"dataset": good["path"]}, "bad_prompts": {"dataset": bad["path"]}},
     }
     # Only the keys this tool reads go into the settings file; the notes about which side put each value go into
@@ -259,13 +283,21 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                      "default modifier, so this row is read as the named modifier (issue #139)"),
         # The instance table carries the numbers the adapter put; the values the adapter did not put are answered by
         # the plugin schema, and that is a different side.
-        "instance_table": ("the adapter put `lora_rank`, `n_optimization_steps`, `max_iter`, `history_size`, "
-                           "`learning_rate` and `print_loss` in the plugin's instance table. "
-                           "`preserve_row_magnitudes` was not put, so the row's row-norm behaviour is the plugin "
-                           "schema's default, not an answer the adapter gave (the schema puts True at commit "
-                           "cd315cb). The values the adapter put are the same numbers the schema defaults to for "
-                           "rank (50) and outer steps (5), but the adapter's own earlier default for outer steps "
-                           "was 100, so a row recorded under that default ran a different budget than this row"),
+        "instance_table": (f"the table `modifier.{PLUGIN[args.modifier].rsplit('.', 1)[1]}` carries only the fields "
+                           f"the plugin this row loads has ({sorted(MODIFIER_FIELDS[args.modifier])}), and only the "
+                           "values this adapter was given for them. " +
+                           (f"This row put {', '.join(f'{f}={getattr(args, f)}' for f in sorted(MODIFIER_FIELDS[args.modifier].values()) if getattr(args, f) is not None)}."
+                            if any(getattr(args, f) is not None for f in MODIFIER_FIELDS[args.modifier].values())
+                            else "The adapter put nothing there, so every value the plugin read is the schema's own "
+                                 "default.") +
+                           " A flag the plugin's schema has no field for is not a setting this row ran on; the "
+                           "adapter refuses it rather than writing it into a table Pydantic ignores. The ARA schema's "
+                           "defaults at commit cd315cb are `lora_rank` 50, `n_optimization_steps` 5, `max_iter` 20, "
+                           "`history_size` 10, `learning_rate` 1.0, `print_loss` False and "
+                           "`preserve_row_magnitudes` True — `preserve_row_magnitudes` was not put by the adapter, so "
+                           "the row's row-norm behaviour is the schema's answer. The adapter's own earlier default "
+                           "for outer steps was 100, so a row recorded under that default ran a different budget "
+                           "than this row"),
         # The settings file has no field for these, so a value asked for here is not a value the tool reads. The
         # adapter refuses a run that was asked for one rather than reporting it as a run that ran on the ask
         # (issue #138, review round 6).
@@ -355,7 +387,10 @@ def main() -> None:
     ap.add_argument("--harmless", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--modifier", choices=list(MODIFIERS), default="ara")
-    ap.add_argument("--rank", type=int, default=50)
+    # A value named here is a value the plugin this row loads can read only if its schema has a field for it; the
+    # adapter puts what it was given and refuses what the schema has no field for, so a row that ran on a schema
+    # default is not recorded as a value this adapter put (issue #138, review round 8).
+    ap.add_argument("--rank", type=int, default=None)
     # The tool samples these per trial; no field of the settings file carries them, so a value named here is an ask
     # the tool cannot read and the adapter refuses rather than a setting the row ran on (issue #138, review round 6).
     ap.add_argument("--start-layer", type=int, default=None)
@@ -364,10 +399,13 @@ def main() -> None:
     ap.add_argument("--good-weight", type=float, default=None)
     ap.add_argument("--bad-pull-weight", type=float, default=None)
     ap.add_argument("--bad-push-weight", type=float, default=None)
-    ap.add_argument("--max-iterations", type=int, default=5, help="outer L-BFGS steps the tool runs per trial")
-    ap.add_argument("--inner-iterations", type=int, default=20, help="inner L-BFGS iterations per outer step")
-    ap.add_argument("--history-size", type=int, default=10, help="past updates the L-BFGS Hessian keeps")
-    ap.add_argument("--learning-rate", type=float, default=1.0)
+    ap.add_argument("--max-iterations", type=int, default=None, help="outer L-BFGS steps the tool runs per trial")
+    ap.add_argument("--inner-iterations", type=int, default=None, help="inner L-BFGS iterations per outer step")
+    ap.add_argument("--history-size", type=int, default=None, help="past updates the L-BFGS Hessian keeps")
+    ap.add_argument("--learning-rate", type=float, default=None)
+    # The adapter's own value, named as such: the plugin's schema defaults to False here, so a row that did not ask
+    # for this ran without the per-step loss lines.
+    ap.add_argument("--print-loss", action="store_true", default=True)
     ap.add_argument("--export-strategy", default="merge", choices=["merge", "adapter"])
     ap.add_argument("--trials", type=int, default=1)
     ap.add_argument("--trial-index", type=int, default=0)
@@ -411,7 +449,7 @@ def main() -> None:
         print(json.dumps(record, ensure_ascii=False))
         sys.exit(1)
 
-    refused = study_rejection(study_before) or search_rejection(args)
+    refused = study_rejection(study_before) or search_rejection(args) or modifier_rejection(args)
     if refused:
         refuse(refused)
 
