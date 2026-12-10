@@ -724,6 +724,12 @@ def test_measurement_names_that_carry_token_keep_their_values():
     assert numeric == {"auth_token_value": hub_card.SECRET_MARK, "host": hub_card.HOST_MARK}
     assert hub_card.redact_data(["--auth-token-value", "123456"])[0] == ["--auth-token-value", hub_card.SECRET_MARK]
     assert hub_card.SECRET_MARK in hub_card.redact("auth_token_value: '123456'")[0]
+    # Only a tokenizer's special-token field itself is kept; a credential whose name holds the same words is not
+    # (PR #604 review round 4).
+    special, _ = hub_card.redact_data({"eos_token": "x", "auth_mask_token": "s1", "access_pad_token": "s2"})
+    assert special == {"eos_token": "x", "auth_mask_token": hub_card.SECRET_MARK,
+                       "access_pad_token": hub_card.SECRET_MARK}
+    assert hub_card.redact_data(["--auth-mask-token", "s"])[0] == ["--auth-mask-token", hub_card.SECRET_MARK]
     flags, _ = hub_card.redact_data(["--access-token-value", "v", "--authToken", "t", "--token-limit", "100"])
     assert flags == ["--access-token-value", hub_card.SECRET_MARK, "--authToken", hub_card.SECRET_MARK,
                      "--token-limit", "100"]

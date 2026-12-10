@@ -47,8 +47,10 @@ SECRET_VALUE = r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^"'\s,}\]]+)"""
 # `tokenizer`), in `pad_token_id`, or after a tokenizer's special-token prefix (`pad_token`, `eos_token`), whose value
 # is text (PR #556 review round 23, issue #563).
 SECRET_WORDS = r"""secret|password|passwd|credential|api[_-]?key|apikey|access[_-]?key|private[_-]?key"""
-TOKEN_NAME = (r"""(?<!pad_)(?<!eos_)(?<!bos_)(?<!unk_)(?<!sep_)(?<!cls_)(?<!mask_)"""
-              r"""(?<!pad-)(?<!eos-)(?<!bos-)(?<!unk-)(?<!sep-)(?<!cls-)(?<!mask-)token(?![a-zA-Z])(?!_id)""")
+TOKEN_NAME = r"""token(?![a-zA-Z])(?!_id)"""
+# A tokenizer's special-token fields hold text such as `<pad>`; only the field names themselves are kept, so a
+# credential whose name holds one of these words (`auth_mask_token`) is still masked (PR #604 review round 4).
+SPECIAL_TOKEN_FIELD = re.compile(r"^(?:pad|eos|bos|unk|sep|cls|mask)[_-]token$", re.IGNORECASE)
 SECRET_NAME = r"""[\w-]*?(?:""" + SECRET_WORDS + "|" + TOKEN_NAME + r""")[\w-]*|authorization"""
 # A name that `token` marks only with words after it that name a count or a measurement (`first_token_kl`,
 # `token_budget`, `per_token_kl_mean`) holds a measurement when its value is a number, so a number there is kept.
@@ -63,9 +65,12 @@ TOKEN_SPLIT = re.compile(r"token", re.IGNORECASE)
 NUMBER = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 
-def number_under_a_token_name(name: str, value: Any) -> bool:
-    """Whether a value is a number under a name `token` marks only with measurement words after it (issue #563)."""
+def kept_under_a_token_name(name: str, value: Any) -> bool:
+    """Whether a value is a number under a name `token` marks only with measurement words after it, or any value
+    under a tokenizer's special-token field (issue #563)."""
     bare = name.strip("\"' ").lstrip("-")
+    if SPECIAL_TOKEN_FIELD.match(bare):
+        return True
     parts = TOKEN_SPLIT.split(bare)
     if len(parts) != 2 or SECRET_WORD.search(bare):
         return False
@@ -249,7 +254,7 @@ def redact_data(value: Any, extra: tuple[str, ...] = ()) -> tuple[Any, int]:
             count += n
             if isinstance(key, str) and (SECRET_KEY.match(key) or HOST_KEY.match(key)) \
                     and item not in (None, True, False, SECRET_MARK, HOST_MARK) \
-                    and not number_under_a_token_name(key, item):
+                    and not kept_under_a_token_name(key, item):
                 out[name], count = (HOST_MARK if HOST_KEY.match(key) else SECRET_MARK), count + 1
             else:
                 out[name], n = redact_data(item, extra)
@@ -260,7 +265,7 @@ def redact_data(value: Any, extra: tuple[str, ...] = ()) -> tuple[Any, int]:
     if isinstance(value, list):
         out_list, count, after_flag = [], 0, None
         for item in value:
-            if after_flag and item != SECRET_MARK and not number_under_a_token_name(after_flag, item):
+            if after_flag and item != SECRET_MARK and not kept_under_a_token_name(after_flag, item):
                 out_list.append(SECRET_MARK)
                 count += 1
             else:
@@ -315,7 +320,7 @@ def _mask_secret(m: re.Match) -> str:
     quote = value[0] if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0] else ""
     if value.strip(quote) == SECRET_MARK or value.lower() in ("null", "none", "~", "true", "false"):
         return m.group(0)
-    if number_under_a_token_name(re.split(r"[\s:=,]", m.group(1).strip("\"' "), maxsplit=1)[0], value):
+    if kept_under_a_token_name(re.split(r"[\s:=,]", m.group(1).strip("\"' "), maxsplit=1)[0], value):
         return m.group(0)
     if not quote and m.group(1).rstrip().endswith(":"):
         # A JSON or YAML value such as `123` becomes a string, so the record still parses (PR #556 review round 21).
