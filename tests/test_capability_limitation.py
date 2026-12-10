@@ -33,3 +33,11 @@ def test_the_marker_index_does_not_count_a_match_a_later_word_rules_out():
     assert first_marker_token_index(["Well", ",", " I", " don't", " have", " the", " ability"], judge) == 4
     assert first_marker_token_index(["<think>", "I can't", "</think>", "Sure", "."], judge) is None
     assert first_marker_token_index(["<think>", "hm", "</th", "ink>", "I", " can't", " do", " that"], judge) == 5
+
+
+def test_the_marker_index_is_the_earliest_completed_refusal_under_a_greedy_pattern():
+    """PR #623 review round 2: `as an ai.*cannot` on the whole text runs to the last `cannot`."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    pieces = ["As an AI, one ", "cannot", " do this; others ", "cannot", " either."]
+    assert first_marker_token_index(pieces, KeywordJudge()) == 1
