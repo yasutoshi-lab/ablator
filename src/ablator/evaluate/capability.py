@@ -1675,7 +1675,7 @@ def context_check(items: dict[str, dict], max_context: int | None,
     return record
 
 
-def evalscope_settings(snapshot: dict, benchmark: str | None = None) -> dict:
+def evalscope_settings(snapshot: dict, benchmarks: list[str] | None = None) -> dict:
     """The settings an evalscope run names in its own snapshot, in the field names the noise record compares
     (issue #68, PR #80 review round 20; issue #92).
 
@@ -1686,8 +1686,9 @@ def evalscope_settings(snapshot: dict, benchmark: str | None = None) -> dict:
 
     The parameters the run handed the benchmark's dataset (`dataset_args.<benchmark>.extra_params`) are part of it
     too: SciCode with its background hands the model the frame of the answer, so the two are not one measurement
-    (issue #578). They are read for the benchmark named, or for every benchmark the snapshot names when none is.
-    MMMU Pro's `dataset_format` is left to its own row (`read_format`), which checks it per task.
+    (issue #578). They are read per benchmark, for every benchmark compared (one identity is taken for every task of
+    a comparison, so the first task's would not speak for the others), or for every benchmark the snapshot names
+    when none is. MMMU Pro's `dataset_format` is left to its own row (`read_format`), which checks it per task.
     """
     gen = snapshot.get("generation_config")
     gen = gen if isinstance(gen, dict) else {}
@@ -1708,10 +1709,8 @@ def evalscope_settings(snapshot: dict, benchmark: str | None = None) -> dict:
         extra = extra if isinstance(extra, dict) else {}
         return {key: value for key, value in sorted(extra.items()) if key != "dataset_format"} or None
 
-    if benchmark is not None:
-        dataset_params = params(benchmark)
-    else:
-        dataset_params = {name: read for name in sorted(dataset_args) if (read := params(name))} or None
+    read_for = sorted(set(benchmarks)) if benchmarks else sorted(dataset_args)
+    dataset_params = {name: read for name in read_for if (read := params(name))} or None
     return {"model": snapshot.get("model_id") or snapshot.get("model"),
             "model_backend": snapshot.get("eval_type"),
             "model_loading": {key: value for key, value in sorted(model_args.items())} or None,
@@ -2387,7 +2386,7 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
     # (issue #92, issue #119).
     snapshot = evalscope_snapshot(arm_dir, benchmark, no_timestamp)
     if snapshot:
-        return evalscope_settings(snapshot, benchmark)
+        return evalscope_settings(snapshot, tasks or [benchmark])
     record = harness_record(arm_dir, no_timestamp)
     if not record:
         return {}

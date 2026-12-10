@@ -19,19 +19,30 @@ OFF = dict(BASE, dataset_args={"scicode": {"extra_params": {}}})
 def test_a_repeat_with_and_without_the_background_is_not_one_run_read_twice():
     from null_repeat import identity_mismatch
 
-    on, off = evalscope_settings(ON, "scicode"), evalscope_settings(OFF, "scicode")
-    assert on["dataset_params"] == {"provide_background": True}
+    on, off = evalscope_settings(ON, ["scicode"]), evalscope_settings(OFF, ["scicode"])
+    assert on["dataset_params"] == {"scicode": {"provide_background": True}}
     assert off["dataset_params"] is None
     assert identity_mismatch(on, off)
-    assert identity_mismatch(on, evalscope_settings(ON, "scicode")) == []
+    assert identity_mismatch(on, evalscope_settings(ON, ["scicode"])) == []
 
 
 def test_a_decision_does_not_read_a_floor_measured_under_other_dataset_params():
-    record = {"conditions": {"model": "m", "dataset_params": {"provide_background": True}}}
+    params = {"scicode": {"provide_background": True}}
+    record = {"conditions": {"model": "m", "dataset_params": params}}
     assert conditions_mismatch(record, {"model": "m"})
-    assert conditions_mismatch(record, {"model": "m", "dataset_params": {"provide_background": True}}) == []
+    assert conditions_mismatch(record, {"model": "m", "dataset_params": params}) == []
 
 
 def test_mmmu_pro_format_is_left_to_its_own_row():
     snapshot = dict(BASE, dataset_args={"mmmu_pro": {"extra_params": {"dataset_format": "vision"}}})
-    assert evalscope_settings(snapshot, "mmmu_pro")["dataset_params"] is None
+    assert evalscope_settings(snapshot, ["mmmu_pro"])["dataset_params"] is None
+
+
+def test_every_compared_benchmark_s_params_are_read_not_only_the_first():
+    on = dict(BASE, dataset_args={"aa_lcr": {"extra_params": {}},
+                                  "scicode": {"extra_params": {"provide_background": True}}})
+    off = dict(BASE, dataset_args={"aa_lcr": {"extra_params": {}}, "scicode": {"extra_params": {}}})
+    from null_repeat import identity_mismatch
+
+    assert identity_mismatch(evalscope_settings(on, ["aa_lcr", "scicode"]),
+                             evalscope_settings(off, ["aa_lcr", "scicode"]))
