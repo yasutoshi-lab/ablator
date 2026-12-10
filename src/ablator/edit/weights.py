@@ -752,8 +752,14 @@ def offload_holds(model, param_name: str) -> bool:
     owner, key = _hook_owner(model, param_name)
     if owner is None:
         return False
+    weights_map = owner._hf_hook.weights_map
     try:
-        return key in owner._hf_hook.weights_map
+        if isinstance(weights_map, dict):
+            return key in weights_map
+        # Accelerate's maps inherit `Mapping.__contains__`, which fetches the value; their iteration names the keys
+        # without loading any. A prefixed map iterates the full names its `prefix` puts in front of the key (PR #610
+        # review round 5).
+        return f"{getattr(weights_map, 'prefix', '')}{key}" in set(iter(weights_map))
     except TypeError:
         return True
 

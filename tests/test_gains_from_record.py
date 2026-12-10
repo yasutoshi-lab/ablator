@@ -122,3 +122,23 @@ def test_a_scalar_control_does_not_read_the_gain_and_is_not_refused():
         model(torch.tensor([[1, 2, 3]]))
     finally:
         hooks.remove()
+
+
+def test_the_offload_membership_check_loads_no_weight(monkeypatch):
+    """PR #610 review round 5: Accelerate's prefixed map fetches the value on `in`; the check reads its keys."""
+    from types import SimpleNamespace
+
+    from accelerate.utils.offload import OffloadedWeightsLoader, PrefixedDataset
+
+    from ablator.edit import weights
+
+    class Loader(OffloadedWeightsLoader):
+        def __getitem__(self, key):
+            raise AssertionError("the check loaded a weight")
+
+    loader = Loader(state_dict={"model.layers.0.self_attn.q_proj.weight": torch.zeros(1)})
+    owner = SimpleNamespace(_hf_hook=SimpleNamespace(weights_map=PrefixedDataset(loader,
+                                                                                 "model.layers.0.self_attn.q_proj.")))
+    monkeypatch.setattr(weights, "_hook_owner", lambda model, name: (owner, name.rsplit(".", 1)[-1]))
+    assert weights.offload_holds(None, "model.layers.0.self_attn.q_proj.weight") is True
+    assert weights.offload_holds(None, "model.layers.0.self_attn.q_proj.bias") is False
