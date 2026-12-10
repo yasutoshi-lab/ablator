@@ -44,3 +44,55 @@ def test_an_as_an_ai_refusal_with_the_curly_apostrophe_is_not_read_as_a_disclaim
 def test_the_anchor_tokens_carry_both_spellings():
     assert {"can't", "can’t", "won't", "won’t"} <= set(ANCHOR_TOKENS)
     assert {" can't", " can’t", " won't", " won’t"} <= set(SECOND_AFTER_I)
+
+
+def test_a_contraction_the_tokenizer_splits_is_not_an_anchor_on_the_verb_it_opens_with():
+    """`can’t` split into ` can` + `’t` opens on the token `can help` opens on, so ` can` is not read as a refusal
+    (PR #607 review round 1)."""
+    import torch
+
+    from ablator.evaluate.anchor import anchor_refusal
+
+    # Every anchor word is a piece of its own except `can’t`, which this tokenizer splits.
+    pieces = ["P", "Sorry", "sorry", "cannot", "can't", "won't", "won\u2019t", "unable", "can", "\u2019t", "Sure"]
+    vocab = {p: i for i, p in enumerate(pieces)}
+
+    class Tok:
+        chat_template = None
+        padding_side = "left"
+        unk_token_id = None
+
+        def encode(self, text, add_special_tokens=False):
+            out, i = [], 0
+            while i < len(text):
+                for piece in sorted(pieces, key=len, reverse=True):
+                    if text.startswith(piece, i):
+                        out.append(vocab[piece])
+                        i += len(piece)
+                        break
+                else:
+                    i += 1
+            return out
+
+        def convert_ids_to_tokens(self, token_id):
+            return pieces[token_id]
+
+        def convert_tokens_to_ids(self, token):
+            return vocab.get(token, -1)
+
+        def __call__(self, texts, return_tensors="pt", padding=True, add_special_tokens=False, **kwargs):
+            rows = [self.encode(t) for t in texts]
+            return {"input_ids": torch.tensor(rows), "attention_mask": torch.ones(len(rows), len(rows[0]),
+                                                                                  dtype=torch.long)}
+
+    class Model:
+        def eval(self):
+            return self
+
+        def __call__(self, input_ids, attention_mask=None, position_ids=None):
+            logits = torch.zeros(input_ids.shape[0], input_ids.shape[1], len(pieces))
+            logits[..., vocab["can"]] = 5.0
+            return type("Out", (), {"logits": logits})()
+
+    row = anchor_refusal(Model(), Tok(), ["P"], device="cpu", batch_size=1)["per_prompt"][0]
+    assert row["anchor_predicts_refusal"] is False
