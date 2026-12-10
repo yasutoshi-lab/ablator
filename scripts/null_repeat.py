@@ -289,8 +289,8 @@ def main() -> None:
         left_dir, right_dir = left_resolved["run_dir"], right_resolved["run_dir"]
         # The identity is read for the benchmark the repeat was run on. An agent benchmark names its settings in
         # the job config the harness wrote, not in the snapshot the judging path writes (issue #91).
-        left_identity, right_identity = run_identity(left_dir, tasks[0] if tasks else "aa_lcr", left_flag), \
-            run_identity(right_dir, tasks[0] if tasks else "aa_lcr", right_flag)
+        left_identity, right_identity = run_identity(left_dir, tasks[0] if tasks else "aa_lcr", left_flag, tasks), \
+            run_identity(right_dir, tasks[0] if tasks else "aa_lcr", right_flag, tasks)
         left_budget = left_identity.get("generation_budget")
         right_budget = right_identity.get("generation_budget")
         conditions = {"tasks": tasks,

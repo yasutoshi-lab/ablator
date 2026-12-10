@@ -115,7 +115,7 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     # The dir the run wrote into is the one its record names, so the identity is read from the dir the reading
     # took instead of from whatever stamp the tree holds (issue #119).
     identity = (run_identity(resolve_run_dir(arm_dir, no_timestamp)["run_dir"],
-                  tasks[0] if tasks else "aa_lcr", no_timestamp)
+                  tasks[0] if tasks else "aa_lcr", no_timestamp, tasks)
               if arm_dir is not None else {})
 
     def pick(field, flag_value):

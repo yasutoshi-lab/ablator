@@ -21,7 +21,14 @@ from typing import Any
 import yaml
 
 from ..artifacts import check_message
-from ..config import BUDGET_KEYS, cap_keys, greedy_from, hand_cap_to_backend, parse_gen_kwargs, read_cap
+from ..config import (
+    cap_keys,
+    consumed_cap_keys,
+    greedy_from,
+    hand_cap_to_backend,
+    parse_gen_kwargs,
+    read_cap,
+)
 from .stats import bootstrap_ci
 
 
@@ -2135,7 +2142,7 @@ def primary_metric_key(entry: dict) -> str | None:
 
 
 
-def harness_settings(record: dict) -> dict:
+def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
     """The settings the harness names, in either layout it wrote them under (issue #68, PR #80 review round 20).
 
     Current releases write them under `config` and older ones under `args`. The checkpoint can arrive as a string
@@ -2183,14 +2190,19 @@ def harness_settings(record: dict) -> dict:
     # A record that names no backend ran on the harness's default one, so it is read by the Hugging Face rule (PR #628
     # review round 18). The record still names only what it named.
     rule = backend or "hf"
-    # A cap is compared as the budget only where the backend's cap rule is read; under another backend the keys it
-    # was named under stay in the decoding, so runs under different caps are not read as one (PR #628 review round 18).
-    left_out = BUDGET_KEYS if cap_keys(rule) else ()
+    # A cap is compared as the budget only where the backend's cap rule is read, and only the keys the backend takes
+    # out of the config are left out of the decoding: under another backend, or for an alias an API backend forwards
+    # with the request, the keys stay, so runs that differ in them are not read as one (PR #628 review rounds 18
+    # and 19).
+    def left_out(config: dict) -> tuple[str, ...]:
+        return consumed_cap_keys(config, rule) if cap_keys(rule) else ()
     merged = {task: config["generation_kwargs"] for task, config in sorted((record.get("configs") or {}).items())
               if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)}
-    # A record of several tasks is read over all of them, not for the one task a caller names: the noise and paired
-    # readers take one identity for every task of the run, so a record narrowed to the first task would lend its
-    # conditions to the others (PR #628 review rounds 13 and 14).
+    # A record of several tasks is read over the tasks the caller compares, all of them: one identity is taken for
+    # every compared task, so a record narrowed to the first would lend its conditions to the others, and a task the
+    # caller does not compare is not a condition of the comparison (PR #628 review rounds 13, 14 and 19).
+    if tasks:
+        merged = {task: config for task, config in merged.items() if task in set(tasks)}
     if merged:
         # The budget is one number, as every reader of it takes it. Tasks that ran under different caps, or a task
         # whose merged config names none (it ran under the backend's own default, which the record does not name),
@@ -2206,7 +2218,7 @@ def harness_settings(record: dict) -> dict:
         # A task's own decoding settings (a temperature of 0.7 or 0.9 both read as sampling) are part of what it ran
         # under, so the merged settings each task ran under are kept, the cap aside (PR #628 review round 10).
         task_conditions["by_task"] = {task: {key: value for key, value in sorted(config.items())
-                                             if key not in left_out} for task, config in merged.items()}
+                                             if key not in left_out(config)} for task, config in merged.items()}
     else:
         budget, greedy = read_cap(gen, rule), greedy_from(gen, rule)
         task_conditions = {}
@@ -2215,7 +2227,7 @@ def harness_settings(record: dict) -> dict:
                 "generation_batch_size": source.get("batch_size"),
                 "greedy": greedy,
                 # Every key the harness takes a cap under is left out where the cap is compared as the budget.
-                "decoding": {key: value for key, value in gen.items() if key not in left_out} | task_conditions}
+                "decoding": {key: value for key, value in gen.items() if key not in left_out(gen)} | task_conditions}
     return settings
 
 
@@ -2232,7 +2244,8 @@ def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: 
     return run_identity(arm_dir, benchmark, no_timestamp).get("generation_budget")
 
 
-def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
+def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False,
+                 tasks: list[str] | None = None) -> dict:
     """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
 
     The model, the seed and the generation settings are what make two reads the same measurement. The harness
@@ -2258,4 +2271,4 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
     record = harness_record(arm_dir, no_timestamp)
     if not record:
         return {}
-    return harness_settings(record)
+    return harness_settings(record, tasks)

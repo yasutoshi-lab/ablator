@@ -225,6 +225,19 @@ def cap_keys(backend: str | None) -> tuple[str, ...]:
     return ()
 
 
+def consumed_cap_keys(gen: dict, backend: str | None) -> tuple[str, ...]:
+    """The cap keys the backend takes out of the config; the others it forwards with the request (PR #628 review
+    round 19). The Hugging Face and vLLM backends take every alias out, the Anthropic ones `max_gen_toks`, and the
+    OpenAI-style ones the key they read the cap from (`max_tokens` when it is named, else `max_gen_toks`)."""
+    if backend is None or str(backend) in HF_BACKENDS | VLLM_BACKENDS:
+        return BUDGET_KEYS
+    if str(backend) in ANTHROPIC_BACKENDS:
+        return ("max_gen_toks",)
+    if str(backend) in OPENAI_STYLE_BACKENDS:
+        return ("max_tokens",) if "max_tokens" in gen else ("max_gen_toks",)
+    return ()
+
+
 def read_cap(gen: dict, backend: str | None) -> Any:
     """The cap the backend runs under, from the keys it reads; None when none of them is named, or when the backend's
     rule is not read here."""

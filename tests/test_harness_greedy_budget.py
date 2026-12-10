@@ -230,3 +230,28 @@ def test_a_record_that_names_no_backend_is_read_by_the_default_backend_rule():
 
     assert read({"max_gen_toks": 256})["greedy"] is True
     assert read({"max_gen_toks": 256, "do_sample": True, "temperature": 0})["greedy"] is False
+
+
+def test_an_alias_an_api_backend_forwards_stays_in_the_decoding():
+    def under(new_tokens: int) -> dict:
+        return harness_settings({"config": {"model": "local-completions", "model_args": "pretrained=m"},
+                                 "configs": {"gsm8k": {"generation_kwargs": {"max_tokens": 512,
+                                                                             "max_new_tokens": new_tokens}}}})
+
+    assert under(256)["generation_budget"] == under(1024)["generation_budget"] == 512
+    assert under(256)["decoding"] != under(1024)["decoding"]
+
+
+def test_the_identity_is_read_over_the_tasks_compared():
+    def record(extra_temperature: float) -> dict:
+        return {"config": {"model": "hf", "model_args": "pretrained=m"},
+                "configs": {"gsm8k": {"generation_kwargs": {"max_gen_toks": 256}},
+                            "ifeval": {"generation_kwargs": {"max_gen_toks": 256}},
+                            "other": {"generation_kwargs": {"max_gen_toks": 64,
+                                                            "temperature": extra_temperature}}}}
+
+    compared = ["gsm8k", "ifeval"]
+    assert harness_settings(record(0.7), compared) == harness_settings(record(0.9), compared)
+    assert harness_settings(record(0.7), compared)["generation_budget"] == 256
+    # Over every task the record holds, the tasks that differ are not lent one condition.
+    assert harness_settings(record(0.7)) != harness_settings(record(0.9))
