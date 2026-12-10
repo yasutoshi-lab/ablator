@@ -270,11 +270,11 @@ def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     # Renamed to one key, aliases named with different values would leave the last one standing in place of the one
     # the backend keeps by its own order, so such a config is refused before the harness runs (PR #628 review round
     # 11), as `generation_budget` refuses it.
-    # A key named twice keeps its last value, as the harness reads it, so only the aliases' own values are compared.
-    named = {key: value for key, value in (as_json.items() if as_json is not None else
-                                           (item.split("=", 1) for item in _gen_kwargs_items(text) if "=" in item))
-             if key in BUDGET_KEYS}
-    if len({str(value).strip() for value in named.values()}) > 1:
+    # The values are compared as `generation_budget` reads them: a key named twice keeps its last value, as the
+    # harness reads it, and `0x400` is the same cap as `1024` (PR #628 review rounds 13 and 15).
+    parsed = parse_gen_kwargs(text)
+    named = {key: parsed[key] for key in BUDGET_KEYS if key in parsed}
+    if len({repr(value) for value in named.values()}) > 1:
         raise ValueError(f"the gen kwargs {text!r} name the cap under several keys with different values {named}; "
                          "name it once")
     if as_json is not None:

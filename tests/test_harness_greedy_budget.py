@@ -186,3 +186,11 @@ def test_a_multi_task_record_does_not_lend_one_task_s_cap_to_the_others():
     settings = harness_settings(record)
     assert settings["generation_budget"] is None
     assert settings["decoding"]["cap_by_task"] == {"gsm8k": 1024, "ifeval": 1280}
+
+
+def test_aliases_are_compared_as_the_budget_reads_them():
+    from ablator.config import hand_cap_to_backend
+
+    tokens = ["max_gen_toks=0x400,max_new_tokens=1024"]
+    assert generation_budget(tokens[0]) == 1024
+    assert hand_cap_to_backend(tokens, "hf") == ["max_gen_toks=0x400,max_gen_toks=1024"]
