@@ -4642,6 +4642,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     artifacts = run_dir / "artifacts"
     producer = _artifact_producer(manifest.get("events", []))
     read_record = producer if artifacts.exists() else manifest.get("edit", {})
+    # A write that failed after the last recorded one left the directory as the failure did, so it is not read as the
+    # artifact the record names (issue #254, issue #579). A call that loads a model stops before it loads one.
+    failed_write = (failed_write_after_record(manifest)
+                    if artifacts.exists() and skip != {name for name, _ in active} else {})
+    if failed_write:
+        reason = (f"the last {failed_write.get('event')} into the artifacts failed (status "
+                  f"{failed_write.get('status')}), so {artifacts} is not the artifact the record names; remove it "
+                  "and save or export again")
+        manifest_mod.append_event(run_dir, manifest, "eval", status="error", arm=args.arm, reason=reason,
+                                  refuses=failed_write.get("event"), loaded_by_this_call=False)
+        print(f"REFUSED: {reason} (issue #579)", file=sys.stderr)
+        return 1
     stale_read = stale_artifact_reason(manifest) if artifacts.exists() else None
     if stale_read:
         print(f"WARNING: {stale_read}; the edited side is read from the artifact as it stands (issue #386)",
@@ -7206,8 +7218,12 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # selected device fail before training even starts. The artifact is read under the cap this load
         # can be read under, not without one (issue #83).
         artifacts = run_dir / "artifacts"
-        # Training on an artifact an edit ran after repairs weights the record no longer describes (issue #386).
-        stale = stale_artifact_reason(manifest)
+        # Training on an artifact an edit ran after repairs weights the record no longer describes (issue #386), and
+        # one a write failed into is not the artifact the record names (issue #579).
+        failed = failed_write_after_record(manifest)
+        stale = (f"the last {failed.get('event')} into the artifacts failed (status {failed.get('status')}), so "
+                 f"{artifacts} is not the artifact the record names" if failed
+                 else stale_artifact_reason(manifest))
         if stale:
             print(f"heal: {stale}; remove it or run `ablator edit --save` (issue #386)", file=sys.stderr)
             manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
@@ -7372,6 +7388,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
     own_artifacts = Path(edited_path).resolve() == (run_dir / "artifacts").resolve()
     # The run's own artifact is scored as the edit the record describes, so one an edit ran after is not scored
     # under it (issue #386).
+    failed = failed_write_after_record(manifest) if own_artifacts else {}
+    if failed:
+        # A write that failed into the run's own artifact left it as the failure did (issue #579).
+        print(f"the last {failed.get('event')} into the artifacts failed (status {failed.get('status')}), so "
+              f"{edited_path} is not the artifact the record names; remove it and save or export again, or name "
+              "the weights with --edited-path (issue #579)", file=sys.stderr)
+        return 1
     stale = stale_artifact_reason(manifest) if own_artifacts else None
     if stale:
         print(f"{stale}; remove it, run `ablator edit --save`, or name the weights with --edited-path "
