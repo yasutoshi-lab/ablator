@@ -159,3 +159,13 @@ def test_aliases_named_with_one_value_are_handed_as_that_value():
     from ablator.config import hand_cap_to_backend
 
     assert hand_cap_to_backend(["max_gen_toks=512,max_new_tokens=512"], "hf") == ["max_gen_toks=512,max_gen_toks=512"]
+
+
+@pytest.mark.parametrize("backend,greedy", [("hf", True), ("vllm", False), ("local-completions", True)])
+def test_a_merged_config_with_no_temperature_reads_as_the_backend_decodes_it(backend, greedy):
+    from ablator.config import greedy_from
+
+    # vLLM is handed no temperature and samples at its own default; the others read the missing one as 0.
+    assert greedy_from({"max_gen_toks": 1024}, backend, complete=True) is greedy
+    # `do_sample` named false sets the temperature to 0 on vLLM; the API backends drop it and send 0 themselves.
+    assert greedy_from({"max_gen_toks": 1024, "do_sample": False}, backend, complete=True) is True

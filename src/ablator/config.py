@@ -214,8 +214,9 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
 
     For an lm-eval backend the rule is the one the harness applies (lm-eval 0.4.13). The API backends drop `do_sample`
     and sample at any temperature above 0. The other backends sample when `do_sample` is true, decode greedily when it
-    is false, and set it from the temperature when it is not named. A temperature not named is 0 to the harness, but
-    the config the CLI named is merged into the task's own, so a config read from the CLI alone is not known to be
+    is false, and set it from the temperature when it is not named. A temperature not named is 0 to the harness and to
+    the API backends, while vLLM, handed none, samples at its own default. The config the CLI named is
+    merged into the task's own, so a config read from the CLI alone is not known to be
     either; `complete` says the config is the merged one the task ran under (PR #628 review rounds 3 and 4).
     """
     if backend is None:
@@ -237,7 +238,12 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
     if not (api_backend(backend) or str(backend).startswith("vllm")) and gen.get("do_sample") is True:
         return False
     if temperature is None:
-        return True if complete else None
+        # The harness names no temperature when the config names none, and vLLM then samples at its own default
+        # (`SamplingParams` takes 1.0), so only the Hugging Face backend's greedy default reads as greedy here (PR
+        # #628 review round 12).
+        if not complete:
+            return None
+        return not str(backend).startswith("vllm")
     return temperature in (0, 0.0)
 
 
@@ -254,7 +260,10 @@ def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     # `max_gen_toks` is the key every backend reads when the config names no `max_tokens`, and it is the key a task
     # names its own cap under, so handing the cap under it replaces the task's in the merged config. Handed as
     # `max_tokens` to an API backend, the task's `max_gen_toks` would stay in the merged config and be sent to the
-    # endpoint as a parameter it may refuse (PR #628 review round 5).
+    # endpoint as a parameter it may refuse (PR #628 review round 5). A task that names `max_tokens` itself leaves the
+    # same pair under an API backend whichever key the cap is handed under; the harness's task configs are not read
+    # before it runs, so that case is left to the endpoint's refusal or to the post-run check in `run_lm_eval`, which
+    # names a task that ran under its own cap (PR #628 review rounds 9 and 12). No task lm-eval 0.4.13 ships names it.
     top = "max_gen_toks"
     text = " ".join(tokens)
     as_json = _gen_kwargs_json(text)
