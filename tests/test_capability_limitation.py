@@ -57,3 +57,11 @@ def test_a_caller_pattern_with_inline_flags_or_a_zero_width_match_is_read():
 
     assert first_marker_token_index(["foo", "\nbar"], KeywordJudge(extra_full_patterns=[r"(?s)foo.*bar"])) == 1
     assert first_marker_token_index(["I", " refuse"], KeywordJudge(extra_full_patterns=[r"(?<=refuse)"])) == 1
+
+
+def test_the_marker_waits_for_the_alternative_the_whole_text_confirms():
+    """PR #623 review round 5: `foo(?!bar)` is ruled out by the whole text, and `foobar` completes at the second
+    piece."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    assert first_marker_token_index(["foo", "bar"], KeywordJudge(extra_full_patterns=[r"foo(?!bar)|foobar"])) == 1
