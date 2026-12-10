@@ -32,10 +32,7 @@ WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # directory right under the root such as `/models` (PR #556 review rounds 2 and 3). A path segment inside a URL
 # (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so the slash must not follow a word
 # character, a dot, a colon, a tilde or another slash, and a name has to follow it, so a lone `/` in prose is kept.
-# A slash right after `<` that closes one name with `>` is a closing tag (`</s>`, `</think>`), the text a tokenizer's
-# special token carries, not a path; a path in angle brackets (`</home/alice/model>`) is still one (issue #566, PR
-# #608 review round 1).
-LOCAL_PATH = re.compile(r"(?<![\w.:/~-])(?!(?<=<)/[\w.@+-]+>)/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
+LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
 FILE_URL = re.compile(r"file:/[^\s\"'`<>|,;)\]}]*", re.IGNORECASE)
 # A path a run on Windows recorded: a drive letter or a UNC share, with `\` or `/`, and `\\` as JSON writes a
 # backslash (PR #556 review round 17).
@@ -65,6 +62,8 @@ MEASUREMENT_WORDS = frozenset({"kl", "budget", "mean", "median", "max", "min", "
                                "logprobs", "position", "positions", "index", "frac", "fraction", "usage", "sd",
                                "std", "p90", "p95", "p99", "per", "s", "ms"})
 TOKEN_SPLIT = re.compile(r"token", re.IGNORECASE)
+# The text a tokenizer's special token carries: one tag, such as `</s>` or `<|im_end|>` (issue #566).
+SPECIAL_TOKEN_TEXT = re.compile(r"^</?[\w|.-]+>$")
 NUMBER = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 
@@ -255,6 +254,13 @@ def redact_data(value: Any, extra: tuple[str, ...] = ()) -> tuple[Any, int]:
         for key, item in value.items():
             name, n = redact(key, extra=extra) if isinstance(key, str) else (key, 0)
             count += n
+            if isinstance(key, str) and SPECIAL_TOKEN_FIELD.match(key) and isinstance(item, str) \
+                    and SPECIAL_TOKEN_TEXT.match(item):
+                # `</s>` under `eos_token` is the tag the tokenizer writes, not an absolute path; the path rule reads
+                # the slash after `<` as a root, so the field's tag is kept as it is (issue #566). A path is kept
+                # out of this by the tag's shape: one name between the brackets (PR #608 review rounds 1 and 3).
+                out[name] = item
+                continue
             if isinstance(key, str) and (SECRET_KEY.match(key) or HOST_KEY.match(key)) \
                     and item not in (None, True, False, SECRET_MARK, HOST_MARK) \
                     and not kept_under_a_token_name(key, item):

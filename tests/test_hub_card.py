@@ -809,9 +809,10 @@ def test_the_hub_reader_names_a_card_public_only_when_the_hub_answers_anyone(tmp
 
 
 def test_a_special_token_closing_tag_is_not_read_as_a_local_path():
-    """Issue #566: `</s>` is the text a tokenizer's special token carries, not an absolute path; a path in angle
-    brackets still is one (PR #608 review round 1)."""
-    assert hub_card.redact_data({"eos_token": "</s>", "chat": "a </think> b"}) == (
-        {"eos_token": "</s>", "chat": "a </think> b"}, 0)
-    assert hub_card.redact("source: /home/user/model")[0] == "source: <local path>"
-    assert "/home/alice" not in hub_card.redact_data({"model": "</home/alice/model>"})[0]["model"]
+    """Issue #566: `</s>` under a tokenizer's special-token field is the tag it writes, not an absolute path; a path
+    elsewhere, in angle brackets included, is still masked (PR #608 review rounds 1 and 3)."""
+    kept = {"eos_token": "</s>", "pad_token": "<|endoftext|>"}
+    assert hub_card.redact_data(kept) == (kept, 0)
+    masked, _ = hub_card.redact_data({"model": "</home/alice/model>", "root": "</models>",
+                                      "eos_token": "/home/alice/tok"})
+    assert "/home/alice" not in str(masked) and "</models>" not in str(masked)
