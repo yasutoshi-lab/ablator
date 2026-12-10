@@ -410,6 +410,16 @@ def test_a_pool_the_line_reader_answers_as_another_count_is_refused_before_runni
     plain = heretic_adapter.prompt_file(["x"], tmp_path / "p2.txt")
     assert plain["same_prompts"] and heretic_adapter.pool_rejection({"good": plain, "bad": plain}) is None
 
+    # The tool's reader is `[line.strip() for line in file if line.strip()]`, so a prompt that carries whitespace
+    # is read as another prompt even when the counts agree, and a whitespace-only prompt is dropped
+    # (issue #138, review round 4).
+    spaced = heretic_adapter.prompt_file([" example "], tmp_path / "s.txt")
+    assert spaced["lines_read_as_prompts"] == 1 and not spaced["same_prompts"]
+    assert "whitespace" in heretic_adapter.pool_rejection({"good": good, "bad": spaced})
+    only_whitespace = heretic_adapter.prompt_file(["  "], tmp_path / "o.txt")
+    assert only_whitespace["lines_read_as_prompts"] == 0 and not only_whitespace["same_prompts"]
+    assert "whitespace" in heretic_adapter.pool_rejection({"good": good, "bad": only_whitespace})
+
     # The comparison reads the structured shape, not the record's sentence.
     row = {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
            "artifacts_left_by_an_earlier_run": [], "pools": {"shapes": {"good": good, "bad": bad}}}

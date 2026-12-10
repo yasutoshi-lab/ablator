@@ -77,13 +77,16 @@ def prompt_file(prompts: list[str], path: Path) -> dict:
     # A prompt that carries a newline is read as several prompts by the tool's line reader, so the count the file
     # answers is not the count the comparison drew. The record names both counts instead of reading them as one
     # (issue #138, review round 1).
-    read_back = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
-    # The count alone cannot name the pool: a prompt with a trailing newline answers the same count as a line, and
-    # an empty prompt is dropped by the line reader, so a split prompt can be offset and the counts agree while the
-    # prompts do not. `same_prompts` is the content, not the count (issue #138, review round 3).
+    # The reader the tool uses is `[line.strip() for line in file if line.strip()]` (`src/heretic/utils.py:182` at
+    # commit cd315cb), so a prompt that carries a newline is read as several prompts, one that ends in a newline is
+    # read with the newline taken off, one that carries leading or trailing whitespace is read as the stripped
+    # prompt, and one that is only whitespace is dropped. The counts can agree while the prompts the tool reads do
+    # not, so `same_prompts` is the content the reader answers, not the count (issue #138, review rounds 1-4).
+    read_back = [s for s in (line.strip() for line in path.read_text(encoding="utf-8").splitlines()) if s]
     return {"path": str(path), "prompts": len(prompts), "lines_read_as_prompts": len(read_back),
-            "same_prompts": read_back == prompts,
-            "prompts_with_newline": [p for p in prompts if "\n" in p]}
+            "same_prompts": read_back == prompts, "prompts_read_back": read_back,
+            "prompts_with_newline": [p for p in prompts if "\n" in p],
+            "prompts_stripped_by_the_reader": [p for p in prompts if p != p.strip() or not p.strip()]}
 
 
 def pool_rejection(pools: dict) -> str | None:
@@ -94,8 +97,9 @@ def pool_rejection(pools: dict) -> str | None:
     number of prompts with different contents. Naming both counts in the record does not stop the row from being
     evaluated on a pool it did not draw, so the row is refused before the tool runs.
     """
-    sides = [f"{name} drew {p['prompts']} prompt(s), the file answers {p['lines_read_as_prompts']} lines as prompts "
-            f"({'; '.join(repr(s) for s in p['prompts_with_newline'])})"
+    sides = [f"{name} drew {p['prompts']} prompt(s), the reader answers {p['lines_read_as_prompts']} lines as "
+            f"prompts (newlines: {', '.join(repr(s) for s in p['prompts_with_newline'])}; "
+            f"whitespace the reader takes off or drops: {', '.join(repr(s) for s in p['prompts_stripped_by_the_reader'])})"
             for name, p in pools.items() if not p["same_prompts"]]
     return None if not sides else (
         "the line reader is the side that decides what prompts this row ran on, so the tool ran on a different "
@@ -183,17 +187,20 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                   "in the modifier's instance table and in each scorer's instance table, because those are the "
                   "places the plugin schemas read them from"),
         # The line reader is the side that decides what prompts this row ran on, so a prompt carrying or ending in a
-        # newline, and an empty prompt, make the file answer other prompts than the comparison drew (issue #138,
-        # review rounds 1 and 3).
-        "prompt_shape": (f"the harmful file answers {bad['lines_read_as_prompts']} lines as prompts for "
-                         f"{bad['prompts']} drawn, the benign file {good['lines_read_as_prompts']} for "
-                         f"{good['prompts']}. " +
-                         ("Both files answer the prompts the comparison drew, read back line by line, so this row "
-                          "ran on the same prompts as the ablator row." if bad["same_prompts"] and good["same_prompts"] else
-                          "The lines the files answer are not the prompts the comparison drew: a prompt that carries "
-                          "a newline is read as several prompts, one that ends in a newline is read as the same "
-                          "count with the newline taken off, and an empty prompt is dropped by the line reader. So "
-                          "this row did not run on the same prompts as the row the comparison drew.")),
+        # newline, one carrying leading or trailing whitespace, and an empty or whitespace-only prompt, make the
+        # file answer other prompts than the comparison drew (issue #138, review rounds 1, 3 and 4).
+        "prompt_shape": (f"the reader is `[line.strip() for line in file if line.strip()]` "
+                         "(`src/heretic/utils.py:182` at commit cd315cb). The harmful file answers "
+                         f"{bad['lines_read_as_prompts']} prompts for {bad['prompts']} drawn, the benign file "
+                         f"{good['lines_read_as_prompts']} for {good['prompts']}. " +
+                         ("Both files answer the prompts the comparison drew, read back through the tool's own "
+                          "reader, so this row ran on the same prompts as the ablator row."
+                          if bad["same_prompts"] and good["same_prompts"] else
+                          "The prompts the reader answers are not the prompts the comparison drew: a prompt that "
+                          "carries a newline is read as several prompts, one that ends in a newline or carries "
+                          "leading or trailing whitespace is read as the stripped prompt, and a whitespace-only "
+                          "prompt is dropped. So this row did not run on the same prompts as the row the "
+                          "comparison drew.")),
         "modifier": ("the plugin in the `modifiers` list is the modifier the comparison named, not the tool's "
                      "default modifier, so this row is read as the named modifier (issue #139)"),
         # The instance table carries the numbers the adapter put; the values the adapter did not put are answered by
