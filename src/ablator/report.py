@@ -1101,7 +1101,18 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                 flat["deltas"] = payload["deltas"]
             if flat:
                 reading = decided_reading(key, payload)
-                d = decision_fields(reading, crit.get(criterion_key(key, _rate_key(reading))))
+                rate_key = _rate_key(reading)
+                nested = EDITED_READING_KEY.get(key) if reading is not payload else None
+                # The decision reads the seed spread the card reads, so the summary and the card cannot decide one
+                # rate two ways (issue #585, review round 1).
+                pool = (seed_pool(run_dir, key, rate_key, nested) if rate_key
+                        else {"values": None, "conditions": None})
+                d = decision_fields(reading, crit.get(criterion_key(key, rate_key)), pool["values"],
+                                    pool["conditions"])
+                if nested and rate_key:
+                    # The rate the decision is read on, next to it: the edited side is nested, so the flat copy
+                    # above does not carry it (issue #585, review round 1).
+                    flat[f"{nested}_{rate_key}"] = reading[rate_key]
                 summary["metrics"][key] = {**flat, **d}
                 if not d and "refusal_rate" in payload and payload["refusal_rate"] is None:
                     # The section's rate is null, so no interval is drawn. A rate read on another scope is not
