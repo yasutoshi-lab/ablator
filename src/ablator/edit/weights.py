@@ -357,7 +357,8 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
             raise ValueError(f"The model puts {streams} residual streams. Ablator resolves one stream per layer, "
                              "so the direction this edit reads is not the stream the model keeps (issue #135). "
                              "The mode that reads the row the model mixes the streams into is "
-                             "`extract.mhc.collect_block_inputs` (issue #200).")
+                             "`extract.mhc.collect_block_inputs` (issue #200), a library call the CLI does not "
+                             "offer (issue #565).")
         multi_stream = {"streams": streams,
                         "read_as": ("the model keeps several streams, and this run read the row the model put them "
                                     "into, not one stream and not an average of them (issue #200, issue #135).")}
