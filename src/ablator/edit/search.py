@@ -1213,7 +1213,7 @@ class StrengthSearch:
         return candidate.get("chosen", candidate)
 
     def _gate_record(self, candidates: list[dict] | None = None, chosen: dict | None = None,
-                     tie_key=None, m_tests: int | None = None) -> dict:
+                     tie_key=None, m_tests: int | None = None, selection_m_tests: int | None = None) -> dict:
         """The gates the run searched against, with the references their decisions are read
         against, so a run that never fired a gate reads differently from a run whose trials passed
         it (issue #13, #45). Every search mode returns this, not only the alpha search: the
@@ -1308,7 +1308,11 @@ class StrengthSearch:
         without = None
         if eligible:
             without = (min(eligible, key=lambda c: self._select_key(inner_best(c))) if tie_key is None
-                       else self._margin_decision(eligible, inner_best, tie_key, len(eligible))["picked"])
+                       else self._margin_decision(eligible, inner_best, tie_key,
+                                                 # The counterfactual is corrected on the count the run's own
+                                                 # choice was, so a gap only the smaller floor clears is not read
+                                                 # as a change the gate made (issue #583, review round 1).
+                                                 max(len(eligible), selection_m_tests or 0))["picked"])
         picked = inner_best(without) if without is not None else None
         choice = ({"alpha_attn": picked["alpha_attn"], "alpha_mlp": picked["alpha_mlp"],
                    "capability_excess": picked["capability_excess"]} if picked else None)
@@ -1851,13 +1855,33 @@ class StrengthSearch:
         if directions.dim() == 2:
             refuse_not_orthonormal(directions[:min(max_rank, stored)], "run_rank_search")
         rank_trials = []
-        for rank in range(1, min(max_rank, stored) + 1):
+        # Each rank's candidate is the one its own strength search chose among many trials, so the rank choice is
+        # corrected on those comparisons too, counted the way the shape search counts them: the count the caller
+        # named, plus the ranks times the most trials one strength search can measure. Each rank's own gates are
+        # read on the same count (issue #583, the rule of issue #492).
+        n_ranks = min(max_rank, stored)
+        per_rank, per_rank_breakdown = self.trials_per_shape_bound(iterations)
+        named_m_tests = getattr(self, "m_tests", 1)
+        planned_m_tests = named_m_tests + n_ranks * per_rank
+        m_tests_record = {
+            "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
+            "decided_on_breakdown": {"rank_candidates": n_ranks, "trials_per_rank_at_most": per_rank,
+                                     **per_rank_breakdown},
+            "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
+                                    "named, plus the rank candidates times the most trials one strength search can "
+                                    "measure (issue #583, counted as the shape search counts it, issue #492)"),
+        }
+        for rank in range(1, n_ranks + 1):
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
             # measured under rank r-1, so rank_trials would not show each rank's own best
             # (issue #7).
             self.trace = self._new_trace()
-            result = self.run(directions[:rank], base_model,
-                              alpha_max=alpha_max, iterations=iterations)
+            self.m_tests = planned_m_tests
+            try:
+                result = self.run(directions[:rank], base_model,
+                                  alpha_max=alpha_max, iterations=iterations)
+            finally:
+                self.m_tests = named_m_tests
             chosen = result["chosen"]
             rank_trials.append({
                 "rank": rank, "alpha_attn": result["alpha_attn"],
@@ -1921,7 +1945,9 @@ class StrengthSearch:
         # corrected floor and the threshold are recorded, and an undecided choice falls back to the
         # tie-break (lowest rank, then lowest KL).
         decision = self._margin_decision(pool, lambda t: t["chosen"],
-                                         lambda t: (t["rank"], self._tie_kl(t["chosen"])), len(pool))
+                                         lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                                         max(len(pool), planned_m_tests))
+        decision["m_tests_read_on"] = m_tests_record
         best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],
@@ -1950,7 +1976,10 @@ class StrengthSearch:
             "no_feasible_trial": not feasible,
             # The counterfactual is read with the rank tie-break, so an undecided difference is
             # compared against the choice the run's own rule would have made (issue #46).
-            **self._gate_record(rank_trials, best, lambda t: (t["rank"], self._tie_kl(t["chosen"]))),
+            # The gates of every rank and the choice among them were read on the planned count, so the record
+            # names that count and the counterfactual is decided on it (issue #583, review round 1).
+            **self._gate_record(rank_trials, best, lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                                m_tests=planned_m_tests, selection_m_tests=planned_m_tests),
             "binding": self._binding(best["chosen"]),
             # The rank the run chose, recorded next to the K the split-half rule decided (issue #44).
             # Being past the core is a fact about the setting, not a judgment about the subspace.
@@ -2249,7 +2278,7 @@ class StrengthSearch:
             "rows_by_layer_of_winner": dict(best.get("rows_by_layer") or {}),
             # Same as the rank case: the counterfactual has to apply the shape tie-break too (issue #46).
             **self._gate_record(shape_trials, best, lambda t: (self._tie_kl(t["chosen"]), t["trial_number"]),
-                                m_tests=tests_read),
+                                m_tests=tests_read, selection_m_tests=planned_m_tests),
             "binding": self._binding(best["chosen"]),
             # The same pairing as the rank case (issue #44); the shape search does not choose a rank, so
             # the rank here is the width of the basis it was given.
