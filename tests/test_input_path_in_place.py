@@ -115,3 +115,23 @@ def test_an_activation_moved_to_another_device_is_named_and_does_not_stop_the_ch
     assert seen.get("moved")
     assert "not the tensor" in entry["path_read_as"]
     assert entry["reading"] == "unreadable" and entry["applied"] is False
+
+
+def test_a_path_whose_values_are_meta_is_named_as_not_read():
+    """A tensor on `meta` holds no values, so the comparison is not read: the path is named as not read rather than
+    stopping the check (issue #586, review round 4)."""
+    model = _model()
+    norm = model.model.layers[0].input_layernorm
+    # In the probe's forward (a batch of positions) the norm answers a meta tensor and the projection reads it as it
+    # is, answering on the CPU so the forward ends. The gain is still read on the norm's own answer to a vector.
+    norm_forward = norm.forward
+    norm.forward = lambda x: torch.empty(x.shape, device="meta") if x.dim() == 3 else norm_forward(x)
+    attn = model.model.layers[0].self_attn
+    def answers_on_the_cpu(proj):
+        return lambda x: torch.zeros(*x.shape[:-1], proj.out_features)
+
+    for proj in (attn.q_proj, attn.k_proj, attn.v_proj):
+        proj.forward = answers_on_the_cpu(proj)
+    entry = _entry(model)
+    assert entry["applied"] is False
+    assert "holds no values" in entry["path_read_as"]

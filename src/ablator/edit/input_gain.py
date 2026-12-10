@@ -443,6 +443,13 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             # Values are compared only for the same object: a different object is already not a direct path, and
             # the copy of an activation moved to another device between the two sides cannot be compared there
             # (issue #586, review round 3). One object holds one device, so the copies taken of it share it.
+            if same_object and any(t is not None and t.device.type == "meta" for t in (answered, read)):
+                # A meta tensor holds no values, so the comparison cannot be read; the path is named as not read,
+                # not as one that matched or one that was changed (issue #586, review round 4).
+                out[module_name] = (None, (f"the one forward the check ran on {device} answered the same tensor on "
+                                           f"both sides, but it holds no values (meta), so whether it was changed "
+                                           "in place is not read (issue #586)"))
+                continue
             same_values = (same_object and answered is not None and read is not None
                            and answered.shape == read.shape and answered.device == read.device
                            and bool(torch.equal(answered, read)))
