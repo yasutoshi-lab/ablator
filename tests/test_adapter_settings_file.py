@@ -25,9 +25,16 @@ import adapter_record  # noqa: E402
 
 def test_the_settings_sit_in_the_runs_own_dir_not_in_the_artifact_dir(tmp_path):
     out = tmp_path / "artifacts"
-    assert adapter_record.settings_dir(out) == (tmp_path / "_settings" / "artifacts").resolve()
+    home = adapter_record.settings_dir(out)
+    # The dir is named for the output dir and for this invocation, so a repeated run into the same output dir does
+    # not write over the files — the settings, the pools and the whole print — an earlier record points at
+    # (issue #138, review round 8).
+    assert home.parent == (tmp_path / "_settings" / "artifacts").resolve()
+    assert home.name.startswith("invocation_")
     # Two runs that write to other dirs do not share one settings file (review round 1).
-    assert adapter_record.settings_dir(tmp_path / "other") != adapter_record.settings_dir(out)
+    assert adapter_record.settings_dir(tmp_path / "other") != home
+    assert adapter_record.settings_dir(out) != adapter_record.settings_dir(out)
+    assert adapter_record.settings_dir(out, "111") != adapter_record.settings_dir(out, "222")
 
 
 def test_the_record_sentences_stay_out_of_the_tools_settings(tmp_path):
@@ -67,7 +74,10 @@ def test_the_adapter_leaves_the_artifact_dir_free_of_its_settings(tmp_path):
                            "--out", str(out), "--device", "cpu"], capture_output=True, text=True, timeout=300)
     assert proc.returncode == 1, proc.stderr[-2000:]
     assert not (out / "config.json").exists() and not (out / "config.toml").exists()
-    assert (tmp_path / "_settings" / "artifacts" / "abliterix_settings.toml").is_file()
+    # The settings sit in this invocation's own dir under the settings home, not in the artifact dir (issue #138,
+    # review round 8).
+    base = (tmp_path / "_settings" / "artifacts").resolve()
+    assert [p for p in base.rglob("abliterix_settings.toml")]
 
 
 def test_a_parent_the_run_cannot_write_moves_the_settings_to_a_temp_dir(tmp_path, monkeypatch):
