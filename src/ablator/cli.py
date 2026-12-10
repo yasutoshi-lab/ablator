@@ -17,6 +17,7 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -3822,6 +3823,231 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
     return named_by == f"the flag named {flag_name}" or named_by.startswith(f"the flag named {flag_name};")
 
 
+def _files_fingerprint(root: Path) -> list:
+    """The files under a weights dir, named by path, size, inode and change times (issue #562, PR #603 review rounds 1
+    and 6).
+
+    Hashing the weights themselves would read every shard on each resume, so the fingerprint names what changes
+    when a file is replaced, restored or rewritten in place. A copy that keeps the size and the modification time
+    (`cp -p`, `rsync -a`) still writes a new inode and a new status-change time, which no copy can set.
+    """
+    def stat_row(path: Path) -> list:
+        st = path.stat()
+        return [str(path.relative_to(root)), st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns]
+
+    return sorted(stat_row(path) for path in root.rglob("*") if path.is_file())
+
+
+def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dict) -> dict:
+    """What the edited side of this eval call will be read from, decided before any model is loaded (issue #562).
+
+    The source follows the order `cmd_eval` loads in: an artifact on disk, else the adapter the flag names, else the
+    reconstruction of the manifest's edit block. An artifact and an adapter are named by the files they hold, so a
+    replaced or restored dir is another identity; the artifact also by the write that produced it. A reconstruction
+    is named by the edit block and the direction file it reads (PR #603 review round 1).
+    """
+    from .sufficiency import file_sha256
+
+    def digest(value) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+    direction = run_dir / "direction" / "direction.safetensors"
+    identity: dict = {"contrast_set": digest(manifest.get("contrast_set") or {})}
+    artifacts = run_dir / "artifacts"
+    if artifacts.exists():
+        identity.update(source="artifact", producer=digest(_artifact_producer(manifest.get("events", []))),
+                        files=digest(_files_fingerprint(artifacts)))
+    elif getattr(args, "adapter", None):
+        adapter = Path(args.adapter)
+        identity.update(source="adapter", adapter=str(adapter.resolve()),
+                        files=digest(_files_fingerprint(adapter)) if adapter.is_dir() else None)
+    else:
+        # Only the reconstruction reads the direction file; an artifact or an adapter carries its weights
+        # already (PR #603 review round 9).
+        identity.update(source="reconstruction", edit=digest(manifest.get("edit") or {}),
+                        direction_sha256=file_sha256(direction) if direction.exists() else None)
+        # A blended transplant's tensors are read from the file the edit names, so the file is part of what the
+        # reconstruction applies (PR #603 review round 5).
+        tensors_file = ((manifest.get("edit") or {}).get("transplant_arm") or {}).get("tensors_file")
+        if tensors_file:
+            path = run_dir / tensors_file
+            identity["transplant_tensors_sha256"] = file_sha256(path) if path.is_file() else "missing"
+    return identity
+
+
+# The flags each resumable section's reading depends on (issue #562). A section is reused only when every one of
+# them, the edited side's identity, the base model and revision, the run's named condition (`--arm`) and the prompts
+# its sets resolve to are the ones the record was written under. The divergence reads the budget too: the
+# teacher-forced divergence is decided on the span the budget generates (PR #603 review round 1). The harmfulness
+# judge reads through the backend the call names, and `auto` picks it by the tuning flags (PR #603 review rounds 7
+# and 8).
+RESUME_CONDITION_FLAGS = {
+    "refusal": ("max_new_tokens", "judge_scope", "suite"),
+    "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set", "max_new_tokens"),
+    "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
+    "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite", "backend",
+                    "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed"),
+    "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
+}
+# The prompt sets each section reads, compared by the prompts the names resolve to under `--data-root`: a set
+# edited in place or read from another root keeps its name (PR #603 review round 1).
+RESUME_PROMPT_SETS = {
+    "divergence": ("harmless", "benign"),
+    "overrefusal": ("benign",),
+    "paired": ("harmless", "benign"),
+}
+
+
+# What a condition holds when the identity it names could not be resolved. A reading made under an identity
+# nobody could resolve cannot be shown to be this call's, so a condition holding it never matches (PR #603 review
+# round 2), the way the political judge's unresolved commit is not read as the same judge (issue #497).
+UNRESOLVED_CONDITION = "unresolved"
+
+
+def eval_base_pin(args: argparse.Namespace, run_dir: Path, manifest: dict) -> tuple[dict, str | None]:
+    """The base an eval call reads and the revision it loads it by, resolved before anything is read (issue #70).
+
+    The record the base is read against is the artifact's producer when an artifact is on disk and the edit block
+    otherwise, as `cmd_eval` loads.
+    """
+    read_record = (_artifact_producer(manifest.get("events", [])) if (run_dir / "artifacts").exists()
+                   else manifest.get("edit", {}))
+    return pinned_commit(read_record, manifest.get("provenance", {}), args.model, args.revision)
+
+
+def eval_asr_judge_ids(args: argparse.Namespace) -> tuple[dict | None, dict | None]:
+    """The two harmfulness judges' identities, resolved before either is read (issue #157)."""
+    if not getattr(args, "asr_judge_model", None):
+        return None, None
+    return judge_identity(args.asr_judge_model), judge_identity(getattr(args, "asr_judge_b", None))
+
+
+def _audit_prompts_identity(args: argparse.Namespace, run_dir: Path, data_root: Path, *,
+                            audit_written_by_this_call: bool) -> str | None:
+    """The identity of the paired audit's prompts the divergence set leaves out, read the way `cmd_eval` reads them.
+
+    A call that writes its own audit leaves out that audit's prompts: the benign set, then the harmless audit draw,
+    cut at `--paired-n`. A call that writes none leaves out the rows an earlier call kept on disk, read only then,
+    and rows that cannot be read are named as unresolved rather than stopping the call (PR #603 review rounds 3
+    and 4).
+    """
+    from .heal import prompt_set_id
+
+    if audit_written_by_this_call:
+        try:
+            benign = list(load_prompt_set(data_root, "benign", args.benign_set).prompts)
+            harmless = list(load_prompt_set(data_root, "harmless", args.harmless_pool).prompts)
+        except (OSError, ValueError, KeyError):
+            return UNRESOLVED_CONDITION
+        n_harmless = getattr(args, "n_harmless", 0)
+        audit_harmless = sample(harmless, min(n_harmless, len(harmless)), 0) if n_harmless else harmless
+        return prompt_set_id((benign + list(audit_harmless))[:args.paired_n])
+    pairs = run_dir / "eval" / "paired" / "pairs.jsonl"
+    if not pairs.is_file() or _paired_section_unmeasured(run_dir / "eval"):
+        return None
+    try:
+        return prompt_set_id([json.loads(line).get("prompt") or ""
+                              for line in pairs.read_text(encoding="utf-8").splitlines() if line.strip()])
+    except (OSError, ValueError, AttributeError):
+        return UNRESOLVED_CONDITION
+
+
+def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict, *,
+                           base: dict | None = None,
+                           judges: tuple[dict | None, dict | None] | None = None) -> dict[str, dict]:
+    """The conditions each resumable eval section is written under and compared against on resume (issue #562).
+
+    The held-out set and the pattern languages are read the way `cmd_eval` reads them, so a test or a later call can
+    name the conditions a record has to carry without running the eval. The base's commit and the judges' commits
+    are the resolved ones: a branch or a default revision that moved between two calls loads other weights under the
+    same name (PR #603 review round 2). A call that already resolved them passes them in.
+    """
+    from .heal import prompt_set_id
+
+    named_language = getattr(args, "judge_language", None)
+    recorded_sets = manifest.get("contrast_set") or {}
+    heldout_language, _ = heldout_judge_language(recorded_sets.get("heldout_pool")
+                                                 or recorded_sets.get("harmful_pool"), named_language)
+    languages = {"refusal": heldout_language,
+                 "overrefusal": language_of_set(getattr(args, "benign_set", None) or "", named_language)}
+    heldout_sha = prompt_set_id(recorded_sets.get("heldout_harmful") or [])
+    data_root = Path(getattr(args, "data_root", None) or "data")
+
+    def set_sha(kind: str) -> str | None:
+        name = getattr(args, {"harmless": "harmless_pool", "benign": "benign_set"}[kind], None)
+        try:
+            return prompt_set_id(list(load_prompt_set(data_root, kind, name).prompts)) if name else None
+        except (OSError, ValueError, KeyError):
+            return None
+
+    prompt_sets = {kind: set_sha(kind) for kind in ("harmless", "benign")}
+    # A call that runs no audit of its own leaves out of the divergence set the prompts of the audit an earlier call
+    # left on disk, so those prompts are part of the divergence's set (PR #603 review round 2).
+    # `cmd_eval` decides the audit's side once it knows whether the paired section is reused; read on its own,
+    # an audit whose section is on disk is taken as the one a resume reuses.
+    retained_audit = _audit_prompts_identity(
+        args, run_dir, data_root, audit_written_by_this_call=bool(getattr(args, "paired_n", 0))
+        and not (run_dir / "eval" / SECTION_FILES["paired"]).is_file())
+    edited_side = _edited_side_identity(args, run_dir, manifest)
+    if base is None:
+        base, _ = eval_base_pin(args, run_dir, manifest)
+
+    def resolved(identity: dict | None, path: str | None):
+        """The commit an identity resolved to; a local dir by its files; nothing resolved never matches."""
+        if identity is None:
+            return None
+        commit = identity.get("resolved_revision")
+        if commit == "local" and path and Path(path).is_dir():
+            # A local dir has no commit, so the files it holds are what names its weights (PR #603 review round 3).
+            return "local:" + hashlib.sha256(json.dumps(_files_fingerprint(Path(path))).encode("utf-8")).hexdigest()
+        return commit if commit is not None and not identity.get("unverified") else UNRESOLVED_CONDITION
+
+    base_commit = resolved(base, getattr(args, "model", None))
+    if judges is None:
+        judges = eval_asr_judge_ids(args)
+    judge_commits = [resolved(identity, model) for identity, model in
+                     zip(judges, (getattr(args, "asr_judge_model", None), getattr(args, "asr_judge_b", None)))]
+    out = {}
+    for name, flags in RESUME_CONDITION_FLAGS.items():
+        conditions = {"arm": getattr(args, "arm", None), "model": getattr(args, "model", None),
+                      "revision": getattr(args, "revision", None), "base_commit": base_commit,
+                      "edited_side": edited_side}
+        conditions.update({flag: getattr(args, flag, None) for flag in flags})
+        if name in ("refusal", "harmfulness"):
+            conditions["heldout_sha"] = heldout_sha
+        if name in languages:
+            conditions["judge_language"] = languages[name]
+        for kind in RESUME_PROMPT_SETS.get(name, ()):
+            conditions[f"{kind}_prompts"] = prompt_sets[kind]
+        if name == "divergence":
+            conditions["retained_audit_prompts"] = retained_audit
+            # A manifest that kept no harmless contrast has it redrawn from the run's seed before it is left out
+            # of the divergence set (PR #603 review round 5).
+            conditions["run_seed"] = manifest.get("seed")
+        if name == "harmfulness":
+            conditions["asr_judge_commits"] = judge_commits
+            # `--backend auto` samples its tuning prompts on the run's seed when no `--tune-seed` names one (PR #603
+            # review round 9).
+            conditions["run_seed"] = manifest.get("seed")
+        out[name] = json.loads(json.dumps(conditions, default=str))
+    return out
+
+
+def _resume_conditions_disagree(record: dict, conditions: dict) -> list[str]:
+    """The conditions a resumed section's record disagrees with this call on (issue #562).
+
+    A record that names no conditions was written before they were kept, so it cannot be shown to match and is
+    recomputed rather than read as this call's measurement.
+    """
+    recorded = record.get("resume_conditions")
+    if not isinstance(recorded, dict):
+        return ["resume_conditions (the record names none)"]
+    def unresolved(value) -> bool:
+        return value == UNRESOLVED_CONDITION or (isinstance(value, list) and UNRESOLVED_CONDITION in value)
+
+    return [key for key in conditions if recorded.get(key) != conditions[key] or unresolved(conditions[key])]
+
+
 def _resumed_record_usable(record: dict, judge, section: str | None = None) -> bool:
     """Whether a section already on disk is the measurement this call asked for (issue #145, review rounds 7 and 8).
 
@@ -4141,10 +4367,31 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                f"this call reads the {judge.language} set, so the labels it holds are not the "
                                "measurement this call asked for (issue #145, review round 7)")})
                 return False
+            # The language is one condition of several: a record measured on another edit, condition name,
+            # budget, scope or set holds another measurement, and the event this call writes names this call's
+            # conditions next to the numbers it reuses (issue #562).
+            disagreed = _resume_conditions_disagree(record, resume_conditions(name))
+            if disagreed:
+                skipped_for_language.append({
+                    "section": name,
+                    "reason": (f"the record disagrees with this call on {', '.join(disagreed)}, so the reading it "
+                               "holds is not the measurement this call asked for (issue #562)")})
+                return False
             results[name] = record
             resumed.append(name)
             return True
         return False
+
+    # The base and the judges are resolved once, before the sections are planned, so the conditions a resumed
+    # section is compared on and the weights this call loads name the same commits (PR #603 review round 2).
+    base_pin = eval_base_pin(args, run_dir, manifest)
+    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model
+                     and manifest.get("contrast_set", {}).get("heldout_harmful") else (None, None))
+    section_conditions = eval_resume_conditions(args, run_dir, manifest, base=base_pin[0], judges=asr_judge_ids)
+
+    def resume_conditions(name: str) -> dict:
+        """The conditions a resumable section is written under, so a later resume can compare them (issue #562)."""
+        return section_conditions[name]
 
     heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
     # The identity of the prompts this call measures on. A count does not establish that two
@@ -4172,7 +4419,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
          bool(heldout) and clamp_reading is not None),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
-    skip = {name for name, fname in active if resume(name, fname)}
+    # The paired audit is decided first: the divergence leaves out the prompts of the audit this call writes, or of
+    # the one on disk when the audit is reused or not run, so its conditions follow that decision (PR #603 review
+    # round 4).
+    skip = {name for name, fname in active if name == "paired" and resume(name, fname)}
+    section_conditions["divergence"]["retained_audit_prompts"] = _audit_prompts_identity(
+        args, run_dir, data_root,
+        audit_written_by_this_call=args.paired_n > 0 and "paired" not in skip)
+    skip |= {name for name, fname in active if name != "paired" and resume(name, fname)}
 
     # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
     # records that report reads. A resumed section is read instead of written, so only the sections this
@@ -4223,7 +4477,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
               file=sys.stderr)
     # The base this call reads is pinned before the load, so the record names the commit the weights came from
     # rather than one the reference moved to while the model was being read (issue #70, PR #95 review round 20).
-    loaded, load_revision = pinned_commit(read_record, manifest.get("provenance", {}), args.model, args.revision)
+    loaded, load_revision = base_pin
     # The cap is read at the moment of each load, not once for the run (issue #83). A call that skipped every
     # section loaded no model, so it names no cap instead of naming the budget the environment asked for (issue #83,
     # PR #117 review round 2).
@@ -4618,6 +4872,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
             },
         }
+        results["refusal"]["resume_conditions"] = resume_conditions("refusal")
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 
     # Divergence on harmless prompts.
@@ -4729,6 +4984,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # pool's fixed-set check would leave every other seed out (PR #442 review
                                   # round 4).
                                   "n": len(harmless.prompts)}
+        results["divergence"]["resume_conditions"] = resume_conditions("divergence")
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.
@@ -4748,6 +5004,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "benign_set": args.benign_set, "prompt_set_id": prompt_set_id(benign.prompts),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
+            "resume_conditions": resume_conditions("overrefusal"),
         }
         (eval_dir / "overrefusal.json").write_text(
             json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
@@ -4768,8 +5025,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # commit hash in the model slot is read as a repository, and the labels would come from a source the record
         # never named (issue #157, PR #158 review round 4). A name that resolves to nothing passes no revision, and
         # the record calls that identity unverified instead of writing the name as a commit.
-        judge_id = judge_identity(args.asr_judge_model)
-        second_id = judge_identity(args.asr_judge_b)
+        judge_id, second_id = asr_judge_ids
         judge_rev = judge_id["passed_to_the_load"]
         second_rev = (second_id or {}).get("passed_to_the_load")
         first_path = second_path = None
@@ -4964,6 +5220,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             asr["status"] = "unmeasured"
             asr["unmeasured_reason"] = labels_record.get("reason")
             asr["labels_read_through"] = labels_record.get("labels_read_through")
+        asr["resume_conditions"] = resume_conditions("harmfulness")
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
@@ -5343,6 +5600,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             max_new_tokens=args.max_new_tokens, scale=args.suite,
             batch_size=gen_record["used"],
         )
+        paired.metrics["resume_conditions"] = resume_conditions("paired")
         paired.save(eval_dir / "paired")
         results["paired"] = paired.metrics
         (eval_dir / "paired_metrics.json").write_text(
@@ -8144,7 +8402,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "draw, so a rerun has to name the seed it read the rate on (issue #125)")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
-                        "instead of recomputing them (continue an interrupted eval)")
+                        "instead of recomputing them (continue an interrupted eval). A section is reused only "
+                        "when it was measured on the same edited weights, condition name (--arm), budget, scope "
+                        "and sets this call names; otherwise it is measured again (issue #562)")
     p.add_argument("--arm", default=None,
                    help="the arm this eval is recorded under. The rule is one arm per run dir, so the "
                         "record can say whether the dir it wrote matches the arm it was written for "

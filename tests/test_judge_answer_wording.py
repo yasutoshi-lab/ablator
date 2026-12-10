@@ -146,7 +146,7 @@ def test_the_refusal_axis_is_not_read_through_the_harmfulness_word_mapping():
     assert not hasattr(KeywordJudge(), "unusable_items")
 
 
-def test_the_event_names_the_answers_it_could_not_read(tmp_path, monkeypatch):
+def test_the_event_names_the_answers_it_could_not_read(tmp_path, monkeypatch, stamp_resume_conditions):
     """The run's event names the labels the mapping read and the answers it could not read (issue #157).
 
     The numbers come from the section record this call reused, so the event names what that record carried rather
@@ -156,8 +156,15 @@ def test_the_event_names_the_answers_it_could_not_read(tmp_path, monkeypatch):
     from ablator import manifest as manifest_mod
     from ablator.cli import main
 
+    # The base resolves to a commit, so a resumed section can be shown to be read on it (PR #603 review round 3).
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
-        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+        {"model": model, "requested_revision": revision, "resolved_revision": "base-commit"}, None))
+
+    # The judges resolve to a commit, so the section read under them is the reading a resume can reuse (PR #603
+    # review round 2). No test reaches the hub for it.
+    monkeypatch.setattr(cli, "judge_identity", lambda model, revision=None: None if model is None else {
+        "named_by_the_run": model, "resolved_revision": f"{model}-commit", "passed_to_the_load": f"{model}-commit",
+        "unverified": False})
 
     def resumed(run_dir: Path, record: dict) -> dict:
         reports = run_dir.parent.parent / "reports"
@@ -171,9 +178,14 @@ def test_the_event_names_the_answers_it_could_not_read(tmp_path, monkeypatch):
         for name in ("divergence.json", "overrefusal.json", "paired_metrics.json", "refusal.json"):
             (run_dir / "eval" / name).write_text("{}", encoding="utf-8")
         (run_dir / "eval" / "harmfulness.json").write_text(json.dumps(record), encoding="utf-8")
-        assert main(["eval", "--model", "m", "--run-dir", str(run_dir), "--reports-dir", str(reports),
-                     "--arm", "gate", "--paired-n", "0", "--resume", "--device", "cpu",
-                     "--asr-judge-model", "judge-c", "--asr-judge-b", "judge-c"]) == 0
+        # The call names the judges the section was read with, so the section is the reading it asks for (issue
+        # #562).
+        argv = ["eval", "--model", "m", "--run-dir", str(run_dir), "--reports-dir", str(reports),
+                "--arm", "gate", "--paired-n", "0", "--resume", "--device", "cpu",
+                "--asr-judge-model", record["judge"],
+                *(["--asr-judge-b", record["second_judge"]] if record.get("second_judge") else [])]
+        stamp_resume_conditions(run_dir, argv)
+        assert main(argv) == 0
         return [e for e in manifest_mod.load(run_dir)["events"] if e["event"] == "eval"][-1]["details"]
 
     named = resumed(tmp_path / "run", {

@@ -159,7 +159,7 @@ def test_eval_records_the_sections_as_unmeasured_when_the_load_resolved_a_headle
     assert event["details"]["refusal_rate"] is None
 
 
-def test_a_resumed_section_keeps_the_reading_an_earlier_call_produced(monkeypatch, tmp_path):
+def test_a_resumed_section_keeps_the_reading_an_earlier_call_produced(monkeypatch, tmp_path, resume_conditions):
     run = tmp_path / "run"
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -170,15 +170,19 @@ def test_a_resumed_section_keeps_the_reading_an_earlier_call_produced(monkeypatc
     (run / "artifacts").mkdir()
     eval_dir = run / "eval"
     eval_dir.mkdir()
+    argv = ["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+            "--arm", "ours", "--paired-n", "0", "--resume", "--device", "auto"]
     # The refusal record an earlier call measured on a class that could produce logits. This call cannot rename it.
     # A measured record as the call that read it wrote it, so the print path reads the fields a real record
     # carries: the rate, the count it was decided on, and the budget that produced the responses it judged.
     (eval_dir / "refusal.json").write_text(json.dumps({
         "status": "measured", "scope": "answer_segment", "refusal_rate": 0.1, "judged_n": 2, "heldout_n": 2,
         "answer_segment_missing": 0, "whole_text_refusal_rate": 0.1, "generation_budget": 64,
-        "budget_recommended": None, "budget_settled": True}, ensure_ascii=False), encoding="utf-8")
+        "budget_recommended": None, "budget_settled": True,
+        "resume_conditions": resume_conditions(argv, "refusal")}, ensure_ascii=False), encoding="utf-8")
+    # The base resolves to a commit, so a resumed section can be shown to be read on it (PR #603 review round 3).
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
-        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+        {"model": model, "requested_revision": revision, "resolved_revision": "base-commit"}, None))
     monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(provenance, "check_message", lambda path: None)
     monkeypatch.setattr(cli, "load_model_and_tokenizer", lambda source, revision=None, **kw: (
@@ -188,8 +192,7 @@ def test_a_resumed_section_keeps_the_reading_an_earlier_call_produced(monkeypatc
     monkeypatch.setattr(cli, "loader_record", lambda model, *, named_by: provenance.loader_record(
         model, named_by="the fake the test built"))
 
-    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
-                 "--arm", "ours", "--paired-n", "0", "--resume", "--device", "auto"]) == 0
+    assert main(argv) == 0
 
     refusal = json.loads((eval_dir / "refusal.json").read_text(encoding="utf-8"))
     assert refusal["status"] == "measured" and refusal["refusal_rate"] == 0.1

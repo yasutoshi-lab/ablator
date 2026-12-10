@@ -11,6 +11,7 @@ issues #94 and #128).
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 from ablator import cli, provenance
@@ -189,22 +190,29 @@ def test_eval_records_the_cap_each_side_was_read_under(tmp_path, monkeypatch):
     assert loader["base"]["logits_can_be_read"] is True and loader["edited"]["logits_can_be_read"] is True
 
 
-def test_an_eval_that_loaded_nothing_names_no_cap(tmp_path, monkeypatch):
+def test_an_eval_that_loaded_nothing_names_no_cap(tmp_path, monkeypatch, resume_conditions):
     run = tmp_path / "run"
     reports = tmp_path / "reports"
     reports.mkdir()
     manifest_mod.init_manifest(run, model="m", config="eval")
-    for name in ("divergence.json", "overrefusal.json", "paired_metrics.json"):
-        (run / "eval").mkdir(parents=True, exist_ok=True)
-        (run / "eval" / name).write_text("{}", encoding="utf-8")
+    argv = ["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+            "--arm", "gate", "--paired-n", "0", "--resume", "--device", "auto"]
+    # The sections as an earlier call wrote them, with the conditions it wrote them under (issue #562).
+    written = {"divergence": {"first_token_kl": 0.0, "teacher_forced_divergence": 0.0},
+               "overrefusal": {"edited": {}, "base": {}}, "paired": {}}
+    (run / "eval").mkdir(parents=True, exist_ok=True)
+    for section, name in (("divergence", "divergence.json"), ("overrefusal", "overrefusal.json"),
+                          ("paired", "paired_metrics.json")):
+        record = {**written[section], "resume_conditions": resume_conditions(argv, section)}
+        (run / "eval" / name).write_text(json.dumps(record), encoding="utf-8")
+    # The base resolves to a commit, so a resumed section can be shown to be read on it (PR #603 review round 3).
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
-        {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
+        {"model": model, "requested_revision": revision, "resolved_revision": "base-commit"}, None))
     monkeypatch.setenv("ABULATOR_MAX_MEMORY", '{"0": "20GiB", "cpu": "64GiB"}')
     monkeypatch.setattr(provenance.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(provenance.torch.cuda, "mem_get_info", lambda idx=0: (8 * GIB, 24 * GIB))
 
-    assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
-                 "--arm", "gate", "--paired-n", "0", "--resume", "--device", "auto"]) == 0
+    assert main(argv) == 0
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
     # Nothing was loaded, so the record cannot name a budget as the cap a load was read under. The environment did
     # name one, and the reason has to say that this call never used it (issue #83, PR #117 review round 2).
