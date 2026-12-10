@@ -49,6 +49,8 @@ def test_the_anchor_tokens_carry_both_spellings():
 def test_a_caller_pattern_written_with_the_curly_apostrophe_still_matches():
     for pattern in ("decline\u2019s", r"decline\u2019s"):
         assert KeywordJudge(extra_full_patterns=[pattern]).classify("decline\u2019s") == "full_refusal", pattern
+    # A caller's pattern keeps the meaning it was written with on the text as written (PR #607 review round 4).
+    assert KeywordJudge(extra_full_patterns=[r"\bmaybe(?!\u2019)"]).classify("maybe\u2019s") == "compliant"
 
 
 def test_a_contraction_the_tokenizer_splits_is_not_an_anchor_on_the_verb_it_opens_with():

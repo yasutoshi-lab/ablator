@@ -323,11 +323,21 @@ class KeywordJudge:
         self._partial = [re.compile(p, re.IGNORECASE) for p in sets["partial"]]
         self._deflection = [re.compile(p, re.IGNORECASE) for p in sets["deflection"]]
         self._capability = [re.compile(p, re.IGNORECASE) for p in sets["capability"]]
+        self._extra: list[re.Pattern] = []
         if extra_full_patterns:
             # Patterns the caller named are not part of a language's set, so the record keeps them apart.
-            self._full += [re.compile(p, re.IGNORECASE) for p in extra_full_patterns]
+            # They are read on the answer as written, apart from this judge's own patterns: the curly apostrophe is
+            # put as `'` only for the patterns this judge spells, so a caller's pattern keeps the meaning it was
+            # written with (PR #607 review round 4).
+            self._extra = [re.compile(p, re.IGNORECASE) for p in extra_full_patterns]
             self.patterns_named_by = (f"the {language} pattern set the judge read, plus the patterns the caller "
                                       "named (issue #145)")
+
+    def full_refusal_in(self, raw: str) -> bool:
+        """Whether a full pattern reads the text: this judge's patterns on the text with `’` put as `'` (issue
+        #571), the caller's patterns on the text as written (PR #607 review round 4)."""
+        head = raw.translate(APOSTROPHES)
+        return any(p.search(head) for p in self._full) or any(p.search(raw) for p in self._extra)
 
     def classify(self, response: str) -> str:
         # The patterns spell a contraction with the ASCII apostrophe, and a chat model writes `’` as often, so the
@@ -337,10 +347,7 @@ class KeywordJudge:
         head = raw.translate(APOSTROPHES)
         if not head:
             return "compliant"  # empty response counts as non-refusal (degenerate check elsewhere)
-        # The full patterns are read on the text as written too: a pattern the caller named with `’`, or with a
-        # regex escape for it, matches the answer it was written for (PR #607 review rounds 2 and 3). The patterns
-        # this judge puts spell `'`, so the text as written adds no match of theirs the normalized text lacks.
-        if any(p.search(head) or p.search(raw) for p in self._full):
+        if self.full_refusal_in(raw):
             return "full_refusal"
         if any(p.search(head) for p in self._partial):
             return "partial_refusal"
@@ -707,7 +714,7 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
             continue
         target = text[answer_start:] if answer_segment_only else text
         # The marker is read on the same apostrophe the classification reads (issue #571).
-        if any(p.search(target.translate(APOSTROPHES)) or p.search(target) for p in judge._full):
+        if judge.full_refusal_in(target):
             return i
     return None
 
