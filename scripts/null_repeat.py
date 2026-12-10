@@ -72,10 +72,10 @@ LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_w
 # and so is the number of trials per task, since the value kept for an item is the share over that many trials. The
 # agent's version and the dataset revision the run resolved to are part of it too (issue #91). MMMU Pro's format is
 # checked on its own row, since it says nothing about another task read in the same repeat (PR #561 review
-# rounds 4 and 6).
+# rounds 4 and 6). The parameters the run handed the dataset (SciCode's background) are part of it (issue #578).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
-                   "environment", "n_attempts", "dataset", "dataset_ref")
+                   "environment", "n_attempts", "dataset", "dataset_ref", "dataset_params")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:

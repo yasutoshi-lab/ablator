@@ -144,6 +144,9 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   "agent": identity.get("agent"), "agent_version": identity.get("agent_version"),
                   "environment": identity.get("environment"), "n_attempts": identity.get("n_attempts"),
                   "dataset": identity.get("dataset"), "dataset_ref": identity.get("dataset_ref"),
+                  # The parameters the run handed the dataset are part of the identity the record names
+                  # (issue #578).
+                  "dataset_params": identity.get("dataset_params"),
                   "decoding": identity.get("decoding")}
     return {key: value for key, value in conditions.items() if value is not None}
 

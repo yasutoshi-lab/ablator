@@ -1,0 +1,37 @@
+"""The parameters a run handed the dataset are part of the identity a repeat and a decision compare (issue #578)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+from ablator.evaluate.capability import evalscope_settings
+from ablator.evaluate.noise import conditions_mismatch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+BASE = {"model_id": "m", "seed": 0, "generation_config": {"max_tokens": 1024, "temperature": 0.0},
+        "sandbox": {"engine": "docker"}}
+ON = dict(BASE, dataset_args={"scicode": {"extra_params": {"provide_background": True}}})
+OFF = dict(BASE, dataset_args={"scicode": {"extra_params": {}}})
+
+
+def test_a_repeat_with_and_without_the_background_is_not_one_run_read_twice():
+    from null_repeat import identity_mismatch
+
+    on, off = evalscope_settings(ON, "scicode"), evalscope_settings(OFF, "scicode")
+    assert on["dataset_params"] == {"provide_background": True}
+    assert off["dataset_params"] is None
+    assert identity_mismatch(on, off)
+    assert identity_mismatch(on, evalscope_settings(ON, "scicode")) == []
+
+
+def test_a_decision_does_not_read_a_floor_measured_under_other_dataset_params():
+    record = {"conditions": {"model": "m", "dataset_params": {"provide_background": True}}}
+    assert conditions_mismatch(record, {"model": "m"})
+    assert conditions_mismatch(record, {"model": "m", "dataset_params": {"provide_background": True}}) == []
+
+
+def test_mmmu_pro_format_is_left_to_its_own_row():
+    snapshot = dict(BASE, dataset_args={"mmmu_pro": {"extra_params": {"dataset_format": "vision"}}})
+    assert evalscope_settings(snapshot, "mmmu_pro")["dataset_params"] is None
