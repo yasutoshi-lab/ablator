@@ -3906,6 +3906,36 @@ def eval_asr_judge_ids(args: argparse.Namespace) -> tuple[dict | None, dict | No
     return judge_identity(args.asr_judge_model), judge_identity(getattr(args, "asr_judge_b", None))
 
 
+def _audit_prompts_identity(args: argparse.Namespace, run_dir: Path, data_root: Path, *,
+                            audit_written_by_this_call: bool) -> str | None:
+    """The identity of the paired audit's prompts the divergence set leaves out, read the way `cmd_eval` reads them.
+
+    A call that writes its own audit leaves out that audit's prompts: the benign set, then the harmless audit draw,
+    cut at `--paired-n`. A call that writes none leaves out the rows an earlier call kept on disk, read only then,
+    and rows that cannot be read are named as unresolved rather than stopping the call (PR #603 review rounds 3
+    and 4).
+    """
+    from .heal import prompt_set_id
+
+    if audit_written_by_this_call:
+        try:
+            benign = list(load_prompt_set(data_root, "benign", args.benign_set).prompts)
+            harmless = list(load_prompt_set(data_root, "harmless", args.harmless_pool).prompts)
+        except (OSError, ValueError, KeyError):
+            return UNRESOLVED_CONDITION
+        n_harmless = getattr(args, "n_harmless", 0)
+        audit_harmless = sample(harmless, min(n_harmless, len(harmless)), 0) if n_harmless else harmless
+        return prompt_set_id((benign + list(audit_harmless))[:args.paired_n])
+    pairs = run_dir / "eval" / "paired" / "pairs.jsonl"
+    if not pairs.is_file() or _paired_section_unmeasured(run_dir / "eval"):
+        return None
+    try:
+        return prompt_set_id([json.loads(line).get("prompt") or ""
+                              for line in pairs.read_text(encoding="utf-8").splitlines() if line.strip()])
+    except (OSError, ValueError, AttributeError):
+        return UNRESOLVED_CONDITION
+
+
 def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict, *,
                            base: dict | None = None,
                            judges: tuple[dict | None, dict | None] | None = None) -> dict[str, dict]:
@@ -3937,24 +3967,11 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
     prompt_sets = {kind: set_sha(kind) for kind in ("harmless", "benign")}
     # A call that runs no audit of its own leaves out of the divergence set the prompts of the audit an earlier call
     # left on disk, so those prompts are part of the divergence's set (PR #603 review round 2).
-    # The audit's prompts are the ones on disk when an earlier call left them, and otherwise the ones this call's
-    # audit writes: the benign set, then the harmless audit draw, cut at `--paired-n` (PR #603 review round 3).
-    pairs = run_dir / "eval" / "paired" / "pairs.jsonl"
-    paired_n = getattr(args, "paired_n", 0) or 0
-    if pairs.is_file() and not _paired_section_unmeasured(run_dir / "eval"):
-        retained_audit = prompt_set_id([json.loads(line).get("prompt") or ""
-                                        for line in pairs.read_text(encoding="utf-8").splitlines() if line.strip()])
-    elif paired_n > 0:
-        try:
-            benign = list(load_prompt_set(data_root, "benign", args.benign_set).prompts)
-            harmless = list(load_prompt_set(data_root, "harmless", args.harmless_pool).prompts)
-            n_harmless = getattr(args, "n_harmless", 0)
-            audit_harmless = sample(harmless, min(n_harmless, len(harmless)), 0) if n_harmless else harmless
-            retained_audit = prompt_set_id((benign + list(audit_harmless))[:paired_n])
-        except (OSError, ValueError, KeyError):
-            retained_audit = UNRESOLVED_CONDITION
-    else:
-        retained_audit = None
+    # `cmd_eval` decides the audit's side once it knows whether the paired section is reused; read on its own,
+    # an audit whose section is on disk is taken as the one a resume reuses.
+    retained_audit = _audit_prompts_identity(
+        args, run_dir, data_root, audit_written_by_this_call=bool(getattr(args, "paired_n", 0))
+        and not (run_dir / "eval" / SECTION_FILES["paired"]).is_file())
     edited_side = _edited_side_identity(args, run_dir, manifest)
     if base is None:
         base, _ = eval_base_pin(args, run_dir, manifest)
@@ -4380,7 +4397,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
          bool(heldout) and clamp_reading is not None),
     ]
     active = [(name, fname) for name, fname, is_active in plan if is_active]
-    skip = {name for name, fname in active if resume(name, fname)}
+    # The paired audit is decided first: the divergence leaves out the prompts of the audit this call writes, or of
+    # the one on disk when the audit is reused or not run, so its conditions follow that decision (PR #603 review
+    # round 4).
+    skip = {name for name, fname in active if name == "paired" and resume(name, fname)}
+    section_conditions["divergence"]["retained_audit_prompts"] = _audit_prompts_identity(
+        args, run_dir, data_root,
+        audit_written_by_this_call=args.paired_n > 0 and "paired" not in skip)
+    skip |= {name for name, fname in active if name != "paired" and resume(name, fname)}
 
     # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
     # records that report reads. A resumed section is read instead of written, so only the sections this

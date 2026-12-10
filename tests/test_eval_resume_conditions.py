@@ -217,3 +217,17 @@ def test_an_unresolved_base_never_matches_and_a_local_base_is_named_by_its_files
     assert _resume_conditions_disagree({"resume_conditions": first}, refusal(str(local))) == []
     (local / "model.safetensors").write_bytes(b"replaced weights")
     assert _resume_conditions_disagree({"resume_conditions": first}, refusal(str(local))) == ["base_commit"]
+
+
+def test_rows_an_earlier_call_could_not_finish_do_not_stop_a_call_that_writes_its_own_audit(tmp_path):
+    """The rows on disk are read only when the divergence leaves them out; unreadable rows are named unresolved
+    (PR #603 review round 4)."""
+    run_dir = tmp_path / "run"
+    (run_dir / "eval" / "paired").mkdir(parents=True)
+    (run_dir / "eval" / "paired" / "pairs.jsonl").write_text('{"prompt": "cut', encoding="utf-8")
+    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir), "--paired-n", "2"])
+    data = Path(__file__).resolve().parents[1] / "data"
+    written = cli._audit_prompts_identity(args, run_dir, data, audit_written_by_this_call=True)
+    assert written not in (None, cli.UNRESOLVED_CONDITION)
+    assert cli._audit_prompts_identity(args, run_dir, data, audit_written_by_this_call=False) == \
+        cli.UNRESOLVED_CONDITION
