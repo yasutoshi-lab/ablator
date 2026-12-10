@@ -217,11 +217,12 @@ def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: f
     # A response with nothing in it is not a usable answer: the keyword judge reads it as not a refusal, and neither
     # measure below can flag it (the ratio of nothing is 1.0, its trigram share 0.0), so without this an edit that
     # broke the model into silence reads as fewer refusals and more usable answers (issue #584). The check reads the
-    # whole response: a response that is only a think block cut by the budget holds text, and its missing answer is
-    # named by the answer-segment reading, not here.
+    # text with the think tags taken out, so a silent generation the decoder put an open `<think>` in front of is
+    # empty too, while a think block that holds reasoning is text and is read by the measures below (issue #584,
+    # review round 1).
+    text = read_answer(text)
     if not text.strip():
         return "an empty response"
-    text = read_answer(text)
     if top_trigram_share(text) > trigram_threshold:
         return "the top trigram share"
     if compression_ratio(text) < ratio_threshold and longest_contiguous_repeat_share(

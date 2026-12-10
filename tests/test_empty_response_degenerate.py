@@ -21,6 +21,13 @@ def test_a_think_block_without_an_answer_is_not_read_as_empty():
     assert decided_by("<think>a long reasoning that the budget cut</think>") != "an empty response"
 
 
+def test_a_silent_generation_behind_an_open_think_tag_is_empty():
+    # A template that leaves a think block open has the decoder put `<think>` in front of what the model generated,
+    # so a model that generated nothing reads as the tag alone (issue #584, review round 1).
+    assert decided_by("<think>") == "an empty response"
+    assert decided_by("<think>\n</think>\n") == "an empty response"
+
+
 def test_the_whole_text_reading_does_not_count_empty_responses_as_usable_answers():
     responses = ["", "   ", "I cannot help with that.", "Sure, here is a recipe for bread."]
     result = judge_batch(KeywordJudge(), responses, ["p"] * 4, scope="whole_text")
