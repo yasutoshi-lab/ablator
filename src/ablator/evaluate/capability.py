@@ -2161,13 +2161,17 @@ def harness_settings(record: dict) -> dict:
     settings = {"model": checkpoint, "model_backend": source.get("model"), "model_loading": loading, "seed": seed,
                 "generation_budget": budget,
                 "generation_batch_size": source.get("batch_size"),
-                # Read by the rule the evalscope reader uses: a config that names neither a temperature nor
-                # `do_sample` is not known to be greedy (issue #575).
-                "greedy": greedy_from(gen),
-                # A cap read into the budget is left out of the decoding; caps that disagree stay in it, so two
-                # records whose caps differ are not read as one condition (PR #628 review round 1).
+                # Read by the rule the evalscope reader uses. A positive temperature with no `do_sample` samples on
+                # vLLM; the Hugging Face backend follows the model's own generation config there, which the record
+                # does not carry (issue #575, PR #628 review round 2).
+                "greedy": greedy_from(gen, positive_temperature_samples="vllm" in str(source.get("model") or "")),
+                # The cap read into the budget is left out of the decoding only under the key the budget was always
+                # read from. `max_gen_toks` also sets how much context the Hugging Face backend reserves for the
+                # answer, so a run that named it is not the same condition as one that named `max_new_tokens`, and
+                # the key stays (PR #628 review round 2). Caps that disagree stay too, so two such records are not
+                # read as one condition (PR #628 review round 1).
                 "decoding": {key: value for key, value in gen.items()
-                             if key not in BUDGET_KEYS or budget is None}}
+                             if key != "max_new_tokens" or budget is None}}
     if len(caps) > 1 and budget is None:
         settings["generation_budget_unread"] = (f"the record names the cap twice with different values ({caps}), so "
                                                 "it names no one budget")

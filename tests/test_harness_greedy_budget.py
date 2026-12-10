@@ -8,8 +8,8 @@ from ablator.config import generation_budget
 from ablator.evaluate.capability import evalscope_settings, harness_settings
 
 
-def settings(gen: str) -> dict:
-    return harness_settings({"config": {"gen_kwargs": gen, "model_args": "pretrained=m"}})
+def settings(gen: str, backend: str = "vllm") -> dict:
+    return harness_settings({"config": {"gen_kwargs": gen, "model_args": "pretrained=m", "model": backend}})
 
 
 @pytest.mark.parametrize("gen,greedy", [
@@ -29,7 +29,9 @@ def test_greedy_is_read_by_the_rule_the_evalscope_reader_uses(gen, greedy):
 
 def test_the_cap_is_read_from_max_gen_toks_and_left_out_of_the_decoding():
     read = settings("max_gen_toks=512,temperature=0")
-    assert read["generation_budget"] == 512 and "max_gen_toks" not in read["decoding"]
+    # The key stays in the decoding: it also sets the context the Hugging Face backend reserves (PR #628 round 2).
+    assert read["generation_budget"] == 512 and read["decoding"]["max_gen_toks"] == 512
+    assert settings("max_new_tokens=512")["decoding"] != read["decoding"]
     assert "generation_budget_unread" not in read
 
 
@@ -54,3 +56,9 @@ def test_records_whose_disagreeing_caps_differ_are_not_one_condition():
     second = settings("max_new_tokens=2048,max_gen_toks=512")
     assert first["decoding"]["max_new_tokens"] == 1024
     assert {k: first.get(k) for k in CONDITION_FIELDS} != {k: second.get(k) for k in CONDITION_FIELDS}
+
+
+def test_a_positive_temperature_with_no_do_sample_on_the_hf_backend_is_not_known():
+    assert settings("temperature=0.7,max_new_tokens=1024", backend="hf")["greedy"] is None
+    assert settings("temperature=0.7,do_sample=True", backend="hf")["greedy"] is False
+    assert settings("temperature=0,max_new_tokens=1024", backend="hf")["greedy"] is True

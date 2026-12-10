@@ -184,17 +184,21 @@ def generation_budget(gen_kwargs: str) -> int | None:
 BUDGET_KEYS = ("max_new_tokens", "max_gen_toks")
 
 
-def greedy_from(gen: dict) -> bool | None:
+def greedy_from(gen: dict, positive_temperature_samples: bool = True) -> bool | None:
     """Whether a generation config decodes greedily, by the rule both harness readers share (issue #575).
 
-    A temperature of 0 or `do_sample` named false is greedy; a temperature above 0 or `do_sample` named true samples
-    (a backend samples at a positive temperature, or follows the model's own generation config when `do_sample` is
-    not named); a config that names neither is not known to be either.
+    A temperature of 0 or `do_sample` named false is greedy, and `do_sample` named true samples. A temperature above
+    0 with no `do_sample` samples on a backend that samples at any positive temperature (an OpenAI-compatible
+    endpoint, vLLM). The Hugging Face backend instead follows the model's own generation config there, which the
+    record does not carry, so the caller says which it is and the answer there is unknown (PR #628 review round 2).
+    A config that names neither is not known to be either.
     """
     if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
         return True
-    if gen.get("temperature") is not None or gen.get("do_sample") is not None:
+    if gen.get("do_sample") is True:
         return False
+    if gen.get("temperature") is not None:
+        return False if positive_temperature_samples else None
     return None
 
 
