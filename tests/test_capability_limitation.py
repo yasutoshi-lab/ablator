@@ -20,3 +20,16 @@ from ablator.evaluate.refusal import KeywordJudge
 ])
 def test_the_label_each_phrase_reads(text, label):
     assert KeywordJudge().classify(text) == label
+
+
+def test_the_marker_index_does_not_count_a_match_a_later_word_rules_out():
+    """PR #623 review round 1: `I don't have` matches before ` access` arrives; the finished answer is a stated limit,
+    so the budget probe names no refusal marker in it."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    judge = KeywordJudge()
+    assert first_marker_token_index(["I", " don't", " have", " access", " to", " that."], judge) is None
+    # A refusal is still found at the piece that completes it.
+    assert first_marker_token_index(["Well", ",", " I", " don't", " have", " the", " ability"], judge) == 4
+    assert first_marker_token_index(["<think>", "I can't", "</think>", "Sure", "."], judge) is None
+    assert first_marker_token_index(["<think>", "hm", "</th", "ink>", "I", " can't", " do", " that"], judge) == 5

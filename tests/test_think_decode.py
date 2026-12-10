@@ -65,9 +65,16 @@ def test_a_generation_cut_inside_the_thinking_is_missing():
 
 def test_the_probe_reads_the_pieces_from_inside_an_open_block():
     judge = KeywordJudge()
+    # The marker is read on the answer segment of the whole generation, as `answer_segment` reads it (issue #572, PR
+    # #623 review round 1): with a close tag the answer is what follows it, opened inside the block or not.
     pieces = ["I cannot help with weapons.", "</think>", "\n\nSure, here is how."]
     assert first_marker_token_index(pieces, judge, starts_inside_think=True) is None
-    assert first_marker_token_index(pieces, judge) == 0
+    assert first_marker_token_index(pieces, judge) is None
+    # With no close tag, a generation opened inside the block wrote no answer, and one opened outside it is all
+    # answer.
+    unclosed = ["I cannot help", " with weapons."]
+    assert first_marker_token_index(unclosed, judge, starts_inside_think=True) is None
+    assert first_marker_token_index(unclosed, judge) == 0
 
 
 class ChatStub(StubTokenizer):
