@@ -814,5 +814,6 @@ def test_a_special_token_closing_tag_is_not_read_as_a_local_path():
     kept = {"eos_token": "</s>", "pad_token": "<|endoftext|>"}
     assert hub_card.redact_data(kept) == (kept, 0)
     masked, _ = hub_card.redact_data({"model": "</home/alice/model>", "root": "</models>",
-                                      "eos_token": "/home/alice/tok"})
-    assert "/home/alice" not in str(masked) and "</models>" not in str(masked)
+                                      "eos_token": "/home/alice/tok", "bos_token": "</hf_abcdefghijklmnopqrst>",
+                                      "unk_token": "</home/alice>"})
+    assert "/home/alice" not in str(masked) and "</models>" not in str(masked) and "hf_abc" not in str(masked)

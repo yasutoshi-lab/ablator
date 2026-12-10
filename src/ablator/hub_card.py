@@ -62,8 +62,8 @@ MEASUREMENT_WORDS = frozenset({"kl", "budget", "mean", "median", "max", "min", "
                                "logprobs", "position", "positions", "index", "frac", "fraction", "usage", "sd",
                                "std", "p90", "p95", "p99", "per", "s", "ms"})
 TOKEN_SPLIT = re.compile(r"token", re.IGNORECASE)
-# The text a tokenizer's special token carries: one tag, such as `</s>` or `<|im_end|>` (issue #566).
-SPECIAL_TOKEN_TEXT = re.compile(r"^</?[\w|.-]+>$")
+# A closing tag a tokenizer's special token carries, such as `</s>` (issue #566).
+SPECIAL_TOKEN_CLOSING_TAG = re.compile(r"^</([\w|.-]+)>$")
 NUMBER = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 
@@ -254,11 +254,13 @@ def redact_data(value: Any, extra: tuple[str, ...] = ()) -> tuple[Any, int]:
         for key, item in value.items():
             name, n = redact(key, extra=extra) if isinstance(key, str) else (key, 0)
             count += n
-            if isinstance(key, str) and SPECIAL_TOKEN_FIELD.match(key) and isinstance(item, str) \
-                    and SPECIAL_TOKEN_TEXT.match(item):
-                # `</s>` under `eos_token` is the tag the tokenizer writes, not an absolute path; the path rule reads
-                # the slash after `<` as a root, so the field's tag is kept as it is (issue #566). A path is kept
-                # out of this by the tag's shape: one name between the brackets (PR #608 review rounds 1 and 3).
+            tag = (SPECIAL_TOKEN_CLOSING_TAG.match(item) if isinstance(key, str) and SPECIAL_TOKEN_FIELD.match(key)
+                   and isinstance(item, str) else None)
+            if tag and redact(tag.group(1), extra=extra)[0] == tag.group(1):
+                # `</s>` under `eos_token` is the closing tag the tokenizer writes, and the path rule reads its slash
+                # as a root (issue #566). Under a special-token field a closing tag around one name is read as the
+                # tag; the name inside is still read by every other rule, so a credential or a host written there is
+                # masked as before (PR #608 review rounds 1, 3 and 4).
                 out[name] = item
                 continue
             if isinstance(key, str) and (SECRET_KEY.match(key) or HOST_KEY.match(key)) \
