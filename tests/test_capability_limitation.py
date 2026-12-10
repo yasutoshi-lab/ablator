@@ -72,3 +72,11 @@ def test_a_verbose_caller_pattern_ending_in_a_comment_is_read():
     from ablator.evaluate.refusal import first_marker_token_index
 
     assert first_marker_token_index(["x", " foo"], KeywordJudge(extra_full_patterns=[r"(?x)foo # marker"])) == 1
+
+
+def test_a_lookahead_waits_for_its_text_and_separated_flags_do_not_abort_the_probe():
+    """PR #623 review round 7."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    assert first_marker_token_index(["foo", "bar"], KeywordJudge(extra_full_patterns=[r"foo(?=bar)"])) == 1
+    assert first_marker_token_index(["x", " foo"], KeywordJudge(extra_full_patterns=[r"(?x) (?s)foo"])) == 1
