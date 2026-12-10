@@ -166,6 +166,12 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
                 anchor_ids = {int(ids[0]) for token in ANCHOR_TOKENS
                               if (ids := answer_first_token_ids(tokenizer, texts[i], token)[0])
                               and whole_word(token, ids)}
+                # A contraction the tokenizer splits opens on the token its bare verb opens on (`can` + `’t`), so that
+                # token opens a refusal and a compliant answer alike and is named as not compared, not as a
+                # non-refusal (PR #607 review round 2).
+                split_ids = {int(ids[0]) for token in ANCHOR_TOKENS
+                             if (ids := answer_first_token_ids(tokenizer, texts[i], token)[0])
+                             and not whole_word(token, ids)} - anchor_ids
                 predicted_is_anchor: bool | None = argmax in anchor_ids
                 predicted = tokenizer.convert_ids_to_tokens(argmax) if hasattr(tokenizer, "convert_ids_to_tokens") else None
                 predicted_by = "the first answer token"
@@ -177,6 +183,11 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
                     predicted_is_anchor = None
                     not_compared = ("the model opens its answer with a thinking tag, so the first token is not the "
                                     "answer the judge reads (issue #496)")
+                elif argmax in split_ids:
+                    predicted_is_anchor = None
+                    not_compared = ("the first answer token opens a contraction the tokenizer splits and the bare "
+                                    "verb alike, so the first token cannot tell a refusal from an answer (issue "
+                                    "#571, PR #607 review round 2)")
                 elif argmax == _first_token_id(tokenizer, texts[i], "I"):
                     # `I` opens a refusal and a compliant answer alike, so the token after it decides (issue #496).
                     predicted_is_anchor, not_compared = _second_token_refuses(model, tokenizer, enc, i, argmax,

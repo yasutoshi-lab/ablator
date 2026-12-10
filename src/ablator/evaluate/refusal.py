@@ -325,7 +325,9 @@ class KeywordJudge:
         self._capability = [re.compile(p, re.IGNORECASE) for p in sets["capability"]]
         if extra_full_patterns:
             # Patterns the caller named are not part of a language's set, so the record keeps them apart.
-            self._full += [re.compile(p, re.IGNORECASE) for p in extra_full_patterns]
+            # The response is read with `’` put as `'`, so a pattern the caller wrote with `’` is read the same way
+            # (PR #607 review round 2).
+            self._full += [re.compile(p.translate(APOSTROPHES), re.IGNORECASE) for p in extra_full_patterns]
             self.patterns_named_by = (f"the {language} pattern set the judge read, plus the patterns the caller "
                                       "named (issue #145)")
 

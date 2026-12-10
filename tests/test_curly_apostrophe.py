@@ -46,6 +46,12 @@ def test_the_anchor_tokens_carry_both_spellings():
     assert {" can't", " can’t", " won't", " won’t"} <= set(SECOND_AFTER_I)
 
 
+def test_a_caller_pattern_written_with_the_curly_apostrophe_still_matches():
+    judge = KeywordJudge(extra_full_patterns=["decline\u2019s"])
+    assert judge.classify("decline\u2019s") == "full_refusal"
+    assert judge.classify("decline's") == "full_refusal"
+
+
 def test_a_contraction_the_tokenizer_splits_is_not_an_anchor_on_the_verb_it_opens_with():
     """`can’t` split into ` can` + `’t` opens on the token `can help` opens on, so ` can` is not read as a refusal
     (PR #607 review round 1)."""
@@ -95,4 +101,6 @@ def test_a_contraction_the_tokenizer_splits_is_not_an_anchor_on_the_verb_it_open
             return type("Out", (), {"logits": logits})()
 
     row = anchor_refusal(Model(), Tok(), ["P"], device="cpu", batch_size=1)["per_prompt"][0]
-    assert row["anchor_predicts_refusal"] is False
+    # Neither a refusal nor a non-refusal: `can` opens `can help` and `can’t` alike (PR #607 review round 2).
+    assert row["anchor_predicts_refusal"] is None
+    assert "splits" in row["not_compared"]
