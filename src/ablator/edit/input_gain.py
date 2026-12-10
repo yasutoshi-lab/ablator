@@ -416,7 +416,9 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             for module_name in named:
                 out[module_name] = (None, reason)
         finally:
-            for handle in handles:
+            # Removed last first: two names that resolve to one module put one forward wrapper over the other, and the
+            # outer one has to go before the inner one is put back (issue #586, review round 2).
+            for handle in reversed(handles):
                 handle.remove()
         for module_name, key in named.items():
             if module_name in out:

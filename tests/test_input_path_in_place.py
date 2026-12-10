@@ -83,3 +83,14 @@ def test_a_projection_that_changes_its_input_after_reading_it_is_still_direct():
     assert entry["reading"] == "rms_gain" and entry["applied"] is True
     # The module's own forward is put back after the check.
     assert module.forward is forward_that_changes_its_input
+
+
+def test_two_names_for_one_module_leave_the_model_as_it_was():
+    """Two names that resolve to one module put two wrappers on it, and both are taken off (issue #586, review round
+    2)."""
+    model = _model()
+    attn = model.model.layers[0].self_attn
+    attn.q_alias = attn.q_proj
+    before = attn.q_proj.__dict__.get("forward")
+    input_gain_record(model, [Q, "model.layers.0.self_attn.q_alias"], 16)
+    assert attn.q_proj.__dict__.get("forward") is before is None
