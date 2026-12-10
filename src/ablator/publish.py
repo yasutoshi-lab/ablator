@@ -896,6 +896,10 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
         # The license the run recorded is its own base's. Another base's terms are read from that base's card.
         license = {"read_as": "the run's license names another base than the artifact's", "written_on_card": False}
     base_card = read_base_card(base, revision) if read_base_card and base is not None else None
+    # Only a README the hub served to anyone, for a base that names a hub repository, is put on the card as read; the
+    # links rebased onto that base then name the hub repository, not a place on this machine (issue #566, PR #608
+    # review round 1).
+    public_base_card = isinstance(base_card, hub_card.PublicCard) and hub_card.is_hub_id(base)
     named = hub_card.license_from_card(base_card)
     if base_card and base is not None:
         base_card = hub_card.rebase_links(base_card, base, revision)
@@ -926,10 +930,16 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
               "unattributed": unattributed, "agentic": agentic["rows"],
               "agentic_unattributed": agentic["unattributed"]}
     ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
-    # The cards are masked as the records are: a value the run recorded can name a place on its machine.
+    # The cards are masked as the records are: a value the run recorded can name a place on its machine. A base
+    # README.md the hub serves to anyone is put after the mask as served, since masking it rewrote its usage text
+    # (issue #566); any other README is masked with the rest (PR #608 review round 1).
     extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
-    ja.write_text(hub_card.redact(hub_card.render("ja", **common), extra=extra)[0], encoding="utf-8")
-    en.write_text(hub_card.redact(hub_card.render("en", **common), extra=extra)[0], encoding="utf-8")
+    for path, lang in ((ja, "ja"), (en, "en")):
+        own, base_text = hub_card.render_parts(lang, **common)
+        if public_base_card:
+            path.write_text(hub_card.redact(own, extra=extra)[0] + base_text, encoding="utf-8")
+        else:
+            path.write_text(hub_card.redact(own + base_text, extra=extra)[0], encoding="utf-8")
     base_read = {"read": base_card is not None, "base": base, "revision": revision,
                  "evidence": evidence}
     return ja, en, base_read, license

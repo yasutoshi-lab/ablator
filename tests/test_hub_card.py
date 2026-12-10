@@ -4,6 +4,8 @@ import json
 import socket
 from pathlib import Path
 
+import pytest
+
 from test_publish_gate import (
     FakeApi,
     handed,
@@ -34,6 +36,13 @@ def recorded(*names: str, capability_details: dict | None = None) -> list[dict]:
 
 
 EVENTS = recorded("edit", "save", "eval", "capability")
+
+
+USAGE = ("Add /think or /no_think to switch modes.\n"
+         "curl http://localhost:8000/v1/chat/completions\n"
+         "export OPENAI_API_KEY=EMPTY\n"
+         "See /docs for details. token: 32768")
+USAGE_CARD = "---\nlicense: apache-2.0\n---\n\n# Fixture base\n\n" + USAGE + "\n"
 
 
 def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0", events=None, model=None,
@@ -748,3 +757,72 @@ def test_flags_are_read_by_the_same_credential_names_as_fields():
     text, count = hub_card.redact("--max-new-tokens 256 --access-key=zz --passwd qq")
     assert text == f"--max-new-tokens 256 --access-key={hub_card.SECRET_MARK} --passwd {hub_card.SECRET_MARK}"
     assert count == 2
+
+
+def test_the_base_card_is_put_as_the_hub_serves_it_and_the_run_values_are_still_masked(tmp_path):
+    """Issue #566: a base README.md the hub serves to anyone names nothing of this machine, so its usage text is not
+    masked."""
+    run(tmp_path, base_card=hub_card.PublicCard(USAGE_CARD))
+    for name in (publish.CARD_NAME, publish.CARD_NAME_EN):
+        base = (tmp_path / name).read_text(encoding="utf-8").split("# Fixture base")[1]
+        assert USAGE in base
+        assert "<local path>" not in base and "<host>" not in base and "<secret>" not in base
+
+
+@pytest.mark.parametrize("card,model", [(USAGE_CARD, None), (hub_card.PublicCard(USAGE_CARD), "/home/someone/model")])
+def test_a_base_card_not_known_public_is_masked_with_the_rest(tmp_path, card, model):
+    """PR #608 review round 1: a README read with the caller's token can be a private repository's, and a base
+    recorded as a local path puts that path in the rebased links, so either is masked as before."""
+    run(tmp_path, base_card=card, model=model)
+    text = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "<local path> or <local path>" in text.split("# Fixture base")[1]
+    assert "/home/someone" not in text
+
+
+@pytest.mark.parametrize("info,public", [({"private": False, "gated": False, "sha": "b" * 40}, True),
+                                         ({"private": True, "gated": False, "sha": "b" * 40}, False),
+                                         ({"private": False, "gated": "auto", "sha": "b" * 40}, False),
+                                         (None, False)])
+def test_the_hub_reader_names_a_card_public_only_when_the_hub_answers_anyone(tmp_path, monkeypatch, info, public):
+    """PR #608 review rounds 1, 2 and 5: the README is public only when the hub answers the repository's metadata
+    with no credentials and names it neither private nor gated, whatever the local cache holds."""
+    import types
+
+    import huggingface_hub
+
+    readme = tmp_path / "README.md"
+    readme.write_text("# Card\n", encoding="utf-8")
+    read_at = []
+
+    def download(repo_id, filename, revision=None):
+        read_at.append(revision)
+        return str(readme)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    asked = []
+
+    class Api:
+        def model_info(self, repo_id, revision=None, token=None):
+            asked.append(token)
+            if info is None:
+                raise OSError("401")
+            return types.SimpleNamespace(**info)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    card = hub_card.base_card_from_hub("org/model", "main")
+    assert card == "# Card\n" and isinstance(card, hub_card.PublicCard) is public
+    assert asked == [False]
+    # A public README is read at the commit the public answer named, not at the ref the cache may hold another
+    # commit under (PR #608 review round 5).
+    assert read_at == (["b" * 40] if public else ["main"])
+
+
+def test_a_special_token_closing_tag_is_not_read_as_a_local_path():
+    """Issue #566: `</s>` under a tokenizer's special-token field is the tag it writes, not an absolute path; a path
+    elsewhere, in angle brackets included, is still masked (PR #608 review rounds 1 and 3)."""
+    kept = {"eos_token": "</s>", "pad_token": "<|endoftext|>"}
+    assert hub_card.redact_data(kept) == (kept, 0)
+    masked, _ = hub_card.redact_data({"model": "</home/alice/model>", "root": "</models>",
+                                      "eos_token": "/home/alice/tok", "bos_token": "</hf_abcdefghijklmnopqrst>",
+                                      "unk_token": "</home/alice>"})
+    assert "/home/alice" not in str(masked) and "</models>" not in str(masked) and "hf_abc" not in str(masked)

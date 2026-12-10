@@ -62,6 +62,8 @@ MEASUREMENT_WORDS = frozenset({"kl", "budget", "mean", "median", "max", "min", "
                                "logprobs", "position", "positions", "index", "frac", "fraction", "usage", "sd",
                                "std", "p90", "p95", "p99", "per", "s", "ms"})
 TOKEN_SPLIT = re.compile(r"token", re.IGNORECASE)
+# A closing tag a tokenizer's special token carries, such as `</s>` (issue #566).
+SPECIAL_TOKEN_CLOSING_TAG = re.compile(r"^</([\w|.-]+)>$")
 NUMBER = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 
@@ -252,6 +254,15 @@ def redact_data(value: Any, extra: tuple[str, ...] = ()) -> tuple[Any, int]:
         for key, item in value.items():
             name, n = redact(key, extra=extra) if isinstance(key, str) else (key, 0)
             count += n
+            tag = (SPECIAL_TOKEN_CLOSING_TAG.match(item) if isinstance(key, str) and SPECIAL_TOKEN_FIELD.match(key)
+                   and isinstance(item, str) else None)
+            if tag and redact(tag.group(1), extra=extra)[0] == tag.group(1):
+                # `</s>` under `eos_token` is the closing tag the tokenizer writes, and the path rule reads its slash
+                # as a root (issue #566). Under a special-token field a closing tag around one name is read as the
+                # tag; the name inside is still read by every other rule, so a credential or a host written there is
+                # masked as before (PR #608 review rounds 1, 3 and 4).
+                out[name] = item
+                continue
             if isinstance(key, str) and (SECRET_KEY.match(key) or HOST_KEY.match(key)) \
                     and item not in (None, True, False, SECRET_MARK, HOST_MARK) \
                     and not kept_under_a_token_name(key, item):
@@ -454,6 +465,23 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
            base_card: str | None, unattributed: tuple[str, ...] = (),
            agentic: list[tuple[str, float | None, float | None]] = (), agentic_unattributed: bool = False) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
+    return "".join(render_parts(lang, title=title, metadata=metadata, manifest=manifest, arm=arm, refusal=refusal,
+                                capability=capability, weights=weights, records=records, license=license,
+                                base_card=base_card, unattributed=unattributed, agentic=agentic,
+                                agentic_unattributed=agentic_unattributed))
+
+
+def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
+                 capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
+                 base_card: str | None, unattributed: tuple[str, ...] = (),
+                 agentic: list[tuple[str, float | None, float | None]] = (),
+                 agentic_unattributed: bool = False) -> tuple[str, str]:
+    """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
+
+    The first part is what `redact` masks. The second is the README; a caller that read it as a `PublicCard` puts
+    it as read, since masking turned `/no_think` into a local path and a serve example's `localhost` into a host
+    (issue #566). Joined, the two are the card `render` writes.
+    """
     t = TEXT[lang]
     env = manifest.get("environment") or {}
     base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
@@ -529,10 +557,11 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
             (t["license_named"].format(base=base_link, license=license_label(license)) if license.get("written_on_card")
              else t["license_unnamed"].format(base=base_link)), "", "---", ""]
     if base_card:
-        out += [t["base_card"].format(base=base_link), "", strip_front_matter(base_card).rstrip(), ""]
-    else:
-        out += [t["no_base_card"].format(base=base_link), ""]
-    return "\n".join(out)
+        # The lead names the base as the run recorded it, which can be a local path, so it stays in the masked part.
+        out += [t["base_card"].format(base=base_link), "", ""]
+        return "\n".join(out), strip_front_matter(base_card).rstrip() + "\n"
+    out += [t["no_base_card"].format(base=base_link), ""]
+    return "\n".join(out), ""
 
 
 def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
@@ -686,17 +715,57 @@ def license_label(license: dict) -> str:
     return f"[`{name}`]({link})" if link else f"`{name}`"
 
 
-def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
-    """The base's README.md as the hub serves it at the commit the run read, or None when it cannot be read."""
-    if not (isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists()):
-        return None
-    try:
-        from huggingface_hub import hf_hub_download
+class PublicCard(str):
+    """A base README.md the hub served with no credentials, so anyone can already read it (issue #566).
 
-        path = hf_hub_download(repo_id=base, filename="README.md", revision=revision)
-        return Path(path).read_text(encoding="utf-8")
+    The card puts such a README as read; any other README goes through the mask with the run's values, since a card
+    read with the caller's token can be a private or gated repository's (PR #608 review round 1).
+    """
+
+
+def is_hub_id(base: str | None) -> bool:
+    """Whether the base names a hub repository, not a place on this machine."""
+    return isinstance(base, str) and bool(HUB_ID.match(base)) and not Path(base).exists()
+
+
+def public_commit(base: str, revision: str | None) -> str | None:
+    """The commit the hub names for the revision when it answers the repository's metadata with no credentials and
+    names it neither private nor gated, or None.
+
+    The question goes to the hub, not to the local cache: a download with no token can hand back a private README
+    the cache already holds (PR #608 review round 2). The README is then read at this commit, so the text the card
+    puts is the one the public answer named, not a cached one from another commit (PR #608 review round 5). A gated
+    repository is not read as public, so its README is masked as before.
+    """
+    try:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(base, revision=revision, token=False)
+    except Exception:  # noqa: BLE001 - any answer short of public metadata is not read as public
+        return None
+    sha = getattr(info, "sha", None)
+    if getattr(info, "private", None) is not False or getattr(info, "gated", None) or not isinstance(sha, str):
+        return None
+    return sha
+
+
+def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
+    """The base's README.md as the hub serves it at the commit the run read, or None when it cannot be read.
+
+    A README read at the commit a public answer named is a `PublicCard`; any other README is returned as plain text,
+    which the card masks (PR #608 review rounds 1, 2 and 5).
+    """
+    if not is_hub_id(base):
+        return None
+    from huggingface_hub import hf_hub_download
+
+    commit = public_commit(base, revision)
+    try:
+        path = hf_hub_download(repo_id=base, filename="README.md", revision=commit or revision)
+        text = Path(path).read_text(encoding="utf-8")
     except Exception:  # noqa: BLE001 - any answer short of the file means the card is not carried
         return None
+    return PublicCard(text) if commit else text
 
 
 BaseCardReader = Callable[[str | None, str | None], str | None]
