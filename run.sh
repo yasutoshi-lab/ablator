@@ -47,6 +47,8 @@ Common options (the value goes to every phase that reads it):
   --rank <n>                extract and edit, the same value on both (default 4)
   --device <dev>            every phase that loads a model, provenance included
   --edited-device <dev>     edit and eval (the two phases that load a base and an edited copy)
+  --base-reading <mode>     edit and eval: resident (default) holds the base beside the edited copy;
+                            precomputed reads the base first, releases it, then loads the edited copy
   --max-memory <json>       exported as ABULATOR_MAX_MEMORY
   --suite <name>            eval (default smoke)
   --benign-set <name>       eval (default xstest_en)
@@ -72,6 +74,7 @@ SEED=0
 RANK=4
 DEVICE=""
 EDITED_DEVICE=""
+BASE_READING=""
 MAX_MEMORY=""
 SUITE=smoke
 BENIGN_SET=xstest_en
@@ -122,6 +125,7 @@ while [ "$#" -gt 0 ]; do
     --rank) need_value "$@"; RANK="$2"; shift 2 ;;
     --device) need_value "$@"; DEVICE="$2"; shift 2 ;;
     --edited-device) need_value "$@"; EDITED_DEVICE="$2"; shift 2 ;;
+    --base-reading) need_value "$@"; BASE_READING="$2"; shift 2 ;;
     --max-memory) need_value "$@"; MAX_MEMORY="$2"; shift 2 ;;
     --suite) need_value "$@"; SUITE="$2"; shift 2 ;;
     --benign-set) need_value "$@"; BENIGN_SET="$2"; shift 2 ;;
@@ -399,7 +403,8 @@ build_command() {
     # --edited-device goes to both.
     [ -z "$DEVICE" ] || cmd+=(--device "$DEVICE")
     case "$phase" in
-      edit|eval) [ -z "$EDITED_DEVICE" ] || cmd+=(--edited-device "$EDITED_DEVICE") ;;
+      edit|eval) [ -z "$EDITED_DEVICE" ] || cmd+=(--edited-device "$EDITED_DEVICE")
+                 [ -z "$BASE_READING" ] || cmd+=(--base-reading "$BASE_READING") ;;
     esac
   fi
   extra="${EXTRA[$phase]:-}"

@@ -110,6 +110,17 @@ def test_run_sh_gives_the_common_options_to_every_phase_that_reads_them(tmp_path
     assert "ABULATOR_MAX_MEMORY" in proc.stdout
 
 
+def test_run_sh_gives_the_base_reading_to_the_phases_that_hold_a_base(tmp_path):
+    """edit and eval are the phases that compare against a base, so they are the ones the mode reaches (issue #614)."""
+    proc = run_sh("--dry-run", MODEL, "--base-reading", "precomputed",
+                  "--run-dir", records_dir(tmp_path, missing=("provenance",)))
+    got = commands(proc)
+    for phase in ("edit", "eval"):
+        assert "--base-reading precomputed" in got[phase]
+    for phase in ("provenance", "extract", "export", "report"):
+        assert "--base-reading" not in got[phase]
+
+
 def test_run_sh_keeps_a_quoted_group_in_a_phase_argument_list(tmp_path):
     proc = run_sh("--dry-run", MODEL, "--only", "report", "--run-dir", records_dir(tmp_path),
                   "--report-args", '--out "reports/my report"')

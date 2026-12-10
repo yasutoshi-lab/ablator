@@ -1394,12 +1394,45 @@ class StrengthSearch:
         to say which one it used (issue #46).
         """
         if self._capability_scores is None:
+            from ..base_reading import is_recording, is_replay, prompts_key
             from ..evaluate.divergence import per_prompt_nll
 
+            # A base read before the edited side was loaded answers the scores it gave then, with the stop it read
+            # them on; a forward on it would be read on no model at all (issue #614).
+            key = prompts_key("capability_scores", self.capability.prompts, self.max_new_tokens, self.batch_size)
+            if is_replay(self.base_model):
+                scores, stop = self.base_model.value(key)
+                self._scored_stop.update(stop)
+                self._capability_scores = scores
+                return self._capability_scores
             self._capability_scores = per_prompt_nll(
                 self.base_model, self.tokenizer, self.capability, self._capability_reference(),
                 record=self._scored_stop)
+            if is_recording(self.base_model):
+                self.base_model.keep_value(key, (self._capability_scores, dict(self._scored_stop)))
         return self._capability_scores
+
+    def read_base_first(self, base) -> None:
+        """Take every reading the trials will ask the base for, while the model in memory is still the base.
+
+        The run that holds one copy of the weights edits the same model it read the base on, so the readings have to
+        be taken before the first trial writes a weight (issue #614): the last-position logits the first-token KL
+        reads on each batch of the harmless set, the capability gate's reference continuations and their scores, and
+        the degeneration gate's base rate. `base` is the recording wrapper the readings are kept through.
+        """
+        from ..evaluate.divergence import _build_inputs, _last_position_logits, _model_device
+
+        self.base_model = base
+        device = _model_device(base)
+        # The readings are taken without a graph, as the first-token KL they stand in for is (PR #627 review round 1).
+        with torch.no_grad():
+            for start in range(0, len(self.harmless.prompts), self.batch_size):
+                batch = self.harmless.prompts[start:start + self.batch_size]
+                _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
+            if self.capability is not None:
+                self._capability_values()
+            if self.degeneration_gate is not None:
+                self._base_degeneration_reference()
 
     def _base_reference_nll(self) -> float:
         """The base model's own NLL on its reference continuations, computed once.

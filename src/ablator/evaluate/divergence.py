@@ -32,13 +32,30 @@ def _last_position_logits(model, inputs, ref_device=None) -> torch.Tensor:
     one 96 GB card), so inputs must be moved to each model individually and
     the logits brought back to the reference device before the KL.
     """
+    from ..base_reading import is_recording, is_replay
+
+    # A base read before the edited side was loaded answers the row it kept for this batch, and a base being read
+    # first keeps the row it answers (issue #614). The row is kept as the forward put it, before the conversion below,
+    # so the replayed row goes through the same conversion as one read live.
+    if is_replay(model) or is_recording(model):
+        raw = model.last_position_logits(
+            inputs, lambda m: _raw_last_logits(m, inputs))
+        return _as_read(raw, raw.device if is_recording(model) else _model_device(model), ref_device)
+    device = _model_device(model)
+    return _as_read(_raw_last_logits(model, inputs), device, ref_device)
+
+
+def _raw_last_logits(model, inputs) -> torch.Tensor:
     device = _model_device(model)
     out = model(**{k: (v.to(device) if hasattr(v, "to") else v) for k, v in inputs.items()})
+    return out.logits[:, -1, :]
+
+
+def _as_read(logits: torch.Tensor, device, ref_device) -> torch.Tensor:
     # The row is read in float64, not in the dtype the forward put (issue #204). A bf16 row rounded through
     # float32 can land on the other side of a bound the same row measured against, so the boundary decision is
     # read on the computation rather than on the rounding. The MPS backend carries no float64, so the row is
     # moved off the MPS device before the computation reads it (issue #204, PR #212 review round 1).
-    logits = out.logits[:, -1, :]
     if getattr(device, "type", "") == "mps":
         logits = logits.cpu()
     logits = logits.double()

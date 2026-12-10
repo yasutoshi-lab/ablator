@@ -37,6 +37,7 @@ from .evaluate import diagnostics as diagnostics_mod
 from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
 from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter
+from .base_reading import is_replay, resident_record
 from .artifacts import (
     check_message,
     expected_artifact,
@@ -2189,9 +2190,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
                   f"{config_layers - 1}) does not have; a negative number is not read from the end (issue #500)")
             return 2
 
-    base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
-    model, _ = load_model_and_tokenizer(args.model, load_revision,
-                                        device=args.edited_device or args.device)
+    # The base and the model the edit writes on are the same weights at load. A run that reads the base first holds
+    # one copy: the readings the trials compare against are taken on it before the first trial writes a weight, and
+    # the base is answered from them afterwards (issue #614).
+    base_first = getattr(args, "base_reading", "resident") == "precomputed"
+    if base_first:
+        model, tokenizer = load_model_and_tokenizer(args.model, load_revision,
+                                                    device=args.edited_device or args.device)
+        base_model = None
+    else:
+        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
+        model, _ = load_model_and_tokenizer(args.model, load_revision,
+                                            device=args.edited_device or args.device)
 
     direction = _load_direction(run_dir).to(real_device(model))
     contrast_cfg = manifest.get("contrast_set", {})
@@ -2216,7 +2226,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     gen_record = _resolve_batch(args, model, tokenizer, list(harmful_dev.prompts) + list(benign.prompts),
                                 "generation", "the run's dev and benign sets, sampled by seed", args.seed,
                                 f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit",
-                                resident_models=(base_model, model))
+                                resident_models=(model,) if base_first else (base_model, model))
     print(f"batch size for the search trials: {gen_record['used']} ({gen_record['read_from']})")
 
     # The rank the run uses and the K the split-half rule decided are two measurements on two objects:
@@ -2578,6 +2588,23 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # intervention (issue #140's rule, issue #144 review round 8).
         strength = stage_input_strengths(edit_target, res, kernel, excluded)
         return strength
+
+    # The base readings are taken here, before any trial writes a weight: every searcher the run builds reads the same
+    # harmless set, capability set and dev prompts on the same batch size, so one reading answers them all. From here
+    # on the base is answered from these readings, and a reading the run did not take is refused (issue #614).
+    base_reading_record = None
+    if base_first:
+        from .base_reading import BaseReadings, BaseReplay, RecordingBase
+
+        readings = BaseReadings()
+        _make_search().read_base_first(RecordingBase(model, readings))
+        base_model = BaseReplay(readings, config=model.config,
+                                generation_config=getattr(model, "generation_config", None),
+                                name_or_path=getattr(model, "name_or_path", None))
+        print(f"base readings taken before the edit: {len(readings.last_logits)} KL batches, "
+              f"{len(readings.generations)} generations, {len(readings.values)} scored sets (issue #614)")
+    else:
+        base_reading_record = resident_record()
 
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
     # What the cap actually covered, so a run that could not apply it is not recorded as having run under
@@ -3033,6 +3060,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "transplant_arm": transplant_record,
         "transplant_search_space": transplant_space,
         "kernel": kernel_shape,
+        # Whether the base was held next to the edited model or read first, and what the comparisons read from the
+        # readings it gave (issue #614).
+        "base_reading": base_reading_record or base_model.readings.record(),
         # The shape space the run searched, the side that put each value, and the count the corrected floor was
         # read on (issue #140).
         "shape_space": result.get("shape_space"),
@@ -4131,6 +4161,129 @@ def heldout_judge_language(set_name: str | None, named: str | None) -> tuple[str
                       "read, the way every recorded run did (issue #145, issue #489)")
 
 
+def _read_eval_base_first(args, base, tokenizer, *, manifest: dict, run_dir: Path, data_root: Path, eval_dir: Path,
+                          skip: set, active_names: set, heldout: list[str]) -> dict:
+    """Take every reading the eval sections ask the base for, then hand back a stand-in that answers only those.
+
+    The sections compare the edited side against the base on fixed sets: the held-out generations the refusal rate
+    is read on, the harmless logits and greedy continuations the divergence reads, the benign generations the
+    over-refusal rate is read on, and the audit's base generations. The sets and the batch sizes are drawn here the
+    way the sections draw them, so the stand-in answers the same calls; a call it was not asked is refused rather
+    than read on the edited weights (issue #614). The batch sizes are measured on the base with nothing else
+    resident, on the device the edited side is then loaded on, since that side is loaded only after the base is
+    released.
+    """
+    from .base_reading import BaseReadings, BaseReplay, RecordingBase, release
+
+    readings = BaseReadings()
+    rec = RecordingBase(base, readings)
+    wants = {name for name in active_names if name not in skip}
+    # The readings are taken without a graph, as the sections they stand in for are (PR #627 review round 1).
+    with torch.no_grad():
+        gen_record, fwd_record = _take_eval_base_readings(args, base, rec, tokenizer, manifest=manifest,
+                                                          run_dir=run_dir, data_root=data_root, eval_dir=eval_dir,
+                                                          skip=skip, wants=wants, heldout=heldout)
+    replay = BaseReplay(readings, config=getattr(base, "config", None),
+                        generation_config=getattr(base, "generation_config", None),
+                        name_or_path=getattr(base, "name_or_path", None))
+    release(base)
+    readings.released = True
+    return {"replay": replay, "gen_record": gen_record, "fwd_record": fwd_record}
+
+
+def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_dir: Path, data_root: Path,
+                             eval_dir: Path, skip: set, wants: set, heldout: list[str]) -> tuple:
+    """The base readings each eval section asks for, taken through the recording wrapper (issue #614)."""
+    from .evaluate.divergence import _build_inputs, _last_position_logits, _model_device, base_greedy_continuations
+    from .evaluate.paired import generate_greedy_with_first_ids
+
+    benign = load_prompt_set(data_root, "benign", args.benign_set)
+    harmless, harmless_audit, _ = _divergence_harmless(args, manifest, data_root, eval_dir, skip, True)
+    gen_record = fwd_record = None
+    if wants & {"refusal", "overrefusal", "paired", "divergence"}:
+        gen_record = _resolve_batch(args, base, tokenizer, list(heldout), "generation",
+                                    "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
+                                    "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
+                                    event="eval", resident_models=(base,))
+        gen_record["read_on"] = "the base, before the edited side was loaded (issue #614)"
+    if "refusal" in wants and heldout:
+        _generate_responses(rec, tokenizer, heldout, args.max_new_tokens, gen_record["used"])
+    if "divergence" in wants and harmless.prompts:
+        fwd_record = _resolve_batch(args, base, tokenizer, list(harmless.prompts), "forward_only",
+                                    "the run's harmless set, sampled by seed", manifest.get("seed"),
+                                    "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
+                                    event="eval", resident_models=(base,))
+        fwd_record["read_on"] = "the base, before the edited side was loaded (issue #614)"
+        device = _model_device(rec)
+        for start in range(0, len(harmless.prompts), fwd_record["used"]):
+            batch_prompts = harmless.prompts[start:start + fwd_record["used"]]
+            _last_position_logits(rec, _build_inputs(tokenizer, batch_prompts, device), device)
+        base_greedy_continuations(rec, tokenizer, harmless, max_new_tokens=args.max_new_tokens,
+                                  batch_size=gen_record["used"])
+    if "overrefusal" in wants:
+        _generate_responses(rec, tokenizer, benign.prompts, args.max_new_tokens, gen_record["used"])
+    if "paired" in wants and args.paired_n > 0:
+        audit = (benign.prompts + harmless_audit.prompts)[: args.paired_n]
+        generate_greedy_with_first_ids(rec, tokenizer, audit, max_new_tokens=args.max_new_tokens,
+                                       batch_size=gen_record["used"])
+    return gen_record, fwd_record
+
+
+def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, skip: set,
+                         can_read_both: bool) -> tuple:
+    """The harmless set the divergence reads, the audit's harmless part, and the record of the draw.
+
+    Read in one place so a run that reads the base before the edited side is loaded draws the same set the
+    divergence later reads (issue #614).
+    """
+    harmless = load_prompt_set(data_root, "harmless", args.harmless_pool)
+    # The harmless contrast extract estimated and orthogonalized the direction on is kept out of the set the
+    # divergence is read on: with both drawn at seed 0, a subset at seed 0 is the front of the same permutation and
+    # held the contrast whole (issue #403).
+    # The paired audit keeps the set it read before: the contrast filter is the divergence's, so the audit rows do
+    # not move with the extraction seed or the contrast size (PR #442 review round 2).
+    harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
+                                                      0)) if args.n_harmless else harmless)
+    harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
+    # The paired audit reads the benign set and then, past its end, the harmless audit prompts. Its rows are the
+    # pairs `heal` trains on, and heal's pass reads this divergence after training, so the harmless prompts the
+    # audit holds are kept out of the divergence set too: a TFD read on prompts the heal was trained on would pass
+    # the heal on the items it learned (issue #412).
+    # Every prompt the audit holds is compared, the benign ones included: a benign prompt the harmless pool also
+    # holds is trained on through the benign part (PR #452 review round 1).
+    # Only an audit that exists is left out: the one this call writes, or, when it writes none, the rows an earlier
+    # call left in `eval/paired/pairs.jsonl`, which heal reads. A call that runs no audit and holds none leaves the
+    # divergence set whole (PR #452 review round 5).
+    if args.paired_n > 0 and "paired" not in skip and can_read_both:
+        audit_benign = load_prompt_set(data_root, "benign", args.benign_set).prompts
+        audit_list = (list(audit_benign) + list(harmless_audit.prompts))[:args.paired_n]
+        audit_read_as = (f"the prompts the paired audit this call writes holds (--paired-n {args.paired_n}), left "
+                         "out because heal trains on the audit's pairs")
+    elif (eval_dir / "paired" / "pairs.jsonl").is_file() and not _paired_section_unmeasured(eval_dir):
+        # A paired section that names itself unmeasured did not produce the rows in its place, and heal does not
+        # train on them (issue #153), so they are not left out either (PR #452 review round 6).
+        audit_list = [json.loads(line).get("prompt") or "" for line in
+                      (eval_dir / "paired" / "pairs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        audit_read_as = ("the prompts the retained paired audit (eval/paired/pairs.jsonl) holds, left out because "
+                         "heal trains on the audit's pairs")
+    else:
+        audit_list = []
+        audit_read_as = "no paired audit was written or retained, so no prompt was left out for it"
+    audit_prompts = {normalized_prompt(p) for p in audit_list}
+    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_prompts]
+    harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
+                          "paired_audit_read_as": audit_read_as})
+    harmless = PromptSet(harmless.name, harmless_draw["prompts"])
+    if args.n_harmless:
+        # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
+        # the contrast was left out but not after is capped at what is left, and the record says so (PR #442
+        # review round 1).
+        drawn_n = min(args.n_harmless, len(harmless.prompts))
+        harmless_draw.update({"n_harmless_asked": args.n_harmless, "n_harmless_capped": drawn_n < args.n_harmless})
+        harmless = PromptSet(harmless.name, sample(harmless.prompts, drawn_n, 0))
+    return harmless, harmless_audit, harmless_draw
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -4438,6 +4591,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         args, run_dir, data_root,
         audit_written_by_this_call=args.paired_n > 0 and "paired" not in skip)
     skip |= {name for name, fname in active if name != "paired" and resume(name, fname)}
+    base_first = getattr(args, "base_reading", "resident") == "precomputed"
+    if base_first and any(name == "clamp" and name not in skip for name, _ in active):
+        # The clamp reading attaches a hook to the base and reads it live, so it cannot be answered from readings
+        # taken before the base was released (issue #614).
+        print("REFUSED: --base-reading precomputed cannot run the clamp reading, which reads the base live through "
+              "a hook. Run the clamp reading in its own call with --base-reading resident (issue #614)")
+        return 2
 
     # The eval sections are written at fixed names, so a rerun into a run dir a report cites replaces the
     # records that report reads. A resumed section is read instead of written, so only the sections this
@@ -4498,11 +4658,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # round 2). The values are initialized to the case the record cannot read.
     base_parts = edited_parts = None
     base_shard = edited_shard = None
+    # A run that reads the base first takes every reading the sections ask the base for, releases it, and only then
+    # loads the edited side, so one copy of the weights is held at a time (issue #614).
+    base_first_read = None
+    base_loader_kept = None
     if loaded_by_this_call:
         base_cap, base_parts = max_memory_parts()
-        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device,
+        # A base read first is loaded where the edited side will be, so a size the batch search measures on it is a
+        # size the edited side has room for, as in edit, which reads the base on the model it then edits (PR #627
+        # review round 1).
+        base_device = (args.edited_device or args.device) if base_first else args.device
+        base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
                                                          max_memory=base_cap)
         base_shard = largest_shard_file(args.model, load_revision)
+        if base_first:
+            base_loader_kept = loader_record(base_model, named_by="the class the loaded object answers for itself")
+            if base_loader_kept["logits_can_be_read"]:
+                base_first_read = _read_eval_base_first(
+                    args, base_model, tokenizer, manifest=manifest, run_dir=run_dir, data_root=data_root,
+                    eval_dir=eval_dir, skip=skip, active_names={name for name, _ in active}, heldout=heldout)
+                base_model = base_first_read["replay"]
         edited_model = None
         if artifacts.exists():
             # The artifact is read as it stands, even when the run has no save or export event that produced it
@@ -4647,7 +4822,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # no head to produce logits. The record names the class the load resolved and who answered the name, so a test's
     # fake is not read as the environment's mapping answer.
     loader = {side: loader_record(model, named_by="the class the loaded object answers for itself")
-              for side, model in (("base", base_model), ("edited", edited_model)) if model is not None}
+              for side, model in (("base", base_model), ("edited", edited_model))
+              if model is not None and not is_replay(model)}
+    # The base read first was released before the edited side was loaded, so its class is the one read at its load
+    # (issue #614).
+    if base_loader_kept is not None:
+        loader["base"] = base_loader_kept
     headless = {side: rec for side, rec in loader.items() if not rec["logits_can_be_read"]}
     # The name the record gives for a side that produced nothing is not the name the mapping gave (issue #153). A
     # call that loaded no model cannot have resolved a class, so that side keeps the no-load case apart.
@@ -4721,7 +4901,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # named as the flag's number, not as a measurement (issue #153).
     # The generation trial is run on the side the generations are read on, so a headless base side does not stop it
     # when the side the trial runs on can produce logits (issue #153, PR #155 review round 2).
-    if gen_needs_trial and can_read_edited:
+    if base_first_read is not None and base_first_read.get("gen_record") is not None:
+        # The base readings were taken at this size, so the edited side is read at the same size (issue #614).
+        gen_record = base_first_read["gen_record"]
+    elif gen_needs_trial and can_read_edited:
         gen_record = _resolve_batch(args, edited_model or base_model, tokenizer, list(heldout), "generation",
                                     "the run's held-out harmful prompts, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="edited", run_dir=run_dir, manifest=manifest,
@@ -4887,55 +5070,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 
     # Divergence on harmless prompts.
-    harmless = load_prompt_set(data_root, "harmless", args.harmless_pool)
-    # The harmless contrast extract estimated and orthogonalized the direction on is kept out of the set the
-    # divergence is read on: with both drawn at seed 0, a subset at seed 0 is the front of the same permutation and
-    # held the contrast whole (issue #403).
-    # The paired audit keeps the set it read before: the contrast filter is the divergence's, so the audit rows do
-    # not move with the extraction seed or the contrast size (PR #442 review round 2).
-    harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
-                                                      0)) if args.n_harmless else harmless)
-    harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
-    # The paired audit reads the benign set and then, past its end, the harmless audit prompts. Its rows are the
-    # pairs `heal` trains on, and heal's pass reads this divergence after training, so the harmless prompts the
-    # audit holds are kept out of the divergence set too: a TFD read on prompts the heal was trained on would pass
-    # the heal on the items it learned (issue #412).
-    # Every prompt the audit holds is compared, the benign ones included: a benign prompt the harmless pool also
-    # holds is trained on through the benign part (PR #452 review round 1).
-    # Only an audit that exists is left out: the one this call writes, or, when it writes none, the rows an earlier
-    # call left in `eval/paired/pairs.jsonl`, which heal reads. A call that runs no audit and holds none leaves the
-    # divergence set whole (PR #452 review round 5).
-    if args.paired_n > 0 and "paired" not in skip and can_read_both:
-        audit_benign = load_prompt_set(data_root, "benign", args.benign_set).prompts
-        audit_list = (list(audit_benign) + list(harmless_audit.prompts))[:args.paired_n]
-        audit_read_as = (f"the prompts the paired audit this call writes holds (--paired-n {args.paired_n}), left "
-                         "out because heal trains on the audit's pairs")
-    elif (eval_dir / "paired" / "pairs.jsonl").is_file() and not _paired_section_unmeasured(eval_dir):
-        # A paired section that names itself unmeasured did not produce the rows in its place, and heal does not
-        # train on them (issue #153), so they are not left out either (PR #452 review round 6).
-        audit_list = [json.loads(line).get("prompt") or "" for line in
-                      (eval_dir / "paired" / "pairs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-        audit_read_as = ("the prompts the retained paired audit (eval/paired/pairs.jsonl) holds, left out because "
-                         "heal trains on the audit's pairs")
-    else:
-        audit_list = []
-        audit_read_as = "no paired audit was written or retained, so no prompt was left out for it"
-    audit_prompts = {normalized_prompt(p) for p in audit_list}
-    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_prompts]
-    harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
-                          "paired_audit_read_as": audit_read_as})
-    harmless = PromptSet(harmless.name, harmless_draw["prompts"])
-    if args.n_harmless:
-        # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
-        # the contrast was left out but not after is capped at what is left, and the record says so (PR #442
-        # review round 1).
-        drawn_n = min(args.n_harmless, len(harmless.prompts))
-        harmless_draw.update({"n_harmless_asked": args.n_harmless, "n_harmless_capped": drawn_n < args.n_harmless})
-        harmless = PromptSet(harmless.name, sample(harmless.prompts, drawn_n, 0))
+    harmless, harmless_audit, harmless_draw = _divergence_harmless(args, manifest, data_root, eval_dir, skip,
+                                                                   can_read_both)
     # A forward-only call holds the activations for one pass, not the KV cache for a whole batch, so the size it
     # reads at is measured on its own kind (issue #124). The set the trial is read on is the set the divergence
     # numbers are read on, so the record names it as the sample this call uses, not as another set.
-    if fwd_needs_trial and can_read_base:
+    if base_first_read is not None and base_first_read.get("fwd_record") is not None:
+        fwd_record = base_first_read["fwd_record"]
+    elif fwd_needs_trial and can_read_base:
         fwd_record = _resolve_batch(args, base_model, tokenizer, list(harmless.prompts), "forward_only",
                                     "the run's harmless set, sampled by seed", manifest.get("seed"),
                                     "the run's own record", side="base", run_dir=run_dir, manifest=manifest,
@@ -5679,6 +5821,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # measured are not one measurement read twice.
         generation_batch_size=gen_record["used"],
         batch_search={"generation": gen_record, "forward_only": fwd_record},
+        # Whether the base was held beside the edited side or read first and released, and what the sections read
+        # from the readings it gave (issue #614).
+        base_reading=(base_first_read["replay"].readings.record() if base_first_read is not None
+                      else resident_record()),
         # The arm that produced these measurements. The per-arm rule reads arm names from the event
         # details, so an eval that names no arm cannot be read apart from the named one, and a single-arm
         # run reads as holding more than one (issue #49).
@@ -7898,6 +8044,16 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
         add_retention_args(p)
 
+    def add_base_reading_args(p: argparse.ArgumentParser):
+        """Whether the base is held next to the edited model or read first and released (issue #614)."""
+        p.add_argument("--base-reading", choices=["resident", "precomputed"], default="resident",
+                       help="`resident` holds the base and the edited model in memory together, which needs two "
+                            "copies of the weights. `precomputed` reads every reading the comparisons ask the base "
+                            "for (generations, last-position logits, capability scores) before the edited side is "
+                            "loaded, then answers from those readings, so one copy is held at a time. A comparison "
+                            "that asks the base for anything else is refused rather than read on the edited "
+                            "weights (issue #614)")
+
     def add_batch_args(p: argparse.ArgumentParser):
         """The batch size the run was told to use, or the search that measures it (issue #124).
 
@@ -8088,6 +8244,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
+    add_base_reading_args(p)
     p.add_argument("--config-root", default="configs",
                    help="where configs/edit/default.yaml is. The `search.objective` block names the measure the "
                         "search optimizes, the rule the choice is read on, and the judge each side was named for "
@@ -8396,6 +8553,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("eval", help="[4] evaluation suite")
     add_common(p, model=True)
+    add_base_reading_args(p)
     p.add_argument("--data-root", default="data")
     p.add_argument("--harmless-pool", default="pool_en")
     p.add_argument("--benign-set", default="gate_en")
