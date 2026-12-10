@@ -142,3 +142,6 @@ def test_the_offload_membership_check_loads_no_weight(monkeypatch):
     monkeypatch.setattr(weights, "_hook_owner", lambda model, name: (owner, name.rsplit(".", 1)[-1]))
     assert weights.offload_holds(None, "model.layers.0.self_attn.q_proj.weight") is True
     assert weights.offload_holds(None, "model.layers.0.self_attn.q_proj.bias") is False
+    empty = SimpleNamespace(_hf_hook=SimpleNamespace(weights_map=None))
+    monkeypatch.setattr(weights, "_hook_owner", lambda model, name: (empty, "weight"))
+    assert weights.offload_holds(None, "model.layers.0.self_attn.q_proj.weight") is False

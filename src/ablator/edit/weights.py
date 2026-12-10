@@ -752,7 +752,10 @@ def offload_holds(model, param_name: str) -> bool:
     owner, key = _hook_owner(model, param_name)
     if owner is None:
         return False
-    weights_map = owner._hf_hook.weights_map
+    weights_map = getattr(owner._hf_hook, "weights_map", None)
+    if weights_map is None:
+        # A hook with no map holds no value, and `edit_param` hands back the placeholder (PR #610 review round 6).
+        return False
     try:
         if isinstance(weights_map, dict):
             return key in weights_map
