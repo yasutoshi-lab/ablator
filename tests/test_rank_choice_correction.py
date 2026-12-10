@@ -46,3 +46,41 @@ def test_a_gap_above_the_two_candidate_floor_but_below_the_planned_one_is_not_a_
     # Each rank's own gates were read on the same count, and the caller's count is put back afterwards.
     assert search.m_tests == 1
     assert decision["m_tests_read_on"]["decided_on_breakdown"]["rank_candidates"] == 2
+    # The gate record names the count the rank gates were read on, not the caller's.
+    assert result["m_tests"] == planned
+
+
+def test_the_capability_counterfactual_is_decided_on_the_count_the_choice_was():
+    """The choice without the capability gate is decided on the same corrected count as the run's own choice, so a
+    gap only the two-candidate floor clears is not read as a change the gate made (issue #583, review round 1)."""
+    from types import SimpleNamespace
+
+    from ablator.edit.search import StrengthSearch
+
+    s = object.__new__(StrengthSearch)
+    s.capability_gate, s.degeneration_gate, s.energy_budget = 0.5, None, None
+    s.kl_budget, s.refusal_target, s.overrefusal_gate, s.max_new_tokens = None, None, None, 48
+    s.capability = SimpleNamespace(prompts=[0])
+    s._base_capability_nll = 0.1
+    s._capability_scores = [(0.1, 4), (0.2, 6)]
+    s._scored_stop = {}
+    s.m_tests = 1
+    n = 32
+    s.harmful_dev = SimpleNamespace(prompts=[0] * n)
+    planned = 40
+    tie = lambda t: (t["rank"], t["chosen"]["kl"])
+
+    def trial(alpha, rate):
+        return {"alpha_attn": alpha, "alpha_mlp": 0.0, "kl": 0.01, "refusal_rate": rate, "judged_n": n,
+                "kl_ok": True, "over_ok": True, "energy_ok": True, "degeneration_ok": True, "capability_ok": True,
+                "capability_excess": -0.1}
+
+    # Every trial passes the gate, and the 7-item gap clears the floor two comparisons put but not the planned one,
+    # so the run's choice fell back to rank 1 and the counterfactual lands on it too.
+    rank1 = {"rank": 1, "chosen": trial(0.5, 0.30), "trials": [trial(0.5, 0.30)]}
+    rank2 = {"rank": 2, "chosen": trial(0.4, 0.30 - 7 / n), "trials": [trial(0.4, 0.30 - 7 / n)]}
+    rec = s._gate_record([rank1, rank2], rank1, tie, m_tests=planned, selection_m_tests=planned)
+    assert rec["m_tests"] == planned
+    assert rec["capability_gate_excluded_candidates"] == 0
+    assert rec["capability_choice_without_gate"]["rank"] == 1
+    assert rec["capability_gate_binding"] is False
