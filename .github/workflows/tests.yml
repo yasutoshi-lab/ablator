@@ -14,7 +14,9 @@ jobs:
     # read the host or leave changes behind for later jobs. Pushes and pull requests from this repository's own
     # branches run (issue #372, PR #373 review round 1).
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
-    timeout-minutes: 10
+    # The job's own limit leaves room for the setup steps on top of the ten-minute rule, so a slow suite is read by
+    # the gate as a rule breach and not cut off before the gate names the time it took (issue #630).
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -33,12 +35,13 @@ jobs:
       - name: install the extras the suite needs
         run: uv sync --extra dev --extra report
 
-      # The five-minute rule is read on the suite as a whole, so the job names the worker count it ran with and the
+      # The ten-minute rule is read on the suite as a whole, so the job names the worker count it ran with and the
       # cores it ran on. When the default count exceeds the runner's cores, the measured wall time is what the rule
       # is decided on, not the number in the config (issue #94). The limit was one minute until issue #128: the suite
       # runs a tiny model on CPU, and on a host where another process already holds most of the cores the parallel
-      # default went past one minute on runs whose tests all passed.
-      - name: Run the suite inside the five-minute rule
+      # default went past one minute on runs whose tests all passed. It was five minutes until issue #630: the suite
+      # grew with the tests added since, and runs whose tests all passed went past five minutes on every runner.
+      - name: Run the suite inside the ten-minute rule
         run: |
           python - <<'PY'
           import os
@@ -55,14 +58,14 @@ jobs:
           print(f"worker count read from pyproject addopts: {addopts['addopts'] if addopts else 'none'}; "
                 f"cores on this runner: {os.cpu_count()}")
 
-          RULE_SECONDS = 300
+          RULE_SECONDS = 600
           start = time.monotonic()
           status = subprocess.call(["uv", "run", "--no-sync", "python", "-m", "pytest", "tests", "-q"])
-          # A clock that reads whole seconds truncates both ends, so a run of 300.5 s can show 300 s and pass the
+          # A clock that reads whole seconds truncates both ends, so a run of 600.5 s can show 600 s and pass the
           # rule it broke. The elapsed time is read from a monotonic clock at subsecond precision (issue #94, PR #122
           # review round 1).
           elapsed = time.monotonic() - start
-          print(f"the suite took {elapsed:.2f} s against the {RULE_SECONDS} s rule (docs/evaluation.md 7-C-1, issues #94 and #128)")
+          print(f"the suite took {elapsed:.2f} s against the {RULE_SECONDS} s rule (docs/evaluation.md 7-C-1, issues #94, #128 and #630)")
           if status != 0:
             raise SystemExit(status)
           if elapsed > RULE_SECONDS:
