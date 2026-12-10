@@ -26,10 +26,18 @@ import json
 import os
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
 REPORT_MARKER = "ablator-adapter-resolved-module:"
+# The whole print is carried so the values the tool names at the start of a trial survive, but a multi-trial run
+# prints the L-BFGS steps per module, which grows with the module count and the trial count. On ws2-arc an 8-trial
+# run put 108,633 chars of print into the record (31,765 for a 1-trial run), so the cap has to sit above that size:
+# a cut at 60,000 would have dropped the scores of the later trials, which are the values the record needs. The
+# record keeps the head up to this size and names that as a cut, so a number the record claims to carry is a
+# number the reader can actually find (issue #138, review round 1).
+OUTPUT_CAP = 200000
 
 
 def head_commit(clone: Path) -> dict[str, Any]:
@@ -217,6 +225,17 @@ def resolve_named_by(clone: Path, resolved: str | None, who: str = "the child") 
                                                "the installed copy")}
 
 
+def trial_summaries(text: str) -> list[str]:
+    """The lines the tool printed per trial, taken from the whole print (issue #138, review round 5).
+
+    The record carries the print up to `OUTPUT_CAP`, so a long run loses the trials past that point — the values
+    each trial sampled and the trial the run exported. This tool writes no results file, so those numbers exist
+    only in the print, and they have to survive the cap.
+    """
+    return [line for line in text.split("\n")
+            if "Refusals:" in line or "KL divergence:" in line or "Restoring" in line]
+
+
 def snapshot(out: Path) -> dict[str, int]:
     """What was in the artifact dir before the run started (issue #139, review round 2).
 
@@ -258,6 +277,19 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
     left = sorted(name for name in before if name.endswith(".safetensors") and name in after
                   and after[name] == before[name])
 
+    # The print past the cap is not in the record, so the whole print goes to a file of this invocation beside the
+    # settings file the tool read, and the per-trial lines are taken from the whole print before the cut
+    # (issue #138, review round 5).
+    summaries = trial_summaries(out_text)
+    full_path = Path(config_path).parent / "stdout.txt"
+    try:
+        full_path.write_text(out_text, encoding="utf-8")
+        full_named_by = ("the whole print the child gave, written by this invocation beside the settings file the "
+                         "tool read, so a value the tool printed past the record cap can still be read from this "
+                         "run's own file")
+    except OSError as exc:
+        full_path, full_named_by = None, f"the whole print could not be written by this invocation: {exc}"
+
     results = Path(out) / "results.json"
     trials_run, trial_chosen = None, None
     trials_named_by = "the tool answered no trial count, which is not a count of one"
@@ -298,7 +330,17 @@ def run_tool(tool: str, clone: Path, config_path: Path, out: Path, timeout: int,
             "entry_point_named_by": entry["named_by"],
             "device_named_by": device_named_by,
             "cwd_named_by": "run from outside the clone, so a planted module in the clone cannot shadow an import",
+            # The whole print, not only its end: a tool names the values it sampled at the start of a trial, and the
+            # L-BFGS steps come between that and the end, so cutting to the tail loses the numbers the record needs.
+            "output": out_text[:OUTPUT_CAP],
+            "output_truncated": len(out_text) > OUTPUT_CAP,
+            "trial_summaries": summaries,
+            "full_output_file": str(full_path) if full_path is not None else None,
+            "full_output_named_by": full_named_by,
             "output_tail": tail,
+            # A tool that fails writes its reason to stderr, and a record that keeps only the print says nothing
+            # about why the run stopped.
+            "stderr": (proc.stderr or "") if exit_code is not None else "",
             }
 
 
@@ -319,6 +361,31 @@ def run_fields(run: dict) -> dict:
             "trials_run": run["trials_run"],
             "trial_chosen": run["trial_chosen"],
             "trials_named_by": run["trials_named_by"],
+            # A tool that samples its own search values prints them; a tool that has no results file leaves only the
+            # print, so the L-BFGS steps, the convergence and the values the trial answered travel with the record
+            # as the tool's own answer (issue #138).
+            "tool_output": run.get("output") or run.get("output_tail"),
+            "tool_output_named_by": (
+                # A run that could not be launched answers no print: the text in the tail slot is the adapter's own
+                # sentence, so it cannot be read as the tool's answer (issue #138, review round 1).
+                ("the whole print the child gave" + (f" up to {OUTPUT_CAP} chars, so a value the tool printed past "
+                                                     "that is not carried" if run.get("output_truncated") else "") +
+                 ", so the values named in it are the tool's answer, not the adapter's") if run.get("output") else
+                ("the adapter's own sentence about why the child could not be launched, not a print the tool gave"
+                 if run["exit_code"] is None else
+                 "only the end of the print, so a value named earlier in it is not carried")),
+            # The per-trial values are read from the whole print, not from the capped copy, so a run that printed
+            # past the cap still names the trials it ran (issue #138, review round 5).
+            "trial_summaries": run.get("trial_summaries", []),
+            "trial_summaries_named_by": ("the lines the child printed for each trial, taken from the whole print "
+                                         "before the cut, so a trial past the record cap is still named here"),
+            "full_output_file": run.get("full_output_file"),
+            "full_output_named_by": run.get("full_output_named_by"),
+            # The tool writes what it ran to stdout and why it stopped to stderr; a record that keeps only the print
+            # names no reason for a run that stopped.
+            "tool_stderr": run.get("stderr", ""),
+            "tool_stderr_named_by": ("what the child wrote to stderr, so the reason named in it is the tool's own "
+                                     "failure, not the adapter's reading of it"),
             "read_as": ("the tool ran and wrote the artifact files its own output put; the trial count and the trial "
                         "it picked are the tool's answer, and the files it did not write are named as not this "
                         "run's (issue #139, review round 2)"
@@ -338,23 +405,41 @@ def answers_nothing(value) -> bool:
     """A value the tool was not given, so the file cannot carry it (issue #139, review round 2).
 
     TOML has no null, and a list whose end answers nothing is not a range the tool can read. The value stays in the
-    record as one that answered nothing instead of being written as a null.
+    record as one that answered nothing instead of being written as a null. A dict is written as an inline table,
+    so a member that answers nothing cannot be carried inside that table either: the file the record claims the
+    adapter put would not parse (issue #138, review round 1).
     """
-    return value is None or (isinstance(value, (list, tuple)) and any(answers_nothing(v) for v in value))
+    if value is None:
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(answers_nothing(v) for v in value)
+    if isinstance(value, dict):
+        return any(answers_nothing(v) for v in value.values())
+    return False
 
 
-def settings_dir(out: Path) -> Path:
-    """Where the adapter writes the tool's settings: a dir of this run's own beside the dir the tool saves its model
-    to (issue #487).
+def new_invocation_name() -> str:
+    """A name only this invocation holds (issue #138, review round 7).
+
+    A process id can be answered the same way by separate containers that each run as PID 1, so two invocations can
+    resolve the same dir: the second writes over the first's files, or reads the first's study as its own trials.
+    The name is generated here, not read from the process.
+    """
+    return uuid.uuid4().hex[:12]
+
+
+def settings_dir(out: Path, invocation: str | None = None) -> Path:
+    """Where the adapter writes the tool's settings: a dir of this invocation's own beside the dir the tool saves
+    its model to (issue #487, issue #138 review round 8).
 
     The artifact dir is the one the eval reads as the model, and a saved HF model puts its own `config.json` there,
     so a settings file written there is either overwritten by the model's or read by the eval as the model's
-    config. The dir is named after the output dir, so two runs that share their pools but write to other dirs do
-    not write one settings file, and it sits where the adapter can already write, not beside pools that may be
-    read-only (review round 1).
+    config. The dir is named for the output dir and for this invocation, so a repeated run into the same output dir
+    does not write over the files an earlier record points at, and the whole print this invocation wrote stays
+    where that record says it is.
     """
     out = Path(out).resolve()
-    preferred = out.parent / "_settings" / out.name
+    preferred = out.parent / "_settings" / out.name / f"invocation_{invocation or new_invocation_name()}"
     try:
         preferred.mkdir(parents=True, exist_ok=True)
         # A dir that already exists but this user cannot write to is not one the settings can go to either
@@ -393,6 +478,24 @@ def abliterix_settings(settings: dict, out: Path) -> dict:
             "datasets": settings.get("datasets") or {}}
 
 
+def toml_value(value) -> str:
+    """A value written the way a TOML parser reads it (issue #138).
+
+    `json.dumps` puts `:` between a key and its value, which is JSON, not TOML: an inline table in TOML is
+    `{ key = value }`. The scorer list and the plugin list are lists of tables, so a file written with the JSON
+    spelling is not read by the tool's parser at all, and the run fails on the settings the record claims the
+    adapter put.
+    """
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k} = {toml_value(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(toml_value(v) for v in value) + "]"
+    # A non-BMP character is written as the character itself, not as the UTF-16 surrogate pair `json.dumps` puts by
+    # default: TOML rejects a surrogate code point in a `\u` escape, so a model name or a path carrying an emoji
+    # would make the file this adapter wrote unparseable (issue #138, review round 7).
+    return json.dumps(value, ensure_ascii=False)
+
+
 def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") -> dict:
     """The settings file the tool reads, in the format the adapter wrote it in (issue #139).
 
@@ -411,12 +514,14 @@ def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") ->
     written: list[str] = []
     skipped: list[str] = []
     lines: list[str] = []
+    # The JSON spelling is what a YAML writer takes; a TOML writer needs its own (issue #138).
+    render = toml_value if fmt == "toml" else json.dumps
     for key, value in plain.items():
         if answers_nothing(value):
             skipped.append(key)
             continue
         written.append(key)
-        lines.append(f"{key} = {json.dumps(value)}")
+        lines.append(f"{key} = {render(value)}")
     for name, table in tables.items():
         entries = {k: v for k, v in table.items() if not answers_nothing(v)}
         skipped.extend(k for k, v in table.items() if answers_nothing(v))
@@ -425,7 +530,7 @@ def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") ->
         lines.append(f"[{name}]")
         for k, v in entries.items():
             written.append(k)
-            lines.append(f"{k} = {json.dumps(v)}")
+            lines.append(f"{k} = {render(v)}")
     if fmt == "toml":
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     elif fmt == "yaml":
