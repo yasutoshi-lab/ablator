@@ -1990,7 +1990,8 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     log = sample_log(arm_dir, task, no_timestamp)
     if log is None:
         return {}
-    return _log_items(log, field, filter_name)
+    # A row with no value on the metric is a score the log does not hold, not a wrong answer (PR #634 review round 4).
+    return _log_items(log, field, filter_name, strict=True)
 
 
 def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = False) -> dict[str | int, bool]:

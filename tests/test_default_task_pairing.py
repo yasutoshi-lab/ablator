@@ -154,3 +154,10 @@ def test_a_group_noise_record_is_read_by_the_decision(tmp_path, monkeypatch):
     # The decision that names the same conditions and items takes the record; on main it refused the pairing name.
     run = dict(row["conditions"], names=row["pairing"]["names"])
     assert null_repeat_record(str(out), "mmlu", run)["status"] == "measured"
+
+
+def test_a_task_log_whose_rows_name_no_value_on_the_metric_is_not_read_as_wrong_answers(tmp_path):
+    rows = [{"doc_id": 0, "filter": "none", "acc": 1.0}, {"doc_id": 1, "filter": "none"}]
+    arm = _arm(tmp_path / "base", {"gpqa_diamond_zeroshot": {"acc_norm,none": 0.5}}, {"gpqa_diamond_zeroshot": []},
+               {"gpqa_diamond_zeroshot": rows})
+    assert per_item_scores(arm, "gpqa_diamond_zeroshot") == {}
