@@ -446,7 +446,7 @@ def run_agentic(
                 # evalscope's generation config caps a request through `max_tokens` only; `max_new_tokens` is kept as
                 # an extra field that no request carries, so the run would generate to the server's own limit while
                 # the record reads the cap it named (issue #574).
-                raise ValueError(f"The generation config {gen_kwargs!r} names `max_new_tokens`, which evalscope does "
+                raise RuntimeError(f"The generation config {gen_kwargs!r} names `max_new_tokens`, which evalscope does "
                                  "not hand the model, and no `max_tokens`; name the cap as `max_tokens` (issue #574)")
             cmd += ["--generation-config", str(gen_kwargs)]
         if eval_batch_size is not None:

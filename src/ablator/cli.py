@@ -6666,7 +6666,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     own container, so the machine has to be able to start that many environments at once; `docker` runs them here,
     and a provider name runs them remotely. The record names which of the two the run used.
     """
-    from .config import BLOCK_FOR, CAPABILITY_BLOCKS, capability_block, generation
+    from .config import BLOCK_FOR, CAPABILITY_BLOCKS, _gen_kwargs_json, capability_block, generation, parse_gen_kwargs
     from .evaluate.capability import MMMU_PRO, run_agentic, takes_image_input
 
     run_dir = Path(args.run_dir)
@@ -6727,20 +6727,28 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # different configs cannot be one run (issue #574).
     named_gen = {benchmark: (blocks.get(benchmark) or {}).get("gen_kwargs") for benchmark in tasks
                  if (blocks.get(benchmark) or {}).get("gen_kwargs")}
-    if not args.gen_kwargs and len(set(named_gen.values())) > 1:
-        raise ValueError(f"The tasks name different generation configs ({named_gen}), and one harness call runs them "
-                         "under one config; run them in separate calls or name --gen-kwargs (issue #574)")
+    # Blocks are compared on the settings they name, not on how they spell them: `a=1 b=2` and `b=2,a=1` are one
+    # config (PR #626 review round 1).
+    distinct = {json.dumps(parse_gen_kwargs(str(value)), sort_keys=True, default=str) for value in named_gen.values()}
+    gen_conflict = (f"The tasks name different generation configs ({named_gen}), and one harness call runs them under "
+                    "one config; run them in separate calls or name --gen-kwargs (issue #574)"
+                    if not args.gen_kwargs and len(distinct) > 1 else None)
     gen_kwargs = args.gen_kwargs or next(iter(named_gen.values()), None)
     gen_kwargs_read_as = ("the flag the call named" if args.gen_kwargs else
                           "the config every submitted task's block names" if gen_kwargs else None)
     if not gen_kwargs:
         gen_kwargs = generation(config_root)["gen_kwargs"]
         gen_kwargs_read_as = "the capability default, as no submitted task's block names a generation config"
-        if args.runner == "evalscope" and re.search(r"(?<![\w])max_new_tokens=", gen_kwargs) and not re.search(
-                r"(?<![\w])max_tokens=", gen_kwargs):
+        parsed_default = parse_gen_kwargs(str(gen_kwargs))
+        if args.runner == "evalscope" and "max_new_tokens" in parsed_default and "max_tokens" not in parsed_default:
             # The capability default names the cap as lm-eval reads it; evalscope caps a request through
             # `max_tokens` only, so the same cap is handed under the key it reads, and the record says so (issue #574).
-            gen_kwargs = re.sub(r"(?<![\w])max_new_tokens=", "max_tokens=", gen_kwargs)
+            # A default written as JSON is handed on as JSON (PR #626 review round 1).
+            if _gen_kwargs_json(str(gen_kwargs)) is not None:
+                gen_kwargs = json.dumps({("max_tokens" if key == "max_new_tokens" else key): value
+                                         for key, value in parsed_default.items()})
+            else:
+                gen_kwargs = re.sub(r"(?<![\w])max_new_tokens=", "max_tokens=", str(gen_kwargs))
             gen_kwargs_read_as += ("; its `max_new_tokens` was handed to evalscope as `max_tokens`, the key evalscope "
                                    "caps a request with (issue #574)")
     record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
@@ -6779,6 +6787,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
     try:
+        if gen_conflict:
+            # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
+            # round 1).
+            raise RuntimeError(gen_conflict)
         if args.runner in ("evalscope", "harbor"):
             if not tasks:
                 raise RuntimeError(
