@@ -779,25 +779,33 @@ def test_a_base_card_not_known_public_is_masked_with_the_rest(tmp_path, card, mo
     assert "/home/someone" not in text
 
 
-def test_the_hub_reader_names_a_card_public_only_when_it_read_it_without_credentials(tmp_path, monkeypatch):
+@pytest.mark.parametrize("info,public", [({"private": False, "gated": False}, True),
+                                         ({"private": True, "gated": False}, False),
+                                         ({"private": False, "gated": "auto"}, False),
+                                         (None, False)])
+def test_the_hub_reader_names_a_card_public_only_when_the_hub_answers_anyone(tmp_path, monkeypatch, info, public):
+    """PR #608 review rounds 1 and 2: the README is public only when the hub answers the repository's metadata with
+    no credentials and names it neither private nor gated, whatever the local cache holds."""
+    import types
+
     import huggingface_hub
 
     readme = tmp_path / "README.md"
     readme.write_text("# Card\n", encoding="utf-8")
-    calls = []
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **kw: str(readme))
+    asked = []
 
-    def download(repo_id, filename, revision=None, token=None):
-        calls.append(token)
-        if token is False and repo_id == "org/private":
-            raise OSError("401")
-        return str(readme)
+    class Api:
+        def model_info(self, repo_id, revision=None, token=None):
+            asked.append(token)
+            if info is None:
+                raise OSError("401")
+            return types.SimpleNamespace(**info)
 
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
-    public = hub_card.base_card_from_hub("org/public", "a" * 40)
-    assert isinstance(public, hub_card.PublicCard) and calls == [False]
-    calls.clear()
-    private = hub_card.base_card_from_hub("org/private", "a" * 40)
-    assert private == "# Card\n" and not isinstance(private, hub_card.PublicCard) and calls == [False, None]
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    card = hub_card.base_card_from_hub("org/model", "a" * 40)
+    assert card == "# Card\n" and isinstance(card, hub_card.PublicCard) is public
+    assert asked == [False]
 
 
 def test_a_special_token_closing_tag_is_not_read_as_a_local_path():
