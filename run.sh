@@ -439,25 +439,23 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("src").resolve()))
 import yaml
-from ablator.report import criteria, decision_fields
+from ablator.report import artifact_on_disk, criteria, section_decision
 run = Path(sys.argv[1])
 manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8")) or {}
-crit = criteria(manifest)
-# criteria() answers with the metric key, not the section name, so the pass has to be read with the name the
-# criterion is stored under (issue #102, PR #104 review round 1).
-METRIC = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
+# The criteria and the decision are read the way the summary reads them, seed spread included, so the decision that
+# stops the run is the one the report prints (issue #585, review round 2).
+crit = criteria(manifest, None, artifact_on_disk(run))
 lines, failed = [], False
-for name, metric in METRIC.items():
+for name in ("refusal", "overrefusal", "divergence"):
     path = run / "eval" / f"{name}.json"
     if not path.exists():
         continue
     data = json.loads(path.read_text(encoding="utf-8"))
-    payload = data.get("edited") or {} if name == "overrefusal" else data
-    d = decision_fields(payload, crit.get(metric))
+    d = section_decision(run, name, data, crit)
     if not d:
         continue
     lines.append(f"{name} pass={d.get('pass_decided')} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
-    if crit.get(metric) is not None and not d.get("pass_decided"):
+    if d.get("criterion") is not None and not d.get("pass_decided"):
         failed = True
 print("; ".join(lines) or "nothing recorded a criterion")
 sys.exit(1 if failed else 0)
