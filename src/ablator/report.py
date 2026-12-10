@@ -7,6 +7,7 @@ Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -412,7 +413,11 @@ def criterion_key(section: str, rate_key: str | None) -> str | None:
     rate the section carries, so a section whose criterion is not a rate keeps the field it carries, as before.
     """
     named = CRITERION_BY_SECTION.get(section)
-    return named if named is not None and named.endswith("_rate") else rate_key
+    if named is not None and (named.endswith("_rate") or rate_key is None):
+        # A section that carries no rate is read against its own budget, the KL budget for the divergence section
+        # (issue #570); `decision_fields` reads that one on the point estimate, not on an interval.
+        return named
+    return rate_key
 
 
 def criteria(manifest: dict, arm: str | None = None, artifact_present: bool | None = None) -> dict[str, float]:
@@ -873,6 +878,36 @@ def _claim_sides(manifest: dict, arm: str | None = None, evals: dict | None = No
     return {"necessity": necessity_entry, "sufficiency": suff_entry}
 
 
+# The sections whose criterion is a budget on a value that is not a rate (issue #570).
+BUDGET_METRICS = ("first_token_kl",)
+
+
+def budget_decision(payload: dict, criterion: float, counts: dict | None = None) -> dict:
+    """The pass for a section whose criterion bounds a value that is not a rate, read on the point estimate (issue
+    #570).
+
+    The KL budget bounds a mean divergence, not a share of items, so no Wilson interval is drawn on it: the value
+    the eval measured is put against the budget the run named, and the record says so. A value the record put as
+    missing or not finite is not read as under the budget. A section that carries none of these values answers
+    nothing, so the rate path decides it as before.
+    """
+    metric = next((key for key in BUDGET_METRICS if key in payload), None)
+    if metric is None:
+        return {}
+    value = payload[metric]
+    n = (counts or {}).get("judged_n") or next(iter((counts or {}).values()), None)
+    d = {"n": n, "rate_read": metric, "criterion": round(float(criterion), 4),
+         "interval_read_as": f"no interval: {metric} is not a rate the sampling bound can be computed on"}
+    readable = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+    d["measured"] = float(value) if readable else None
+    d["pass_at_point"] = bool(readable and float(value) <= float(criterion))
+    d["pass_decided"] = d["pass_at_point"]
+    d["pass_decided_by"] = (f"the point estimate of {metric} against the budget the run named, since the value is "
+                            "not a rate" if readable else
+                            f"nothing: the record put no finite {metric}, so the budget is not read as held")
+    return d
+
+
 def decision_fields(payload: dict, criterion: float | None = None,
                     seed_values: list[float] | None = None, conditions: dict | None = None) -> dict:
     """The interval and the decision floor for one eval section (docs/evaluation.md 7-A-5).
@@ -898,6 +933,10 @@ def decision_fields(payload: dict, criterion: float | None = None,
               if isinstance(v, int) and not isinstance(v, bool) and v > 0
               and (k.endswith("_n") or k == "n")}
     rate_key = _rate_key(payload)
+    if rate_key is None and criterion is not None:
+        budget = budget_decision(payload, criterion, counts)
+        if budget:
+            return budget
     if not counts or rate_key is None:
         return {}
     # The interval has to be on the denominator the rate was measured on. A section that records
@@ -1283,7 +1322,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 pool = seed_pool(run_dir, key, _rate_key(payload))
                 d = decision_fields(payload, crit.get(criterion_key(key, _rate_key(payload))), pool["values"],
                                     pool["conditions"])
-                if d:
+                if d and "interval_95" not in d:
+                    # A budget on a value that is not a rate is read on the point estimate (issue #570).
+                    row += (f" [{d['interval_read_as']}] pass criterion {d['criterion']}: decided "
+                            f"{d['pass_decided']}, decided by {d['pass_decided_by']}")
+                elif d:
                     row += (f" [Wilson 95% {d['interval_95'][0]:.4f}-{d['interval_95'][1]:.4f}, "
                             f"n={d['n']}, 2 SE floor {d['two_se_floor']:.4f} (docs/evaluation.md 7-A-5)]")
                     seed_line = _seed_line(d)
