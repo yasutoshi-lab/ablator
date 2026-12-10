@@ -194,3 +194,23 @@ def test_aliases_are_compared_as_the_budget_reads_them():
     tokens = ["max_gen_toks=0x400,max_new_tokens=1024"]
     assert generation_budget(tokens[0]) == 1024
     assert hand_cap_to_backend(tokens, "hf") == ["max_gen_toks=0x400,max_gen_toks=1024"]
+
+
+@pytest.mark.parametrize("backend,cap", [("anthropic-chat-completions", 512), ("anthropic-completions", 512),
+                                         ("litellm", 1024), ("local-chat-completions", 1024), ("hf", 512)])
+def test_the_cap_is_read_by_the_keys_each_backend_reads(backend, cap):
+    from ablator.config import read_cap
+
+    assert read_cap({"max_gen_toks": 512, "max_tokens": 1024}, backend) == cap
+
+
+@pytest.mark.parametrize("backend,greedy", [("azure-openai-chat-completions", None), ("openai-chat-completions", None),
+                                            ("openai-completions", True), ("anthropic-chat", True),
+                                            ("sglang", True), ("hf", True)])
+def test_greedy_is_not_read_where_the_backend_sets_the_temperature(backend, greedy):
+    from ablator.config import greedy_from
+
+    assert greedy_from({"temperature": 0, "max_gen_toks": 1024}, backend, complete=True) is greedy
+    # A backend whose rule is not read here is read by what the config names alone.
+    if backend == "sglang":
+        assert greedy_from({"max_gen_toks": 1024}, backend, complete=True) is None

@@ -185,20 +185,40 @@ def generation_budget(gen_kwargs: str) -> int | None:
 # are named (lm-eval 0.4.13, `lm_eval/models/utils.py`): the Hugging Face and vLLM backends read them this way (issue
 # #575).
 BUDGET_KEYS = ("max_gen_toks", "max_new_tokens", "max_tokens", "max_completion_tokens")
-# The API backends (`local-completions`, `local-chat-completions`, `openai-*`) read `max_tokens`, then
-# `max_gen_toks`, and nothing else; they drop `do_sample` and sample at any temperature above 0, which they default to
-# 0 (lm-eval 0.4.13, `lm_eval/models/openai_completions.py`; PR #628 review round 4).
+# The backends are named by what lm-eval 0.4.13 registers, and each family reads the config its own way
+# (`lm_eval/models/`; PR #628 review rounds 4 and 16). The OpenAI-style API backends, LiteLLM's among them, read
+# `max_tokens`, then `max_gen_toks`, and nothing else; the Anthropic ones read `max_gen_toks` alone. Both drop
+# `do_sample` and send a temperature of 0 when the config names none.
+OPENAI_STYLE_BACKENDS = frozenset({"local-completions", "local-chat-completions", "openai-completions",
+                                   "openai-chat-completions", "azure-openai-chat-completions", "litellm",
+                                   "litellm-chat", "litellm-chat-completions"})
+ANTHROPIC_BACKENDS = frozenset({"anthropic-completions", "anthropic-chat", "anthropic-chat-completions"})
+# The OpenAI chat backend, and the Azure one built on it, send a temperature of 1 to the reasoning models whatever the
+# config names, so the config does not say what the request decoded with (PR #628 review rounds 5 and 16).
+TEMPERATURE_SET_BY_BACKEND = frozenset({"openai-chat-completions", "azure-openai-chat-completions"})
 API_BUDGET_KEYS = ("max_tokens", "max_gen_toks")
 
 
 def api_backend(backend: str | None) -> bool:
-    """Whether the lm-eval backend is one of its API backends, which read the generation config their own way."""
-    return "completions" in str(backend or "")
+    """Whether the lm-eval backend is one of its API backends, which drop `do_sample` and read the cap their own way."""
+    return str(backend or "") in OPENAI_STYLE_BACKENDS | ANTHROPIC_BACKENDS
+
+
+def _hf_backend(backend: str | None) -> bool:
+    return str(backend or "").startswith(("hf", "huggingface"))
+
+
+def _vllm_backend(backend: str | None) -> bool:
+    return str(backend or "").startswith("vllm")
 
 
 def cap_keys(backend: str | None) -> tuple[str, ...]:
     """The keys the backend reads the cap from, in the order it keeps one by."""
-    return API_BUDGET_KEYS if api_backend(backend) else BUDGET_KEYS
+    if str(backend or "") in OPENAI_STYLE_BACKENDS:
+        return API_BUDGET_KEYS
+    if str(backend or "") in ANTHROPIC_BACKENDS:
+        return ("max_gen_toks",)
+    return BUDGET_KEYS
 
 
 def read_cap(gen: dict, backend: str | None) -> Any:
@@ -213,37 +233,37 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
     or `do_sample` named false is greedy, either named otherwise samples, and neither named is not known.
 
     For an lm-eval backend the rule is the one the harness applies (lm-eval 0.4.13). The API backends drop `do_sample`
-    and sample at any temperature above 0. The other backends sample when `do_sample` is true, decode greedily when it
-    is false, and set it from the temperature when it is not named. A temperature not named is 0 to the harness and to
-    the API backends, while vLLM, handed none, samples at its own default. The config the CLI named is
-    merged into the task's own, so a config read from the CLI alone is not known to be
-    either; `complete` says the config is the merged one the task ran under (PR #628 review rounds 3 and 4).
+    and sample at any temperature above 0. The Hugging Face backends sample when `do_sample` is true, decode greedily
+    when it is false, and set it from the temperature when it is not named. vLLM decodes by the temperature, which
+    `do_sample` named false sets to 0. A temperature not named is 0 to the Hugging Face and API backends, while vLLM,
+    handed none, samples at its own default. A backend whose rule is not read here is read by what the config names
+    alone, as an endpoint's config is. The
+    config the CLI named is merged into the task's own, so a config read from the CLI alone is not known to be
+    either; `complete` says the config is the merged one the task ran under (PR #628 review rounds 3, 4 and 16).
     """
-    if backend is None:
+    api, hf, vllm = api_backend(backend), _hf_backend(backend), _vllm_backend(backend)
+    if backend is None or not (api or hf or vllm or str(backend) in TEMPERATURE_SET_BY_BACKEND):
         if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
             return True
         if gen.get("temperature") is not None or gen.get("do_sample") is not None:
             return False
         return None
-    if str(backend).startswith("openai-"):
-        # lm-eval sets the temperature itself for some hosted models (it sends 1 to the reasoning ones), so the config
-        # does not say what the request decoded with (PR #628 review round 5).
+    if str(backend) in TEMPERATURE_SET_BY_BACKEND:
         return None
     temperature = gen.get("temperature")
     # `do_sample` named false sets the temperature to 0 before vLLM drops `do_sample`; the API backends drop it
     # without reading it (PR #628 review rounds 5 and 7).
-    if not api_backend(backend) and gen.get("do_sample") is False:
+    if not api and gen.get("do_sample") is False:
         return True
     # vLLM decodes by the temperature alone, so `do_sample` named true samples only on the Hugging Face backend.
-    if not (api_backend(backend) or str(backend).startswith("vllm")) and gen.get("do_sample") is True:
+    if hf and gen.get("do_sample") is True:
         return False
     if temperature is None:
         # The harness names no temperature when the config names none, and vLLM then samples at its own default
-        # (`SamplingParams` takes 1.0), so only the Hugging Face backend's greedy default reads as greedy here (PR
-        # #628 review round 12).
+        # (`SamplingParams` takes 1.0) (PR #628 review round 12).
         if not complete:
             return None
-        return not str(backend).startswith("vllm")
+        return not vllm
     return temperature in (0, 0.0)
 
 
