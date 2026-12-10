@@ -779,20 +779,26 @@ def test_a_base_card_not_known_public_is_masked_with_the_rest(tmp_path, card, mo
     assert "/home/someone" not in text
 
 
-@pytest.mark.parametrize("info,public", [({"private": False, "gated": False}, True),
-                                         ({"private": True, "gated": False}, False),
-                                         ({"private": False, "gated": "auto"}, False),
+@pytest.mark.parametrize("info,public", [({"private": False, "gated": False, "sha": "b" * 40}, True),
+                                         ({"private": True, "gated": False, "sha": "b" * 40}, False),
+                                         ({"private": False, "gated": "auto", "sha": "b" * 40}, False),
                                          (None, False)])
 def test_the_hub_reader_names_a_card_public_only_when_the_hub_answers_anyone(tmp_path, monkeypatch, info, public):
-    """PR #608 review rounds 1 and 2: the README is public only when the hub answers the repository's metadata with
-    no credentials and names it neither private nor gated, whatever the local cache holds."""
+    """PR #608 review rounds 1, 2 and 5: the README is public only when the hub answers the repository's metadata
+    with no credentials and names it neither private nor gated, whatever the local cache holds."""
     import types
 
     import huggingface_hub
 
     readme = tmp_path / "README.md"
     readme.write_text("# Card\n", encoding="utf-8")
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda **kw: str(readme))
+    read_at = []
+
+    def download(repo_id, filename, revision=None):
+        read_at.append(revision)
+        return str(readme)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     asked = []
 
     class Api:
@@ -803,9 +809,12 @@ def test_the_hub_reader_names_a_card_public_only_when_the_hub_answers_anyone(tmp
             return types.SimpleNamespace(**info)
 
     monkeypatch.setattr(huggingface_hub, "HfApi", Api)
-    card = hub_card.base_card_from_hub("org/model", "a" * 40)
+    card = hub_card.base_card_from_hub("org/model", "main")
     assert card == "# Card\n" and isinstance(card, hub_card.PublicCard) is public
     assert asked == [False]
+    # A public README is read at the commit the public answer named, not at the ref the cache may hold another
+    # commit under (PR #608 review round 5).
+    assert read_at == (["b" * 40] if public else ["main"])
 
 
 def test_a_special_token_closing_tag_is_not_read_as_a_local_path():

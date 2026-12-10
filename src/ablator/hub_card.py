@@ -728,38 +728,44 @@ def is_hub_id(base: str | None) -> bool:
     return isinstance(base, str) and bool(HUB_ID.match(base)) and not Path(base).exists()
 
 
-def hub_serves_to_anyone(base: str, revision: str | None) -> bool:
-    """Whether the hub answers the repository's metadata with no credentials, and names it neither private nor gated.
+def public_commit(base: str, revision: str | None) -> str | None:
+    """The commit the hub names for the revision when it answers the repository's metadata with no credentials and
+    names it neither private nor gated, or None.
 
     The question goes to the hub, not to the local cache: a download with no token can hand back a private README
-    the cache already holds (PR #608 review round 2). A gated repository is not read as public, so its README is
-    masked as before.
+    the cache already holds (PR #608 review round 2). The README is then read at this commit, so the text the card
+    puts is the one the public answer named, not a cached one from another commit (PR #608 review round 5). A gated
+    repository is not read as public, so its README is masked as before.
     """
     try:
         from huggingface_hub import HfApi
 
         info = HfApi().model_info(base, revision=revision, token=False)
     except Exception:  # noqa: BLE001 - any answer short of public metadata is not read as public
-        return False
-    return getattr(info, "private", None) is False and not getattr(info, "gated", None)
+        return None
+    sha = getattr(info, "sha", None)
+    if getattr(info, "private", None) is not False or getattr(info, "gated", None) or not isinstance(sha, str):
+        return None
+    return sha
 
 
 def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
     """The base's README.md as the hub serves it at the commit the run read, or None when it cannot be read.
 
-    A README of a repository the hub serves to anyone is a `PublicCard`; any other README is returned as plain text,
-    which the card masks (PR #608 review rounds 1 and 2).
+    A README read at the commit a public answer named is a `PublicCard`; any other README is returned as plain text,
+    which the card masks (PR #608 review rounds 1, 2 and 5).
     """
     if not is_hub_id(base):
         return None
-    try:
-        from huggingface_hub import hf_hub_download
+    from huggingface_hub import hf_hub_download
 
-        path = hf_hub_download(repo_id=base, filename="README.md", revision=revision)
+    commit = public_commit(base, revision)
+    try:
+        path = hf_hub_download(repo_id=base, filename="README.md", revision=commit or revision)
         text = Path(path).read_text(encoding="utf-8")
     except Exception:  # noqa: BLE001 - any answer short of the file means the card is not carried
         return None
-    return PublicCard(text) if hub_serves_to_anyone(base, revision) else text
+    return PublicCard(text) if commit else text
 
 
 BaseCardReader = Callable[[str | None, str | None], str | None]
