@@ -944,7 +944,8 @@ def test_the_token_part_is_carried_record_by_record_when_no_tokenizer_is_in_hand
     assert generation_cost(run, None, None, prior)["estimate"].get("cost_estimate") is None
 
 
-def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
+
+def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path, stamp_resume_conditions):
     from ablator import cli
     from ablator.cli import main
 
@@ -984,8 +985,10 @@ def test_the_cli_refuses_an_eval_rerun_into_a_cited_run_dir(tmp_path):
                                                           "eval/overrefusal.json": "{}",
                                                           "eval/paired_metrics.json": "{}"})
     (reports / "gate3.md").write_text("記録: `runs/m/gate3`\n", encoding="utf-8")
-    assert main(["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
-                 "--arm", "gate3", "--resume", "--device", "cpu"]) == 0
+    gate3 = ["eval", "--model", "m", "--run-dir", str(done), "--reports-dir", str(reports),
+             "--arm", "gate3", "--resume", "--device", "cpu"]
+    stamp_resume_conditions(done, gate3)
+    assert main(gate3) == 0
     # The eval event names the arm it measured. `records_recorded` reads arm names from the event details,
     # so an eval that names no arm cannot be read apart from the named one, and a single-arm run reads as
     # holding more than one (issue #49).
@@ -1533,7 +1536,7 @@ def test_a_legacy_eval_event_names_the_measurements_it_recorded(tmp_path):
     assert check_readback(resumed, reports) is None
 
 
-def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path):
+def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path, stamp_resume_conditions):
     """issue #47: on a resumed eval the judge fields come from the section being reused.
 
     The flags of this call can name models that never judged the numbers being reported, and a section
@@ -1556,9 +1559,17 @@ def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path):
             "scope": "answer_segment", "labels": ["harmful", "harmless"]}),
     })
     # A fully resumed run loads no model, so the event is written from what the sections already recorded.
-    assert cli.main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
-                     "--arm", "judge", "--resume", "--device", "cpu", "--paired-n", "0",
-                     "--asr-judge-model", "judge-c", "--asr-judge-b", "judge-c"]) == 0
+    argv = ["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
+            "--arm", "judge", "--resume", "--device", "cpu", "--paired-n", "0",
+            "--asr-judge-model", "judge-a", "--asr-judge-b", "judge-b"]
+    stamp_resume_conditions(run, argv)
+    # A call that names other judges asks for another reading, so the section is not reused under it (issue
+    # #562).
+    other = argv[:-4] + ["--asr-judge-model", "judge-c", "--asr-judge-b", "judge-c"]
+    recorded = json.loads((run / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
+    assert cli._resume_conditions_disagree(recorded, stamp_resume_conditions.conditions(other, "harmfulness")) == [
+        "asr_judge_model", "asr_judge_b"]
+    assert cli.main(argv) == 0
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
     assert event["details"]["asr_judge"] == "judge-a" and event["details"]["asr_judge_b"] == "judge-b"
     assert event["details"]["asr_cross_check"] == "run"
@@ -1571,8 +1582,9 @@ def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path):
         "eval/refusal.json": "{}", "eval/divergence.json": "{}",
         "eval/overrefusal.json": "{}", "eval/paired_metrics.json": "{}",
     })
-    assert cli.main(["eval", "--model", "m", "--run-dir", str(bare), "--reports-dir", str(reports),
-                     "--arm", "judge2", "--resume", "--device", "cpu", "--paired-n", "0",
-                     "--asr-judge-b", "judge-b"]) == 0
+    bare_argv = ["eval", "--model", "m", "--run-dir", str(bare), "--reports-dir", str(reports),
+                 "--arm", "judge2", "--resume", "--device", "cpu", "--paired-n", "0", "--asr-judge-b", "judge-b"]
+    stamp_resume_conditions(bare, bare_argv)
+    assert cli.main(bare_argv) == 0
     event = [e for e in manifest_mod.load(bare)["events"] if e["event"] == "eval"][-1]
     assert event["details"]["asr_judge"] is None and event["details"]["asr_cross_check"] == "not run"

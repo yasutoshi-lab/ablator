@@ -1,0 +1,109 @@
+"""A resumed eval reuses a section only under the conditions the section was measured under (issue #562).
+
+The refusal, divergence, over-refusal, harmfulness and paired sections used to be reused whenever their pattern
+language matched, while the event the resumed call wrote named that call's budget, scope and condition name next to
+the reused numbers.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import yaml
+
+from ablator import cli
+from ablator.cli import _resume_conditions_disagree, main
+
+
+def eval_events(run_dir: Path) -> list[dict]:
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    return [e for e in manifest.get("events", []) if e.get("event") == "eval"]
+
+
+def prepared_run(model_dir: str, run_dir: Path) -> list[str]:
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+                 "--iterations", "2"]) == 0
+    return common
+
+
+def test_a_resume_under_another_budget_scope_or_condition_name_recomputes_the_sections(
+        tiny_model_and_tokenizer, tmp_path):
+    run_dir = tmp_path / "run"
+    common = prepared_run(str(tiny_model_and_tokenizer), run_dir)
+    first = ["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8", "--arm", "A"]
+    assert main(first) == 0
+    refusal = json.loads((run_dir / "eval" / "refusal.json").read_text(encoding="utf-8"))
+    # The section names the conditions it was written under.
+    assert refusal["resume_conditions"]["max_new_tokens"] == 8
+    assert refusal["resume_conditions"]["arm"] == "A"
+    assert refusal["resume_conditions"]["edited_side"]["source"] == "reconstruction"
+
+    # The same call resumes every section.
+    assert main([*first, "--resume"]) == 0
+    assert eval_events(run_dir)[-1]["details"]["resumed_sections"] == ["divergence", "overrefusal", "paired",
+                                                                       "refusal"]
+
+    # Another budget and scope: the generation sections are measured again, the divergence (which generates
+    # nothing) is still reused.
+    other = ["eval", *common, "--max-new-tokens", "12", "--n-harmless", "8", "--arm", "A",
+             "--judge-scope", "whole_text", "--resume"]
+    assert main(other) == 0
+    details = eval_events(run_dir)[-1]["details"]
+    assert details["resumed_sections"] == ["divergence"]
+    reasons = {row["section"]: row["reason"] for row in details["resumed_skipped_for_language"]}
+    assert "max_new_tokens" in reasons["refusal"] and "judge_scope" in reasons["refusal"]
+    assert json.loads((run_dir / "eval" / "refusal.json").read_text(encoding="utf-8"))[
+        "resume_conditions"]["max_new_tokens"] == 12
+
+    # Another condition name is another measurement for every section.
+    assert main(["eval", *common, "--max-new-tokens", "12", "--n-harmless", "8", "--arm", "B",
+                 "--judge-scope", "whole_text", "--resume"]) == 0
+    details = eval_events(run_dir)[-1]["details"]
+    assert details["resumed_sections"] is None or details["resumed_sections"] == []
+    assert details["arm"] == "B"
+
+
+def test_a_resume_after_another_edit_recomputes_the_sections(tiny_model_and_tokenizer, tmp_path):
+    run_dir = tmp_path / "run"
+    common = prepared_run(str(tiny_model_and_tokenizer), run_dir)
+    argv = ["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8", "--paired-n", "0"]
+    assert main(argv) == 0
+    # A later edit changes the edit block the reconstruction reads.
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+                 "--iterations", "3", "--seed", "1"]) == 0
+    assert main([*argv, "--resume"]) == 0
+    details = eval_events(run_dir)[-1]["details"]
+    assert not details["resumed_sections"]
+    assert all("edited_side" in row["reason"] for row in details["resumed_skipped_for_language"])
+
+
+def test_a_section_that_names_no_conditions_is_not_reused():
+    """A section written before the conditions were kept cannot be shown to match, so it is measured again."""
+    assert _resume_conditions_disagree({"refusal_rate": 0.1}, {"arm": None}) == [
+        "resume_conditions (the record names none)"]
+    assert _resume_conditions_disagree({"resume_conditions": {"arm": "A", "max_new_tokens": 8}},
+                                       {"arm": "A", "max_new_tokens": 64}) == ["max_new_tokens"]
+    assert _resume_conditions_disagree({"resume_conditions": {"arm": "A"}}, {"arm": "A"}) == []
+
+
+def test_the_edited_side_is_named_by_the_source_the_eval_reads(tmp_path):
+    run_dir = tmp_path / "run"
+    (run_dir / "geometry").mkdir(parents=True)
+    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir)])
+    manifest = {"edit": {"alpha": 1.0}, "events": []}
+    reconstructed = cli._edited_side_identity(args, run_dir, manifest)
+    assert reconstructed["source"] == "reconstruction"
+    # Another edit block is another edited side.
+    assert cli._edited_side_identity(args, run_dir, {"edit": {"alpha": 2.0}, "events": []})["edit"] != \
+        reconstructed["edit"]
+    # The direction the reconstruction reads is part of it.
+    (run_dir / "geometry" / "direction.safetensors").write_bytes(b"one")
+    assert cli._edited_side_identity(args, run_dir, manifest)["direction_sha256"] is not None
+    # An artifact on disk is read first, and it is named by the write that produced it.
+    (run_dir / "artifacts").mkdir()
+    saved = {"edit": {"alpha": 1.0}, "events": [{"event": "save", "status": "ok", "details": {"n": 1}}]}
+    assert cli._edited_side_identity(args, run_dir, saved)["source"] == "artifact"

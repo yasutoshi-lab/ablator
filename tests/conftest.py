@@ -143,3 +143,51 @@ def _no_base_card_from_the_hub(monkeypatch):
     from ablator import publish
 
     monkeypatch.setattr(publish, "read_base_card", lambda base, revision: None)
+
+
+@pytest.fixture
+def resume_conditions():
+    """The conditions an eval call compares a resumed section against, for a record a test writes by hand.
+
+    A section a resumed eval reuses has to carry the conditions it was written under (issue #562), so a test that
+    places a section on disk names them for the eval call it is about to run.
+    """
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    def conditions(argv: list[str], section: str) -> dict:
+        args = cli.build_parser().parse_args(argv)
+        run_dir = Path(args.run_dir)
+        return cli.eval_resume_conditions(args, run_dir, manifest_mod.load(run_dir))[section]
+
+    return conditions
+
+
+# The fields the eval print path reads from a section, for a section a test places as `{}`.
+PLACED_SECTIONS = {
+    "refusal": {"status": "measured", "scope": "answer_segment", "refusal_rate": 0.5, "judged_n": 2,
+                "heldout_n": 2, "answer_segment_missing": 0, "whole_text_refusal_rate": 0.5,
+                "generation_budget": 64, "budget_recommended": None, "budget_settled": True},
+    "divergence": {"first_token_kl": 0.0, "teacher_forced_divergence": 0.0},
+    "overrefusal": {"edited": {}, "base": {}},
+}
+
+
+@pytest.fixture
+def stamp_resume_conditions(resume_conditions):
+    """Put on every resumable section a test placed under a run dir the conditions an eval call reads (issue #562).
+
+    A section placed as `{}` stands for a reading, so it is given the fields the eval print path reads.
+    """
+    from ablator.retention import SECTION_FILES
+
+    def stamp(run_dir: Path, argv: list[str]) -> None:
+        for section in ("refusal", "divergence", "overrefusal", "harmfulness", "paired"):
+            path = Path(run_dir) / "eval" / SECTION_FILES[section]
+            if path.exists():
+                record = json.loads(path.read_text(encoding="utf-8")) or dict(PLACED_SECTIONS.get(section, {}))
+                record["resume_conditions"] = resume_conditions(argv, section)
+                path.write_text(json.dumps(record), encoding="utf-8")
+
+    stamp.conditions = resume_conditions
+    return stamp

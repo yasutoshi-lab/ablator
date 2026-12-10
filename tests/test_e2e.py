@@ -780,7 +780,11 @@ def test_eval_resume_reuses_existing_outputs(tiny_model_and_tokenizer, tmp_path,
     assert main(eval_args) == 0
 
     eval_dir = run_dir / "eval"
-    sentinel = {"first_token_kl": 111.0, "teacher_forced_divergence": 222.0}
+    # The sentinel keeps the conditions the section was written under, so it is the record a resume reads back
+    # (issue #562).
+    written = json.loads((eval_dir / "divergence.json").read_text(encoding="utf-8"))
+    sentinel = {"first_token_kl": 111.0, "teacher_forced_divergence": 222.0,
+                "resume_conditions": written["resume_conditions"]}
     (eval_dir / "divergence.json").write_text(json.dumps(sentinel), encoding="utf-8")
 
     # A fully-resumed eval reuses every section and must not load the model at all.

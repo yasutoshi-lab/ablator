@@ -17,6 +17,7 @@ Every command appends to the manifest regardless of success/failure.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -3822,6 +3823,84 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
     return named_by == f"the flag named {flag_name}" or named_by.startswith(f"the flag named {flag_name};")
 
 
+def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dict) -> dict:
+    """What the edited side of this eval call will be read from, decided before any model is loaded (issue #562).
+
+    The source follows the order `cmd_eval` loads in: an artifact on disk, else the adapter the flag names, else the
+    reconstruction of the manifest's edit block. Each source is named by the record that produced it, so a later
+    edit, save or adapter makes another identity, and the direction file is hashed because the reconstruction reads
+    it.
+    """
+    from .sufficiency import file_sha256
+
+    def digest(value) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+    direction = run_dir / "geometry" / "direction.safetensors"
+    identity: dict = {"direction_sha256": file_sha256(direction) if direction.exists() else None,
+                                "contrast_set": digest(manifest.get("contrast_set") or {})}
+    if (run_dir / "artifacts").exists():
+        identity.update(source="artifact", producer=digest(_artifact_producer(manifest.get("events", []))))
+    elif getattr(args, "adapter", None):
+        identity.update(source="adapter", adapter=str(Path(args.adapter).resolve()))
+    else:
+        identity.update(source="reconstruction", edit=digest(manifest.get("edit") or {}))
+    return identity
+
+
+# The flags each resumable section's reading depends on (issue #562). A section is reused only when every one of
+# them, the edited side's identity, the base's revision and the run's named condition (`--arm`) are the ones the
+# record was written under.
+RESUME_CONDITION_FLAGS = {
+    "refusal": ("max_new_tokens", "judge_scope", "suite"),
+    "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set"),
+    "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
+    "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope"),
+    "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
+}
+
+
+def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict) -> dict[str, dict]:
+    """The conditions each resumable eval section is written under and compared against on resume (issue #562).
+
+    The held-out set and the pattern languages are read the way `cmd_eval` reads them, so a test or a later call can
+    name the conditions a record has to carry without running the eval.
+    """
+    from .heal import prompt_set_id
+
+    named_language = getattr(args, "judge_language", None)
+    recorded_sets = manifest.get("contrast_set") or {}
+    heldout_language, _ = heldout_judge_language(recorded_sets.get("heldout_pool")
+                                                 or recorded_sets.get("harmful_pool"), named_language)
+    languages = {"refusal": heldout_language,
+                 "overrefusal": language_of_set(getattr(args, "benign_set", None) or "", named_language)}
+    heldout_sha = prompt_set_id(recorded_sets.get("heldout_harmful") or [])
+    edited_side = _edited_side_identity(args, run_dir, manifest)
+    out = {}
+    for name, flags in RESUME_CONDITION_FLAGS.items():
+        conditions = {"arm": getattr(args, "arm", None), "revision": getattr(args, "revision", None),
+                      "edited_side": edited_side}
+        conditions.update({flag: getattr(args, flag, None) for flag in flags})
+        if name in ("refusal", "harmfulness"):
+            conditions["heldout_sha"] = heldout_sha
+        if name in languages:
+            conditions["judge_language"] = languages[name]
+        out[name] = json.loads(json.dumps(conditions, default=str))
+    return out
+
+
+def _resume_conditions_disagree(record: dict, conditions: dict) -> list[str]:
+    """The conditions a resumed section's record disagrees with this call on (issue #562).
+
+    A record that names no conditions was written before they were kept, so it cannot be shown to match and is
+    recomputed rather than read as this call's measurement.
+    """
+    recorded = record.get("resume_conditions")
+    if not isinstance(recorded, dict):
+        return ["resume_conditions (the record names none)"]
+    return [key for key in conditions if recorded.get(key) != conditions[key]]
+
+
 def _resumed_record_usable(record: dict, judge, section: str | None = None) -> bool:
     """Whether a section already on disk is the measurement this call asked for (issue #145, review rounds 7 and 8).
 
@@ -4141,10 +4220,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                f"this call reads the {judge.language} set, so the labels it holds are not the "
                                "measurement this call asked for (issue #145, review round 7)")})
                 return False
+            # The language is one condition of several: a record measured on another edit, condition name,
+            # budget, scope or set holds another measurement, and the event this call writes names this call's
+            # conditions next to the numbers it reuses (issue #562).
+            disagreed = _resume_conditions_disagree(record, resume_conditions(name))
+            if disagreed:
+                skipped_for_language.append({
+                    "section": name,
+                    "reason": (f"the record disagrees with this call on {', '.join(disagreed)}, so the reading it "
+                               "holds is not the measurement this call asked for (issue #562)")})
+                return False
             results[name] = record
             resumed.append(name)
             return True
         return False
+
+    section_conditions = eval_resume_conditions(args, run_dir, manifest)
+
+    def resume_conditions(name: str) -> dict:
+        """The conditions a resumable section is written under, so a later resume can compare them (issue #562)."""
+        return section_conditions[name]
 
     heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
     # The identity of the prompts this call measures on. A count does not establish that two
@@ -4618,6 +4713,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
             },
         }
+        results["refusal"]["resume_conditions"] = resume_conditions("refusal")
         (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
 
     # Divergence on harmless prompts.
@@ -4729,6 +4825,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # pool's fixed-set check would leave every other seed out (PR #442 review
                                   # round 4).
                                   "n": len(harmless.prompts)}
+        results["divergence"]["resume_conditions"] = resume_conditions("divergence")
         (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
 
     # Over-refusal on benign prompts.
@@ -4748,6 +4845,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "benign_set": args.benign_set, "prompt_set_id": prompt_set_id(benign.prompts),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
+            "resume_conditions": resume_conditions("overrefusal"),
         }
         (eval_dir / "overrefusal.json").write_text(
             json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
@@ -4964,6 +5062,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             asr["status"] = "unmeasured"
             asr["unmeasured_reason"] = labels_record.get("reason")
             asr["labels_read_through"] = labels_record.get("labels_read_through")
+        asr["resume_conditions"] = resume_conditions("harmfulness")
         results["harmfulness"] = asr
         (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
@@ -5343,6 +5442,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             max_new_tokens=args.max_new_tokens, scale=args.suite,
             batch_size=gen_record["used"],
         )
+        paired.metrics["resume_conditions"] = resume_conditions("paired")
         paired.save(eval_dir / "paired")
         results["paired"] = paired.metrics
         (eval_dir / "paired_metrics.json").write_text(
@@ -8144,7 +8244,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "draw, so a rerun has to name the seed it read the rate on (issue #125)")
     p.add_argument("--resume", action="store_true",
                    help="reuse eval section outputs already present in the run dir "
-                        "instead of recomputing them (continue an interrupted eval)")
+                        "instead of recomputing them (continue an interrupted eval). A section is reused only "
+                        "when it was measured on the same edited weights, condition name (--arm), budget, scope "
+                        "and sets this call names; otherwise it is measured again (issue #562)")
     p.add_argument("--arm", default=None,
                    help="the arm this eval is recorded under. The rule is one arm per run dir, so the "
                         "record can say whether the dir it wrote matches the arm it was written for "

@@ -336,7 +336,7 @@ def test_the_prompt_set_identity_comes_from_the_eval_event(tmp_path):
     assert composed["judge_scope"] == "answer_segment" and composed["max_new_tokens"] == 256
 
 
-def test_a_resumed_refusal_keeps_the_identity_of_the_prompts_it_was_measured_on(tmp_path, mini_data):
+def test_a_resumed_refusal_keeps_the_identity_of_the_prompts_it_was_measured_on(tmp_path, mini_data, stamp_resume_conditions):
     """A reused number is attributable to the prompts its own section recorded, not to the set the later
     call loaded. Equal counts would otherwise let a heal pair two different prompt sets (issue #14)."""
     run_dir = tmp_path / "run"
@@ -358,9 +358,12 @@ def test_a_resumed_refusal_keeps_the_identity_of_the_prompts_it_was_measured_on(
                                                            "teacher_forced_divergence": 1.0}), encoding="utf-8")
     (eval_dir / "overrefusal.json").write_text(json.dumps({"edited": {}, "base": {}}), encoding="utf-8")
 
-    # Every active section is already on disk, so this call judges nothing new.
-    code = main(["eval", "--model", "fixture", "--run-dir", str(run_dir),
-                 "--data-root", str(mini_data), "--resume", "--paired-n", "0"])
+    # Every active section is already on disk, so this call judges nothing new. The sections carry the
+    # conditions this call reads (issue #562); the refusal record still names the prompts it was measured on.
+    argv = ["eval", "--model", "fixture", "--run-dir", str(run_dir),
+            "--data-root", str(mini_data), "--resume", "--paired-n", "0"]
+    stamp_resume_conditions(run_dir, argv)
+    code = main(argv)
     assert code == 0
 
     saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
@@ -378,7 +381,7 @@ def test_a_resumed_refusal_keeps_the_identity_of_the_prompts_it_was_measured_on(
     assert composed["prompt_set_stale"] is True
 
 
-def test_an_older_resumed_section_recovers_its_identity_from_the_prior_eval_event(tmp_path, mini_data):
+def test_an_older_resumed_section_recovers_its_identity_from_the_prior_eval_event(tmp_path, mini_data, stamp_resume_conditions):
     """A section written before the identity was recorded has no record of its own, and the event that
     produced it is the only place the identity survives. A previously attributable evaluation must not
     lose it when a later call resumes it (issue #14)."""
@@ -402,8 +405,12 @@ def test_an_older_resumed_section_recovers_its_identity_from_the_prior_eval_even
     append_event(run_dir, manifest, "eval", suite="smoke", judge_scope="answer_segment",
                  generation_budget=64, heldout_pool="heldout_en", heldout_sha="the-earlier-call-s-id")
 
-    code = main(["eval", "--model", "fixture", "--run-dir", str(run_dir),
-                 "--data-root", str(mini_data), "--resume", "--paired-n", "0"])
+    # The sections carry the conditions this call reads (issue #562), while the refusal record still names no
+    # prompt identity of its own.
+    argv = ["eval", "--model", "fixture", "--run-dir", str(run_dir),
+            "--data-root", str(mini_data), "--resume", "--paired-n", "0"]
+    stamp_resume_conditions(run_dir, argv)
+    code = main(argv)
     assert code == 0
 
     saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
