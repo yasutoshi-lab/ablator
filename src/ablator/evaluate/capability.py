@@ -1556,6 +1556,12 @@ def item_log(arm_dir: Path, task: str, no_timestamp: bool = False) -> Path | Non
     rows = judge_rows(arm_dir, task, no_timestamp)
     if rows:
         return rows[0]
+    # A group writes no log under its own name, only its subtasks' logs, so the group's is the first of those when
+    # every subtask wrote one (issue #576).
+    leaves = group_leaves(arm_dir, task, no_timestamp)
+    if leaves:
+        logs = [sample_log(arm_dir, leaf, no_timestamp) for leaf in leaves]
+        return logs[0] if all(log is not None for log in logs) else None
     return sample_log(arm_dir, task, no_timestamp)
 
 
@@ -1952,7 +1958,10 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     this run could read for that task, so an exact test that reads 0/1 answers cannot be run on it
     (issue #91).
     """
-    field = field or HARNESS_FIELDS.get(task, (None, None))[0]
+    if field is None:
+        # The filter comes with the field: GSM8K CoT writes a row per filter, and the score is read on one of them
+        # (issue #576).
+        field, filter_name = HARNESS_FIELDS.get(task, (None, None))
     if field is None:
         return {}
     entries = item_entries(arm_dir, task, field, no_timestamp)
@@ -1970,9 +1979,11 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
         grouped: dict[str | int, bool] = {}
         for leaf in leaves:
             leaf_log = sample_log(arm_dir, leaf, no_timestamp)
-            if leaf_log is None:
+            leaf_items = _log_items(leaf_log, field, filter_name) if leaf_log is not None else {}
+            # A subtask whose log holds no row on the filter read is not read either (issue #576).
+            if not leaf_items:
                 return {}
-            grouped.update({f"{leaf}/{key}": value for key, value in _log_items(leaf_log, field, filter_name).items()})
+            grouped.update({f"{leaf}/{key}": value for key, value in leaf_items.items()})
         return grouped
     log = sample_log(arm_dir, task, no_timestamp)
     if log is None:

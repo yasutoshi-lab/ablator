@@ -73,8 +73,9 @@ def test_a_group_with_a_subtask_log_missing_is_not_read_on_part_of_its_items(tmp
 
 
 def test_gsm8k_cot_is_read_on_the_filter_its_score_is_read_on(tmp_path):
-    rows = [{"doc_id": 0, "filter": "strict-match", "exact_match": 0.0},
-            {"doc_id": 0, "filter": "flexible-extract", "exact_match": 1.0}]
+    # The strict row comes last, so a reader that took every filter would end on it.
+    rows = [{"doc_id": 0, "filter": "flexible-extract", "exact_match": 1.0},
+            {"doc_id": 0, "filter": "strict-match", "exact_match": 0.0}]
     arm = _arm(tmp_path / "base", {"gsm8k_cot": {"exact_match,flexible-extract": 1.0}}, {"gsm8k_cot": []},
                {"gsm8k_cot": rows})
     assert per_item_scores(arm, "gsm8k_cot") == {0: True}
@@ -98,3 +99,22 @@ def test_the_repeat_names_the_tasks_it_cannot_read(tmp_path, monkeypatch, capsys
                                       "--out", str(tmp_path / "noise.json")])
     nr.main()
     assert "not read: unknown_task" in capsys.readouterr().err
+
+
+def test_a_group_whose_subtask_log_holds_no_row_on_the_filter_is_not_read(tmp_path):
+    tree = {"mmlu_pro": ["mmlu_pro_law", "mmlu_pro_math"], "mmlu_pro_law": [], "mmlu_pro_math": []}
+    logs = {"mmlu_pro_law": [{"doc_id": 0, "filter": "custom-extract", "exact_match": 1.0}],
+            "mmlu_pro_math": [{"doc_id": 0, "filter": "none", "exact_match": 1.0}]}
+    arm = _arm(tmp_path / "base", {"mmlu_pro": {"exact_match,custom-extract": 1.0}}, tree, logs)
+    assert per_item_scores(arm, "mmlu_pro") == {}
+
+
+def test_the_paired_table_reads_a_group_from_its_subtasks_logs(tmp_path, monkeypatch):
+    pc = importlib.import_module("paired_compare")
+    base = _mmlu_arm(tmp_path / "base", {"mmlu_anatomy": [0, 1, 2, 3], "mmlu_virology": [0, 1, 2, 3]})
+    edited = _mmlu_arm(tmp_path / "edited", {"mmlu_anatomy": [0, 1], "mmlu_virology": [0, 1, 2, 3]})
+    monkeypatch.setattr(sys, "argv", ["paired_compare.py", "--base-dir", str(base), "--arm", f"edited={edited}",
+                                      "--tasks", "mmlu", "--out", str(tmp_path / "paired.json")])
+    pc.main()
+    rows = {row["arm"]: row for row in json.loads((tmp_path / "paired.json").read_text(encoding="utf-8"))["rows"]}
+    assert "error" not in rows["edited"]["mmlu"]
