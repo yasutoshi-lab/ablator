@@ -6666,8 +6666,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     own container, so the machine has to be able to start that many environments at once; `docker` runs them here,
     and a provider name runs them remotely. The record names which of the two the run used.
     """
-    from .config import BLOCK_FOR, CAPABILITY_BLOCKS, _gen_kwargs_json, capability_block, generation, parse_gen_kwargs
-    from .evaluate.capability import MMMU_PRO, run_agentic, takes_image_input
+    from .config import BLOCK_FOR, CAPABILITY_BLOCKS, capability_block, generation, parse_gen_kwargs
+    from .evaluate.capability import MMMU_PRO, evalscope_generation_config, run_agentic, takes_image_input
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -6729,7 +6729,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                  if (blocks.get(benchmark) or {}).get("gen_kwargs")}
     # Blocks are compared on the settings they name, not on how they spell them: `a=1 b=2` and `b=2,a=1` are one
     # config (PR #626 review round 1).
-    distinct = {json.dumps(parse_gen_kwargs(str(value)), sort_keys=True, default=str) for value in named_gen.values()}
+    # evalscope is handed the config as one argument, so it is read the way evalscope reads it (PR #626 review round 3).
+    read_gen = evalscope_generation_config if args.runner == "evalscope" else (lambda text: parse_gen_kwargs(str(text)))
+    distinct = {json.dumps(read_gen(value), sort_keys=True, default=str) for value in named_gen.values()}
     gen_conflict = (f"The tasks name different generation configs ({named_gen}), and one harness call runs them under "
                     "one config; run them in separate calls or name --gen-kwargs (issue #574)"
                     if not args.gen_kwargs and len(distinct) > 1 else None)
@@ -6739,12 +6741,12 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if not gen_kwargs:
         gen_kwargs = generation(config_root)["gen_kwargs"]
         gen_kwargs_read_as = "the capability default, as no submitted task's block names a generation config"
-        parsed_default = parse_gen_kwargs(str(gen_kwargs))
+        parsed_default = read_gen(gen_kwargs)
         if args.runner == "evalscope" and "max_new_tokens" in parsed_default and "max_tokens" not in parsed_default:
             # The capability default names the cap as lm-eval reads it; evalscope caps a request through
             # `max_tokens` only, so the same cap is handed under the key it reads, and the record says so (issue #574).
             # A default written as JSON is handed on as JSON (PR #626 review round 1).
-            if _gen_kwargs_json(str(gen_kwargs)) is not None:
+            if str(gen_kwargs).lstrip().startswith("{"):
                 gen_kwargs = json.dumps({("max_tokens" if key == "max_new_tokens" else key): value
                                          for key, value in parsed_default.items()}, separators=(",", ":"))
             else:

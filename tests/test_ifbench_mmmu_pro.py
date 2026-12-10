@@ -324,3 +324,14 @@ def test_a_translated_json_default_records_its_budget(tmp_path, monkeypatch):
     code, _, run_dir = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
     record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
     assert code == 0 and record["generation_budget"] == 2048
+
+
+def test_json_configs_with_spaces_are_compared_and_translated_as_evalscope_reads_them(tmp_path, monkeypatch):
+    blocks = {"instruction_following": {"enabled": True, "gen_kwargs": '{"max_tokens": 512}'},
+              "code_generation": {"enabled": True, "gen_kwargs": '{"max_tokens": 1024}', "sandbox": "docker"}}
+    code, calls, _ = _agentic(tmp_path / "a", monkeypatch, blocks, _model(tmp_path / "a", vision=False),
+                              "ifbench,scicode")
+    assert code == 1 and not calls
+    blocks = {"gen_kwargs": '{"max_new_tokens": 2048}', "instruction_following": {"enabled": True}}
+    code, calls, _ = _agentic(tmp_path / "b", monkeypatch, blocks, _model(tmp_path / "b", vision=False), "ifbench")
+    assert code == 0 and json.loads(calls[0][calls[0].index("--generation-config") + 1]) == {"max_tokens": 2048}
