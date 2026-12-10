@@ -108,7 +108,9 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     """
     path = _eval_path(run_dir, key)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    side = data.get(arm) if arm else (data.get("edited") if key == "overrefusal" else data)
+    # Without an arm the pool reads the side the decision reads, an older over-refusal record's top-level rate
+    # included (issue #585, review round 3).
+    side = data.get(arm) if arm else decided_reading(key, data)
     side = side if isinstance(side, dict) else {}
     manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     value = side.get(metric_key)
@@ -1115,7 +1117,10 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             # and the summary loses the only numbers the capability run produced (issue #12).
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
-            if flat:
+            # A section that holds only its nested sides still has an edited reading to decide (issue #585, review
+            # round 3).
+            nested_reading = decided_reading(key, payload)
+            if flat or (nested_reading is not payload and nested_reading):
                 d = section_decision(run_dir, key, payload, crit)
                 reading = decided_reading(key, payload)
                 rate_key = _rate_key(reading)
