@@ -2194,6 +2194,10 @@ def harness_settings(record: dict) -> dict:
         greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else None
         task_conditions = ({"cap_by_task": caps} if not one_cap else {}) | (
             {"greedy_by_task": reads} if greedy is None and len(set(reads.values())) > 1 else {})
+        # A task's own decoding settings (a temperature of 0.7 or 0.9 both read as sampling) are part of what it ran
+        # under, so the merged settings each task ran under are kept, the cap aside (PR #628 review round 10).
+        task_conditions["by_task"] = {task: {key: value for key, value in sorted(config.items())
+                                             if key not in BUDGET_KEYS} for task, config in merged.items()}
     else:
         budget, greedy = read_cap(gen, backend), greedy_from(gen, backend)
         task_conditions = {}

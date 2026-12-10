@@ -130,3 +130,18 @@ def test_a_task_that_ran_under_its_own_cap_is_not_read_as_a_run_under_the_named_
             call()
     else:
         assert call()["scores"] == {"ifeval": {"acc,none": 0.5}}
+
+
+def test_tasks_that_sample_at_different_temperatures_are_not_one_condition():
+    def under(temperature: float) -> dict:
+        return harness_settings({"config": {"gen_kwargs": "max_new_tokens=1024", "model_args": "pretrained=m",
+                                            "model": "hf"},
+                                 "configs": {"ifeval": {"generation_kwargs": {"temperature": temperature,
+                                                                              "do_sample": True,
+                                                                              "max_gen_toks": 1024}}}})
+
+    low, high = under(0.7), under(0.9)
+    assert low["greedy"] is high["greedy"] is False
+    assert low["generation_budget"] == high["generation_budget"] == 1024
+    assert low["decoding"] != high["decoding"]
+    assert low["decoding"]["by_task"] == {"ifeval": {"do_sample": True, "temperature": 0.7}}
