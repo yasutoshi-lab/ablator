@@ -128,3 +128,15 @@ def test_a_resumed_record_is_given_the_reading_this_call_makes(
     path.write_text(json.dumps(record), encoding="utf-8")
     section = _eval(tiny_model_and_tokenizer, run_dir, "--data-root", str(mini_data), "--resume")
     assert section["selection"]["read_on_the_selection_set"] is True
+
+
+def test_a_repeated_prompt_is_counted_each_time_it_is_read(tmp_path):
+    from ablator.cli import _overrefusal_selection, _prompt_hashes
+    from ablator.heal import prompt_set_id
+
+    gate = ["seen"]
+    manifest = {"events": [], "edit": {"gate_benign_set": {"name": "gate_en", "prompt_set_id": prompt_set_id(gate),
+                                                           "n": 1, "prompt_hashes": _prompt_hashes(gate)}}}
+    selection = _overrefusal_selection(manifest, ["seen"] * 100 + ["unseen"], tmp_path / "artifacts", None)
+    assert selection["read_on_the_selection_set"] == "partly"
+    assert (selection["prompts_the_strength_was_chosen_on"], selection["prompts_read"]) == (100, 101)

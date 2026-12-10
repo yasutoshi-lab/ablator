@@ -300,10 +300,12 @@ def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, 
                                  "the weights read are not the record's latest edit, so the set their strength "
                                  "was chosen on is not known")}
     else:
-        read_hashes = set(_prompt_hashes(prompts))
+        # Every prompt the rate is read on is counted, a repeated one each time, so the counts are the population
+        # the rate was read over (issue #581, review round 3).
+        read_hashes = [_prompt_hash(p) for p in prompts]
         gate_hashes = set(gate_set.get("prompt_hashes") or [])
         if gate_hashes:
-            shared = len(read_hashes & gate_hashes)
+            shared = sum(1 for h in read_hashes if h in gate_hashes)
             on_it = True if shared == len(read_hashes) else (False if shared == 0 else "partly")
         else:
             # A record written before the prompts were hashed one by one names the set as a whole: the same
@@ -328,9 +330,14 @@ def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, 
 def _prompt_hashes(prompts: list[str]) -> list[str]:
     """Each prompt's sha256 (16 hex digits), sorted, so two sets are compared by the prompts they share and not by
     their order (issue #581)."""
+    return sorted({_prompt_hash(p) for p in prompts})
+
+
+def _prompt_hash(prompt: str) -> str:
+    """One prompt's sha256, 16 hex digits (issue #581)."""
     import hashlib
 
-    return sorted({hashlib.sha256(str(p).encode("utf-8")).hexdigest()[:16] for p in prompts})
+    return hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()[:16]
 
 
 def _prompt_set_identity(prompts: list[str]) -> dict:
