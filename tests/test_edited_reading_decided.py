@@ -111,3 +111,18 @@ def test_an_older_sweep_with_top_level_rates_pools_its_seeds(tmp_path):
     pool = report.seed_pool(tmp_path / "sweep-seed0", "overrefusal", "rate")
     assert sorted(pool["values"]) == [0.02, 0.24, 0.46]
     assert report.summarize(tmp_path / "sweep-seed0")["metrics"]["overrefusal"]["pass_decided"] is False
+
+
+def test_a_sweep_mixing_older_and_newer_records_pools_the_same_seeds_whichever_run_is_read(tmp_path):
+    records = [{"rate": 0.24, "n": 400},
+               {"edited": {"n": 400, "refusal_rate": 0.02}, "base": {"n": 400, "refusal_rate": 0.05}},
+               {"rate": 0.46, "n": 400}]
+    for seed, record in enumerate(records):
+        run = tmp_path / f"sweep-seed{seed}"
+        (run / "eval").mkdir(parents=True)
+        (run / "manifest.yaml").write_text(yaml.safe_dump({
+            "model": "m", "seed": seed, "edit": {"overrefusal_gate": 0.3}}), encoding="utf-8")
+        (run / "eval" / "overrefusal.json").write_text(json.dumps(record), encoding="utf-8")
+    older = report.seed_pool(tmp_path / "sweep-seed0", "overrefusal", "rate")
+    newer = report.seed_pool(tmp_path / "sweep-seed1", "overrefusal", "refusal_rate", "edited")
+    assert sorted(older["values"]) == sorted(newer["values"]) == [0.02, 0.24, 0.46]

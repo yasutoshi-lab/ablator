@@ -108,12 +108,17 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     """
     path = _eval_path(run_dir, key)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    # Without an arm the pool reads the side the decision reads, an older over-refusal record's top-level rate
-    # included (issue #585, review round 3).
-    side = data.get(arm) if arm else decided_reading(key, data)
+    # The edited side is read the way the decision reads it, whichever shape the record was written in: an older
+    # over-refusal record holds it at the top level under `rate`, a newer one under `edited` as `refusal_rate`. A
+    # sweep that mixes the two shapes pools the same seeds whichever run is reported (issue #585, review rounds 3
+    # and 4).
+    edited_side = arm is None or arm == EDITED_READING_KEY.get(key)
+    side = decided_reading(key, data) if edited_side else data.get(arm)
     side = side if isinstance(side, dict) else {}
     manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     value = side.get(metric_key)
+    if value is None and edited_side and key in EDITED_READING_KEY and side:
+        value = side.get(_rate_key(side) or "")
     return (float(value) if value is not None else None), seed_conditions(manifest, data, side)
 
 
