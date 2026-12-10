@@ -21,7 +21,14 @@ from typing import Any
 import yaml
 
 from ..artifacts import check_message
-from ..config import parse_gen_kwargs
+from ..config import (
+    cap_keys,
+    consumed_cap_keys,
+    greedy_from,
+    hand_cap_to_backend,
+    parse_gen_kwargs,
+    read_cap,
+)
 from .stats import bootstrap_ci
 
 
@@ -117,8 +124,17 @@ def run_lm_eval(
     ]
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
+    requested_cap = None
     if extra_args:
-        cmd += list(extra_args)
+        extra = list(extra_args)
+        if "--gen_kwargs" in extra:
+            # The cap is handed under the key the backend keeps over the others, so a task that names its own cap
+            # (ifeval names `max_gen_toks: 1280`) runs under the one this call names (PR #628 review round 4).
+            start = extra.index("--gen_kwargs") + 1
+            end = next((i for i in range(start, len(extra)) if extra[i].startswith("--")), len(extra))
+            extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
+            requested_cap = read_cap(parse_gen_kwargs(" ".join(extra[start:end])), model_backend or "hf")
+        cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
 
@@ -147,6 +163,18 @@ def run_lm_eval(
     chosen = latest_record(written)
     with open(chosen, encoding="utf-8") as f:
         raw = json.load(f)
+
+    # An API backend reads a task's own `max_tokens` before the `max_gen_toks` the cap is handed under, and handing it
+    # under both keys would send the leftover one to the endpoint, so a task whose merged config still runs under
+    # another cap is named here rather than read as a run under the one this call named (PR #628 review round 9).
+    if requested_cap is not None:
+        other = {task: cap for task, config in (raw.get("configs") or {}).items()
+                 if (cap := read_cap((config or {}).get("generation_kwargs") or {}, model_backend or "hf")) is not None
+                 and str(cap) != str(requested_cap)}
+        if other:
+            raise RuntimeError(f"the cap named for this run is {requested_cap!r}, but under the {model_backend or 'hf'} "
+                               f"backend these tasks ran under their own: {other}; the harness's results stay in "
+                               f"{chosen} and are not read as a run under the named cap")
 
     results = raw.get("results", raw)
     normalized = {
@@ -1648,12 +1676,7 @@ def evalscope_settings(snapshot: dict) -> dict:
     budget = gen.get("max_tokens") or gen.get("max_new_tokens")
     names = sorted({(model.get("judge_id") or model.get("model_id"))
                     for model in judge_models(snapshot.get("judge") or {})}) or None
-    if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
-        greedy = True
-    elif gen.get("temperature") is not None or gen.get("do_sample") is not None:
-        greedy = False
-    else:
-        greedy = None
+    greedy = greedy_from(gen)
     return {"model": snapshot.get("model_id") or snapshot.get("model"),
             "model_backend": snapshot.get("eval_type"),
             "model_loading": {key: value for key, value in sorted(model_args.items())} or None,
@@ -2119,7 +2142,7 @@ def primary_metric_key(entry: dict) -> str | None:
 
 
 
-def harness_settings(record: dict) -> dict:
+def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
     """The settings the harness names, in either layout it wrote them under (issue #68, PR #80 review round 20).
 
     Current releases write them under `config` and older ones under `args`. The checkpoint can arrive as a string
@@ -2159,14 +2182,77 @@ def harness_settings(record: dict) -> dict:
     # A record that names no loading settings names none, so an empty dict is not called a condition the run
     # named. What is recorded has to be recorded by both sides to be compared (issue #68, PR #80 review round 22).
     loading = {key: value for key, value in sorted(parts.items()) if key != "pretrained"} or None
-    return {"model": checkpoint, "model_backend": source.get("model"), "model_loading": loading, "seed": seed,
-            "generation_budget": gen.get("max_new_tokens"),
-            "generation_batch_size": source.get("batch_size"),
-            "greedy": gen.get("do_sample") in (None, False),
-            "decoding": {key: value for key, value in gen.items() if key != "max_new_tokens"}}
+    # The cap and the decoding are read the way the backend reads them (lm-eval 0.4.13). The config the CLI named is
+    # merged into each task's own, and the record keeps the merged one per task under `configs`, so that is what the
+    # task ran under: a task can name its own cap (PR #628 review round 4). A record with no merged config is read
+    # from the CLI's (issue #575).
+    backend = source.get("model")
+    # A record that names no backend ran on the harness's default one, so it is read by the Hugging Face rule (PR #628
+    # review round 18). The record still names only what it named.
+    rule = backend or "hf"
+    # A cap is compared as the budget only where the backend's cap rule is read, and only the keys the backend takes
+    # out of the config are left out of the decoding: under another backend, or for an alias an API backend forwards
+    # with the request, the keys stay, so runs that differ in them are not read as one (PR #628 review rounds 18
+    # and 19).
+    def left_out(config: dict) -> tuple[str, ...]:
+        return consumed_cap_keys(config, rule) if cap_keys(rule) else ()
+    merged = {task: config["generation_kwargs"] for task, config in sorted((record.get("configs") or {}).items())
+              if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)}
+    # A record of several tasks is read over the tasks the caller compares, all of them: one identity is taken for
+    # every compared task, so a record narrowed to the first would lend its conditions to the others, and a task the
+    # caller does not compare is not a condition of the comparison (PR #628 review rounds 13, 14 and 19). A group is
+    # read over the subtasks the record names under it, and a compared task the record holds no merged config for is
+    # named as not known rather than left out, so the others' budget is not lent to it (PR #628 review round 21).
+    entries: dict[str, dict | None] = dict(merged)
+    if tasks and merged:
+        groups = record.get("group_subtasks") or {}
+        wanted: list[str] = []
+        pending = list(tasks)
+        while pending:
+            name = pending.pop(0)
+            if groups.get(name):
+                pending.extend(groups[name])
+            elif name not in wanted:
+                wanted.append(name)
+        entries = {task: merged.get(task) for task in sorted(wanted)}
+    if entries:
+        # The budget is one number, as every reader of it takes it. Tasks that ran under different caps, or a task
+        # whose merged config names none (it ran under the backend's own default, which the record does not name),
+        # leave it unestablished. The per-task caps are kept in the decoding, so two records whose tasks ran under
+        # different caps are not read as one condition through two missing budgets (PR #628 review rounds 5 to 7).
+        caps = {task: read_cap(config, rule) if config is not None else None for task, config in entries.items()}
+        one_cap = len({repr(value) for value in caps.values()}) == 1 and None not in caps.values()
+        budget = next(iter(caps.values())) if one_cap else None
+        reads = {task: greedy_from(config, rule, complete=True) if config is not None else None
+                 for task, config in entries.items()}
+        greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else None
+        task_conditions = ({"cap_by_task": caps} if not one_cap else {}) | (
+            {"greedy_by_task": reads} if greedy is None and len(set(reads.values())) > 1 else {})
+        # A task's own decoding settings (a temperature of 0.7 or 0.9 both read as sampling) are part of what it ran
+        # under, so the merged settings each task ran under are kept, the cap aside (PR #628 review round 10).
+        task_conditions["by_task"] = {task: None if config is None else
+                                      {key: value for key, value in sorted(config.items())
+                                       if key not in left_out(config)} for task, config in entries.items()}
+    else:
+        # With no merged config, the CLI's cap is the one a task ran under only when it was named under the key the
+        # backend reads first: the CLI's config is merged into the task's own, and a task that names its cap under
+        # that key (ifeval names `max_gen_toks: 1280`) keeps it over a cap named under another (PR #628 review round
+        # 22).
+        keys = cap_keys(rule)
+        budget = read_cap(gen, rule) if keys and gen.get(keys[0]) is not None else None
+        greedy = greedy_from(gen, rule)
+        task_conditions = {}
+    settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,
+                "generation_budget": budget,
+                "generation_batch_size": source.get("batch_size"),
+                "greedy": greedy,
+                # Every key the harness takes a cap under is left out where the cap is compared as the budget.
+                "decoding": {key: value for key, value in gen.items() if key not in left_out(gen)} | task_conditions}
+    return settings
 
 
-def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> int | None:
+def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False,
+                        tasks: list[str] | None = None) -> int | None:
     """The generation budget the harness actually ran under, read from its own record (issue #8).
 
     A benchmark rate is a measurement under a budget: under a budget shorter than what the model needs to reach
@@ -2174,12 +2260,14 @@ def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: 
     budgets are not read as one measurement, and so a null repeat can be checked against the run that reads it
     (issue #68, PR #80 review round 3). The record is resolved from the output layout, not from one file name
     (issue #68, PR #80 review round 15). An evalscope run names its budget in the config snapshot it wrote, so the
-    same reader takes it from there (issue #92).
+    same reader takes it from there (issue #92). The budget is read over the tasks the caller compares, as the
+    identity is (PR #628 review round 20).
     """
-    return run_identity(arm_dir, benchmark, no_timestamp).get("generation_budget")
+    return run_identity(arm_dir, benchmark, no_timestamp, tasks).get("generation_budget")
 
 
-def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> dict:
+def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False,
+                 tasks: list[str] | None = None) -> dict:
     """What the harness run that wrote this per-item dir read under, as its own record names it (issue #68).
 
     The model, the seed and the generation settings are what make two reads the same measurement. The harness
@@ -2205,4 +2293,4 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
     record = harness_record(arm_dir, no_timestamp)
     if not record:
         return {}
-    return harness_settings(record)
+    return harness_settings(record, tasks)

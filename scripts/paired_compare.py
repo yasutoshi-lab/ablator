@@ -115,7 +115,7 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
     # The dir the run wrote into is the one its record names, so the identity is read from the dir the reading
     # took instead of from whatever stamp the tree holds (issue #119).
     identity = (run_identity(resolve_run_dir(arm_dir, no_timestamp)["run_dir"],
-                  tasks[0] if tasks else "aa_lcr", no_timestamp)
+                  tasks[0] if tasks else "aa_lcr", no_timestamp, tasks)
               if arm_dir is not None else {})
 
     def pick(field, flag_value):
@@ -438,7 +438,8 @@ def main() -> None:
         resolved[name] = read_from
         # The budget each arm's log was produced under (issue #8): the per-item scores are only
         # comparable when the arms answered under the same one.
-        row = {"arm": name, "generation_budget": _budget_from_results(read_from, no_timestamp=no_timestamp),
+        row = {"arm": name, "generation_budget": _budget_from_results(read_from, tasks[0] if tasks else "aa_lcr",
+                                                                    no_timestamp=no_timestamp, tasks=tasks),
               # Which dir this arm's numbers came from, and what decided it. When the flag named no stamp, the dirs
               # left unread are named instead of being read as this run's (issue #119).
               "no_timestamp": no_timestamp, "run_dir": str(read_from),

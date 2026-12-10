@@ -159,18 +159,175 @@ def generation_budget(gen_kwargs: str) -> int | None:
         raise ValueError(f"the gen kwargs {gen_kwargs!r} hold {bare!r}, which is not `key=value`, and the harness "
                          "refuses it")
     parsed = parse_gen_kwargs(gen_kwargs)
-    value = parsed.get("max_new_tokens")
+    # The harness takes the cap under any of its aliases, so a run that names it as `max_gen_toks` runs under that cap
+    # and records it. One that names it twice with different values is refused: the harness would keep one by its
+    # own priority and warn, and the run would not have named the cap it ran under (issue #575).
+    named = [key for key in BUDGET_KEYS if key in parsed]
+    if len(named) > 1 and len({repr(parsed[key]) for key in named}) > 1:
+        raise ValueError(f"the gen kwargs {gen_kwargs!r} name the cap twice with different values "
+                         f"({', '.join(f'{key}={parsed[key]!r}' for key in named)}), so the run names no one budget")
+    key = named[0] if named else "max_new_tokens"
+    value = parsed.get(key)
     if value is None:
         # A budget named as null is not a budget left out: the harness falls back to its own default, which the run
         # would not record (PR #449 review round 9).
-        if "max_new_tokens" in parsed:
-            raise ValueError(f"max_new_tokens is named as null in the gen kwargs {gen_kwargs!r}, so the harness "
+        if key in parsed:
+            raise ValueError(f"{key} is named as null in the gen kwargs {gen_kwargs!r}, so the harness "
                              "would run under its own default, not a budget the run names")
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"max_new_tokens={value!r} in the gen kwargs {gen_kwargs!r} is not a positive integer, so "
+        raise ValueError(f"{key}={value!r} in the gen kwargs {gen_kwargs!r} is not a positive integer, so "
                          "it cannot be the generation budget")
     return value
+
+
+# The keys lm-eval reads a generation cap from, in the priority its `normalize_gen_kwargs` keeps one by when several
+# are named (lm-eval 0.4.13, `lm_eval/models/utils.py`): the Hugging Face and vLLM backends read them this way (issue
+# #575).
+BUDGET_KEYS = ("max_gen_toks", "max_new_tokens", "max_tokens", "max_completion_tokens")
+# The backends are named by what lm-eval 0.4.13 registers, and each family reads the config its own way
+# (`lm_eval/models/`; PR #628 review rounds 4, 16 and 17). The Hugging Face and vLLM backends read the cap through
+# `normalize_gen_kwargs`, under any alias in `BUDGET_KEYS`' order. The OpenAI-style API backends (LiteLLM's and
+# SGLang's generate API among them) read `max_tokens`, then `max_gen_toks`, and nothing else; the Anthropic ones read
+# `max_gen_toks` alone. The API backends drop `do_sample` and send a temperature of 0 when the config names none.
+# The other backends each read the config their own way (watsonx decodes greedily whenever `do_sample` is not named,
+# whatever the temperature), so their cap and decoding are not read here.
+HF_BACKENDS = frozenset({"hf", "huggingface", "hf-auto"})
+VLLM_BACKENDS = frozenset({"vllm", "vllm-vlm"})
+OPENAI_STYLE_BACKENDS = frozenset({"local-completions", "local-chat-completions", "openai-completions",
+                                   "openai-chat-completions", "azure-openai-chat-completions", "litellm",
+                                   "litellm-chat", "litellm-chat-completions", "sglang-generate"})
+ANTHROPIC_BACKENDS = frozenset({"anthropic-completions", "anthropic-chat", "anthropic-chat-completions"})
+# The OpenAI chat backend, and the Azure one built on it, send a temperature of 1 to the reasoning models whatever the
+# config names, so the config does not say what the request decoded with (PR #628 review rounds 5 and 16).
+TEMPERATURE_SET_BY_BACKEND = frozenset({"openai-chat-completions", "azure-openai-chat-completions"})
+API_BUDGET_KEYS = ("max_tokens", "max_gen_toks")
+
+
+def api_backend(backend: str | None) -> bool:
+    """Whether the lm-eval backend is one of its API backends, which drop `do_sample` and read the cap their own way."""
+    return str(backend or "") in OPENAI_STYLE_BACKENDS | ANTHROPIC_BACKENDS
+
+
+def cap_keys(backend: str | None) -> tuple[str, ...]:
+    """The keys the backend reads the cap from, in the order it keeps one by; none for a backend whose rule is not
+    read here."""
+    if backend is None:
+        # A record that names no backend was run on the harness's default one, the Hugging Face backend.
+        return BUDGET_KEYS
+    name = str(backend)
+    if name in OPENAI_STYLE_BACKENDS:
+        return API_BUDGET_KEYS
+    if name in ANTHROPIC_BACKENDS:
+        return ("max_gen_toks",)
+    if name in HF_BACKENDS | VLLM_BACKENDS:
+        return BUDGET_KEYS
+    return ()
+
+
+def consumed_cap_keys(gen: dict, backend: str | None) -> tuple[str, ...]:
+    """The cap keys the backend takes out of the config; the others it forwards with the request (PR #628 review
+    round 19). The Hugging Face and vLLM backends take every alias out, the Anthropic ones `max_gen_toks`, and the
+    OpenAI-style ones the key they read the cap from (`max_tokens` when it is named, else `max_gen_toks`)."""
+    if backend is None or str(backend) in HF_BACKENDS | VLLM_BACKENDS:
+        return BUDGET_KEYS
+    if str(backend) in ANTHROPIC_BACKENDS:
+        return ("max_gen_toks",)
+    if str(backend) in OPENAI_STYLE_BACKENDS:
+        return ("max_tokens",) if "max_tokens" in gen else ("max_gen_toks",)
+    return ()
+
+
+def read_cap(gen: dict, backend: str | None) -> Any:
+    """The cap the backend runs under, from the keys it reads; None when none of them is named, or when the backend's
+    rule is not read here."""
+    return next((gen[key] for key in cap_keys(backend) if gen.get(key) is not None), None)
+
+
+def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -> bool | None:
+    """Whether a generation config decodes greedily (issue #575).
+
+    With no backend named, the config is one an OpenAI-compatible endpoint is handed (evalscope): a temperature of 0
+    or `do_sample` named false is greedy, either named otherwise samples, and neither named is not known.
+
+    For an lm-eval backend the rule is the one the harness applies (lm-eval 0.4.13). The API backends drop `do_sample`
+    and sample at any temperature above 0. The Hugging Face backends sample when `do_sample` is true, decode greedily
+    when it is false, and set it from the temperature when it is not named. vLLM decodes by the temperature, which
+    `do_sample` named false sets to 0. A temperature not named is 0 to the Hugging Face and API backends, while vLLM,
+    handed none, samples at its own default. A backend whose rule is not read here is not known to be either. The
+    config the CLI named is merged into the task's own, so a config read from the CLI alone is not known to be
+    either; `complete` says the config is the merged one the task ran under (PR #628 review rounds 3, 4, 16 and 17).
+    """
+    if backend is None:
+        if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
+            return True
+        if gen.get("temperature") is not None or gen.get("do_sample") is not None:
+            return False
+        return None
+    name = str(backend)
+    api, hf, vllm = api_backend(name), name in HF_BACKENDS, name in VLLM_BACKENDS
+    if name in TEMPERATURE_SET_BY_BACKEND or not (api or hf or vllm):
+        return None
+    temperature = gen.get("temperature")
+    # `do_sample` named false sets the temperature to 0 before vLLM drops `do_sample`; the API backends drop it
+    # without reading it (PR #628 review rounds 5 and 7).
+    if not api and gen.get("do_sample") is False:
+        return True
+    # vLLM decodes by the temperature alone, so `do_sample` named true samples only on the Hugging Face backend.
+    if hf and gen.get("do_sample") is True:
+        return False
+    # Read from the CLI alone, a config that names no `do_sample` is merged into a task's own, which can name it and
+    # decide the decoding whatever the temperature (PR #628 review round 22).
+    if not complete and not api and gen.get("do_sample") is None:
+        return None
+    if temperature is None:
+        # The harness names no temperature when the config names none, and vLLM then samples at its own default
+        # (`SamplingParams` takes 1.0) (PR #628 review round 12).
+        if not complete:
+            return None
+        return not vllm
+    return temperature in (0, 0.0)
+
+
+def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
+    """The `--gen_kwargs` tokens with the cap renamed to `max_gen_toks`, the key the task's own cap is named under.
+
+    The CLI's config is merged into the task's own, and a task can name its cap itself (ifeval names
+    `max_gen_toks: 1280`), so a cap handed under a key of lower priority is not the one the task runs under. The cap
+    is handed under the key the backend reads first, so it is the cap the run names and records (PR #628 review round
+    4). The tokens are split the way the harness CLI splits them (`_gen_kwargs_items`).
+    """
+    import json
+
+    # `max_gen_toks` is the key every backend reads when the config names no `max_tokens`, and it is the key a task
+    # names its own cap under, so handing the cap under it replaces the task's in the merged config. Handed as
+    # `max_tokens` to an API backend, the task's `max_gen_toks` would stay in the merged config and be sent to the
+    # endpoint as a parameter it may refuse (PR #628 review round 5). A task that names `max_tokens` itself leaves the
+    # same pair under an API backend whichever key the cap is handed under; the harness's task configs are not read
+    # before it runs, so that case is left to the endpoint's refusal or to the post-run check in `run_lm_eval`, which
+    # names a task that ran under its own cap (PR #628 review rounds 9 and 12). No task lm-eval 0.4.13 ships names it.
+    top = "max_gen_toks"
+    text = " ".join(tokens)
+    as_json = _gen_kwargs_json(text)
+    # Renamed to one key, aliases named with different values would leave the last one standing in place of the one
+    # the backend keeps by its own order, so such a config is refused before the harness runs (PR #628 review round
+    # 11), as `generation_budget` refuses it.
+    # The values are compared as `generation_budget` reads them: a key named twice keeps its last value, as the
+    # harness reads it, and `0x400` is the same cap as `1024` (PR #628 review rounds 13 and 15).
+    parsed = parse_gen_kwargs(text)
+    named = {key: parsed[key] for key in BUDGET_KEYS if key in parsed}
+    if len({repr(value) for value in named.values()}) > 1:
+        raise ValueError(f"the gen kwargs {text!r} name the cap under several keys with different values {named}; "
+                         "name it once")
+    if as_json is not None:
+        renamed = {(top if key in BUDGET_KEYS else key): value for key, value in as_json.items()}
+        return [json.dumps(renamed, separators=(",", ":"))]
+    out = []
+    for token in tokens:
+        parts = _split_top_level(token)
+        out.append(",".join((top + part[part.index("="):]) if part.split("=", 1)[0] in BUDGET_KEYS and "=" in part
+                            else part for part in parts))
+    return out
 
 
 def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
