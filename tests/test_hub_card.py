@@ -705,13 +705,18 @@ def test_measurement_names_that_carry_token_keep_their_values():
     goes on after it, and a tokenizer's special token, keep their values in a published record."""
     record = {"first_token_kl": 0.012, "token_budget": 256, "per_token_kl_mean": 0.1, "judge_token_truncation": 3,
               "pad_token": "<pad>", "pad_token_id": 0, "max_new_tokens": 64, "tokenizer": "t",
-              "token": "abc", "hf_token": "hf_value", "access_token": "a", "x-auth-token": "b"}
+              "token": "abc", "hf_token": "hf_value", "access_token": "a", "x-auth-token": "b",
+              "access_token_value": "c", "token_secret": "d"}
     masked, count = hub_card.redact_data(record)
     kept = ("first_token_kl", "token_budget", "per_token_kl_mean", "judge_token_truncation", "pad_token",
             "pad_token_id", "max_new_tokens", "tokenizer")
     assert {key: masked[key] for key in kept} == {key: record[key] for key in kept}
-    assert all(masked[key] == hub_card.SECRET_MARK for key in ("token", "hf_token", "access_token", "x-auth-token"))
-    assert count == 4
+    # The words after `token` that name its value keep it a credential (PR #604 review round 1).
+    assert all(masked[key] == hub_card.SECRET_MARK for key in ("token", "hf_token", "access_token", "x-auth-token",
+                                                                "access_token_value", "token_secret"))
+    assert count == 6
+    flags, _ = hub_card.redact_data(["--access-token-value", "v"])
+    assert flags == ["--access-token-value", hub_card.SECRET_MARK]
 
 
 def test_flags_are_read_by_the_same_credential_names_as_fields():

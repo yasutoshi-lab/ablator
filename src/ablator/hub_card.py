@@ -43,12 +43,15 @@ WINDOWS_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:(?:\\{1,2}|/)|\\{2,4}[\w.$-]+(?
 # An escaped quote inside a JSON string does not end it (PR #556 review round 21).
 SECRET_VALUE = r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^"'\s,}\]]+)"""
 # A credential's name can go on after the word that marks it (`aws_secret_access_key`, `secret_key`). `token` is
-# a credential only as the last word of the name (`token`, `hf_token`, `x-auth-token`): a name that goes on after
-# it names a count or a measurement (`max_new_tokens`, `token_budget`, `first_token_kl`, `tokenizer`,
-# `pad_token_id`), and a tokenizer's special tokens (`pad_token`, `eos_token`) are text, not credentials (PR #556
-# review round 23, issue #563).
+# a credential as the last word of the name (`token`, `hf_token`, `x-auth-token`) or when the words after it name
+# the credential's value (`access_token_value`, `token_secret`). Any other name that goes on after it names a count
+# or a measurement (`max_new_tokens`, `token_budget`, `first_token_kl`, `tokenizer`, `pad_token_id`), and a
+# tokenizer's special tokens (`pad_token`, `eos_token`) are text, not credentials (PR #556 review round 23, issue
+# #563, PR #604 review round 1).
+TOKEN_VALUE_WORDS = r"""(?:value|string|str|secret|key|b64|base64|raw|plain|text|env|var|header)"""
 TOKEN_NAME = (r"""(?<![a-zA-Z])(?<!pad_)(?<!eos_)(?<!bos_)(?<!unk_)(?<!sep_)(?<!cls_)(?<!mask_)"""
-              r"""(?<!pad-)(?<!eos-)(?<!bos-)(?<!unk-)(?<!sep-)(?<!cls-)(?<!mask-)token(?![\w-])""")
+              r"""(?<!pad-)(?<!eos-)(?<!bos-)(?<!unk-)(?<!sep-)(?<!cls-)(?<!mask-)token"""
+              r"""(?:[_-]""" + TOKEN_VALUE_WORDS + r""")*(?![\w-])""")
 SECRET_NAME = (r"""[\w-]*?(?:secret|password|passwd|credential|api[_-]?key|apikey|access[_-]?key|private[_-]?key|"""
                + TOKEN_NAME + r""")[\w-]*|authorization""")
 SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:""" + SECRET_NAME + r""")["']?\s*[:=]\s*)""" + SECRET_VALUE,
