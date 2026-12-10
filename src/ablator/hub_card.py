@@ -42,14 +42,20 @@ WINDOWS_PATH = re.compile(r"(?<![\w])(?:[A-Za-z]:(?:\\{1,2}|/)|\\{2,4}[\w.$-]+(?
 # A quoted value is masked whole, spaces included (PR #556 review round 20).
 # An escaped quote inside a JSON string does not end it (PR #556 review round 21).
 SECRET_VALUE = r"""("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^"'\s,}\]]+)"""
-# A credential's name can go on after the word that marks it (`aws_secret_access_key`, `secret_key`); `token` is
-# a credential only as a word of its own, so `max_new_tokens`, `tokenizer` and `pad_token_id` are kept (PR #556
-# review round 23).
+# A credential's name can go on after the word that marks it (`aws_secret_access_key`, `secret_key`). `token` is
+# a credential only as the last word of the name (`token`, `hf_token`, `x-auth-token`): a name that goes on after
+# it names a count or a measurement (`max_new_tokens`, `token_budget`, `first_token_kl`, `tokenizer`,
+# `pad_token_id`), and a tokenizer's special tokens (`pad_token`, `eos_token`) are text, not credentials (PR #556
+# review round 23, issue #563).
+TOKEN_NAME = (r"""(?<![a-zA-Z])(?<!pad_)(?<!eos_)(?<!bos_)(?<!unk_)(?<!sep_)(?<!cls_)(?<!mask_)"""
+              r"""(?<!pad-)(?<!eos-)(?<!bos-)(?<!unk-)(?<!sep-)(?<!cls-)(?<!mask-)token(?![\w-])""")
 SECRET_NAME = (r"""[\w-]*?(?:secret|password|passwd|credential|api[_-]?key|apikey|access[_-]?key|private[_-]?key|"""
-               r"""token(?![a-zA-Z])(?!_id))[\w-]*|authorization""")
+               + TOKEN_NAME + r""")[\w-]*|authorization""")
 SECRET_FIELD = re.compile(r"""((?<![\w-])["']?(?:""" + SECRET_NAME + r""")["']?\s*[:=]\s*)""" + SECRET_VALUE,
                           re.IGNORECASE)
-SECRET_FLAG = re.compile(r"""(["']?--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*["']?"""
+# A flag is read by the same names as a field, so `--access-key` and `--passwd` are credentials and
+# `--max-new-tokens` is not (issue #563).
+SECRET_FLAG = re.compile(r"""(["']?--(?:""" + SECRET_NAME + r""")["']?"""
                          r"""(?:=|\s*,\s*|\n\s*-\s+|\s+))""" + SECRET_VALUE, re.IGNORECASE)
 SECRET_TOKEN = re.compile(r"\b(?:hf_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
                           r"github_pat_[A-Za-z0-9_]{20,}|Bearer\s+[A-Za-z0-9._~+/-]{12,}=*)")
@@ -197,7 +203,7 @@ TEXT = {
 
 
 SECRET_KEY = re.compile(rf"^(?:{SECRET_NAME})$", re.IGNORECASE)
-SECRET_FLAG_NAME = re.compile(r"^--[\w-]*(?:api[_-]?key|token|secret|password)[\w-]*$", re.IGNORECASE)
+SECRET_FLAG_NAME = re.compile(rf"^--(?:{SECRET_NAME})$", re.IGNORECASE)
 
 
 HOST_KEY = re.compile(r"^(?:host|hostname|host_name)$", re.IGNORECASE)

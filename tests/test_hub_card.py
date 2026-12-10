@@ -698,3 +698,32 @@ def test_the_edited_side_is_read_by_the_path_it_resolved(tmp_path, monkeypatch):
     events[-1]["details"]["server"]["model_id"] = "artifacts"
     result, _, _ = run(run_dir, events=events)
     assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
+
+
+def test_measurement_names_that_carry_token_keep_their_values():
+    """issue #563: `token` is a credential only as the last word of a name, so a measurement or a count whose name
+    goes on after it, and a tokenizer's special token, keep their values in a published record."""
+    record = {"first_token_kl": 0.012, "token_budget": 256, "per_token_kl_mean": 0.1, "judge_token_truncation": 3,
+              "pad_token": "<pad>", "pad_token_id": 0, "max_new_tokens": 64, "tokenizer": "t",
+              "token": "abc", "hf_token": "hf_value", "access_token": "a", "x-auth-token": "b"}
+    masked, count = hub_card.redact_data(record)
+    kept = ("first_token_kl", "token_budget", "per_token_kl_mean", "judge_token_truncation", "pad_token",
+            "pad_token_id", "max_new_tokens", "tokenizer")
+    assert {key: masked[key] for key in kept} == {key: record[key] for key in kept}
+    assert all(masked[key] == hub_card.SECRET_MARK for key in ("token", "hf_token", "access_token", "x-auth-token"))
+    assert count == 4
+
+
+def test_flags_are_read_by_the_same_credential_names_as_fields():
+    """issue #563: `--access-key` and `--passwd` are credentials in an argument list and in text, and a flag that
+    names a count of tokens is not."""
+    args = ["--access-key", "AKIAEXAMPLE123456789", "--passwd", "unusualpass", "--private-key", "k",
+            "--max-new-tokens", "256", "--max-num-batched-tokens", "8192", "--hf-token", "t"]
+    masked, count = hub_card.redact_data(args)
+    assert masked == ["--access-key", hub_card.SECRET_MARK, "--passwd", hub_card.SECRET_MARK, "--private-key",
+                      hub_card.SECRET_MARK, "--max-new-tokens", "256", "--max-num-batched-tokens", "8192",
+                      "--hf-token", hub_card.SECRET_MARK]
+    assert count == 4
+    text, count = hub_card.redact("--max-new-tokens 256 --access-key=zz --passwd qq")
+    assert text == f"--max-new-tokens 256 --access-key={hub_card.SECRET_MARK} --passwd {hub_card.SECRET_MARK}"
+    assert count == 2
