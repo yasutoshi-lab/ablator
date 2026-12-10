@@ -1709,8 +1709,11 @@ def evalscope_settings(snapshot: dict, benchmarks: list[str] | None = None) -> d
         extra = extra if isinstance(extra, dict) else {}
         return {key: value for key, value in sorted(extra.items()) if key != "dataset_format"} or None
 
+    # A snapshot that names its dataset arguments names the default for a benchmark it handed none to, as `{}`: the
+    # default is a condition too, and a record that names nothing (written before the parameters were recorded)
+    # does not establish it (issue #578 review round 2). A snapshot that names no dataset arguments names none.
     read_for = sorted(set(benchmarks)) if benchmarks else sorted(dataset_args)
-    dataset_params = {name: read for name in read_for if (read := params(name))} or None
+    dataset_params = ({name: params(name) or {} for name in read_for} or None) if "dataset_args" in snapshot else None
     return {"model": snapshot.get("model_id") or snapshot.get("model"),
             "model_backend": snapshot.get("eval_type"),
             "model_loading": {key: value for key, value in sorted(model_args.items())} or None,
