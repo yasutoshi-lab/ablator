@@ -166,10 +166,11 @@ def test_the_family_table_is_not_read_as_a_guess_for_a_family_it_does_not_name()
     assert name is None and state == "direct" and "reads the residual directly" in read_from
 
 
-def test_a_path_the_source_reading_cannot_see_is_refused_rather_than_read_as_direct():
-    """A layer that reaches the projection through an enclosing attention block names no norm from the source, and a
-    forward this code cannot read names nothing. Neither is read as a direct path; the reading is named as not
-    decided and the edit is refused (issue #508, review round 1)."""
+def test_a_path_reached_through_the_attention_block_is_read_through_the_norm_in_front_of_the_block():
+    """A layer that reaches the projection through an enclosing attention block hands the block the norm's answer, so
+    the norm in front of the block's call is the one the projection reads through (issue #564; issue #508, review
+    round 1 refused it). The one forward the path check runs confirms it; a block that changes the answer before the
+    projection is refused there (tests/test_input_gain_families.py)."""
     from torch import nn
 
     class Attention(nn.Module):
@@ -196,9 +197,8 @@ def test_a_path_the_source_reading_cannot_see_is_refused_rather_than_read_as_dir
     model.model.layers = nn.ModuleList([Layer()])
     name = "model.layers.0.self_attn.q_proj"
     entry = classify_input_paths(model, [name], 8, verify=False)[name]
-    assert entry["reading"] == "unreadable"
-    assert "does not call" in entry["read_as"] and "not decided" in entry["read_as"]
-    assert entry["applied"] is False
+    assert entry["reading"] == "rms_gain" and entry["norm_name"] == "input_layernorm"
+    assert "self_attn (which holds q_proj)" in entry["read_from"]
 
 
 def test_the_path_check_runs_one_forward_for_every_module_it_named():
