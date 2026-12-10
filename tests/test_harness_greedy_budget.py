@@ -169,3 +169,22 @@ def test_a_merged_config_with_no_temperature_reads_as_the_backend_decodes_it(bac
     assert greedy_from({"max_gen_toks": 1024}, backend, complete=True) is greedy
     # `do_sample` named false sets the temperature to 0 on vLLM; the API backends drop it and send 0 themselves.
     assert greedy_from({"max_gen_toks": 1024, "do_sample": False}, backend, complete=True) is True
+
+
+def test_a_key_named_twice_is_read_by_its_last_value_as_the_harness_reads_it():
+    from ablator.config import hand_cap_to_backend
+
+    handed = hand_cap_to_backend(["max_new_tokens=256", "max_new_tokens=512"], "hf")
+    assert handed == ["max_gen_toks=256", "max_gen_toks=512"]
+    assert generation_budget(" ".join(handed)) == 512
+
+
+def test_a_multi_task_record_is_read_for_the_task_the_caller_reports():
+    record = {"config": {"gen_kwargs": "max_new_tokens=1024", "model_args": "pretrained=m", "model": "hf"},
+              "configs": {"ifeval": {"generation_kwargs": {"max_gen_toks": 1280}},
+                          "gsm8k": {"generation_kwargs": {"max_gen_toks": 1024}}}}
+    assert harness_settings(record)["generation_budget"] is None
+    assert harness_settings(record, "ifeval")["generation_budget"] == 1280
+    assert harness_settings(record, "gsm8k")["generation_budget"] == 1024
+    # A name the record holds no task under is read over every task, as before.
+    assert harness_settings(record, "aa_lcr")["generation_budget"] is None
