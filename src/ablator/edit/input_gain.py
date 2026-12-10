@@ -24,6 +24,7 @@ would not (issue #508, issue #394's rule for the router side).
 from __future__ import annotations
 
 import inspect
+import math
 import re
 from typing import Any
 
@@ -106,6 +107,10 @@ def gain_condition(gain: torch.Tensor) -> tuple[float, float]:
     answered.
     """
     values = [abs(float(v)) for v in gain.reshape(-1).tolist()]
+    if not all(math.isfinite(v) for v in values):
+        # `min` and `max` skip a NaN unless it comes first, so a gain with a NaN entry is named as having no finite
+        # condition rather than read on its finite entries (issue #569).
+        return float("inf"), float("nan")
     smallest = min(values)
     return (float(max(values) / smallest) if smallest > 0.0 else float("inf")), smallest
 
@@ -118,6 +123,12 @@ def condition_refusal(gain: torch.Tensor, read_from: str) -> str | None:
     """
     from .weights import GAIN_FLOOR
 
+    nonfinite = int((~torch.isfinite(gain)).sum())
+    if nonfinite:
+        # A NaN or an infinity in the gain writes NaN across every column `W diag(g) R^T` sums (issue #569).
+        entries = "1 entry that is" if nonfinite == 1 else f"{nonfinite} entries that are"
+        return (f"the gain the reading put ({read_from}) has {entries} not finite, so `1/g` is not a factor this code "
+                "can name")
     condition, smallest = gain_condition(gain)
     # The reason is put without the issue tag; the caller names the issue once, so the record does not carry it twice.
     if smallest < GAIN_FLOOR:
