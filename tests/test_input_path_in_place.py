@@ -45,18 +45,41 @@ def test_a_change_between_the_norm_and_the_projection_is_refused(in_place):
         assert "changed in place" in entry["path_read_as"]
 
 
-def test_a_pre_hook_registered_after_the_check_s_own_is_still_seen():
-    """The values are read after the module ran, so a pre-hook that runs after the check's own still counts."""
+@pytest.mark.parametrize("prepend", [True, False])
+def test_a_hook_in_either_order_is_seen(prepend):
+    """The input is read at the call to the module's own forward, after every pre-hook whatever its place in the
+    order, so a hook put first or last is read the same way (issue #586, review round 1)."""
     model = _model()
     module = model.get_submodule(Q)
-    original = module.register_forward_pre_hook
+    module.register_forward_pre_hook(lambda _m, args: None)
+    module.register_forward_pre_hook(lambda _m, args: args[0][..., 0].add_(5.0), prepend=prepend)
+    assert _entry(model)["reading"] == "unreadable"
 
-    def register_last(hook, **kwargs):
-        handle = original(hook, **kwargs)
-        # The test's hook is put after every hook the check registers on the module.
-        original(lambda _m, args: args[0][..., 0].add_(5.0))
-        return handle
 
-    module.register_forward_pre_hook = register_last
+def test_an_equal_copy_is_not_the_norm_s_tensor():
+    """A hook that hands the projection a copy with the same values is not a direct path: the object the forward was
+    called with is the one compared (issue #586, review round 1)."""
+    model = _model()
+    model.get_submodule(Q).register_forward_pre_hook(lambda _m, args: (args[0].clone(),))
     entry = _entry(model)
     assert entry["reading"] == "unreadable"
+    assert "not the tensor" in entry["path_read_as"]
+
+
+def test_a_projection_that_changes_its_input_after_reading_it_is_still_direct():
+    """The values are read when the forward is called, so what the projection does to its own argument afterwards is
+    not read as a change on the path (issue #586, review round 1)."""
+    model = _model()
+    module = model.get_submodule(Q)
+    linear_forward = module.forward
+
+    def forward_that_changes_its_input(x):
+        y = linear_forward(x)
+        x.mul_(0.0)
+        return y
+
+    module.forward = forward_that_changes_its_input
+    entry = _entry(model)
+    assert entry["reading"] == "rms_gain" and entry["applied"] is True
+    # The module's own forward is put back after the check.
+    assert module.forward is forward_that_changes_its_input

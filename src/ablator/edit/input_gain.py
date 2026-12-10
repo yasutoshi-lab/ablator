@@ -344,18 +344,34 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
                 seen_value[f"layer:{layer_path}"] = seen_layer[layer_path].detach().clone()
         return hook
 
-    def catch_input(module_name: str):
-        def hook(_m, args, kwargs):
-            seen_input[module_name] = side_tensor(args, kwargs)
-        return hook
+    class _ForwardRead:
+        """The module's input read at the call to its own `forward` (issue #586, review round 1).
 
-    def catch_input_read(module_name: str):
-        # Read after the module ran, on the arguments its forward was called with: every pre-hook, whenever it was
-        # registered, has run by then, so a change it made in place is in the values read here (issue #586).
-        def hook(_m, args, kwargs, _output):
-            got = side_tensor(args, kwargs)
-            seen_value[f"input:{module_name}"] = got.detach().clone() if got is not None else None
-        return hook
+        A pre-hook runs in the order it was registered, so one the check puts can run before a hook that replaces or
+        changes the input, and a hook read after the forward sees what the forward itself did to its argument. The
+        call to `forward` is the one point after every pre-hook and before the module's own body, so the object the
+        module was handed and the values it held are read there. The instance attribute is put back afterwards.
+        """
+
+        def __init__(self, module_name: str, module):
+            self.module = module
+            self.had_own = "forward" in module.__dict__
+            self.own = module.__dict__.get("forward")
+            original = module.forward
+
+            def forward(*args, **kwargs):
+                got = side_tensor(args, kwargs)
+                seen_input[module_name] = got
+                seen_value[f"input:{module_name}"] = got.detach().clone() if got is not None else None
+                return original(*args, **kwargs)
+
+            module.forward = forward
+
+        def remove(self):
+            if self.had_own:
+                self.module.forward = self.own
+            else:
+                del self.module.forward
 
     for module_name, (layer_path, norm_name) in checks.items():
         try:
@@ -371,8 +387,7 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             named[module_name] = f"layer:{layer_path}"
             side[module_name] = f"layer {layer_path} was handed"
             handles.append(layer.register_forward_pre_hook(catch_layer_input(layer_path), with_kwargs=True))
-            handles.append(module.register_forward_pre_hook(catch_input(module_name), with_kwargs=True))
-            handles.append(module.register_forward_hook(catch_input_read(module_name), with_kwargs=True))
+            handles.append(_ForwardRead(module_name, module))
             continue
         norm = getattr(layer, norm_name, None)
         if norm is None:
@@ -382,8 +397,7 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
         named[module_name] = key
         side[module_name] = f"norm {key} answered"
         handles.append(norm.register_forward_hook(catch_norm(key), with_kwargs=True))
-        handles.append(module.register_forward_pre_hook(catch_input(module_name), with_kwargs=True))
-        handles.append(module.register_forward_hook(catch_input_read(module_name), with_kwargs=True))
+        handles.append(_ForwardRead(module_name, module))
 
     if handles:
         # The probe is put on the device the model holds its parameters on, so a model resident on a card is not run
