@@ -40,5 +40,7 @@ def test_a_single_stream_model_is_extracted_as_before(tiny_model_and_tokenizer, 
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"]) == 0
+    # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
+    # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
     assert (run_dir / "direction" / "direction.safetensors").exists()
