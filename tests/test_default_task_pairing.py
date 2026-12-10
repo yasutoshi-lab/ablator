@@ -161,3 +161,11 @@ def test_a_task_log_whose_rows_name_no_value_on_the_metric_is_not_read_as_wrong_
     arm = _arm(tmp_path / "base", {"gpqa_diamond_zeroshot": {"acc_norm,none": 0.5}}, {"gpqa_diamond_zeroshot": []},
                {"gpqa_diamond_zeroshot": rows})
     assert per_item_scores(arm, "gpqa_diamond_zeroshot") == {}
+
+
+def test_the_task_metric_named_by_the_caller_is_read_on_the_task_filter(tmp_path):
+    rows = [{"doc_id": 0, "filter": "flexible-extract", "exact_match": 1.0},
+            {"doc_id": 0, "filter": "strict-match", "exact_match": 0.0}]
+    arm = _arm(tmp_path / "base", {"gsm8k_cot": {"exact_match,flexible-extract": 1.0}}, {"gsm8k_cot": []},
+               {"gsm8k_cot": rows})
+    assert per_item_scores(arm, "gsm8k_cot", "exact_match") == {0: True}

@@ -1958,11 +1958,13 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     this run could read for that task, so an exact test that reads 0/1 answers cannot be run on it
     (issue #91).
     """
-    if field is None:
-        # The filter comes with the field: GSM8K CoT writes a row per filter, and the score is read on one of them
-        # (issue #576).
-        field, default_filter = HARNESS_FIELDS.get(task, (None, None))
-        filter_name = filter_name if filter_name is not None else default_filter
+    # The filter comes with the field: GSM8K CoT writes a row per filter, and the score is read on one of them. A
+    # caller that names the task's own metric and no filter reads it on the filter the score is read on; a filter the
+    # caller names is kept (issue #576, PR #634 review rounds 1, 2 and 5).
+    default_field, default_filter = HARNESS_FIELDS.get(task, (None, None))
+    field = field or default_field
+    if filter_name is None and field == default_field:
+        filter_name = default_filter
     if field is None:
         return {}
     entries = item_entries(arm_dir, task, field, no_timestamp)
