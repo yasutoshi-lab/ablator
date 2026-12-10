@@ -251,3 +251,29 @@ def test_the_transplant_tensors_and_the_run_seed_are_conditions(tmp_path, monkey
     (run_dir / "transplant.safetensors").write_bytes(b"one")
     assert _resume_conditions_disagree({"resume_conditions": first}, cli.eval_resume_conditions(
         args, run_dir, {**manifest, "seed": 1})["divergence"]) == ["run_seed"]
+
+
+def test_a_copy_that_keeps_size_and_modification_time_is_another_file(tmp_path):
+    """`cp -p` keeps the size and the modification time, not the status-change time (PR #603 review round 6)."""
+    import os
+    import shutil
+
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    (root / "model.safetensors").write_bytes(b"aaaa")
+    before = cli._files_fingerprint(root)
+    # A restore happens after the file it replaces was written; the kernel's file clock ticks coarsely, so the
+    # test waits past one tick instead of writing both within it.
+    import time
+
+    time.sleep(0.05)
+    replacement = tmp_path / "other.safetensors"
+    replacement.write_bytes(b"bbbb")
+    st = (root / "model.safetensors").stat()
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    (root / "model.safetensors").unlink()
+    shutil.copy2(replacement, root / "model.safetensors")
+    os.utime(root / "model.safetensors", ns=(st.st_atime_ns, st.st_mtime_ns))
+    after = cli._files_fingerprint(root)
+    assert before[0][1:3] == after[0][1:3]
+    assert before != after

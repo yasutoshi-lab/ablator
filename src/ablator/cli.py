@@ -3824,13 +3824,18 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
 
 
 def _files_fingerprint(root: Path) -> list:
-    """The files under a weights dir, named by path, size and modification time (issue #562, PR #603 review round 1).
+    """The files under a weights dir, named by path, size, inode and change times (issue #562, PR #603 review rounds 1
+    and 6).
 
     Hashing the weights themselves would read every shard on each resume, so the fingerprint names what changes
-    when a file is replaced, restored or rewritten in place.
+    when a file is replaced, restored or rewritten in place. A copy that keeps the size and the modification time
+    (`cp -p`, `rsync -a`) still writes a new inode and a new status-change time, which no copy can set.
     """
-    return sorted([str(path.relative_to(root)), path.stat().st_size, path.stat().st_mtime_ns]
-                  for path in root.rglob("*") if path.is_file())
+    def stat_row(path: Path) -> list:
+        st = path.stat()
+        return [str(path.relative_to(root)), st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns]
+
+    return sorted(stat_row(path) for path in root.rglob("*") if path.is_file())
 
 
 def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dict) -> dict:
