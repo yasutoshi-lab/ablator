@@ -32,9 +32,10 @@ WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # directory right under the root such as `/models` (PR #556 review rounds 2 and 3). A path segment inside a URL
 # (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so the slash must not follow a word
 # character, a dot, a colon, a tilde or another slash, and a name has to follow it, so a lone `/` in prose is kept.
-# A slash right after `<` closes a tag (`</s>`, `</think>`), the text a tokenizer's special token carries, not a path
-# (issue #566).
-LOCAL_PATH = re.compile(r"(?<![\w.:/~<-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
+# A slash right after `<` that closes one name with `>` is a closing tag (`</s>`, `</think>`), the text a tokenizer's
+# special token carries, not a path; a path in angle brackets (`</home/alice/model>`) is still one (issue #566, PR
+# #608 review round 1).
+LOCAL_PATH = re.compile(r"(?<![\w.:/~-])(?!(?<=<)/[\w.@+-]+>)/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
 FILE_URL = re.compile(r"file:/[^\s\"'`<>|,;)\]}]*", re.IGNORECASE)
 # A path a run on Windows recorded: a drive letter or a UNC share, with `\` or `/`, and `\\` as JSON writes a
 # backslash (PR #556 review round 17).
@@ -469,9 +470,9 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                  agentic_unattributed: bool = False) -> tuple[str, str]:
     """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
 
-    The first part is what `redact` masks; the second is a document already public on the hub that names nothing of
-    this run's machine, so it is put as read (issue #566): masking it turned `/no_think` into a local path and a
-    serve example's `localhost` into a host. Joined, the two are the card `render` writes.
+    The first part is what `redact` masks. The second is the README; a caller that read it as a `PublicCard` puts
+    it as read, since masking turned `/no_think` into a local path and a serve example's `localhost` into a host
+    (issue #566). Joined, the two are the card `render` writes.
     """
     t = TEXT[lang]
     env = manifest.get("environment") or {}
@@ -706,13 +707,35 @@ def license_label(license: dict) -> str:
     return f"[`{name}`]({link})" if link else f"`{name}`"
 
 
-def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
-    """The base's README.md as the hub serves it at the commit the run read, or None when it cannot be read."""
-    if not (isinstance(base, str) and HUB_ID.match(base) and not Path(base).exists()):
-        return None
-    try:
-        from huggingface_hub import hf_hub_download
+class PublicCard(str):
+    """A base README.md the hub served with no credentials, so anyone can already read it (issue #566).
 
+    The card puts such a README as read; any other README goes through the mask with the run's values, since a card
+    read with the caller's token can be a private or gated repository's (PR #608 review round 1).
+    """
+
+
+def is_hub_id(base: str | None) -> bool:
+    """Whether the base names a hub repository, not a place on this machine."""
+    return isinstance(base, str) and bool(HUB_ID.match(base)) and not Path(base).exists()
+
+
+def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
+    """The base's README.md as the hub serves it at the commit the run read, or None when it cannot be read.
+
+    It is read with no credentials first: a README the hub hands anyone is a `PublicCard`. A README only the
+    caller's token reads is returned as plain text, which the card masks (PR #608 review round 1).
+    """
+    if not is_hub_id(base):
+        return None
+    from huggingface_hub import hf_hub_download
+
+    try:
+        path = hf_hub_download(repo_id=base, filename="README.md", revision=revision, token=False)
+        return PublicCard(Path(path).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - the anonymous read failing is read again with the caller's token
+        pass
+    try:
         path = hf_hub_download(repo_id=base, filename="README.md", revision=revision)
         return Path(path).read_text(encoding="utf-8")
     except Exception:  # noqa: BLE001 - any answer short of the file means the card is not carried

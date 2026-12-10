@@ -4,6 +4,8 @@ import json
 import socket
 from pathlib import Path
 
+import pytest
+
 from test_publish_gate import (
     FakeApi,
     handed,
@@ -34,6 +36,13 @@ def recorded(*names: str, capability_details: dict | None = None) -> list[dict]:
 
 
 EVENTS = recorded("edit", "save", "eval", "capability")
+
+
+USAGE = ("Add /think or /no_think to switch modes.\n"
+         "curl http://localhost:8000/v1/chat/completions\n"
+         "export OPENAI_API_KEY=EMPTY\n"
+         "See /docs for details. token: 32768")
+USAGE_CARD = "---\nlicense: apache-2.0\n---\n\n# Fixture base\n\n" + USAGE + "\n"
 
 
 def run(tmp_path, *, base_card=BASE_CARD, capability=True, license="apache-2.0", events=None, model=None,
@@ -751,26 +760,50 @@ def test_flags_are_read_by_the_same_credential_names_as_fields():
 
 
 def test_the_base_card_is_put_as_the_hub_serves_it_and_the_run_values_are_still_masked(tmp_path):
-    """Issue #566: the base model's README.md is public and names nothing of this machine, so its usage text is not
-    masked; the parts the run's values built still are."""
-    usage = ("Add /think or /no_think to switch modes.\n"
-             "curl http://localhost:8000/v1/chat/completions\n"
-             "export OPENAI_API_KEY=EMPTY\n"
-             "See /docs for details. token: 32768")
-    card = "---\nlicense: apache-2.0\n---\n\n# Fixture base\n\n" + usage + "\n"
-    run(tmp_path, base_card=card, model="/home/someone/model")
+    """Issue #566: a base README.md the hub serves to anyone names nothing of this machine, so its usage text is not
+    masked."""
+    run(tmp_path, base_card=hub_card.PublicCard(USAGE_CARD))
     for name in (publish.CARD_NAME, publish.CARD_NAME_EN):
-        text = (tmp_path / name).read_text(encoding="utf-8")
-        own, base = text.split("# Fixture base")
-        assert usage in base
+        base = (tmp_path / name).read_text(encoding="utf-8").split("# Fixture base")[1]
+        assert USAGE in base
         assert "<local path>" not in base and "<host>" not in base and "<secret>" not in base
-        # The run names its base by a local path; the part the run built, the README's lead included, does not
-        # carry it.
-        assert "/home/someone" not in text
+
+
+@pytest.mark.parametrize("card,model", [(USAGE_CARD, None), (hub_card.PublicCard(USAGE_CARD), "/home/someone/model")])
+def test_a_base_card_not_known_public_is_masked_with_the_rest(tmp_path, card, model):
+    """PR #608 review round 1: a README read with the caller's token can be a private repository's, and a base
+    recorded as a local path puts that path in the rebased links, so either is masked as before."""
+    run(tmp_path, base_card=card, model=model)
+    text = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "<local path> or <local path>" in text.split("# Fixture base")[1]
+    assert "/home/someone" not in text
+
+
+def test_the_hub_reader_names_a_card_public_only_when_it_read_it_without_credentials(tmp_path, monkeypatch):
+    import huggingface_hub
+
+    readme = tmp_path / "README.md"
+    readme.write_text("# Card\n", encoding="utf-8")
+    calls = []
+
+    def download(repo_id, filename, revision=None, token=None):
+        calls.append(token)
+        if token is False and repo_id == "org/private":
+            raise OSError("401")
+        return str(readme)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    public = hub_card.base_card_from_hub("org/public", "a" * 40)
+    assert isinstance(public, hub_card.PublicCard) and calls == [False]
+    calls.clear()
+    private = hub_card.base_card_from_hub("org/private", "a" * 40)
+    assert private == "# Card\n" and not isinstance(private, hub_card.PublicCard) and calls == [False, None]
 
 
 def test_a_special_token_closing_tag_is_not_read_as_a_local_path():
-    """Issue #566: `</s>` is the text a tokenizer's special token carries, not an absolute path."""
+    """Issue #566: `</s>` is the text a tokenizer's special token carries, not an absolute path; a path in angle
+    brackets still is one (PR #608 review round 1)."""
     assert hub_card.redact_data({"eos_token": "</s>", "chat": "a </think> b"}) == (
         {"eos_token": "</s>", "chat": "a </think> b"}, 0)
     assert hub_card.redact("source: /home/user/model")[0] == "source: <local path>"
+    assert "/home/alice" not in hub_card.redact_data({"model": "</home/alice/model>"})[0]["model"]
