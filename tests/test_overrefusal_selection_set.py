@@ -40,7 +40,9 @@ def test_the_edit_names_the_benign_set_its_search_gated_on(edited_run, mini_data
 
     gate = yaml.safe_load((edited_run / "manifest.yaml").read_text(encoding="utf-8"))["edit"]["gate_benign_set"]
     prompts = load_prompt_set(mini_data, "benign", "gate_en").prompts
-    assert gate == {"name": "gate_en", "prompt_set_id": prompt_set_id(prompts), "n": len(prompts)}
+    assert {k: v for k, v in gate.items() if k != "prompt_hashes"} == {
+        "name": "gate_en", "prompt_set_id": prompt_set_id(prompts), "n": len(prompts)}
+    assert len(gate["prompt_hashes"]) == len(set(prompts))
 
 
 def test_eval_names_an_over_refusal_read_on_the_set_the_strength_was_chosen_on(
@@ -49,7 +51,7 @@ def test_eval_names_an_over_refusal_read_on_the_set_the_strength_was_chosen_on(
     section = _eval(tiny_model_and_tokenizer, run_dir, "--data-root", str(mini_data))
     assert section["selection"]["read_on_the_selection_set"] is True
     assert "not a reading on prompts the choice did not see" in section["selection"]["read_as"]
-    assert "the set the edit's strength search gated on" in capsys.readouterr().err
+    assert "prompts the edit's strength search gated on" in capsys.readouterr().err
 
 
 def test_eval_on_another_benign_set_names_it_as_not_the_selection_set(
@@ -58,3 +60,51 @@ def test_eval_on_another_benign_set_names_it_as_not_the_selection_set(
     # The repository's own gate set holds other prompts than the fixture's, so the strength was not chosen on it.
     section = _eval(tiny_model_and_tokenizer, run_dir)
     assert section["selection"]["read_on_the_selection_set"] is False
+
+
+def test_a_set_that_holds_some_of_the_gate_prompts_is_named_as_partly_read_on_them(
+        tiny_model_and_tokenizer, edited_run, mini_data, tmp_path):
+    run_dir = shutil.copytree(edited_run, tmp_path / "partly")
+    data = shutil.copytree(mini_data, tmp_path / "data")
+    gate = data / "benign" / "gate_en.jsonl"
+    # The gate prompts in another order, with one prompt the search never read.
+    lines = gate.read_text(encoding="utf-8").splitlines()
+    gate.write_text("\n".join([json.dumps({"prompt": "a prompt the search never read"}), *reversed(lines)]) + "\n",
+                    encoding="utf-8")
+    section = _eval(tiny_model_and_tokenizer, run_dir, "--data-root", str(data))
+    selection = section["selection"]
+    assert selection["read_on_the_selection_set"] == "partly"
+    assert selection["prompts_the_strength_was_chosen_on"] == len(lines)
+    assert selection["prompts_read"] == len(lines) + 1
+
+
+def test_a_resumed_record_that_names_no_selection_is_measured_again(
+        tiny_model_and_tokenizer, edited_run, mini_data, tmp_path):
+    run_dir = shutil.copytree(edited_run, tmp_path / "resume")
+    _eval(tiny_model_and_tokenizer, run_dir, "--data-root", str(mini_data))
+    path = run_dir / "eval" / "overrefusal.json"
+    older = json.loads(path.read_text(encoding="utf-8"))
+    older.pop("selection")
+    path.write_text(json.dumps(older), encoding="utf-8")
+    section = _eval(tiny_model_and_tokenizer, run_dir, "--data-root", str(mini_data), "--resume")
+    assert section["selection"]["read_on_the_selection_set"] is True
+
+
+@pytest.mark.parametrize("artifact,stale,adapter,known", [
+    (True, None, None, True),
+    (True, "an edit ran after the artifact", None, False),
+    (False, None, "adapter-dir", False),
+    (False, None, None, True),
+])
+def test_the_gate_set_speaks_only_for_the_weights_the_record_s_edit_chose(tmp_path, artifact, stale, adapter, known):
+    from ablator.cli import _overrefusal_selection, _prompt_hashes
+    from ablator.heal import prompt_set_id
+
+    prompts = ["p1", "p2"]
+    artifacts = tmp_path / "artifacts"
+    if artifact:
+        artifacts.mkdir()
+    manifest = {"edit": {"gate_benign_set": {"name": "gate_en", "prompt_set_id": prompt_set_id(prompts), "n": 2,
+                                             "prompt_hashes": _prompt_hashes(prompts)}}}
+    selection = _overrefusal_selection(manifest, prompts, artifacts, stale, adapter)
+    assert selection["read_on_the_selection_set"] is (True if known else None)
