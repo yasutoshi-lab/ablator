@@ -1658,9 +1658,20 @@ def context_check(items: dict[str, dict], max_context: int | None,
     # could not be told apart from is still named apart here (issue #302).
     over = [(item.get("key") or item["item_id"]) for item in items.values()
             if item.get("input_tokens") is not None and item["input_tokens"] + budget > max_context]
+    # An item whose input the harness did not name is not known to fit, so it is named apart and the run is not
+    # called fitted while any is left unchecked. An item that does not fit decides the status first (issue #577).
+    unchecked = sorted((item.get("key") or item["item_id"]) for item in items.values()
+                       if item.get("input_tokens") is None)
     record["context_length"] = max_context
-    record["status"] = "fits" if not over else "does not fit"
+    if over:
+        record["status"] = "does not fit"
+    elif unchecked:
+        record["status"] = (f"partially checked; the items naming input tokens fit, {len(unchecked)} named none "
+                            "and were not checked")
+    else:
+        record["status"] = "fits"
     record["items_that_do_not_fit"] = sorted(over)
+    record["items_without_input_tokens"] = unchecked
     return record
 
 
