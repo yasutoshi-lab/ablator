@@ -60,6 +60,8 @@ def test_the_merged_config_each_task_ran_under_is_read_first():
     assert read["generation_budget"] == 1280 and read["greedy"] is True
     record["configs"]["gsm8k"] = {"generation_kwargs": {"max_new_tokens": 1024, "do_sample": False}}
     assert harness_settings(record)["generation_budget"] == {"gsm8k": 1024, "ifeval": 1280}
+    record["configs"]["arc"] = {"generation_kwargs": {"until": []}}
+    assert harness_settings(record)["generation_budget"] is None
 
 
 def test_an_api_backend_is_read_the_way_it_reads_the_config():

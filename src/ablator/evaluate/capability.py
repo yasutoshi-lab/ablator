@@ -2172,7 +2172,10 @@ def harness_settings(record: dict) -> dict:
         # Tasks that ran under different values are named per task, so two records whose tasks differ are not
         # read as one condition through two missing values (PR #628 review round 5).
         caps = {task: read_cap(config, backend) for task, config in merged.items()}
-        budget = next(iter(caps.values())) if len({repr(v) for v in caps.values()}) == 1 else caps
+        # A task whose merged config names no cap ran under the backend's own default, which the record does not
+        # name, so the run's budget is not established (PR #628 review round 6).
+        budget = (None if any(cap is None for cap in caps.values())
+                  else next(iter(caps.values())) if len({repr(v) for v in caps.values()}) == 1 else caps)
         reads = {task: greedy_from(config, backend, complete=True) for task, config in merged.items()}
         greedy = next(iter(reads.values())) if len(set(reads.values())) == 1 else reads
     else:
