@@ -306,9 +306,10 @@ class AblationHook:
             # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
             # forward that answers with it (issue #152, review round 3).
             alpha = self.strength_for(str(module_name), layer, side="in")
-            if alpha:
+            if alpha and r.dim() != 0:
                 # A module the record names as read through a gain the rebuild could not read again is refused
-                # where the hook would run on it, not at a strength of zero (issue #568).
+                # where the hook would run a projection on it, not at a strength of zero and not for a scalar
+                # control, which does not read the gain (issue #568, PR #610 review round 4).
                 from .edit.input_gain import refuse_unread_gain
 
                 refuse_unread_gain(self.input_gains, str(module_name))

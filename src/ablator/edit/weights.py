@@ -746,6 +746,18 @@ def edit_tensor(model, module_name: str, hold: bool = True):
     return edit_param(model, f"{module_name}.weight", hold=hold)
 
 
+def offload_holds(model, param_name: str) -> bool:
+    """Whether an offload hook holds the value of a meta parameter, asked of the hook's map without loading it (PR
+    #610 review round 4). A map that cannot answer membership is read as holding it, as `edit_param` would try."""
+    owner, key = _hook_owner(model, param_name)
+    if owner is None:
+        return False
+    try:
+        return key in owner._hf_hook.weights_map
+    except TypeError:
+        return True
+
+
 def edit_param(model, param_name: str, hold: bool = True):
     """The tensor an edit has to land on for a parameter name, not a module name (issue #132).
 
@@ -1381,6 +1393,10 @@ def apply_edit(
                 continue
             W = getattr(model.get_submodule(name), "weight", None)
             if W is None or int(W.shape[1]) != int(r.shape[-1]):
+                continue
+            if W.device.type == "meta" and not offload_holds(model, f"{name}.weight"):
+                # A placeholder no offload hook holds is skipped by the loop below, so it is not refused (PR #610
+                # review round 4).
                 continue
             refuse_unread_gain(input_gains, name)
 

@@ -97,3 +97,28 @@ def test_the_hook_refuses_an_unread_module_only_at_a_nonzero_strength():
                 model(ids)
         finally:
             hooks.remove()
+
+
+def test_a_placeholder_no_offload_hook_holds_is_not_refused():
+    """PR #610 review round 4: the edit loop skips a meta weight nothing holds, so the check does not refuse it."""
+    from ablator.edit.weights import apply_edit
+
+    model, gains = unread_model()
+    model.model.layers[0].self_attn.q_proj.weight = torch.nn.Parameter(torch.empty(16, 16, device="meta"))
+    direction = torch.nn.functional.normalize(torch.randn(16), dim=0)
+    apply_edit(model, direction, attn_alphas={}, mlp_alphas={}, input_modules=NAMES[:1], input_alphas={0: 0.5},
+               input_gains=gains, attn_modules=[], mlp_modules=[])
+
+
+def test_a_scalar_control_does_not_read_the_gain_and_is_not_refused():
+    """PR #610 review round 4: a scalar control scales the input without the gain."""
+    from ablator.hooks import AblationHook
+
+    model, gains = unread_model()
+    hooks = AblationHook(model, [0], torch.tensor(0.5), alphas={0: 0.0}, targets="out+qkv", input_alphas={0: 0.5},
+                         input_gains=gains, normalize=False)
+    hooks.attach()
+    try:
+        model(torch.tensor([[1, 2, 3]]))
+    finally:
+        hooks.remove()
