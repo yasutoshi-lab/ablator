@@ -72,7 +72,8 @@ LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_w
 # and so is the number of trials per task, since the value kept for an item is the share over that many trials. The
 # agent's version and the dataset revision the run resolved to are part of it too (issue #91). MMMU Pro's format is
 # checked on its own row, since it says nothing about another task read in the same repeat (PR #561 review
-# rounds 4 and 6).
+# rounds 4 and 6). The parameters the run handed each dataset (SciCode's background) are checked on their task's
+# row for the same reason (issue #578).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
                    "environment", "n_attempts", "dataset", "dataset_ref")
@@ -321,7 +322,7 @@ def main() -> None:
             else:
                 reason = ""
                 conditions = dict(conditions, **{key: value for key, value in left_identity.items()
-                                                  if value is not None})
+                                                  if value is not None and key != "dataset_params"})
         if reason:
             rows = [{"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
                      "conditions": conditions,
@@ -351,6 +352,22 @@ def main() -> None:
                                                     "not the same questions read twice")})
                             continue
                         task_conditions = dict(conditions, dataset_format=formats[0])
+                    # The parameters each side handed this task's dataset are compared on its own row, so a
+                    # difference in one benchmark's (SciCode's background) does not stop another's row, and the row
+                    # names them so a comparison under other ones does not take it as its noise (issue #578).
+                    sides = (left_identity.get("dataset_params"), right_identity.get("dataset_params"))
+                    if sides != (None, None):
+                        named = tuple(None if side is None else side.get(task) for side in sides)
+                        if None in named or named[0] != named[1]:
+                            rows.append({"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                                         "conditions": conditions,
+                                         "pairing": {"paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
+                                                     "items": 0, "names": [], "measured": "scoring"},
+                                         "reason": (f"the two sides do not name one set of {task} dataset "
+                                                    f"parameters ({named[0]!r} against {named[1]!r}), so they are "
+                                                    "not the same measurement read twice")})
+                            continue
+                        task_conditions = dict(task_conditions, dataset_params={task: named[0]})
                     rows.append(task_repeat(task, per_item_scores(left_dir, task, *HARNESS_FIELDS[task], left_flag),
                                             per_item_scores(right_dir, task, *HARNESS_FIELDS[task], right_flag),
                                             task_conditions,

@@ -144,6 +144,9 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   "agent": identity.get("agent"), "agent_version": identity.get("agent_version"),
                   "environment": identity.get("environment"), "n_attempts": identity.get("n_attempts"),
                   "dataset": identity.get("dataset"), "dataset_ref": identity.get("dataset_ref"),
+                  # The parameters the run handed the dataset are part of the identity the record names
+                  # (issue #578).
+                  "dataset_params": identity.get("dataset_params"),
                   "decoding": identity.get("decoding")}
     return {key: value for key, value in conditions.items() if value is not None}
 
@@ -588,10 +591,13 @@ def main() -> None:
             arm_flag = _flag_for(args.no_timestamp, r["arm"])
             fmt = (read_format(Path(arm_dir), task, arm_flag)
                    if arm_dir is not None else None)
+            conditions = run_conditions(args, r["generation_budget"], tasks, arm_dir=arm_dir, no_timestamp=arm_flag)
+            # The dataset parameters are named for this task, as the repeat names them on its row (issue #578).
+            if conditions.get("dataset_params") is not None:
+                conditions["dataset_params"] = {task: conditions["dataset_params"].get(task)}
             noise = null_repeat_record(getattr(args, "noise_record", None), task,
-                                       dict(run_conditions(args, r["generation_budget"], tasks,
-                                                          arm_dir=arm_dir, no_timestamp=arm_flag),
-                                       names=cell.get("_names"), **({"dataset_format": fmt} if fmt else {})))
+                                       dict(conditions, names=cell.get("_names"),
+                                            **({"dataset_format": fmt} if fmt else {})))
             cell["noise_repeat"] = noise
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
