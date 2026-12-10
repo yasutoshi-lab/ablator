@@ -45,3 +45,12 @@ def test_the_run_records_the_cap_named_as_max_gen_toks():
         generation_budget("max_new_tokens=1024 max_gen_toks=512")
     with pytest.raises(ValueError, match="max_gen_toks"):
         generation_budget("max_gen_toks=0")
+
+
+def test_records_whose_disagreeing_caps_differ_are_not_one_condition():
+    from ablator.evaluate.noise import CONDITION_FIELDS
+
+    first = settings("max_new_tokens=1024,max_gen_toks=512")
+    second = settings("max_new_tokens=2048,max_gen_toks=512")
+    assert first["decoding"]["max_new_tokens"] == 1024
+    assert {k: first.get(k) for k in CONDITION_FIELDS} != {k: second.get(k) for k in CONDITION_FIELDS}

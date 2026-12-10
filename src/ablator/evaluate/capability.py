@@ -2164,7 +2164,10 @@ def harness_settings(record: dict) -> dict:
                 # Read by the rule the evalscope reader uses: a config that names neither a temperature nor
                 # `do_sample` is not known to be greedy (issue #575).
                 "greedy": greedy_from(gen),
-                "decoding": {key: value for key, value in gen.items() if key not in BUDGET_KEYS}}
+                # A cap read into the budget is left out of the decoding; caps that disagree stay in it, so two
+                # records whose caps differ are not read as one condition (PR #628 review round 1).
+                "decoding": {key: value for key, value in gen.items()
+                             if key not in BUDGET_KEYS or budget is None}}
     if len(caps) > 1 and budget is None:
         settings["generation_budget_unread"] = (f"the record names the cap twice with different values ({caps}), so "
                                                 "it names no one budget")
