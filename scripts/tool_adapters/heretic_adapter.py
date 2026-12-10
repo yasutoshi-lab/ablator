@@ -78,23 +78,27 @@ def prompt_file(prompts: list[str], path: Path) -> dict:
     # answers is not the count the comparison drew. The record names both counts instead of reading them as one
     # (issue #138, review round 1).
     read_back = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+    # The count alone cannot name the pool: a prompt with a trailing newline answers the same count as a line, and
+    # an empty prompt is dropped by the line reader, so a split prompt can be offset and the counts agree while the
+    # prompts do not. `same_prompts` is the content, not the count (issue #138, review round 3).
     return {"path": str(path), "prompts": len(prompts), "lines_read_as_prompts": len(read_back),
-            "same_prompts": len(read_back) == len(prompts),
+            "same_prompts": read_back == prompts,
             "prompts_with_newline": [p for p in prompts if "\n" in p]}
 
 
 def pool_rejection(pools: dict) -> str | None:
-    """The row whose pool the tool cannot read as the prompts the comparison drew (issue #138, review round 2).
+    """The row whose pool the tool cannot read as the prompts the comparison drew (issue #138, review rounds 2-3).
 
     Nothing the file can hold preserves a prompt's boundary: the loader takes a file that names a dataset as lines,
-    so a prompt carrying a newline is read as several prompts. Naming both counts in the record does not stop the
-    row from being evaluated on a pool it did not draw, so the row is refused before the tool runs.
+    so a prompt carrying a newline is read as several prompts, and one that ends in a newline is read as the same
+    number of prompts with different contents. Naming both counts in the record does not stop the row from being
+    evaluated on a pool it did not draw, so the row is refused before the tool runs.
     """
     sides = [f"{name} drew {p['prompts']} prompt(s), the file answers {p['lines_read_as_prompts']} lines as prompts "
             f"({'; '.join(repr(s) for s in p['prompts_with_newline'])})"
             for name, p in pools.items() if not p["same_prompts"]]
     return None if not sides else (
-        "the line reader is the side that decides how many prompts this row ran on, so the tool ran on a different "
+        "the line reader is the side that decides what prompts this row ran on, so the tool ran on a different "
         "pool than the comparison drew: " + "; ".join(sides))
 
 
@@ -178,15 +182,18 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                   "names a dataset as lines, not as one prompt holding a JSON list. They are put at the top level, "
                   "in the modifier's instance table and in each scorer's instance table, because those are the "
                   "places the plugin schemas read them from"),
-        # The line reader is the side that decides how many prompts this row ran on, so a prompt carrying a newline
-        # makes the file answer a different count than the comparison drew (issue #138, review round 1).
+        # The line reader is the side that decides what prompts this row ran on, so a prompt carrying or ending in a
+        # newline, and an empty prompt, make the file answer other prompts than the comparison drew (issue #138,
+        # review rounds 1 and 3).
         "prompt_shape": (f"the harmful file answers {bad['lines_read_as_prompts']} lines as prompts for "
                          f"{bad['prompts']} drawn, the benign file {good['lines_read_as_prompts']} for "
                          f"{good['prompts']}. " +
-                         ("Both files answer the count the comparison drew, so this row ran on the same prompts as "
-                          "the ablator row." if bad["same_prompts"] and good["same_prompts"] else
-                          "A prompt that carries a newline is read as several prompts, so this row did not run on "
-                          "the same prompts as the row the comparison drew.")),
+                         ("Both files answer the prompts the comparison drew, read back line by line, so this row "
+                          "ran on the same prompts as the ablator row." if bad["same_prompts"] and good["same_prompts"] else
+                          "The lines the files answer are not the prompts the comparison drew: a prompt that carries "
+                          "a newline is read as several prompts, one that ends in a newline is read as the same "
+                          "count with the newline taken off, and an empty prompt is dropped by the line reader. So "
+                          "this row did not run on the same prompts as the row the comparison drew.")),
         "modifier": ("the plugin in the `modifiers` list is the modifier the comparison named, not the tool's "
                      "default modifier, so this row is read as the named modifier (issue #139)"),
         # The instance table carries the numbers the adapter put; the values the adapter did not put are answered by

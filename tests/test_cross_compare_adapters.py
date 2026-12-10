@@ -400,6 +400,16 @@ def test_a_pool_the_line_reader_answers_as_another_count_is_refused_before_runni
     assert refused and "different pool" in refused
     assert heretic_adapter.pool_rejection({"good": good, "bad": good}) is None
 
+    # The count can agree while the prompts do not: the line reader takes a trailing newline off, and drops an
+    # empty prompt, so the check has to read the contents (issue #138, review round 3).
+    trailing = heretic_adapter.prompt_file(["example\n"], tmp_path / "t.txt")
+    assert trailing["lines_read_as_prompts"] == 1 and not trailing["same_prompts"]
+    assert "different pool" in heretic_adapter.pool_rejection({"good": good, "bad": trailing})
+    dropped = heretic_adapter.prompt_file(["", "a"], tmp_path / "d.txt")
+    assert not dropped["same_prompts"] and heretic_adapter.pool_rejection({"good": good, "bad": dropped})
+    plain = heretic_adapter.prompt_file(["x"], tmp_path / "p2.txt")
+    assert plain["same_prompts"] and heretic_adapter.pool_rejection({"good": plain, "bad": plain}) is None
+
     # The comparison reads the structured shape, not the record's sentence.
     row = {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
            "artifacts_left_by_an_earlier_run": [], "pools": {"shapes": {"good": good, "bad": bad}}}
