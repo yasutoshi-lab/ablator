@@ -746,6 +746,27 @@ def edit_tensor(model, module_name: str, hold: bool = True):
     return edit_param(model, f"{module_name}.weight", hold=hold)
 
 
+def offload_holds(model, param_name: str) -> bool:
+    """Whether an offload hook holds the value of a meta parameter, asked of the hook's map without loading it (PR
+    #610 review round 4). A map that cannot answer membership is read as holding it, as `edit_param` would try."""
+    owner, key = _hook_owner(model, param_name)
+    if owner is None:
+        return False
+    weights_map = getattr(owner._hf_hook, "weights_map", None)
+    if weights_map is None:
+        # A hook with no map holds no value, and `edit_param` hands back the placeholder (PR #610 review round 6).
+        return False
+    try:
+        if isinstance(weights_map, dict):
+            return key in weights_map
+        # Accelerate's maps inherit `Mapping.__contains__`, which fetches the value; their iteration names the keys
+        # without loading any. A prefixed map iterates the full names its `prefix` puts in front of the key (PR #610
+        # review round 5).
+        return f"{getattr(weights_map, 'prefix', '')}{key}" in set(iter(weights_map))
+    except TypeError:
+        return True
+
+
 def edit_param(model, param_name: str, hold: bool = True):
     """The tensor an edit has to land on for a parameter name, not a module name (issue #132).
 
@@ -1368,6 +1389,25 @@ def apply_edit(
     for entry in (fused_modules or []):
         layer = _layer_index(entry["parameter"])
         refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0))
+    # A module the record names as read through a gain the rebuild could not read again is refused before any
+    # weight is written, and only where the loop below would write it: at a nonzero strength, with the input width
+    # the row carries (issue #568, PR #610 review rounds 1 and 2). The width is read off the module's own parameter,
+    # whose shape a meta placeholder keeps, so the check loads no offloaded weight (PR #610 review round 3).
+    unread = getattr(input_gains, "unread", None) or {}
+    if unread:
+        from .input_gain import refuse_unread_gain
+
+        for name in input_modules or []:
+            if name not in unread or (input_alphas or {}).get(_layer_index(name), 0.0) == 0.0:
+                continue
+            W = getattr(model.get_submodule(name), "weight", None)
+            if W is None or int(W.shape[1]) != int(r.shape[-1]):
+                continue
+            if W.device.type == "meta" and not offload_holds(model, f"{name}.weight"):
+                # A placeholder no offload hook holds is skipped by the loop below, so it is not refused (PR #610
+                # review round 4).
+                continue
+            refuse_unread_gain(input_gains, name)
 
     fused_read = stats["fused"]
     for entry in (fused_modules or []):
