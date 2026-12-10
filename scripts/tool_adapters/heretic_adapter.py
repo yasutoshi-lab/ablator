@@ -39,8 +39,8 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import os
 import sys
+import uuid
 from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[2] / "src"))
@@ -116,6 +116,16 @@ def pool_rejection(pools: dict) -> str | None:
         "pool than the comparison drew: " + "; ".join(sides))
 
 
+def new_invocation_name() -> str:
+    """A name only this invocation holds (issue #138, review round 7).
+
+    A process id can be answered the same way by separate containers that each run as PID 1, so two invocations can
+    resolve the same dir: the second writes over the first's pools, or is refused on the study the first left. The
+    name is generated here, not read from the process.
+    """
+    return uuid.uuid4().hex[:12]
+
+
 def invocation_dir(settings_home: Path, invocation: str) -> Path:
     """The dir this invocation writes its own pools, settings and study into (issue #138, review round 6).
 
@@ -162,7 +172,10 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         "dtypes": ["bfloat16"],
         "seed": int(args.seed),
         "n_trials": int(args.trials),
-        "n_startup_trials": int(args.trials),
+        # `n_startup_trials` is not put: the schema's default (30 at commit cd315cb) answers it, so the run's random
+        # sampling period is the tool's, and the trials past it are guided by the earlier scores. Putting it equal to
+        # `n_trials` made every trial a random startup trial, which is not the sampler the tool runs (issue #138,
+        # review round 7).
         # The study dir is the tool's own, so it has to belong to this invocation. A dir named for the parent of the
         # output dir is shared by every run that writes to a sibling output dir, and a dir named only for the output
         # dir is the same dir a retry into that output dir gets (issue #138, review rounds 2 and 6). `pool_dir` is
@@ -256,6 +269,14 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
         # The settings file has no field for these, so a value asked for here is not a value the tool reads. The
         # adapter refuses a run that was asked for one rather than reporting it as a run that ran on the ask
         # (issue #138, review round 6).
+        # The sampler reads its own startup period; a settings file that put it equal to the trial count made every
+        # trial random, so the earlier scores never guided the search (issue #138, review round 7).
+        "startup_trials": ("the settings put `n_trials` = {n} and put no `n_startup_trials`, so the random sampling "
+                           "period is the schema's default, 30 at commit cd315cb: the first {first} of the {n} "
+                           "trials are random and the rest are read as guided by the scores the earlier trials "
+                           "answered. A run that put `n_startup_trials` equal to `n_trials` ran only random "
+                           "sampling, which is not the sampler this tool runs").format(
+            n=int(args.trials), first=min(30, int(args.trials))),
         "search": (f"the layer range, the three loss weights and the neighbour count are values the tool samples "
                    f"per trial ({SEARCH_SPACE}). Nothing in the settings file carries those numbers, so the ask "
                    "constrains nothing the tool reads: the values this row ran on are the trial's answer, read from "
@@ -373,7 +394,7 @@ def main() -> None:
     # Each invocation writes its pools, settings and study into its own dir: a dir named only for the output dir is
     # the dir a retry into that output dir gets, so a retry would write over the earlier run's inputs and then read
     # that run's study as its own trials (issue #138, review round 6).
-    here = invocation_dir(settings_home, str(os.getpid()))
+    here = invocation_dir(settings_home, new_invocation_name())
     study_dir = here / "study"
     study_before = sorted(p.name for p in study_dir.iterdir()) if study_dir.exists() else []
 
@@ -384,6 +405,7 @@ def main() -> None:
                                 trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None,
                                 extra={"status": "not run", "read_as": reason,
                                        "written_by_this_invocation": [],
+                                       "invocation_dir": str(here),
                                        "study_dir_named_by": f"{study_dir} is this invocation's own dir"})
         write_record(out_dir, record)
         print(json.dumps(record, ensure_ascii=False))
@@ -400,7 +422,13 @@ def main() -> None:
                             settings_named_by=settings_named_by(args, layer_count, pools),
                             extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless),
                                              "files_named_by_adapter": {k: v["path"] for k, v in pools.items()},
-                                             "shapes": pools}})
+                                             "shapes": pools},
+                                   "invocation_dir": str(here),
+                                   "invocation_dir_named_by": (
+                                       f"{here} is this invocation's own dir, named by the name this invocation "
+                                       "generated, so a retry into the same output dir writes its own files and "
+                                       "cannot read an earlier invocation's study as its own (issue #138, review "
+                                       "round 7)")})
 
     refused = pool_rejection(pools)
     if refused:

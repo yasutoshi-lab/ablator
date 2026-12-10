@@ -443,6 +443,38 @@ def test_a_unicode_line_separator_is_not_a_line_boundary_for_the_tools_reader(tm
     assert not cut["same_prompts"] and cut["lines_read_as_prompts"] == 2
 
 
+def test_the_startup_period_the_tool_reads_is_not_put_as_the_trial_count(tmp_path):
+    # Putting `n_startup_trials` equal to `n_trials` makes every trial a random startup trial, so the sampler never
+    # reads the earlier scores (issue #138, review round 7).
+    args = settings(trials=100, out=str(tmp_path / "artifacts"))
+    conf, pools = heretic_adapter.settings_for(args, 32, ["b"], ["g"], tmp_path)
+    assert "n_trials" in conf and "n_startup_trials" not in conf
+    notes = heretic_adapter.settings_named_by(args, 32, pools)
+    assert "the schema's default, 30" in notes["startup_trials"]
+    assert "first 30 of the 100" in notes["startup_trials"]
+    # A run of one trial cannot be guided by an earlier score.
+    one = settings(out=str(tmp_path / "one"))
+    conf_one, pools_one = heretic_adapter.settings_for(one, 32, ["b"], ["g"], tmp_path)
+    assert "first 1 of the 1" in heretic_adapter.settings_named_by(one, 32, pools_one)["startup_trials"]
+
+
+def test_the_invocation_name_is_generated_here_and_not_read_from_the_process(tmp_path):
+    # Separate containers can each answer PID 1, so a name read from the process can name the same dir twice
+    # (issue #138, review round 7).
+    assert heretic_adapter.new_invocation_name() != heretic_adapter.new_invocation_name()
+    home = record_helper.settings_dir(tmp_path / "run")
+    assert heretic_adapter.invocation_dir(home, "a") != heretic_adapter.invocation_dir(home, "b")
+
+
+def test_a_non_bmp_character_is_written_as_the_character_toml_can_read(tmp_path):
+    # `json.dumps` puts a surrogate pair, and TOML rejects a surrogate code point in a `\u` escape, so the settings
+    # file this adapter wrote would not parse (issue #138, review round 7).
+    conf = record_helper.write_config(tmp_path, {"model": "test/😀model"}, "toml")
+    text = conf["path"].read_text(encoding="utf-8")
+    assert "\\u" not in text
+    assert tomllib.loads(text)["model"] == "test/😀model"
+
+
 def test_a_retry_gets_its_own_dir_and_a_search_ask_the_tool_cannot_read_is_refused(tmp_path):
     # A dir named only for the output dir is the dir a retry into that output dir gets, so the retry writes over the
     # earlier run's pools and settings and then reads that run's study as its own trials (issue #138, review round 6).

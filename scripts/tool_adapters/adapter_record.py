@@ -479,7 +479,10 @@ def toml_value(value) -> str:
         return "{" + ", ".join(f"{k} = {toml_value(v)}" for k, v in value.items()) + "}"
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(toml_value(v) for v in value) + "]"
-    return json.dumps(value)
+    # A non-BMP character is written as the character itself, not as the UTF-16 surrogate pair `json.dumps` puts by
+    # default: TOML rejects a surrogate code point in a `\u` escape, so a model name or a path carrying an emoji
+    # would make the file this adapter wrote unparseable (issue #138, review round 7).
+    return json.dumps(value, ensure_ascii=False)
 
 
 def write_config(out: Path, settings: dict, fmt: str, name: str = "settings") -> dict:
