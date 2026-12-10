@@ -159,18 +159,43 @@ def generation_budget(gen_kwargs: str) -> int | None:
         raise ValueError(f"the gen kwargs {gen_kwargs!r} hold {bare!r}, which is not `key=value`, and the harness "
                          "refuses it")
     parsed = parse_gen_kwargs(gen_kwargs)
-    value = parsed.get("max_new_tokens")
+    # The harness takes the cap as `max_gen_toks` as well, so a run that names it there runs under that cap and records
+    # it; one that names both keys with different values names no one cap (issue #575).
+    named = [key for key in BUDGET_KEYS if key in parsed]
+    if len(named) > 1 and len({repr(parsed[key]) for key in named}) > 1:
+        raise ValueError(f"the gen kwargs {gen_kwargs!r} name the cap twice with different values "
+                         f"({', '.join(f'{key}={parsed[key]!r}' for key in named)}), so the run names no one budget")
+    key = named[0] if named else "max_new_tokens"
+    value = parsed.get(key)
     if value is None:
         # A budget named as null is not a budget left out: the harness falls back to its own default, which the run
         # would not record (PR #449 review round 9).
-        if "max_new_tokens" in parsed:
-            raise ValueError(f"max_new_tokens is named as null in the gen kwargs {gen_kwargs!r}, so the harness "
+        if key in parsed:
+            raise ValueError(f"{key} is named as null in the gen kwargs {gen_kwargs!r}, so the harness "
                              "would run under its own default, not a budget the run names")
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"max_new_tokens={value!r} in the gen kwargs {gen_kwargs!r} is not a positive integer, so "
+        raise ValueError(f"{key}={value!r} in the gen kwargs {gen_kwargs!r} is not a positive integer, so "
                          "it cannot be the generation budget")
     return value
+
+
+# The keys lm-eval reads a generation cap from, in the order a record is read (issue #575).
+BUDGET_KEYS = ("max_new_tokens", "max_gen_toks")
+
+
+def greedy_from(gen: dict) -> bool | None:
+    """Whether a generation config decodes greedily, by the rule both harness readers share (issue #575).
+
+    A temperature of 0 or `do_sample` named false is greedy; a temperature above 0 or `do_sample` named true samples
+    (a backend samples at a positive temperature, or follows the model's own generation config when `do_sample` is
+    not named); a config that names neither is not known to be either.
+    """
+    if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
+        return True
+    if gen.get("temperature") is not None or gen.get("do_sample") is not None:
+        return False
+    return None
 
 
 def generation(config_root: Path = Path("configs")) -> dict[str, Any]:

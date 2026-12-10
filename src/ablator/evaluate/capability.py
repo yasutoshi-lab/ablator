@@ -21,7 +21,7 @@ from typing import Any
 import yaml
 
 from ..artifacts import check_message
-from ..config import parse_gen_kwargs
+from ..config import BUDGET_KEYS, greedy_from, parse_gen_kwargs
 from .stats import bootstrap_ci
 
 
@@ -1648,12 +1648,7 @@ def evalscope_settings(snapshot: dict) -> dict:
     budget = gen.get("max_tokens") or gen.get("max_new_tokens")
     names = sorted({(model.get("judge_id") or model.get("model_id"))
                     for model in judge_models(snapshot.get("judge") or {})}) or None
-    if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
-        greedy = True
-    elif gen.get("temperature") is not None or gen.get("do_sample") is not None:
-        greedy = False
-    else:
-        greedy = None
+    greedy = greedy_from(gen)
     return {"model": snapshot.get("model_id") or snapshot.get("model"),
             "model_backend": snapshot.get("eval_type"),
             "model_loading": {key: value for key, value in sorted(model_args.items())} or None,
@@ -2159,11 +2154,21 @@ def harness_settings(record: dict) -> dict:
     # A record that names no loading settings names none, so an empty dict is not called a condition the run
     # named. What is recorded has to be recorded by both sides to be compared (issue #68, PR #80 review round 22).
     loading = {key: value for key, value in sorted(parts.items()) if key != "pretrained"} or None
-    return {"model": checkpoint, "model_backend": source.get("model"), "model_loading": loading, "seed": seed,
-            "generation_budget": gen.get("max_new_tokens"),
-            "generation_batch_size": source.get("batch_size"),
-            "greedy": gen.get("do_sample") in (None, False),
-            "decoding": {key: value for key, value in gen.items() if key != "max_new_tokens"}}
+    # The cap is read from either key lm-eval takes it under. Two keys naming different caps name no one cap, and the
+    # record says why it names none (issue #575).
+    caps = {key: gen[key] for key in BUDGET_KEYS if gen.get(key) is not None}
+    budget = next(iter(caps.values())) if len({repr(value) for value in caps.values()}) == 1 else None
+    settings = {"model": checkpoint, "model_backend": source.get("model"), "model_loading": loading, "seed": seed,
+                "generation_budget": budget,
+                "generation_batch_size": source.get("batch_size"),
+                # Read by the rule the evalscope reader uses: a config that names neither a temperature nor
+                # `do_sample` is not known to be greedy (issue #575).
+                "greedy": greedy_from(gen),
+                "decoding": {key: value for key, value in gen.items() if key not in BUDGET_KEYS}}
+    if len(caps) > 1 and budget is None:
+        settings["generation_budget_unread"] = (f"the record names the cap twice with different values ({caps}), so "
+                                                "it names no one budget")
+    return settings
 
 
 def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> int | None:
