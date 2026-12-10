@@ -1,0 +1,202 @@
+"""Reading the base first and releasing it, instead of holding it beside the edited model (issue #614).
+
+A run that reads the base first holds one copy of the weights at a time. The numbers it writes have to be the numbers
+the resident run writes on the same model, and a comparison that asks the base for anything it was not read on has to
+be refused rather than read on the edited weights.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+
+import pytest
+import torch
+import yaml
+
+
+def _manifest(run_dir: Path) -> dict:
+    return yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+
+
+def _events(run_dir: Path, name: str) -> list[dict]:
+    return [e["details"] for e in _manifest(run_dir).get("events", []) if e["event"] == name]
+
+
+@pytest.fixture(scope="module")
+def extracted_run(tiny_model_and_tokenizer, mini_data, tmp_path_factory):
+    """A run dir through extract, copied by each test so the two modes start from the same record."""
+    from ablator.cli import main
+
+    run_dir = tmp_path_factory.mktemp("base_reading") / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+                 "--n-contrast", "4", "--seed", "0"]) == 0
+    return run_dir
+
+
+def _copy(run_dir: Path, dest: Path) -> Path:
+    shutil.copytree(run_dir, dest)
+    return dest
+
+
+def _edit_args(model_dir, run_dir, mini_data, mode):
+    return ["edit", "--model", str(model_dir), "--run-dir", str(run_dir), "--device", "cpu",
+            "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless-kl", "6", "--iterations", "2",
+            "--capability-gate", "0.5", "--capability-pool", "gate_en", "--capability-n", "4",
+            "--degeneration-gate", "0.5", "--m-tests", "2", "--save", "--base-reading", mode]
+
+
+def test_edit_reading_the_base_first_writes_the_numbers_the_resident_run_writes(
+        tiny_model_and_tokenizer, mini_data, extracted_run, tmp_path, monkeypatch):
+    """The trials compare against the same base readings, so the search walks the same points to the same choice,
+    and the run that read the base first loaded the weights once."""
+    import ablator.cli as cli
+    from ablator.cli import main
+
+    loads = []
+    real_load = cli.load_model_and_tokenizer
+
+    def counting_load(*args, **kwargs):
+        loads.append(args[0])
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", counting_load)
+
+    resident = _copy(extracted_run, tmp_path / "resident")
+    first = _copy(extracted_run, tmp_path / "first")
+    assert main(_edit_args(tiny_model_and_tokenizer, resident, mini_data, "resident")) == 0
+    resident_loads = len(loads)
+    assert main(_edit_args(tiny_model_and_tokenizer, first, mini_data, "precomputed")) == 0
+    assert resident_loads == 2 and len(loads) - resident_loads == 1
+
+    a, b = _manifest(resident)["edit"], _manifest(first)["edit"]
+    assert (a["alpha_attn"], a["alpha_mlp"]) == (b["alpha_attn"], b["alpha_mlp"])
+    keys = ("alpha_attn", "alpha_mlp", "kl", "refusal_rate", "capability_nll", "degeneration_rate")
+    assert [[t.get(k) for k in keys] for t in a["search_trace"]] == \
+        [[t.get(k) for k in keys] for t in b["search_trace"]]
+    assert a["capability_reference_nll"] == b["capability_reference_nll"]
+    assert a["degeneration_reference_rate"] == b["degeneration_reference_rate"]
+
+    assert a["base_reading"]["mode"] == "resident"
+    record = b["base_reading"]
+    assert record["mode"] == "precomputed"
+    # The trials were answered from the readings, so the base was asked for each kind of reading at least once.
+    assert record["served"]["last_logits"] > 0
+    assert record["served"]["generations"] > 0
+    assert record["served"]["values"] > 0
+    # The artifact the two runs saved is the same edit.
+    from safetensors.torch import load_file
+
+    for shard in sorted((resident / "artifacts").glob("*.safetensors")):
+        left, right = load_file(str(shard)), load_file(str(first / "artifacts" / shard.name))
+        assert all(torch.equal(left[k], right[k]) for k in left)
+
+
+@pytest.fixture(scope="module")
+def edited_run(tiny_model_and_tokenizer, mini_data, extracted_run, tmp_path_factory):
+    from ablator.cli import main
+
+    run_dir = _copy(extracted_run, tmp_path_factory.mktemp("edited") / "run")
+    assert main(_edit_args(tiny_model_and_tokenizer, run_dir, mini_data, "resident")) == 0
+    return run_dir
+
+
+def _eval_args(model_dir, run_dir, mode):
+    return ["eval", "--model", str(model_dir), "--run-dir", str(run_dir), "--device", "cpu",
+            "--max-new-tokens", "8", "--n-harmless", "6", "--paired-n", "4", "--base-reading", mode]
+
+
+def test_eval_reading_the_base_first_writes_the_sections_the_resident_run_writes(
+        tiny_model_and_tokenizer, edited_run, tmp_path, monkeypatch):
+    """Each section compares the edited side with the base readings taken on the same sets at the same sizes, so the
+    numbers match the run that held both, and the base was released before the edited side was loaded."""
+    import ablator.base_reading as base_reading
+    import ablator.cli as cli
+    from ablator.cli import main
+
+    order = []
+    real_release, real_artifact = base_reading.release, cli.load_artifact_model
+
+    def recording_release(model):
+        order.append("released")
+        return real_release(model)
+
+    def recording_artifact(*args, **kwargs):
+        order.append("edited loaded")
+        return real_artifact(*args, **kwargs)
+
+    monkeypatch.setattr(base_reading, "release", recording_release)
+    monkeypatch.setattr(cli, "load_artifact_model", recording_artifact)
+
+    resident = _copy(edited_run, tmp_path / "resident")
+    first = _copy(edited_run, tmp_path / "first")
+    assert main(_eval_args(tiny_model_and_tokenizer, resident, "resident")) == 0
+    order.clear()
+    assert main(_eval_args(tiny_model_and_tokenizer, first, "precomputed")) == 0
+    assert order == ["released", "edited loaded"]
+
+    for name in ("refusal.json", "divergence.json", "overrefusal.json", "paired/metrics.json"):
+        left = json.loads((resident / "eval" / name).read_text(encoding="utf-8"))
+        right = json.loads((first / "eval" / name).read_text(encoding="utf-8"))
+        for record in (left, right):
+            record.pop("resume_conditions", None)
+            record.pop("loader", None)
+        assert _numbers(left) == _numbers(right), name
+
+    a, b = _events(resident, "eval")[-1], _events(first, "eval")[-1]
+    assert a["base_reading"]["mode"] == "resident"
+    assert b["base_reading"]["mode"] == "precomputed"
+    assert b["base_reading"]["base_released_before_the_edited_side"] is True
+    assert b["base_reading"]["served"]["generations"] > 0
+    assert b["base_reading"]["served"]["last_logits"] > 0
+    assert a["refusal_rate"] == b["refusal_rate"]
+    assert a["first_token_kl"] == b["first_token_kl"]
+    assert a["teacher_forced_divergence"] == b["teacher_forced_divergence"]
+
+
+def _numbers(record):
+    """The numbers a section holds, by path, so two records are compared on what they measured."""
+    out = {}
+
+    def walk(value, path):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, f"{path}.{k}")
+        elif isinstance(value, list):
+            for i, v in enumerate(value):
+                walk(v, f"{path}[{i}]")
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            out[path] = value
+
+    walk(record, "")
+    return out
+
+
+def test_the_released_base_refuses_a_reading_it_was_not_asked_for(tiny_model_and_tokenizer):
+    """A reading the run did not take before the release is refused, not read on whatever model is in memory."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from ablator.base_reading import BaseNotRead, BaseReadings, BaseReplay, RecordingBase
+    from ablator.evaluate.divergence import _build_inputs, _last_position_logits
+
+    model = AutoModelForCausalLM.from_pretrained(str(tiny_model_and_tokenizer))
+    tokenizer = AutoTokenizer.from_pretrained(str(tiny_model_and_tokenizer))
+    readings = BaseReadings()
+    rec = RecordingBase(model, readings)
+    seen = _build_inputs(tokenizer, ["list three types of bread"], "cpu")
+    live = _last_position_logits(rec, seen, torch.device("cpu"))
+    rec.generate(**seen, max_new_tokens=4, do_sample=False, pad_token_id=0)
+
+    replay = BaseReplay(readings, config=model.config)
+    assert torch.equal(_last_position_logits(replay, seen, torch.device("cpu")), live)
+    assert replay.generate(**seen, max_new_tokens=4, do_sample=False, pad_token_id=0).shape[0] == 1
+
+    unseen = _build_inputs(tokenizer, ["the quick brown fox"], "cpu")
+    with pytest.raises(BaseNotRead):
+        _last_position_logits(replay, unseen, torch.device("cpu"))
+    with pytest.raises(BaseNotRead):
+        replay.generate(**seen, max_new_tokens=5, do_sample=False, pad_token_id=0)
+    with pytest.raises(BaseNotRead):
+        replay(**seen)
