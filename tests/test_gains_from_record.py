@@ -70,9 +70,13 @@ def test_the_weight_edit_refuses_an_unread_module_only_at_a_nonzero_strength():
     direction = torch.nn.functional.normalize(torch.randn(16), dim=0)
     apply_edit(model, direction, attn_alphas={}, mlp_alphas={}, input_modules=NAMES, input_alphas={0: 0.0},
                input_gains=gains, attn_modules=[], mlp_modules=[])
+    before = {name: param.detach().clone() for name, param in model.named_parameters()}
+    attn = ["model.layers.0.self_attn.o_proj"]
     with pytest.raises(ValueError, match="issue #568"):
-        apply_edit(model, direction, attn_alphas={}, mlp_alphas={}, input_modules=NAMES, input_alphas={0: 0.5},
-                   input_gains=gains, attn_modules=[], mlp_modules=[])
+        apply_edit(model, direction, attn_alphas={0: 1.0}, mlp_alphas={}, input_modules=NAMES, input_alphas={0: 0.5},
+                   input_gains=gains, attn_modules=attn, mlp_modules=[])
+    # The refusal comes before any write, so the output side is not left edited (PR #610 review round 2).
+    assert all(torch.equal(param, before[name]) for name, param in model.named_parameters())
 
 
 def test_the_hook_refuses_an_unread_module_only_at_a_nonzero_strength():
