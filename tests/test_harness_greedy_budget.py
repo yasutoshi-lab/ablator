@@ -255,3 +255,18 @@ def test_the_identity_is_read_over_the_tasks_compared():
     assert harness_settings(record(0.7), compared)["generation_budget"] == 256
     # Over every task the record holds, the tasks that differ are not lent one condition.
     assert harness_settings(record(0.7)) != harness_settings(record(0.9))
+
+
+def test_the_budget_is_read_over_the_tasks_compared(tmp_path):
+    import json
+
+    from ablator.evaluate.capability import budget_from_results
+
+    model = tmp_path / "arm" / "m"
+    model.mkdir(parents=True)
+    record = {"config": {"model": "hf", "model_args": "pretrained=m"},
+              "configs": {"gsm8k": {"generation_kwargs": {"max_gen_toks": 256}},
+                          "ifeval": {"generation_kwargs": {"max_gen_toks": 1280}}}}
+    (model / "lm_eval_results_2026-12-11T00-00-00.json").write_text(json.dumps(record), encoding="utf-8")
+    assert budget_from_results(tmp_path / "arm", "gsm8k") is None
+    assert budget_from_results(tmp_path / "arm", "gsm8k", tasks=["gsm8k"]) == 256

@@ -2231,7 +2231,8 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
     return settings
 
 
-def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False) -> int | None:
+def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False,
+                        tasks: list[str] | None = None) -> int | None:
     """The generation budget the harness actually ran under, read from its own record (issue #8).
 
     A benchmark rate is a measurement under a budget: under a budget shorter than what the model needs to reach
@@ -2239,9 +2240,10 @@ def budget_from_results(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: 
     budgets are not read as one measurement, and so a null repeat can be checked against the run that reads it
     (issue #68, PR #80 review round 3). The record is resolved from the output layout, not from one file name
     (issue #68, PR #80 review round 15). An evalscope run names its budget in the config snapshot it wrote, so the
-    same reader takes it from there (issue #92).
+    same reader takes it from there (issue #92). The budget is read over the tasks the caller compares, as the
+    identity is (PR #628 review round 20).
     """
-    return run_identity(arm_dir, benchmark, no_timestamp).get("generation_budget")
+    return run_identity(arm_dir, benchmark, no_timestamp, tasks).get("generation_budget")
 
 
 def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = False,
