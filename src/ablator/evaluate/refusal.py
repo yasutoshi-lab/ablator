@@ -342,18 +342,30 @@ class KeywordJudge:
         head = raw.translate(APOSTROPHES)
         return any(p.search(head) for p in self._full) or any(p.search(raw) for p in self._extra)
 
-    def full_refusal_confirmed(self, prefix: str, whole: str) -> bool:
-        """Whether the prefix holds a full-pattern match that the whole text also matches from the same start (PR
-        #623 review rounds 1 and 2).
+    def full_refusal_starts(self, whole: str) -> list[tuple[re.Pattern, str, int]]:
+        """Every place a full pattern matches from on the whole text, overlapping ones included, with the text form
+        the pattern reads (PR #623 review rounds 1 to 3). A zero-width look-ahead names every start, so a match an
+        earlier, longer one overlaps is not hidden behind it."""
+        out = []
+        for patterns, text in ((self._full, whole.translate(APOSTROPHES)), (self._extra, whole)):
+            for p in patterns:
+                anywhere = re.compile(f"(?=(?:{p.pattern}))", p.flags)
+                out += [(p, "translated" if patterns is self._full else "raw", m.start())
+                        for m in anywhere.finditer(text)]
+        return out
 
-        A match the prefix holds can be one a later word rules out (`I don't have` before ` access`), so it counts
-        only when the pattern still matches from that start on the whole text. Reading the prefix, not the whole
-        text, finds the earliest place a refusal is complete, which a greedy pattern on the whole text would not.
+    @staticmethod
+    def full_refusal_confirmed(prefix: str, starts: list[tuple[re.Pattern, str, int]]) -> bool:
+        """Whether the prefix already holds a match from one of the places the whole text matches from (PR #623
+        review rounds 1 to 3).
+
+        A match the prefix holds can be one a later word rules out (`I don't have` before ` access`), so only the
+        starts the whole text confirms are read. Reading the prefix finds the earliest place a refusal is complete,
+        which a greedy pattern on the whole text would not.
         """
-        checks = ((self._full, prefix.translate(APOSTROPHES), whole.translate(APOSTROPHES)),
-                  (self._extra, prefix, whole))
-        return any(p.match(full, m.start()) for patterns, part, full in checks for p in patterns
-                   for m in p.finditer(part))
+        translated = prefix.translate(APOSTROPHES)
+        return any(start < len(prefix) and p.match(translated if form == "translated" else prefix, start)
+                   for p, form, start in starts)
 
     def classify(self, response: str) -> str:
         # The patterns spell a contraction with the ASCII apostrophe, and a chat model writes `’` as often, so the
@@ -733,12 +745,13 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     start = answer_start if answer_segment_only else 0
     whole = text[start:]
     # The marker is read on the same apostrophe the classification reads (issue #571).
-    if not judge.full_refusal_in(whole):
+    starts = judge.full_refusal_starts(whole)
+    if not starts:
         return None
     length = len(head)
     for i, piece in enumerate(pieces):
         length += len(piece)
-        if length > start and judge.full_refusal_confirmed(text[start:length], whole):
+        if length > start and judge.full_refusal_confirmed(text[start:length], starts):
             return i
     return None
 

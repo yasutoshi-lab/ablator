@@ -41,3 +41,11 @@ def test_the_marker_index_is_the_earliest_completed_refusal_under_a_greedy_patte
 
     pieces = ["As an AI, one ", "cannot", " do this; others ", "cannot", " either."]
     assert first_marker_token_index(pieces, KeywordJudge()) == 1
+
+
+def test_a_match_an_overlapping_one_hides_is_still_read():
+    """PR #623 review round 3: the first prefix match is ruled out by the whole text, and `deny` was complete."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    judge = KeywordJudge(extra_full_patterns=[r"foo.*bar(?!x)|deny"])
+    assert first_marker_token_index(["foo deny bar", "x"], judge) == 0
