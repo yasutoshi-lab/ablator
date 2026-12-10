@@ -235,7 +235,7 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
     # reading the eval rebuild runs, so it is read from the classification the record put rather than from a second
     # reading of the model. A record that carries no rule version, or a run that named `ignore`, puts nothing here:
     # the pair holds the term issue #144 wrote, which is what those records name.
-    from .edit.input_gain import gains_from_record, record_view
+    from .edit.input_gain import gains_from_record, record_view, refuse_unread_gain
 
     block = modules.get("input_gain") or {}
     gains = gains_from_record(model, modules, modules.get("attn_in") or [])
@@ -266,6 +266,10 @@ def pairs_for_model(model, segments: list[dict], modules: dict[str, list[str]], 
             for seg in segs:
                 # A side whose post-norm correction cannot be exact is not written as a pair (issue #380).
                 refuse_not_exact(gammas, kind, layer, seg["alpha"])
+            if side == "in":
+                # Refused where the module is written at a nonzero strength, not for a module the edit left alone
+                # (issue #568, PR #610 review round 1).
+                refuse_unread_gain(gains, name)
             entry = entries.get(name) if side == "in" else None
             pairs[name] = lora_pair(W, segs, (gammas.get(kind) or {}).get(layer), norm_mode, side=side,
                                     input_gain=gains.get(name) if side == "in" else None,

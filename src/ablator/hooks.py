@@ -164,7 +164,8 @@ class AblationHook:
         self.input_module_strengths = input_module_strengths or {}
         # The gain the classification read per input-side module (issue #508). Nothing on a module means the
         # projection issue #144 wrote, not a gain read as zero.
-        self.input_gains = input_gains or {}
+        # `is None`, not `or`: an empty dict of gains can still name the modules it could not read (issue #568).
+        self.input_gains = input_gains if input_gains is not None else {}
         self.input_gain_by_name = input_gain_by_name or {}
         # The reference pass writes nothing, so the strength it runs at is 0 on every module. A per-module strength
         # that stayed on would edit the activations the percentile is read on, and the record would name those
@@ -305,6 +306,12 @@ class AblationHook:
             # strength 0 and the arm pass at the strength the run named, so a strength put after attach reaches the
             # forward that answers with it (issue #152, review round 3).
             alpha = self.strength_for(str(module_name), layer, side="in")
+            if alpha:
+                # A module the record names as read through a gain the rebuild could not read again is refused
+                # where the hook would run on it, not at a strength of zero (issue #568).
+                from .edit.input_gain import refuse_unread_gain
+
+                refuse_unread_gain(self.input_gains, str(module_name))
             x = inputs[0]
             r_local = r.to(x.device) if r.device != x.device else r
             # The arithmetic runs in the precision the projection uses and the result is put back into the input's

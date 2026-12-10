@@ -1481,6 +1481,12 @@ def apply_edit(
             W = edit_tensor(model, name)
             if W is None or W.device.type == "meta":
                 continue
+            if side == "in":
+                # A module the record names as read through a gain the rebuild could not read again is refused
+                # here, where it is written at a nonzero strength (issue #568).
+                from .input_gain import refuse_unread_gain
+
+                refuse_unread_gain(input_gains, name)
             if side == "in" and int(W.shape[1]) != int(r.shape[-1]):
                 # A name the target check did not filter is not read as an edit that ran: the projection cannot be
                 # formed when the module's input width is not the row the run carries (issue #144, review round 2).

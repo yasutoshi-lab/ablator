@@ -1,4 +1,5 @@
-"""A rebuild that cannot read a gain the record names as applied is refused, not written without it (issue #568)."""
+"""A module whose recorded gain the rebuild cannot read again is refused where it is written, not written without the
+gain (issue #568)."""
 
 from __future__ import annotations
 
@@ -6,7 +7,7 @@ import pytest
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from ablator.edit.input_gain import INPUT_GAIN_RULE, gains_from_record, input_gain_record
+from ablator.edit.input_gain import INPUT_GAIN_RULE, gains_from_record, input_gain_record, refuse_unread_gain
 
 NAMES = ["model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.k_proj"]
 
@@ -27,19 +28,21 @@ def test_the_gain_is_read_again_for_every_applied_module():
     assert sorted(gains_from_record(model, cfg, NAMES)) == sorted(NAMES)
 
 
-def test_a_norm_the_rebuild_cannot_read_refuses_the_rebuild_with_the_module_and_the_reason():
+def test_a_norm_the_rebuild_cannot_read_is_named_with_the_reason_and_refused_where_it_is_written():
     model, cfg = recorded()
     # A meta placeholder with no offload hook behind it: the value the record read is not there to read again.
     model.model.layers[0].input_layernorm.weight = torch.nn.Parameter(torch.empty(16, device="meta"))
-    with pytest.raises(ValueError, match=r"2 input-side module\(s\).*self_attn\.q_proj.*issue #568"):
-        gains_from_record(model, cfg, NAMES)
+    gains = gains_from_record(model, cfg, NAMES)
+    assert dict(gains) == {} and sorted(gains.unread) == sorted(NAMES)
+    with pytest.raises(ValueError, match=r"self_attn\.q_proj.*could not read that gain again.*issue #568"):
+        refuse_unread_gain(gains, NAMES[0])
 
 
-def test_a_norm_the_model_does_not_hold_refuses_the_rebuild():
+def test_a_norm_the_model_does_not_hold_is_named():
     model, cfg = recorded()
     del model.model.layers[0].input_layernorm
-    with pytest.raises(ValueError, match="holds no norm model.layers.0.input_layernorm"):
-        gains_from_record(model, cfg, NAMES[:1])
+    gains = gains_from_record(model, cfg, NAMES[:1])
+    assert "holds no norm model.layers.0.input_layernorm" in gains.unread[NAMES[0]]
 
 
 def test_a_module_the_record_did_not_apply_a_gain_to_is_not_read():
@@ -47,4 +50,46 @@ def test_a_module_the_record_did_not_apply_a_gain_to_is_not_read():
     for name in NAMES:
         cfg["input_gain"]["per_module"][name]["applied"] = False
     model.model.layers[0].input_layernorm.weight = torch.nn.Parameter(torch.empty(16, device="meta"))
-    assert gains_from_record(model, cfg, NAMES) == {}
+    gains = gains_from_record(model, cfg, NAMES)
+    assert dict(gains) == {} and gains.unread == {}
+
+
+def unread_model():
+    model, cfg = recorded()
+    gains = gains_from_record(model, cfg, NAMES)
+    gains.unread[NAMES[0]] = "a reason"
+    del gains[NAMES[0]]
+    return model, gains
+
+
+def test_the_weight_edit_refuses_an_unread_module_only_at_a_nonzero_strength():
+    """PR #610 review round 1: a module the edit leaves at zero, or on a layer it skips, is not refused."""
+    from ablator.edit.weights import apply_edit
+
+    model, gains = unread_model()
+    direction = torch.nn.functional.normalize(torch.randn(16), dim=0)
+    apply_edit(model, direction, attn_alphas={}, mlp_alphas={}, input_modules=NAMES, input_alphas={0: 0.0},
+               input_gains=gains, attn_modules=[], mlp_modules=[])
+    with pytest.raises(ValueError, match="issue #568"):
+        apply_edit(model, direction, attn_alphas={}, mlp_alphas={}, input_modules=NAMES, input_alphas={0: 0.5},
+                   input_gains=gains, attn_modules=[], mlp_modules=[])
+
+
+def test_the_hook_refuses_an_unread_module_only_at_a_nonzero_strength():
+    from ablator.hooks import AblationHook
+
+    model, gains = unread_model()
+    direction = torch.nn.functional.normalize(torch.randn(16), dim=0)
+    ids = torch.tensor([[1, 2, 3]])
+    for strength, refused in ((0.0, False), (0.5, True)):
+        hooks = AblationHook(model, [0], direction, alphas={0: 0.0}, targets="out+qkv", input_alphas={0: strength},
+                              input_gains=gains)
+        hooks.attach()
+        try:
+            if refused:
+                with pytest.raises(ValueError, match="issue #568"):
+                    model(ids)
+            else:
+                model(ids)
+        finally:
+            hooks.remove()
