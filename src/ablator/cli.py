@@ -3019,12 +3019,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
     from .edit.weights import _decoder_layer_number
 
     skipped_layers = {int(i) for i in ((getattr(search, "excluded", None) or {}).get("excluded") or [])}
+    from .heal import prompt_set_id as _prompt_set_id
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
         # rounds 1 and 2). A block that names the operation but not the arm attributes the measurement to an
         # unnamed arm.
         "op": "removal", "arm": args.arm,
+        # The benign set the strength search gated over-refusal on. A strength chosen as the largest one that set
+        # passes reads low on that set again, so eval names whether its over-refusal was read on it (issue #581).
+        "gate_benign_set": {"name": args.benign_set, "prompt_set_id": _prompt_set_id(benign.prompts),
+                            "n": len(benign.prompts)},
         # The seed this call drew its KL prompts, its search and its capability sample from, so a reproduce run
         # puts back the edit's own seed and not the one extraction ran under (issue #278).
         "seed": args.seed,
@@ -5153,8 +5159,26 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # The benign set is chosen on its own, independently of the harmful held-out pool, so the over-refusal
         # number is attributable to the set this run read. Without the identity in its own section, two runs of
         # the same size from different sets read as one measurement (issue #73, PR #103 review round 15).
+        # The strength was chosen as the largest one the edit's gate set passes, so a rate read again on that set is
+        # read on the prompts the choice was made on and reads lower than on prompts it did not see. The section
+        # names whether it was, and a call that wants a reading on unseen prompts names another set (issue #581).
+        gate_set = (manifest.get("edit") or {}).get("gate_benign_set") or {}
+        read_on = prompt_set_id(benign.prompts)
+        selection = ({"read_on_the_selection_set": None,
+                      "read_as": "the edit record names no benign set its strength search gated on"}
+                     if not gate_set.get("prompt_set_id") else
+                     {"read_on_the_selection_set": gate_set["prompt_set_id"] == read_on,
+                      "selection_set": gate_set,
+                      "read_as": ("the strength was chosen on these prompts, so the rate is read on the set it was "
+                                  "selected on and is not a reading on prompts the choice did not see; name another "
+                                  "set with --benign-set for that"
+                                  if gate_set["prompt_set_id"] == read_on else
+                                  "the strength was chosen on another set, so these prompts did not decide it")})
+        if selection["read_on_the_selection_set"]:
+            print(f"NOTE: over-refusal is read on {args.benign_set}, the set the edit's strength search gated on, "
+                  "so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
         results["overrefusal"] = {
-            "benign_set": args.benign_set, "prompt_set_id": prompt_set_id(benign.prompts),
+            "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
             "resume_conditions": resume_conditions("overrefusal"),
