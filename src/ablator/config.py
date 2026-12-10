@@ -258,6 +258,15 @@ def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     top = "max_gen_toks"
     text = " ".join(tokens)
     as_json = _gen_kwargs_json(text)
+    # Renamed to one key, aliases named with different values would leave the last one standing in place of the one
+    # the backend keeps by its own order, so such a config is refused before the harness runs (PR #628 review round
+    # 11), as `generation_budget` refuses it.
+    named = [(key, value) for key, value in (as_json.items() if as_json is not None else
+                                             (item.split("=", 1) for item in _gen_kwargs_items(text) if "=" in item))
+             if key in BUDGET_KEYS]
+    if len({str(value).strip() for _, value in named}) > 1:
+        raise ValueError(f"the gen kwargs {text!r} name the cap under several keys with different values {named}; "
+                         "name it once")
     if as_json is not None:
         renamed = {(top if key in BUDGET_KEYS else key): value for key, value in as_json.items()}
         return [json.dumps(renamed, separators=(",", ":"))]

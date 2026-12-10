@@ -145,3 +145,17 @@ def test_tasks_that_sample_at_different_temperatures_are_not_one_condition():
     assert low["generation_budget"] == high["generation_budget"] == 1024
     assert low["decoding"] != high["decoding"]
     assert low["decoding"]["by_task"] == {"ifeval": {"do_sample": True, "temperature": 0.7}}
+
+
+@pytest.mark.parametrize("tokens", [["max_gen_toks=512,max_new_tokens=1024"], ['{"max_gen_toks":512,"max_tokens":1024}']])
+def test_aliases_named_with_different_values_are_refused_before_the_rename(tokens):
+    from ablator.config import hand_cap_to_backend
+
+    with pytest.raises(ValueError, match="several keys"):
+        hand_cap_to_backend(tokens, "hf")
+
+
+def test_aliases_named_with_one_value_are_handed_as_that_value():
+    from ablator.config import hand_cap_to_backend
+
+    assert hand_cap_to_backend(["max_gen_toks=512,max_new_tokens=512"], "hf") == ["max_gen_toks=512,max_gen_toks=512"]
