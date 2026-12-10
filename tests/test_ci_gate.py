@@ -56,9 +56,10 @@ def test_ci_gates_the_suite_as_a_whole_and_keeps_the_two_decisions_apart():
 
 def test_the_job_outlasts_the_rule_it_gates():
     # A job cut off by its own limit reports no time, so a suite that went past the rule is read as cancelled and
-    # not as a rule breach. The job's limit has to leave the setup steps room on top of the rule (issue #630).
+    # not as a rule breach. The job's limit has to leave the setup steps room on top of the rule, and a sync on an
+    # empty uv cache has taken nine minutes (issue #372, issue #630, PR #631 review round 1).
     minutes = int(re.search(r"^\s*timeout-minutes: (\d+)$", _text(), re.MULTILINE)[1])
-    assert minutes * 60 > RULE_SECONDS
+    assert minutes * 60 >= RULE_SECONDS + 9 * 60
 
 
 def test_the_gate_measures_the_time_it_decides_on_at_subsecond_precision():

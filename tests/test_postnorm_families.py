@@ -1,7 +1,7 @@
 """issue #380: every post-norm family is edited with its gain correction, and a family whose correction is not
 read is refused by name instead of edited with the plain projection.
 
-The models are tiny ones built on CPU from the transformers configs, so the suite stays inside the five-minute
+The models are tiny ones built on CPU from the transformers configs, so the suite stays inside the ten-minute
 rule and no checkpoint is downloaded."""
 import pytest
 import torch

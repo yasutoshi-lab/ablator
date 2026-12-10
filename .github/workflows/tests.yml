@@ -15,8 +15,10 @@ jobs:
     # branches run (issue #372, PR #373 review round 1).
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     # The job's own limit leaves room for the setup steps on top of the ten-minute rule, so a slow suite is read by
-    # the gate as a rule breach and not cut off before the gate names the time it took (issue #630).
-    timeout-minutes: 15
+    # the gate as a rule breach and not cut off before the gate names the time it took. The setup can take nine
+    # minutes on a runner whose uv cache is empty (see the setup-uv step), so the limit is the rule plus ten minutes
+    # (issue #630, PR #631 review round 1).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
