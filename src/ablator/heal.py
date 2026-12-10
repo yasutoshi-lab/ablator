@@ -567,7 +567,9 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         "judge_scope": numbers.get("judge_scope") or numbers.get("scope") or details.get("judge_scope"),
         "max_new_tokens": numbers.get("max_new_tokens") or numbers.get("generation_budget")
                           or details.get("generation_budget"),
-        "heldout_pool": numbers.get("heldout_pool") or details.get("heldout_pool") or (numbers.get("scope") or ""),
+        # A pool name nothing recorded is missing, not the judging scope: `scope` names the span the judge read
+        # (`answer_segment`), so reading it as the pool compared a scope against a pool name (issue #573).
+        "heldout_pool": numbers.get("heldout_pool") or details.get("heldout_pool") or None,
         # The identity the rate was measured on travels with the rate, so the section file's own record
         # wins over the event's: a resumed section can be attributable to a prompt set the later call
         # never read.
@@ -588,8 +590,17 @@ def eval_event(manifest: dict | None) -> dict:
     """The eval event's details: the conditions the numbers were measured under (issue #8)."""
     # The most recent eval event, not the first: a run can be eval'd more than once, and the numbers
     # the pass reads are the ones the latest call produced.
-    event = next((e for e in reversed((manifest or {}).get("events") or []) if e.get("event") == "eval"), None)
+    event = latest_completed_eval((manifest or {}).get("events") or [])
     return (event or {}).get("details") or {}
+
+
+def latest_completed_eval(events: list[dict]) -> dict | None:
+    """The latest eval event that completed. A call that was refused or failed writes an event with
+    `status: error` whose details name the reason and none of the conditions, and it wrote no section, so the
+    conditions the sections were measured under are on the latest call that completed (issue #573). An event that
+    names no status is one an earlier version wrote, which wrote no event for a failed call."""
+    return next((e for e in reversed(events or [])
+                 if e.get("event") == "eval" and e.get("status", "ok") == "ok"), None)
 
 
 def read_numbers(run_dir: Path) -> dict:

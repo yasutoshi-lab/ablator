@@ -5622,7 +5622,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # the identity survives, so it is recovered from there instead of being assumed from the set this call
     # loaded (issue #14).
     section_identity = (results.get("refusal") or {}).get("prompt_set_id")
-    prior_event = next((e for e in reversed(manifest.get("events") or []) if e.get("event") == "eval"), None)
+    # The latest eval call that completed: a refused or failed call names none of the conditions (issue #573).
+    from .heal import latest_completed_eval
+
+    prior_event = latest_completed_eval(manifest.get("events") or [])
     prior_identity = ((prior_event or {}).get("details") or {}).get("heldout_sha")
     measured_on = (section_identity or prior_identity) if "refusal" in skip else (section_identity or heldout_sha)
     # What this run's record can still be read back from, and what it cost (issue #49). The disk part is
