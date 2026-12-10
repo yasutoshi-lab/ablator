@@ -718,6 +718,12 @@ def test_measurement_names_that_carry_token_keep_their_values():
     assert all(masked[key] == hub_card.SECRET_MARK for key in secret_keys)
     assert count == len(secret_keys)
     assert hub_card.redact_data({"token": 123})[0] == {"token": hub_card.SECRET_MARK}
+    # A number is a measurement only under a name whose words after `token` name a measurement; a numeric
+    # credential, and a numeric host, stay masked (PR #604 review round 3).
+    numeric, _ = hub_card.redact_data({"auth_token_value": "123456", "host": "12345"})
+    assert numeric == {"auth_token_value": hub_card.SECRET_MARK, "host": hub_card.HOST_MARK}
+    assert hub_card.redact_data(["--auth-token-value", "123456"])[0] == ["--auth-token-value", hub_card.SECRET_MARK]
+    assert hub_card.SECRET_MARK in hub_card.redact("auth_token_value: '123456'")[0]
     flags, _ = hub_card.redact_data(["--access-token-value", "v", "--authToken", "t", "--token-limit", "100"])
     assert flags == ["--access-token-value", hub_card.SECRET_MARK, "--authToken", hub_card.SECRET_MARK,
                      "--token-limit", "100"]

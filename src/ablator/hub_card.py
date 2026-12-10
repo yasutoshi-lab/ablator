@@ -50,17 +50,27 @@ SECRET_WORDS = r"""secret|password|passwd|credential|api[_-]?key|apikey|access[_
 TOKEN_NAME = (r"""(?<!pad_)(?<!eos_)(?<!bos_)(?<!unk_)(?<!sep_)(?<!cls_)(?<!mask_)"""
               r"""(?<!pad-)(?<!eos-)(?<!bos-)(?<!unk-)(?<!sep-)(?<!cls-)(?<!mask-)token(?![a-zA-Z])(?!_id)""")
 SECRET_NAME = r"""[\w-]*?(?:""" + SECRET_WORDS + "|" + TOKEN_NAME + r""")[\w-]*|authorization"""
-# A name that `token` marks only with more words after it (`first_token_kl`, `token_budget`) names a count or a
-# measurement when its value is a number, so a number there is kept; a name that ends with `token`, or that another
-# credential word marks, is masked whatever its value is (issue #563, PR #604 review round 2).
+# A name that `token` marks only with words after it that name a count or a measurement (`first_token_kl`,
+# `token_budget`, `per_token_kl_mean`) holds a measurement when its value is a number, so a number there is kept.
+# Any other name `token` marks (`auth_token_value`), a name that ends with `token`, and a name another credential
+# word marks are masked whatever the value is (issue #563, PR #604 review rounds 2 and 3).
 SECRET_WORD = re.compile(SECRET_WORDS + "|authorization", re.IGNORECASE)
+MEASUREMENT_WORDS = frozenset({"kl", "budget", "mean", "median", "max", "min", "count", "counts", "n", "total",
+                               "truncation", "truncated", "len", "length", "limit", "rate", "share", "logprob",
+                               "logprobs", "position", "positions", "index", "frac", "fraction", "usage", "sd",
+                               "std", "p90", "p95", "p99", "per", "s", "ms"})
+TOKEN_SPLIT = re.compile(r"token", re.IGNORECASE)
 NUMBER = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 
 def number_under_a_token_name(name: str, value: Any) -> bool:
-    """Whether a value is a number under a name only a non-final `token` marks, so it is a measurement (issue #563)."""
+    """Whether a value is a number under a name `token` marks only with measurement words after it (issue #563)."""
     bare = name.strip("\"' ").lstrip("-")
-    if SECRET_WORD.search(bare) or bare.lower().endswith("token"):
+    parts = TOKEN_SPLIT.split(bare)
+    if len(parts) != 2 or SECRET_WORD.search(bare):
+        return False
+    after = [word for word in re.split(r"[_-]", parts[1].lower()) if word]
+    if not after or any(word not in MEASUREMENT_WORDS for word in after):
         return False
     if isinstance(value, bool):
         return False
