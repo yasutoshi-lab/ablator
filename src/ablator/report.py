@@ -406,6 +406,30 @@ def extract_record(manifest: dict) -> dict:
 CRITERION_BY_SECTION = {"refusal": "refusal_rate", "overrefusal": "overrefusal_rate", "divergence": "first_token_kl"}
 
 
+# The sections whose edited model's reading is nested under its own key, next to the base model's. The pass criteria
+# are bounds on the edited model, so only that reading is decided against them (issue #585).
+EDITED_READING_KEY = {"overrefusal": "edited"}
+
+
+def decided_reading(section: str, payload: dict) -> dict:
+    """The reading of a section the pass criterion is decided on: the edited model's (issue #585).
+
+    Most sections write the edited model's rate at their top level, and a nested `base` is the reading the edit is
+    compared against, not one the criterion bounds. The over-refusal section writes both sides nested, so its
+    edited side is read from `edited`. A record written before the section nested its sides holds the edited rate at
+    the top level (`rate`, `n`), so it is read there. The summary, the card and `run.sh` read the decision from here,
+    so the three decide the same reading.
+    """
+    nested = EDITED_READING_KEY.get(section)
+    if nested is None:
+        return payload
+    reading = payload.get(nested)
+    if isinstance(reading, dict):
+        return reading
+    # A record that nests only a base side has no edited reading to decide.
+    return {} if isinstance(payload.get("base"), dict) else payload
+
+
 def criterion_key(section: str, rate_key: str | None) -> str | None:
     """The criterion name a section's rate is read against (issue #246).
 
@@ -1076,7 +1100,8 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             if isinstance(payload.get("deltas"), dict):
                 flat["deltas"] = payload["deltas"]
             if flat:
-                d = decision_fields(payload, crit.get(criterion_key(key, _rate_key(payload))))
+                reading = decided_reading(key, payload)
+                d = decision_fields(reading, crit.get(criterion_key(key, _rate_key(reading))))
                 summary["metrics"][key] = {**flat, **d}
                 if not d and "refusal_rate" in payload and payload["refusal_rate"] is None:
                     # The section's rate is null, so no interval is drawn. A rate read on another scope is not
@@ -1543,7 +1568,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 # against it the same way: the card names the side that decided the floor and the runs the pool
                 # read (issue #73, PR #103 review round 8).
                 pool = seed_pool(run_dir, key, sub_rate, arm_name)
-                d = decision_fields(sub, crit.get(criterion_key(key, sub_rate)), pool["values"], pool["conditions"])
+                # The criterion bounds the edited model, so only the edited reading is decided against it. The base
+                # model's reading is printed with its interval as the comparison, not given a pass (issue #585).
+                sub_criterion = (crit.get(criterion_key(key, sub_rate)) if sub is decided_reading(key, payload)
+                                 else None)
+                d = decision_fields(sub, sub_criterion, pool["values"], pool["conditions"])
                 parts = [f"- **{key} {arm_name}**: {sub[sub_rate]:.4g} on {n} judged"]
                 interval = wilson(round(sub[sub_rate] * n), n) if n else None
                 if interval:

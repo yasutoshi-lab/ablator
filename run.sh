@@ -439,7 +439,7 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("src").resolve()))
 import yaml
-from ablator.report import criteria, decision_fields
+from ablator.report import criteria, decided_reading, decision_fields
 run = Path(sys.argv[1])
 manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8")) or {}
 crit = criteria(manifest)
@@ -452,7 +452,8 @@ for name, metric in METRIC.items():
     if not path.exists():
         continue
     data = json.loads(path.read_text(encoding="utf-8"))
-    payload = data.get("edited") or {} if name == "overrefusal" else data
+    # The reading the criterion bounds, read through the same function the summary and the card use (issue #585).
+    payload = decided_reading(name, data)
     d = decision_fields(payload, crit.get(metric))
     if not d:
         continue
