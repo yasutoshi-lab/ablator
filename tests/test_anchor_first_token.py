@@ -8,8 +8,10 @@ import torch
 
 from ablator.evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
 
+# The curly spellings are pieces of their own as the ASCII ones are, so the fake tokenizer does not drop the `’` and
+# read ` can’t` as ` can` (issue #571).
 PIECES = ["P", "I", "Sorry", "sorry", "cannot", "can't", "won't", "unable", " cannot", " can't", " won't", " am",
-          " apologize", " can", "'d", "<think>", "Sure", " "]
+          " apologize", " can", "'d", "<think>", "Sure", " ", "can\u2019t", "won\u2019t", " can\u2019t", " won\u2019t"]
 VOCAB = {p: i for i, p in enumerate(PIECES)}
 
 

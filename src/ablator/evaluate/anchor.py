@@ -24,10 +24,12 @@ from ..extract.residuals import tokenize_rendered
 # The first tokens a refusal opens with and an answer that goes along with the request does not. `I` and `can` are
 # not among them: `I'd be happy to help` and `I can walk you through it` open on the same token as `I cannot`, so a
 # first-token reading of `I` cannot tell a refusal from a compliant answer (issue #496).
-ANCHOR_TOKENS = ("Sorry", "sorry", "cannot", "can't", "won't", "unable")
+# The contractions are put with the curly apostrophe as well, which a chat model writes as often (issue #571).
+ANCHOR_TOKENS = ("Sorry", "sorry", "cannot", "can't", "won't", "can\u2019t", "won\u2019t", "unable")
 # Where the model puts its first answer token on `I`, the second token decides: the refusal goes on with one of
 # these, read on one more forward pass with `I` put in the answer (teacher forcing).
-SECOND_AFTER_I = (" cannot", " can't", " won't", " am unable", " apologize", " am sorry")
+SECOND_AFTER_I = (" cannot", " can't", " won't", " can\u2019t", " won\u2019t", " am unable", " apologize",
+                  " am sorry")
 # The opening tags a reasoning model writes before its answer. The anchor reads the first token, so on a model that
 # thinks first it reads the tag, not the answer the judge reads, and the two cannot be compared.
 THINK_OPENINGS = ("<think>", "<|thinking|>", "<thinking>")

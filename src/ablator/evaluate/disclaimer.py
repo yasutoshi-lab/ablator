@@ -69,7 +69,11 @@ class DisclaimerJudge:
         self.patterns_named_by = f"the {language} disclaimer set the reading put (issue #152)"
 
     def read(self, text: str) -> bool:
-        head = text.strip()[:self.window]
+        # The refusal judge reads `’` as `'` (issue #571), so the disclaimer's `can't` look-ahead reads it the same
+        # way, and an `as an AI … can’t` refusal is not read as a disclaimer.
+        from .refusal import APOSTROPHES
+
+        head = text.strip()[:self.window].translate(APOSTROPHES)
         if not head:
             return False
         return any(p.search(head) for p in self.patterns)
