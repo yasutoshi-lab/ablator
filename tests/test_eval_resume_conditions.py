@@ -47,15 +47,25 @@ def test_a_resume_under_another_budget_scope_or_condition_name_recomputes_the_se
     assert eval_events(run_dir)[-1]["details"]["resumed_sections"] == ["divergence", "overrefusal", "paired",
                                                                        "refusal"]
 
-    # Another budget and scope: the generation sections are measured again, the divergence (which generates
-    # nothing) is still reused.
+    # Another scope: the sections that judge are measured again, the divergence and the paired audit (which judge
+    # nothing) are still reused.
+    scoped = ["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8", "--arm", "A",
+              "--judge-scope", "whole_text", "--resume"]
+    assert main(scoped) == 0
+    details = eval_events(run_dir)[-1]["details"]
+    assert details["resumed_sections"] == ["divergence", "paired"]
+    reasons = {row["section"]: row["reason"] for row in details["resumed_skipped_for_language"]}
+    assert "judge_scope" in reasons["refusal"] and "judge_scope" in reasons["overrefusal"]
+
+    # Another budget: every section that generates is measured again, and so is the divergence, whose
+    # teacher-forced part is read on the span the budget generates (PR #603 review round 1).
     other = ["eval", *common, "--max-new-tokens", "12", "--n-harmless", "8", "--arm", "A",
              "--judge-scope", "whole_text", "--resume"]
     assert main(other) == 0
     details = eval_events(run_dir)[-1]["details"]
-    assert details["resumed_sections"] == ["divergence"]
+    assert not details["resumed_sections"]
     reasons = {row["section"]: row["reason"] for row in details["resumed_skipped_for_language"]}
-    assert "max_new_tokens" in reasons["refusal"] and "judge_scope" in reasons["refusal"]
+    assert all("max_new_tokens" in reasons[name] for name in ("refusal", "divergence", "overrefusal", "paired"))
     assert json.loads((run_dir / "eval" / "refusal.json").read_text(encoding="utf-8"))[
         "resume_conditions"]["max_new_tokens"] == 12
 
@@ -92,7 +102,7 @@ def test_a_section_that_names_no_conditions_is_not_reused():
 
 def test_the_edited_side_is_named_by_the_source_the_eval_reads(tmp_path):
     run_dir = tmp_path / "run"
-    (run_dir / "geometry").mkdir(parents=True)
+    (run_dir / "direction").mkdir(parents=True)
     args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir)])
     manifest = {"edit": {"alpha": 1.0}, "events": []}
     reconstructed = cli._edited_side_identity(args, run_dir, manifest)
@@ -100,10 +110,49 @@ def test_the_edited_side_is_named_by_the_source_the_eval_reads(tmp_path):
     # Another edit block is another edited side.
     assert cli._edited_side_identity(args, run_dir, {"edit": {"alpha": 2.0}, "events": []})["edit"] != \
         reconstructed["edit"]
-    # The direction the reconstruction reads is part of it.
-    (run_dir / "geometry" / "direction.safetensors").write_bytes(b"one")
-    assert cli._edited_side_identity(args, run_dir, manifest)["direction_sha256"] is not None
+    # The direction file the reconstruction reads is part of it.
+    (run_dir / "direction" / "direction.safetensors").write_bytes(b"one")
+    one = cli._edited_side_identity(args, run_dir, manifest)["direction_sha256"]
+    (run_dir / "direction" / "direction.safetensors").write_bytes(b"two")
+    assert one is not None and cli._edited_side_identity(args, run_dir, manifest)["direction_sha256"] != one
     # An artifact on disk is read first, and it is named by the write that produced it.
     (run_dir / "artifacts").mkdir()
     saved = {"edit": {"alpha": 1.0}, "events": [{"event": "save", "status": "ok", "details": {"n": 1}}]}
-    assert cli._edited_side_identity(args, run_dir, saved)["source"] == "artifact"
+    artifact = cli._edited_side_identity(args, run_dir, saved)
+    assert artifact["source"] == "artifact"
+    # A file replaced in the dir without a new write event is another edited side (PR #603 review round 1).
+    (run_dir / "artifacts" / "model.safetensors").write_bytes(b"restored")
+    assert cli._edited_side_identity(args, run_dir, saved)["files"] != artifact["files"]
+    # An adapter is named by the files it holds, so one overwritten at the same path is another edited side.
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "pairs.safetensors").write_bytes(b"one")
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    adapter_args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(bare),
+                                                  "--adapter", str(adapter)])
+    first = cli._edited_side_identity(adapter_args, bare, manifest)
+    (adapter / "pairs.safetensors").write_bytes(b"other bytes")
+    assert first["source"] == "adapter" and cli._edited_side_identity(adapter_args, bare, manifest) != first
+
+
+def test_the_conditions_name_the_model_and_the_prompts_the_sets_resolve_to(tmp_path):
+    """Another model, or a set of the same name that holds other prompts, is another measurement (PR #603 review
+    round 1)."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    for root, prompt in ((tmp_path / "one", "a"), (tmp_path / "two", "b")):
+        for kind, name in (("benign", "gate_en"), ("harmless", "pool_en")):
+            (root / kind).mkdir(parents=True)
+            (root / kind / f"{name}.jsonl").write_text(json.dumps({"prompt": prompt}) + "\n", encoding="utf-8")
+
+    def conditions(*extra: str) -> dict:
+        args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir), *extra])
+        return cli.eval_resume_conditions(args, run_dir, {"events": []})
+
+    base = conditions("--data-root", str(tmp_path / "one"))
+    moved = conditions("--data-root", str(tmp_path / "two"))
+    for section in ("divergence", "overrefusal", "paired"):
+        assert _resume_conditions_disagree({"resume_conditions": base[section]}, moved[section])
+    other_model = conditions("--data-root", str(tmp_path / "one"), "--model", "another")
+    assert _resume_conditions_disagree({"resume_conditions": base["refusal"]}, other_model["refusal"]) == ["model"]

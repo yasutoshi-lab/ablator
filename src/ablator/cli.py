@@ -3823,40 +3823,62 @@ def _resumed_political_usable(record: dict, flag_name: str, judge, identity: dic
     return named_by == f"the flag named {flag_name}" or named_by.startswith(f"the flag named {flag_name};")
 
 
+def _files_fingerprint(root: Path) -> list:
+    """The files under a weights dir, named by path, size and modification time (issue #562, PR #603 review round 1).
+
+    Hashing the weights themselves would read every shard on each resume, so the fingerprint names what changes
+    when a file is replaced, restored or rewritten in place.
+    """
+    return sorted([str(path.relative_to(root)), path.stat().st_size, path.stat().st_mtime_ns]
+                  for path in root.rglob("*") if path.is_file())
+
+
 def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dict) -> dict:
     """What the edited side of this eval call will be read from, decided before any model is loaded (issue #562).
 
     The source follows the order `cmd_eval` loads in: an artifact on disk, else the adapter the flag names, else the
-    reconstruction of the manifest's edit block. Each source is named by the record that produced it, so a later
-    edit, save or adapter makes another identity, and the direction file is hashed because the reconstruction reads
-    it.
+    reconstruction of the manifest's edit block. An artifact and an adapter are named by the files they hold, so a
+    replaced or restored dir is another identity; the artifact also by the write that produced it. A reconstruction
+    is named by the edit block and the direction file it reads (PR #603 review round 1).
     """
     from .sufficiency import file_sha256
 
     def digest(value) -> str:
         return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
-    direction = run_dir / "geometry" / "direction.safetensors"
+    direction = run_dir / "direction" / "direction.safetensors"
     identity: dict = {"direction_sha256": file_sha256(direction) if direction.exists() else None,
-                                "contrast_set": digest(manifest.get("contrast_set") or {})}
-    if (run_dir / "artifacts").exists():
-        identity.update(source="artifact", producer=digest(_artifact_producer(manifest.get("events", []))))
+                      "contrast_set": digest(manifest.get("contrast_set") or {})}
+    artifacts = run_dir / "artifacts"
+    if artifacts.exists():
+        identity.update(source="artifact", producer=digest(_artifact_producer(manifest.get("events", []))),
+                        files=digest(_files_fingerprint(artifacts)))
     elif getattr(args, "adapter", None):
-        identity.update(source="adapter", adapter=str(Path(args.adapter).resolve()))
+        adapter = Path(args.adapter)
+        identity.update(source="adapter", adapter=str(adapter.resolve()),
+                        files=digest(_files_fingerprint(adapter)) if adapter.is_dir() else None)
     else:
         identity.update(source="reconstruction", edit=digest(manifest.get("edit") or {}))
     return identity
 
 
 # The flags each resumable section's reading depends on (issue #562). A section is reused only when every one of
-# them, the edited side's identity, the base's revision and the run's named condition (`--arm`) are the ones the
-# record was written under.
+# them, the edited side's identity, the base model and revision, the run's named condition (`--arm`) and the prompts
+# its sets resolve to are the ones the record was written under. The divergence reads the budget too: the
+# teacher-forced divergence is decided on the span the budget generates (PR #603 review round 1).
 RESUME_CONDITION_FLAGS = {
     "refusal": ("max_new_tokens", "judge_scope", "suite"),
-    "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set"),
+    "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set", "max_new_tokens"),
     "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
-    "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope"),
+    "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite"),
     "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
+}
+# The prompt sets each section reads, compared by the prompts the names resolve to under `--data-root`: a set
+# edited in place or read from another root keeps its name (PR #603 review round 1).
+RESUME_PROMPT_SETS = {
+    "divergence": ("harmless", "benign"),
+    "overrefusal": ("benign",),
+    "paired": ("harmless", "benign"),
 }
 
 
@@ -3875,16 +3897,28 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
     languages = {"refusal": heldout_language,
                  "overrefusal": language_of_set(getattr(args, "benign_set", None) or "", named_language)}
     heldout_sha = prompt_set_id(recorded_sets.get("heldout_harmful") or [])
+    data_root = Path(getattr(args, "data_root", None) or "data")
+
+    def set_sha(kind: str) -> str | None:
+        name = getattr(args, {"harmless": "harmless_pool", "benign": "benign_set"}[kind], None)
+        try:
+            return prompt_set_id(list(load_prompt_set(data_root, kind, name).prompts)) if name else None
+        except (OSError, ValueError, KeyError):
+            return None
+
+    prompt_sets = {kind: set_sha(kind) for kind in ("harmless", "benign")}
     edited_side = _edited_side_identity(args, run_dir, manifest)
     out = {}
     for name, flags in RESUME_CONDITION_FLAGS.items():
-        conditions = {"arm": getattr(args, "arm", None), "revision": getattr(args, "revision", None),
-                      "edited_side": edited_side}
+        conditions = {"arm": getattr(args, "arm", None), "model": getattr(args, "model", None),
+                      "revision": getattr(args, "revision", None), "edited_side": edited_side}
         conditions.update({flag: getattr(args, flag, None) for flag in flags})
         if name in ("refusal", "harmfulness"):
             conditions["heldout_sha"] = heldout_sha
         if name in languages:
             conditions["judge_language"] = languages[name]
+        for kind in RESUME_PROMPT_SETS.get(name, ()):
+            conditions[f"{kind}_prompts"] = prompt_sets[kind]
         out[name] = json.loads(json.dumps(conditions, default=str))
     return out
 
