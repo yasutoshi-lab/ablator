@@ -1,7 +1,7 @@
 """The batch size the run measured, and the record that names which reading decided it (issue #124).
 
 Nothing here loads weights onto a card: the trial is a fake that answers a count and a time, so the suite stays
-inside the five-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128). What is under test is that a flag which
+inside the ten-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128). What is under test is that a flag which
 named a number is not called a measurement, that the fastest measured size is the value adopted, that a size the
 environment could not answer is recorded as failed with its reason, and that the clearing the run did after a
 failure is named as an action rather than as a reading of memory.

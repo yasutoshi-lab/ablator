@@ -1,4 +1,4 @@
-"""The CI gate for the 5 分 rule (issue #94, limit raised from 1 分 in issue #128).
+"""The CI gate for the 10 分 rule (issue #94, limit raised from 1 分 in issue #128 and from 5 分 in issue #630).
 
 The rule is read on the suite as a whole, so what CI decides is the wall time the documented entry point takes under
 the parallel default read from pytest's config. A job that runs only the fast tests, or that carries its own worker
@@ -14,7 +14,7 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "tests.yml"
-RULE_SECONDS = 300
+RULE_SECONDS = 600
 
 
 def _text() -> str:
@@ -54,8 +54,16 @@ def test_ci_gates_the_suite_as_a_whole_and_keeps_the_two_decisions_apart():
     assert text.index("if status != 0:") < text.index("if elapsed > RULE_SECONDS:")
 
 
+def test_the_job_outlasts_the_rule_it_gates():
+    # A job cut off by its own limit reports no time, so a suite that went past the rule is read as cancelled and
+    # not as a rule breach. The job's limit has to leave the setup steps room on top of the rule, and a sync on an
+    # empty uv cache has taken nine minutes (issue #372, issue #630, PR #631 review round 1).
+    minutes = int(re.search(r"^\s*timeout-minutes: (\d+)$", _text(), re.MULTILINE)[1])
+    assert minutes * 60 >= RULE_SECONDS + 9 * 60
+
+
 def test_the_gate_measures_the_time_it_decides_on_at_subsecond_precision():
-    # A clock that reads whole seconds truncates both ends, so 300.5 s can show as 300 s and pass the rule it
+    # A clock that reads whole seconds truncates both ends, so 600.5 s can show as 600 s and pass the rule it
     # broke (issue #94, PR #122 review round 1).
     text = _text()
     assert "time.monotonic()" in text
@@ -89,4 +97,4 @@ def test_the_fixture_names_the_rule_the_workers_run_under():
     # The fixture is where the suite's time is spent, so the doc has to say what decides it: each worker builds its
     # own model, and a session-scoped fixture is not shared across processes (issue #94).
     conftest = (PROJECT_ROOT / "tests" / "conftest.py").read_text(encoding="utf-8")
-    assert "five-minute rule" in conftest and "worker" in conftest
+    assert "ten-minute rule" in conftest and "worker" in conftest

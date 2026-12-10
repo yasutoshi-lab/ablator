@@ -4,7 +4,7 @@ The point of the shard path is that a large model is not put in memory. What has
 record writes the same weights, so the tests read the two paths against each other on a small model. The record
 also has to keep a copy apart from a read: a shard the run copied is not a shard whose content it verified.
 
-Nothing here loads a model bigger than the fixture, so the suite stays inside the five-minute rule (docs/evaluation.md
+Nothing here loads a model bigger than the fixture, so the suite stays inside the ten-minute rule (docs/evaluation.md
 7-C-1, issues #94 and #128).
 """
 

@@ -6,7 +6,7 @@ record named no count as unjudged, so a kappa read against such a judge looked l
 models when it measured the mapping instead. What is under test is that an answer the mapping could not read is
 named as an answer, kept out of the rate, and kept out of the agreement.
 
-No weights are read: every answer here is a fake the test built, so the suite stays inside the five-minute rule
+No weights are read: every answer here is a fake the test built, so the suite stays inside the ten-minute rule
 (docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
@@ -308,7 +308,7 @@ def test_the_record_names_the_answers_each_call_read():
 def test_the_record_names_the_commit_the_judge_id_resolved_to(monkeypatch):
     """A judge model id is a name, not a commit (issue #157, issue #70).
 
-    The lookup is patched, so no weights and no hub read are involved: the suite stays inside the five-minute rule.
+    The lookup is patched, so no weights and no hub read are involved: the suite stays inside the ten-minute rule.
     """
     from ablator import provenance
 
@@ -338,7 +338,7 @@ def test_the_judge_is_loaded_by_the_commit_resolved_before_the_load(monkeypatch)
     """A name is not a commit, so the load is given the commit the run resolved before it (issue #157, PR #158
     review round 3, issue #70). The record keeps the name the flag gave as the judge's name.
 
-    No weights are read: the loaders are patched, so the suite stays inside the five-minute rule.
+    No weights are read: the loaders are patched, so the suite stays inside the ten-minute rule.
     """
     from types import SimpleNamespace
 
@@ -387,7 +387,7 @@ def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load
 
     The repository id stays the model slot. A commit hash put there is read as another repository, so the labels
     would come from a source the record never named. No weights are read and no child process runs: `backend` and
-    the loaders answer with fakes the test built, so the suite stays inside the five-minute rule. The judge's name
+    the loaders answer with fakes the test built, so the suite stays inside the ten-minute rule. The judge's name
     in the record is the id the flag named.
     """
     from types import SimpleNamespace
@@ -508,7 +508,7 @@ def test_the_child_names_the_revision_the_parent_gave_it(monkeypatch):
     round 4). The record names both, so a commit is not read as a repository.
 
     No process runs and no weights are read: `subprocess.run` is patched, so the suite stays inside the
-    five-minute rule.
+    ten-minute rule.
     """
     from ablator import backend
 
@@ -542,7 +542,7 @@ def test_the_engine_is_pinned_to_the_revision_the_run_resolved(monkeypatch):
     review round 5). The tokenizer decides the text the judge reads, so the engine is given both.
 
     No engine is built and no weights are read: vLLM is answered with a fake the test built, so the suite stays
-    inside the five-minute rule.
+    inside the ten-minute rule.
     """
     import sys
     from types import ModuleType

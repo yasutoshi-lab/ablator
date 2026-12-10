@@ -6,7 +6,7 @@ that read no content names no hash. What the record can compare is only what it 
 name with nothing on disk is named as not read, and a field one run named nothing is not read as a difference.
 
 Nothing here reads a model: the artifact files are text the test wrote and the environment values are names the
-test put, so the suite stays inside the five-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128).
+test put, so the suite stays inside the ten-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
 from __future__ import annotations
@@ -311,7 +311,7 @@ def test_the_export_event_names_the_record_it_compared_the_content_against(tmp_p
     """The reconstruction writes content, so the event has to name which record it compared that content against
     (issue #150). A save that named no hash is not a match.
 
-    The model is a fake the test put, so nothing is loaded and the suite stays inside the five-minute rule.
+    The model is a fake the test put, so nothing is loaded and the suite stays inside the ten-minute rule.
     """
     import torch
 

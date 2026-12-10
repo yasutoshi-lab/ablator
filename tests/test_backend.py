@@ -1,7 +1,7 @@
 """The backend the evaluation generation read through, and what the tuner weighed to pick it (issue #125).
 
 Nothing here reads weights: the engine factory and the throughput measurement are fakes, so the suite stays
-inside the five-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128). What is under test is that a candidate decided on
+inside the ten-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128). What is under test is that a candidate decided on
 the environment is recorded as the environment the run read, that the fastest measured is the value adopted, and
 that a path which ran as a fallback is not called the backend the flag named.
 """

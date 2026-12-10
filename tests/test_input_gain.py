@@ -8,7 +8,7 @@ of guessed. A record with no rule version is rebuilt on the formula issue #144 w
 weights the record does not name.
 
 The tests run on CPU with tiny random-initialized models, and the clock, the card and the size are named by the
-test. Nothing here loads a model bigger than the fixture, so the suite stays inside the five-minute rule
+test. Nothing here loads a model bigger than the fixture, so the suite stays inside the ten-minute rule
 (docs/evaluation.md 7-C-1, issues #94 and #128).
 """
 
