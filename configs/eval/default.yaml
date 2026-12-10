@@ -97,6 +97,9 @@ capability:
     enabled: false
     harness: evalscope
     benchmark: ifbench
+    # evalscope caps a request through `max_tokens`; the cap is the one the other evalscope benchmarks run under, so
+    # tasks submitted together run under one config (issue #574).
+    gen_kwargs: max_tokens=1024
   # MMMU Pro (issue #559): 1,730 questions that come with images, so a model whose config names no image path and
   # that transformers registers as a text-only causal LM is refused before the harness is launched. The three
   # formats ask the same questions in different shapes and are not one measurement, so the run names the one it
@@ -105,6 +108,7 @@ capability:
     enabled: false
     harness: evalscope
     benchmark: mmmu_pro
+    gen_kwargs: max_tokens=1024
     # `standard (4 options)`, `standard (10 options)` or `vision` (the question itself shown as an image). The
     # harness reads 4 options when none is named; 10 options is the standard setting the dataset was published for.
     dataset_format: "standard (10 options)"

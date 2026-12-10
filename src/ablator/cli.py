@@ -6722,11 +6722,31 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     max_context = args.max_context if args.max_context is not None else (blocks.get("aa_lcr") or {}).get("max_context")
     # A benchmark the config has no block for names no settings, so the run falls back to the pipeline's own
     # budget instead of reading a block that is not there (issues #92 and #90).
-    gen_kwargs = (args.gen_kwargs or ((blocks.get(tasks[0]) or {}) if tasks else {}).get("gen_kwargs")
-                  or generation(config_root)["gen_kwargs"])
+    # Every task this call submits runs under one generation config, so the config is read from every task's block,
+    # not from the first one's: `ifbench,scicode` and `scicode,ifbench` are the same run, and blocks that name
+    # different configs cannot be one run (issue #574).
+    named_gen = {benchmark: (blocks.get(benchmark) or {}).get("gen_kwargs") for benchmark in tasks
+                 if (blocks.get(benchmark) or {}).get("gen_kwargs")}
+    if not args.gen_kwargs and len(set(named_gen.values())) > 1:
+        raise ValueError(f"The tasks name different generation configs ({named_gen}), and one harness call runs them "
+                         "under one config; run them in separate calls or name --gen-kwargs (issue #574)")
+    gen_kwargs = args.gen_kwargs or next(iter(named_gen.values()), None)
+    gen_kwargs_read_as = ("the flag the call named" if args.gen_kwargs else
+                          "the config every submitted task's block names" if gen_kwargs else None)
+    if not gen_kwargs:
+        gen_kwargs = generation(config_root)["gen_kwargs"]
+        gen_kwargs_read_as = "the capability default, as no submitted task's block names a generation config"
+        if args.runner == "evalscope" and re.search(r"(?<![\w])max_new_tokens=", gen_kwargs) and not re.search(
+                r"(?<![\w])max_tokens=", gen_kwargs):
+            # The capability default names the cap as lm-eval reads it; evalscope caps a request through
+            # `max_tokens` only, so the same cap is handed under the key it reads, and the record says so (issue #574).
+            gen_kwargs = re.sub(r"(?<![\w])max_new_tokens=", "max_tokens=", gen_kwargs)
+            gen_kwargs_read_as += ("; its `max_new_tokens` was handed to evalscope as `max_tokens`, the key evalscope "
+                                   "caps a request with (issue #574)")
     record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
               "judge": judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
-              "seed": args.seed, "gen_kwargs": gen_kwargs, "eval_batch_size": args.eval_batch_size,
+              "seed": args.seed, "gen_kwargs": gen_kwargs, "gen_kwargs_read_as": gen_kwargs_read_as,
+              "eval_batch_size": args.eval_batch_size,
               "agent": agent, "environment": environment, "trials_per_task": trials_per_task,
               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
               # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the

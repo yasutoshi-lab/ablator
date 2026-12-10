@@ -255,3 +255,42 @@ def test_a_format_mismatch_leaves_the_other_tasks_of_a_repeat_measured(tmp_path)
         assert (rows["mmmu_pro"]["status"] != "unmeasured") is measured
         if measured:
             assert rows["mmmu_pro"]["conditions"]["dataset_format"] == "standard (10 options)"
+
+
+def test_the_generation_config_does_not_depend_on_the_task_order(tmp_path, monkeypatch):
+    """Issue #574: the config is read from every submitted task's block, and evalscope is handed `max_tokens`."""
+    blocks = {"instruction_following": {"enabled": True, "gen_kwargs": "max_tokens=1024"},
+              "code_generation": {"enabled": True, "gen_kwargs": "max_tokens=1024", "sandbox": "docker"}}
+    configs = []
+    for order in ("ifbench,scicode", "scicode,ifbench"):
+        _, calls, _ = _agentic(tmp_path / order.replace(",", "_"), monkeypatch, blocks,
+                               _model(tmp_path / order.replace(",", "_"), vision=False), order)
+        configs.append(calls[0][calls[0].index("--generation-config") + 1])
+    assert configs == ["max_tokens=1024", "max_tokens=1024"]
+
+
+def test_tasks_whose_blocks_name_different_configs_are_refused(tmp_path, monkeypatch):
+    import pytest
+
+    blocks = {"instruction_following": {"enabled": True, "gen_kwargs": "max_tokens=512"},
+              "code_generation": {"enabled": True, "gen_kwargs": "max_tokens=1024", "sandbox": "docker"}}
+    with pytest.raises(ValueError, match="different generation configs"):
+        _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench,scicode")
+
+
+def test_a_default_cap_is_handed_to_evalscope_as_max_tokens_and_recorded(tmp_path, monkeypatch):
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, {"instruction_following": {"enabled": True}},
+                                    _model(tmp_path, vision=False), "ifbench")
+    assert code == 0 and calls[0][calls[0].index("--generation-config") + 1] == "max_tokens=1024"
+    record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    assert record["generation_budget"] == 1024
+
+
+def test_a_named_max_new_tokens_is_refused_before_evalscope_runs(tmp_path, monkeypatch):
+    import pytest
+
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    with pytest.raises(ValueError, match="max_new_tokens"):
+        capability.run_agentic("evalscope", "http://x", tmp_path, tasks=["ifbench"], gen_kwargs="max_new_tokens=64")
+    assert calls == []
