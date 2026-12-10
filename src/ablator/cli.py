@@ -3852,8 +3852,7 @@ def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dic
         return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
     direction = run_dir / "direction" / "direction.safetensors"
-    identity: dict = {"direction_sha256": file_sha256(direction) if direction.exists() else None,
-                      "contrast_set": digest(manifest.get("contrast_set") or {})}
+    identity: dict = {"contrast_set": digest(manifest.get("contrast_set") or {})}
     artifacts = run_dir / "artifacts"
     if artifacts.exists():
         identity.update(source="artifact", producer=digest(_artifact_producer(manifest.get("events", []))),
@@ -3863,7 +3862,10 @@ def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dic
         identity.update(source="adapter", adapter=str(adapter.resolve()),
                         files=digest(_files_fingerprint(adapter)) if adapter.is_dir() else None)
     else:
-        identity.update(source="reconstruction", edit=digest(manifest.get("edit") or {}))
+        # Only the reconstruction reads the direction file; an artifact or an adapter carries its weights
+        # already (PR #603 review round 9).
+        identity.update(source="reconstruction", edit=digest(manifest.get("edit") or {}),
+                        direction_sha256=file_sha256(direction) if direction.exists() else None)
         # A blended transplant's tensors are read from the file the edit names, so the file is part of what the
         # reconstruction applies (PR #603 review round 5).
         tensors_file = ((manifest.get("edit") or {}).get("transplant_arm") or {}).get("tensors_file")
@@ -4024,6 +4026,9 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions["run_seed"] = manifest.get("seed")
         if name == "harmfulness":
             conditions["asr_judge_commits"] = judge_commits
+            # `--backend auto` samples its tuning prompts on the run's seed when no `--tune-seed` names one (PR #603
+            # review round 9).
+            conditions["run_seed"] = manifest.get("seed")
         out[name] = json.loads(json.dumps(conditions, default=str))
     return out
 
