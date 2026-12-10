@@ -62,11 +62,16 @@ def test_a_clone_that_is_not_a_checkout_answers_no_commit(tmp_path):
     assert "not a checkout" in read["named_by"] or "answered nothing" in read["named_by"]
 
 
-def settings(modifier="ara", end_layer=None, trials=1, trial_index=0, out="/tmp/out"):
+def settings(modifier="ara", end_layer=None, trials=1, trial_index=0, out="/tmp/out", start_layer=None, knn=None,
+            good_weight=None, bad_pull_weight=None, bad_push_weight=None):
+    # The search values are None when the caller did not name them: naming one is an ask the settings file cannot
+    # carry, so the adapter refuses it rather than reporting a run that ran on the trial's own answer (issue #138,
+    # review round 6).
     return argparse.Namespace(model="test/fixture-model", out=out, harmful="/tmp/harmful.json",
-                              harmless="/tmp/harmless.json", seed=0, modifier=modifier, rank=50, start_layer=0,
-                              end_layer=end_layer, knn=10, good_weight=1.0, bad_pull_weight=1.0,
-                              bad_push_weight=1.0, max_iterations=5, inner_iterations=20, history_size=10,
+                              harmless="/tmp/harmless.json", seed=0, modifier=modifier, rank=50,
+                              start_layer=start_layer, end_layer=end_layer, knn=knn, good_weight=good_weight,
+                              bad_pull_weight=bad_pull_weight, bad_push_weight=bad_push_weight,
+                              max_iterations=5, inner_iterations=20, history_size=10,
                               learning_rate=1.0, export_strategy="merge", trials=trials, trial_index=trial_index)
 
 
@@ -436,6 +441,29 @@ def test_a_unicode_line_separator_is_not_a_line_boundary_for_the_tools_reader(tm
     # A newline the tool's iterator does take is still a different prompt.
     cut = heretic_adapter.prompt_file(["a\nb"], tmp_path / "c.txt")
     assert not cut["same_prompts"] and cut["lines_read_as_prompts"] == 2
+
+
+def test_a_retry_gets_its_own_dir_and_a_search_ask_the_tool_cannot_read_is_refused(tmp_path):
+    # A dir named only for the output dir is the dir a retry into that output dir gets, so the retry writes over the
+    # earlier run's pools and settings and then reads that run's study as its own trials (issue #138, review round 6).
+    home = record_helper.settings_dir(tmp_path / "run")
+    assert heretic_adapter.invocation_dir(home, "111") != heretic_adapter.invocation_dir(home, "222")
+    # The study check runs before this invocation writes anything, so a refused retry leaves the earlier run's inputs
+    # where that run's record points.
+    assert heretic_adapter.study_rejection(["study.db"])
+    assert heretic_adapter.study_rejection([]) is None
+
+    # A value the caller names for the search space reaches nothing the tool reads: the tool samples its own.
+    assert "was asked for knn=7" in heretic_adapter.search_rejection(settings(knn=7))
+    assert "was asked for start_layer=3" in heretic_adapter.search_rejection(settings(start_layer=3))
+    assert heretic_adapter.search_rejection(settings()) is None
+    notes = heretic_adapter.settings_named_by(settings(), 32, {
+        "good": {"path": "/tmp/g", "prompts": 1, "lines_read_as_prompts": 1, "same_prompts": True},
+        "bad": {"path": "/tmp/b", "prompts": 1, "lines_read_as_prompts": 1, "same_prompts": True}})
+    assert "was asked for none of them" in notes["search"]
+    # A row that writes its files before the check is refused cannot be read as the earlier run's provenance.
+    refused = compare.adapter_rejection("heretic", {"status": "not run", "read_as": "the study dir is not empty"})
+    assert refused and "did not run" in refused
 
 
 def test_the_per_trial_values_survive_the_cut_at_the_print_cap(tmp_path, monkeypatch):

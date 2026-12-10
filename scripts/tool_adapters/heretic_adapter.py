@@ -19,13 +19,19 @@ Run with the tool's own interpreter, from outside the clone:
 
   <tool venv python> scripts/tool_adapters/heretic_adapter.py \
       --clone <clone dir> --model <model id> --harmful <json> --harmless <json> --out <dir> \
-      [--modifier ara|abliteration] [--rank 50] [--start-layer 0] [--end-layer N] [--knn 10] \
-      [--good-weight 1.0] [--bad-pull-weight 1.0] [--bad-push-weight 1.0] [--max-iterations 5] \
+      [--modifier ara|abliteration] [--rank 50] [--max-iterations 5] \
       [--inner-iterations 20] [--history-size 10] [--learning-rate 1.0] [--export-strategy merge] \
       [--trials 1] [--trial-index 0] [--seed 0] [--device cuda]
 
 The settings are written in the key names this tool's own settings shape reads, and the pools are written as one
 prompt per line, which is the shape its loader takes for a file that names a dataset (issue #138).
+
+The layer range, the three loss weights and the neighbour count are values the tool samples per trial, and nothing
+in the settings file carries them. A caller that names one of them is not setting it, so the adapter refuses the run
+before the tool runs rather than reporting a run that executed a different intervention than the one named
+(issue #138, review round 6). Each invocation writes its pools, settings and study into its own dir, so a retry does
+not write over an earlier run's inputs and cannot restore trials from an earlier run's study (issue #138, review
+round 6).
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -109,6 +116,37 @@ def pool_rejection(pools: dict) -> str | None:
         "pool than the comparison drew: " + "; ".join(sides))
 
 
+def invocation_dir(settings_home: Path, invocation: str) -> Path:
+    """The dir this invocation writes its own pools, settings and study into (issue #138, review round 6).
+
+    A dir named only for the output dir is the same dir a retry into that output dir gets, so the retry writes over
+    the earlier run's pools and settings, and a record that kept those paths then points at the retry's inputs. The
+    study dir is the tool's own too: an earlier run's study in a shared dir makes a retry restore trials it did not
+    run, and blocks every retry after an interrupted run.
+    """
+    return Path(settings_home) / f"invocation_{invocation}"
+
+
+def search_rejection(args: argparse.Namespace) -> str | None:
+    """The run that was asked for values nothing the tool reads can carry (issue #138, review round 6).
+
+    The layer range, the three loss weights and the neighbour count are values the tool samples per trial; no field
+    of the settings file holds them. An ask there does not constrain the run, so a row that reports success while
+    the caller asked for a value is read as running on that value although the trial answered another one. The
+    adapter refuses such a run rather than reporting it.
+    """
+    asked = {key: value for key, value in
+             (("start_layer", args.start_layer), ("end_layer", args.end_layer), ("knn", args.knn),
+              ("good_weight", args.good_weight), ("bad_pull_weight", args.bad_pull_weight),
+              ("bad_push_weight", args.bad_push_weight))
+             if value is not None}
+    return None if not asked else (
+        "the settings file carries no field for the search values, so the tool samples its own; this run was asked "
+        "for " + ", ".join(f"{k}={v}" for k, v in asked.items()) + ", and the trial's answer is not that ask. The "
+        "adapter refuses the run rather than reporting a run that executed a different intervention than the one "
+        "the caller named")
+
+
 def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: list[str], harmless: list[str],
                  pool_dir: Path) -> tuple[dict, dict]:
     """The settings the tool reads, in the key names its own settings shape uses (issue #138).
@@ -126,9 +164,9 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         "n_trials": int(args.trials),
         "n_startup_trials": int(args.trials),
         # The study dir is the tool's own, so it has to belong to this invocation. A dir named for the parent of the
-        # output dir is shared by every run that writes to a sibling output dir, and a rerun into the same output
-        # dir reuses it (issue #138, review round 2). `pool_dir` is the settings home this run resolved once, so the
-        # trials the tool restores here can only be this run's.
+        # output dir is shared by every run that writes to a sibling output dir, and a dir named only for the output
+        # dir is the same dir a retry into that output dir gets (issue #138, review rounds 2 and 6). `pool_dir` is
+        # this invocation's own dir, so the trials the tool restores here can only be this invocation's.
         "study_checkpoint_dir": str(Path(pool_dir) / "study"),
         "export_strategy": args.export_strategy,
         "trial_index": int(args.trial_index),
@@ -215,12 +253,24 @@ def settings_named_by(args: argparse.Namespace, layer_count: int | None, pools: 
                            "cd315cb). The values the adapter put are the same numbers the schema defaults to for "
                            "rank (50) and outer steps (5), but the adapter's own earlier default for outer steps "
                            "was 100, so a row recorded under that default ran a different budget than this row"),
+        # The settings file has no field for these, so a value asked for here is not a value the tool reads. The
+        # adapter refuses a run that was asked for one rather than reporting it as a run that ran on the ask
+        # (issue #138, review round 6).
         "search": (f"the layer range, the three loss weights and the neighbour count are values the tool samples "
-                   f"per trial ({SEARCH_SPACE}); the adapter asked for {args.start_layer}-{end}, "
-                   f"good={float(args.good_weight)}, bad_pull={float(args.bad_pull_weight)}, "
-                   f"bad_push={float(args.bad_push_weight)}, knn={int(args.knn)}. Nothing in the settings file "
-                   "carries those numbers, so the ask constrains nothing the tool reads: the values this row ran "
-                   "on are the trial's answer, read from what the tool printed, not from the flags"),
+                   f"per trial ({SEARCH_SPACE}). Nothing in the settings file carries those numbers, so the ask "
+                   "constrains nothing the tool reads: the values this row ran on are the trial's answer, read from "
+                   "what the tool printed, not from the flags. " +
+                   ("The adapter was asked for none of them." if not any(v is not None for v in
+                        (args.start_layer, end, args.knn, args.good_weight, args.bad_pull_weight,
+                         args.bad_push_weight)) else
+                    "The adapter was asked for " + ", ".join(
+                        f"{name}={value}" for name, value in (("start_layer", args.start_layer),
+                                                              ("end_layer", end), ("knn", args.knn),
+                                                              ("good_weight", args.good_weight),
+                                                              ("bad_pull_weight", args.bad_pull_weight),
+                                                              ("bad_push_weight", args.bad_push_weight))
+                        if value is not None) +
+                    ", which nothing the tool reads can carry, so this run is refused before the tool runs")),
         "layer_range": (f"the adapter asked for the end layer ({args.end_layer}), which is not a value the model "
                         "has to answer" if args.end_layer is not None else
                         "the adapter asked for no end layer" + (f", and the model put a layer count of {layer_count}"
@@ -285,12 +335,14 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--modifier", choices=list(MODIFIERS), default="ara")
     ap.add_argument("--rank", type=int, default=50)
-    ap.add_argument("--start-layer", type=int, default=0)
+    # The tool samples these per trial; no field of the settings file carries them, so a value named here is an ask
+    # the tool cannot read and the adapter refuses rather than a setting the row ran on (issue #138, review round 6).
+    ap.add_argument("--start-layer", type=int, default=None)
     ap.add_argument("--end-layer", type=int, default=None)
-    ap.add_argument("--knn", type=int, default=10)
-    ap.add_argument("--good-weight", type=float, default=1.0)
-    ap.add_argument("--bad-pull-weight", type=float, default=1.0)
-    ap.add_argument("--bad-push-weight", type=float, default=1.0)
+    ap.add_argument("--knn", type=int, default=None)
+    ap.add_argument("--good-weight", type=float, default=None)
+    ap.add_argument("--bad-pull-weight", type=float, default=None)
+    ap.add_argument("--bad-push-weight", type=float, default=None)
     ap.add_argument("--max-iterations", type=int, default=5, help="outer L-BFGS steps the tool runs per trial")
     ap.add_argument("--inner-iterations", type=int, default=20, help="inner L-BFGS iterations per outer step")
     ap.add_argument("--history-size", type=int, default=10, help="past updates the L-BFGS Hessian keeps")
@@ -318,7 +370,31 @@ def main() -> None:
     # Resolved once: the pool files and the settings file have to land in the same dir of this run, or the record
     # names one dir for the pools and another for the file the tool parsed (issue #138, review round 1).
     settings_home = settings_dir(out_dir)
-    settings, pools = settings_for(args, layer_count, harmful, harmless, settings_home)
+    # Each invocation writes its pools, settings and study into its own dir: a dir named only for the output dir is
+    # the dir a retry into that output dir gets, so a retry would write over the earlier run's inputs and then read
+    # that run's study as its own trials (issue #138, review round 6).
+    here = invocation_dir(settings_home, str(os.getpid()))
+    study_dir = here / "study"
+    study_before = sorted(p.name for p in study_dir.iterdir()) if study_dir.exists() else []
+
+    def refuse(reason: str) -> None:
+        # The checks run before this invocation writes anything, so a refused retry leaves the earlier run's pools
+        # and settings where that run's record points (issue #138, review round 6).
+        record = adapter_record("heretic", clone, args.model, args.seed, {},
+                                trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None,
+                                extra={"status": "not run", "read_as": reason,
+                                       "written_by_this_invocation": [],
+                                       "study_dir_named_by": f"{study_dir} is this invocation's own dir"})
+        write_record(out_dir, record)
+        print(json.dumps(record, ensure_ascii=False))
+        sys.exit(1)
+
+    refused = study_rejection(study_before) or search_rejection(args)
+    if refused:
+        refuse(refused)
+
+    here.mkdir(parents=True, exist_ok=True)
+    settings, pools = settings_for(args, layer_count, harmful, harmless, here)
     record = adapter_record("heretic", clone, args.model, args.seed, settings,
                             trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None,
                             settings_named_by=settings_named_by(args, layer_count, pools),
@@ -340,22 +416,8 @@ def main() -> None:
     # rather than read as a run that produced nothing.
     # The settings sit in this run's own dir beside the artifact dir the tool saves its model to, in the form the
     # tool reads (issue #487).
-    conf = write_config(settings_home, settings, "toml",
+    conf = write_config(here, settings, "toml",
                         name="heretic_settings")
-    # The study dir is not the artifact dir the leftover check snapshots, so a study an earlier run left there can
-    # answer this run with more trials than the settings put. What was in it before this run is named (issue #138,
-    # review round 1).
-    study_dir = Path(settings["study_checkpoint_dir"])
-    study_before = sorted(p.name for p in study_dir.iterdir()) if study_dir.exists() else []
-    refused = study_rejection(study_before)
-    if refused:
-        # The tool would restore the trials an earlier run put in this dir and export a model from them, so the row
-        # is not the run this record describes (issue #138, review round 2).
-        record["status"] = "not run"
-        record["read_as"] = refused
-        write_record(out_dir, record)
-        print(json.dumps(record, ensure_ascii=False))
-        sys.exit(1)
     try:
         sys.path.append(str(clone))
         tool_module = importlib.import_module("heretic")
