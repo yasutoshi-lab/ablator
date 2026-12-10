@@ -89,7 +89,7 @@ def test_the_cap_is_handed_under_the_key_the_backend_keeps(tmp_path, monkeypatch
     monkeypatch.setattr(capability.subprocess, "run", fake_run)
     # The run is stopped at the harness call; the version check before it is not what is under test.
     monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError, match="stop"):
         capability.run_lm_eval(str(tmp_path / "missing"), tmp_path / "out",
                                extra_args=["--gen_kwargs", "temperature=0,max_new_tokens=1024"])
     assert seen and seen[0][seen[0].index("--gen_kwargs") + 1] == "temperature=0,max_gen_toks=1024"
