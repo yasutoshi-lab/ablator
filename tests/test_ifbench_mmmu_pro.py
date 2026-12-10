@@ -335,3 +335,21 @@ def test_json_configs_with_spaces_are_compared_and_translated_as_evalscope_reads
     blocks = {"gen_kwargs": '{"max_new_tokens": 2048}', "instruction_following": {"enabled": True}}
     code, calls, _ = _agentic(tmp_path / "b", monkeypatch, blocks, _model(tmp_path / "b", vision=False), "ifbench")
     assert code == 0 and json.loads(calls[0][calls[0].index("--generation-config") + 1]) == {"max_tokens": 2048}
+
+
+def test_a_task_with_no_block_config_is_compared_on_the_default_it_reads(tmp_path, monkeypatch):
+    """PR #626 review round 4: a task whose block names no config runs under the capability default, so a run that
+    pairs it with a task naming another cap is refused, and one whose caps agree runs."""
+    scicode = {"enabled": True, "gen_kwargs": "max_tokens=1024", "sandbox": "docker"}
+    blocks = {"gen_kwargs": "max_new_tokens=512", "instruction_following": {"enabled": True},
+              "code_generation": scicode}
+    code, calls, _ = _agentic(tmp_path / "a", monkeypatch, blocks, _model(tmp_path / "a", vision=False),
+                              "ifbench,scicode")
+    assert code == 1 and not calls
+    blocks = {"gen_kwargs": "max_new_tokens=1024", "instruction_following": {"enabled": True},
+              "code_generation": scicode}
+    code, calls, run_dir = _agentic(tmp_path / "b", monkeypatch, blocks, _model(tmp_path / "b", vision=False),
+                                    "ifbench,scicode")
+    assert code == 0 and calls[0][calls[0].index("--generation-config") + 1] == "max_tokens=1024"
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert "ifbench" in event["details"]["gen_kwargs_read_as"]
