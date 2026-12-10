@@ -65,3 +65,10 @@ def test_the_marker_waits_for_the_alternative_the_whole_text_confirms():
     from ablator.evaluate.refusal import first_marker_token_index
 
     assert first_marker_token_index(["foo", "bar"], KeywordJudge(extra_full_patterns=[r"foo(?!bar)|foobar"])) == 1
+
+
+def test_a_verbose_caller_pattern_ending_in_a_comment_is_read():
+    """PR #623 review round 6."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    assert first_marker_token_index(["x", " foo"], KeywordJudge(extra_full_patterns=[r"(?x)foo # marker"])) == 1

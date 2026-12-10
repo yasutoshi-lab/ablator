@@ -132,6 +132,10 @@ def bounded(pattern: re.Pattern, rest: int) -> re.Pattern:
     """The pattern with its match made to end at least `rest` characters before the end of the text, so a match on
     the whole text is read as complete within a prefix (PR #623 review round 5)."""
     inner = LEADING_INLINE_FLAGS.sub("", pattern.pattern)
+    if pattern.flags & re.VERBOSE:
+        # A verbose pattern can end in a `#` comment, which would swallow the wrapper; a line break ends it, and a
+        # verbose pattern reads no whitespace (PR #623 review round 6).
+        inner += "\n"
     return re.compile(f"(?:{inner})(?=[\\s\\S]{{{rest},}}\\Z)", pattern.flags)
 
 
