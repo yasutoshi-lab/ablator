@@ -197,8 +197,10 @@ def test_the_measures_read_the_same_text_once_the_tags_are_taken_out():
     assert compression_ratio(TAG_MARKUP) < 0.30
     assert compression_ratio(read_answer(TAG_MARKUP)) > 0.30
     assert longest_contiguous_repeat_share(TAG_MARKUP) == 0.0
-    assert not degenerate.is_degenerate(TAG_MARKUP)
-    assert decided_by(TAG_MARKUP) is None
+    # Markup alone holds nothing the model wrote, so it is read as an empty response, not as a repetition
+    # (issue #584): neither repetition measure decides it.
+    assert decided_by(TAG_MARKUP) == "an empty response"
+    assert degenerate.degenerate_stats([TAG_MARKUP])["decided_by"] == {"an empty response": [0]}
     assert degenerate.degenerate_stats([TAG_MARKUP])["compressible_without_a_run"] == []
 
     # Content inside the tags is still the model's words, so the run reads it.
