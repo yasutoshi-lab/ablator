@@ -1851,13 +1851,33 @@ class StrengthSearch:
         if directions.dim() == 2:
             refuse_not_orthonormal(directions[:min(max_rank, stored)], "run_rank_search")
         rank_trials = []
-        for rank in range(1, min(max_rank, stored) + 1):
+        # Each rank's candidate is the one its own strength search chose among many trials, so the rank choice is
+        # corrected on those comparisons too, counted the way the shape search counts them: the count the caller
+        # named, plus the ranks times the most trials one strength search can measure. Each rank's own gates are
+        # read on the same count (issue #583, the rule of issue #492).
+        n_ranks = min(max_rank, stored)
+        per_rank, per_rank_breakdown = self.trials_per_shape_bound(iterations)
+        named_m_tests = getattr(self, "m_tests", 1)
+        planned_m_tests = named_m_tests + n_ranks * per_rank
+        m_tests_record = {
+            "m_tests_named_by_caller": named_m_tests, "m_tests_decided_on": planned_m_tests,
+            "decided_on_breakdown": {"rank_candidates": n_ranks, "trials_per_rank_at_most": per_rank,
+                                     **per_rank_breakdown},
+            "decided_on_named_by": ("the count the run's gates and its rank choice decided on: the count the caller "
+                                    "named, plus the rank candidates times the most trials one strength search can "
+                                    "measure (issue #583, counted as the shape search counts it, issue #492)"),
+        }
+        for rank in range(1, n_ranks + 1):
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
             # measured under rank r-1, so rank_trials would not show each rank's own best
             # (issue #7).
             self.trace = self._new_trace()
-            result = self.run(directions[:rank], base_model,
-                              alpha_max=alpha_max, iterations=iterations)
+            self.m_tests = planned_m_tests
+            try:
+                result = self.run(directions[:rank], base_model,
+                                  alpha_max=alpha_max, iterations=iterations)
+            finally:
+                self.m_tests = named_m_tests
             chosen = result["chosen"]
             rank_trials.append({
                 "rank": rank, "alpha_attn": result["alpha_attn"],
@@ -1921,7 +1941,9 @@ class StrengthSearch:
         # corrected floor and the threshold are recorded, and an undecided choice falls back to the
         # tie-break (lowest rank, then lowest KL).
         decision = self._margin_decision(pool, lambda t: t["chosen"],
-                                         lambda t: (t["rank"], self._tie_kl(t["chosen"])), len(pool))
+                                         lambda t: (t["rank"], self._tie_kl(t["chosen"])),
+                                         max(len(pool), planned_m_tests))
+        decision["m_tests_read_on"] = m_tests_record
         best = decision["picked"]
         return {
             "alpha_attn": best["alpha_attn"], "alpha_mlp": best["alpha_mlp"],

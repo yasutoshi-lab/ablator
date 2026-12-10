@@ -709,7 +709,11 @@ def test_rank_choice_needs_a_decidable_margin(tiny_model_and_tokenizer):
     search._evaluate_trial = stub
     result = search.run_rank_search(basis, base, max_rank=2, iterations=1)
     decision = result["rank_decision"]
-    assert decision["n"] == 4 and decision["m_tests"] == 2 and decision["threshold"] == 0.025
+    # The choice is corrected on the comparisons the run made: the count the caller named plus each rank's own
+    # strength search, not the two candidates alone (issue #583).
+    per_rank = search.trials_per_shape_bound(1)[0]
+    assert decision["m_tests"] == 1 + 2 * per_rank == decision["m_tests_read_on"]["m_tests_decided_on"]
+    assert decision["n"] == 4 and decision["threshold"] == pytest.approx(0.05 / decision["m_tests"])
     assert decision["gap"] == 0.01 and decision["floor"] > decision["gap"]
     assert decision["decidable_after_correction"] is False and decision["decided_at"] == "tie_break"
     assert result["rank"] == 1                      # the tie-break, not the 1-item difference
