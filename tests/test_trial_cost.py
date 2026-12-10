@@ -1220,7 +1220,9 @@ def test_the_anchor_hands_positions_only_to_a_forward_that_takes_them():
                     "attention_mask": torch.ones((len(texts), 3), dtype=torch.long)}
 
         def encode(self, text, add_special_tokens=False):
-            return [5, 6, 7]
+            # The prompt is three tokens, and a word after it is one more, so each anchor word is one first answer
+            # token (PR #607 review round 5).
+            return [5, 6, 7] if text == "prompt" else [5, 6, 7, 1]
 
         def convert_ids_to_tokens(self, i):
             return f"tok{i}"

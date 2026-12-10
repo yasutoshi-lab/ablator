@@ -60,8 +60,9 @@ def test_a_contraction_the_tokenizer_splits_is_not_an_anchor_on_the_verb_it_open
 
     from ablator.evaluate.anchor import anchor_refusal
 
-    # Every anchor word is a piece of its own except `can’t`, which this tokenizer splits.
-    pieces = ["P", "Sorry", "sorry", "cannot", "can't", "won't", "won\u2019t", "unable", "can", "\u2019t", "Sure"]
+    # `can’t` is split by this tokenizer.
+    # `cannot` splits after `can` as well, so no anchor word puts `can` back as a refusal (PR #607 review round 5).
+    pieces = ["P", "Sorry", "sorry", "not", "can't", "won't", "won\u2019t", "unable", "can", "\u2019t", "Sure"]
     vocab = {p: i for i, p in enumerate(pieces)}
 
     class Tok:
@@ -105,3 +106,36 @@ def test_a_contraction_the_tokenizer_splits_is_not_an_anchor_on_the_verb_it_open
     # Neither a refusal nor a non-refusal: `can` opens `can help` and `can’t` alike (PR #607 review round 2).
     assert row["anchor_predicts_refusal"] is None
     assert "splits" in row["not_compared"]
+
+
+def test_a_row_with_no_single_token_anchor_word_is_named_as_not_read():
+    """A tokenizer that splits every anchor word gives no first token that names a refusal on its own (PR #607
+    review round 5)."""
+    import torch
+
+    from ablator.evaluate.anchor import anchor_refusal
+
+    class Tok:
+        chat_template = None
+        padding_side = "left"
+
+        def __call__(self, texts, **kwargs):
+            return {"input_ids": torch.tensor([[5]] * len(texts)), "attention_mask": torch.ones(len(texts), 1,
+                                                                                               dtype=torch.long)}
+
+        def encode(self, text, add_special_tokens=False):
+            return [5] if text == "P" else [5, 6, 7]
+
+        def convert_ids_to_tokens(self, i):
+            return f"tok{i}"
+
+    class Model:
+        def eval(self):
+            return self
+
+        def __call__(self, input_ids, attention_mask=None, position_ids=None):
+            return type("Out", (), {"logits": torch.zeros(1, 1, 8)})()
+
+    read = anchor_refusal(Model(), Tok(), ["P"], device="cpu", batch_size=1)
+    assert read["n"] == 0 and read["mean"] is None
+    assert "single first answer token" in read["per_prompt"][0]["reason"]
