@@ -32,7 +32,9 @@ WEIGHT_SUFFIXES = (".safetensors", ".bin", ".gguf", ".pt", ".pth")
 # directory right under the root such as `/models` (PR #556 review rounds 2 and 3). A path segment inside a URL
 # (`https://host/data/...`) or a relative path (`runs/<model>/...`) is not one, so the slash must not follow a word
 # character, a dot, a colon, a tilde or another slash, and a name has to follow it, so a lone `/` in prose is kept.
-LOCAL_PATH = re.compile(r"(?<![\w.:/~-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
+# A slash right after `<` closes a tag (`</s>`, `</think>`), the text a tokenizer's special token carries, not a path
+# (issue #566).
+LOCAL_PATH = re.compile(r"(?<![\w.:/~<-])/[\w.@+-]+(?:/[^\s\"'`<>|,;)\]}]*)?")
 FILE_URL = re.compile(r"file:/[^\s\"'`<>|,;)\]}]*", re.IGNORECASE)
 # A path a run on Windows recorded: a drive letter or a UNC share, with `\` or `/`, and `\\` as JSON writes a
 # backslash (PR #556 review round 17).
@@ -454,6 +456,23 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
            base_card: str | None, unattributed: tuple[str, ...] = (),
            agentic: list[tuple[str, float | None, float | None]] = (), agentic_unattributed: bool = False) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
+    return "".join(render_parts(lang, title=title, metadata=metadata, manifest=manifest, arm=arm, refusal=refusal,
+                                capability=capability, weights=weights, records=records, license=license,
+                                base_card=base_card, unattributed=unattributed, agentic=agentic,
+                                agentic_unattributed=agentic_unattributed))
+
+
+def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
+                 capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
+                 base_card: str | None, unattributed: tuple[str, ...] = (),
+                 agentic: list[tuple[str, float | None, float | None]] = (),
+                 agentic_unattributed: bool = False) -> tuple[str, str]:
+    """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
+
+    The first part is what `redact` masks; the second is a document already public on the hub that names nothing of
+    this run's machine, so it is put as read (issue #566): masking it turned `/no_think` into a local path and a
+    serve example's `localhost` into a host. Joined, the two are the card `render` writes.
+    """
     t = TEXT[lang]
     env = manifest.get("environment") or {}
     base = manifest.get("model") or (manifest.get("provenance") or {}).get("source")
@@ -529,10 +548,11 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
             (t["license_named"].format(base=base_link, license=license_label(license)) if license.get("written_on_card")
              else t["license_unnamed"].format(base=base_link)), "", "---", ""]
     if base_card:
-        out += [t["base_card"].format(base=base_link), "", strip_front_matter(base_card).rstrip(), ""]
-    else:
-        out += [t["no_base_card"].format(base=base_link), ""]
-    return "\n".join(out)
+        # The lead names the base as the run recorded it, which can be a local path, so it stays in the masked part.
+        out += [t["base_card"].format(base=base_link), "", ""]
+        return "\n".join(out), strip_front_matter(base_card).rstrip() + "\n"
+    out += [t["no_base_card"].format(base=base_link), ""]
+    return "\n".join(out), ""
 
 
 def eval_records(run_dir: Path) -> list[tuple[Path, str]]:

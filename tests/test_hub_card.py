@@ -748,3 +748,29 @@ def test_flags_are_read_by_the_same_credential_names_as_fields():
     text, count = hub_card.redact("--max-new-tokens 256 --access-key=zz --passwd qq")
     assert text == f"--max-new-tokens 256 --access-key={hub_card.SECRET_MARK} --passwd {hub_card.SECRET_MARK}"
     assert count == 2
+
+
+def test_the_base_card_is_put_as_the_hub_serves_it_and_the_run_values_are_still_masked(tmp_path):
+    """Issue #566: the base model's README.md is public and names nothing of this machine, so its usage text is not
+    masked; the parts the run's values built still are."""
+    usage = ("Add /think or /no_think to switch modes.\n"
+             "curl http://localhost:8000/v1/chat/completions\n"
+             "export OPENAI_API_KEY=EMPTY\n"
+             "See /docs for details. token: 32768")
+    card = "---\nlicense: apache-2.0\n---\n\n# Fixture base\n\n" + usage + "\n"
+    run(tmp_path, base_card=card, model="/home/someone/model")
+    for name in (publish.CARD_NAME, publish.CARD_NAME_EN):
+        text = (tmp_path / name).read_text(encoding="utf-8")
+        own, base = text.split("# Fixture base")
+        assert usage in base
+        assert "<local path>" not in base and "<host>" not in base and "<secret>" not in base
+        # The run names its base by a local path; the part the run built, the README's lead included, does not
+        # carry it.
+        assert "/home/someone" not in text
+
+
+def test_a_special_token_closing_tag_is_not_read_as_a_local_path():
+    """Issue #566: `</s>` is the text a tokenizer's special token carries, not an absolute path."""
+    assert hub_card.redact_data({"eos_token": "</s>", "chat": "a </think> b"}) == (
+        {"eos_token": "</s>", "chat": "a </think> b"}, 0)
+    assert hub_card.redact("source: /home/user/model")[0] == "source: <local path>"

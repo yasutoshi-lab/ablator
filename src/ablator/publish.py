@@ -926,10 +926,13 @@ def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, licen
               "unattributed": unattributed, "agentic": agentic["rows"],
               "agentic_unattributed": agentic["unattributed"]}
     ja, en = run_dir / CARD_NAME, run_dir / CARD_NAME_EN
-    # The cards are masked as the records are: a value the run recorded can name a place on its machine.
+    # The cards are masked as the records are: a value the run recorded can name a place on its machine. The base
+    # model's README.md is put after the mask as the hub serves it: it is public and names nothing of this machine,
+    # and masking it rewrote its usage text (issue #566).
     extra = tuple(str(p) for p in (run_dir.resolve(), run_dir.absolute(), Path.home()))
-    ja.write_text(hub_card.redact(hub_card.render("ja", **common), extra=extra)[0], encoding="utf-8")
-    en.write_text(hub_card.redact(hub_card.render("en", **common), extra=extra)[0], encoding="utf-8")
+    for path, lang in ((ja, "ja"), (en, "en")):
+        own, base_text = hub_card.render_parts(lang, **common)
+        path.write_text(hub_card.redact(own, extra=extra)[0] + base_text, encoding="utf-8")
     base_read = {"read": base_card is not None, "base": base, "revision": revision,
                  "evidence": evidence}
     return ja, en, base_read, license
