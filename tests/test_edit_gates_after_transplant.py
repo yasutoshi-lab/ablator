@@ -36,7 +36,9 @@ def tiny_moe(tiny_model_and_tokenizer, tmp_path):
 def run_edit(model_dir, run_dir, *flags):
     common = ["--model", str(model_dir), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"]) == 0
+    # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
+    # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
     assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1", "--transplant-classification",
                      "static_projection", "--transplant-blend", "0.5", *flags]) == 0

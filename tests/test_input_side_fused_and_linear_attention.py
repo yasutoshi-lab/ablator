@@ -101,7 +101,9 @@ def test_the_edit_record_names_the_input_side_it_reached(tiny_model_and_tokenize
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"]) == 0
+    # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
+    # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
     assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1", "--edit-targets", "out+qkv"]) == 0
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]
@@ -128,7 +130,9 @@ def test_an_excluded_layer_is_not_named_as_missing_its_input_side(tiny_model_and
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"]) == 0
+    # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
+    # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
     assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1", "--edit-targets", "out+qkv",
                      "--kernel-position", "0.5", "--kernel-half-width", "1.0", "--exclude-layers", "0"]) == 0

@@ -29,7 +29,9 @@ def test_eval_judges_a_japanese_heldout_in_japanese(tiny_model_and_tokenizer, tm
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"]) == 0
+    # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
+    # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
     assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1"]) == 0
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
