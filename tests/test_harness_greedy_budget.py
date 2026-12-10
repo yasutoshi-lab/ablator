@@ -179,12 +179,10 @@ def test_a_key_named_twice_is_read_by_its_last_value_as_the_harness_reads_it():
     assert generation_budget(" ".join(handed)) == 512
 
 
-def test_a_multi_task_record_is_read_for_the_task_the_caller_reports():
+def test_a_multi_task_record_does_not_lend_one_task_s_cap_to_the_others():
     record = {"config": {"gen_kwargs": "max_new_tokens=1024", "model_args": "pretrained=m", "model": "hf"},
               "configs": {"ifeval": {"generation_kwargs": {"max_gen_toks": 1280}},
                           "gsm8k": {"generation_kwargs": {"max_gen_toks": 1024}}}}
-    assert harness_settings(record)["generation_budget"] is None
-    assert harness_settings(record, "ifeval")["generation_budget"] == 1280
-    assert harness_settings(record, "gsm8k")["generation_budget"] == 1024
-    # A name the record holds no task under is read over every task, as before.
-    assert harness_settings(record, "aa_lcr")["generation_budget"] is None
+    settings = harness_settings(record)
+    assert settings["generation_budget"] is None
+    assert settings["decoding"]["cap_by_task"] == {"gsm8k": 1024, "ifeval": 1280}

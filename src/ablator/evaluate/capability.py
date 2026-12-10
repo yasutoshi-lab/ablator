@@ -2135,7 +2135,7 @@ def primary_metric_key(entry: dict) -> str | None:
 
 
 
-def harness_settings(record: dict, task: str | None = None) -> dict:
+def harness_settings(record: dict) -> dict:
     """The settings the harness names, in either layout it wrote them under (issue #68, PR #80 review round 20).
 
     Current releases write them under `config` and older ones under `args`. The checkpoint can arrive as a string
@@ -2182,10 +2182,9 @@ def harness_settings(record: dict, task: str | None = None) -> dict:
     backend = source.get("model")
     merged = {task: config["generation_kwargs"] for task, config in sorted((record.get("configs") or {}).items())
               if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)}
-    # A record of several tasks is read for the one the caller reports when it holds that task, so a task's own cap
-    # is not lost because another task in the same run ran under a different one (PR #628 review round 13).
-    if task is not None and task in merged:
-        merged = {task: merged[task]}
+    # A record of several tasks is read over all of them, not for the one task a caller names: the noise and paired
+    # readers take one identity for every task of the run, so a record narrowed to the first task would lend its
+    # conditions to the others (PR #628 review rounds 13 and 14).
     if merged:
         # The budget is one number, as every reader of it takes it. Tasks that ran under different caps, or a task
         # whose merged config names none (it ran under the backend's own default, which the record does not name),
@@ -2253,4 +2252,4 @@ def run_identity(arm_dir: Path, benchmark: str = "aa_lcr", no_timestamp: bool = 
     record = harness_record(arm_dir, no_timestamp)
     if not record:
         return {}
-    return harness_settings(record, benchmark)
+    return harness_settings(record)
