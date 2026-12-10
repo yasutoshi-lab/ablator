@@ -3876,12 +3876,13 @@ def _edited_side_identity(args: argparse.Namespace, run_dir: Path, manifest: dic
 # The flags each resumable section's reading depends on (issue #562). A section is reused only when every one of
 # them, the edited side's identity, the base model and revision, the run's named condition (`--arm`) and the prompts
 # its sets resolve to are the ones the record was written under. The divergence reads the budget too: the
-# teacher-forced divergence is decided on the span the budget generates (PR #603 review round 1).
+# teacher-forced divergence is decided on the span the budget generates (PR #603 review round 1). The harmfulness
+# judge reads through the backend the call names (PR #603 review round 7).
 RESUME_CONDITION_FLAGS = {
     "refusal": ("max_new_tokens", "judge_scope", "suite"),
     "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set", "max_new_tokens"),
     "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
-    "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite"),
+    "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite", "backend"),
     "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
 }
 # The prompt sets each section reads, compared by the prompts the names resolve to under `--data-root`: a set
