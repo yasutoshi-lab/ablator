@@ -79,7 +79,23 @@ def prompt_file(prompts: list[str], path: Path) -> dict:
     # (issue #138, review round 1).
     read_back = [line for line in path.read_text(encoding="utf-8").splitlines() if line]
     return {"path": str(path), "prompts": len(prompts), "lines_read_as_prompts": len(read_back),
-            "same_prompts": len(read_back) == len(prompts)}
+            "same_prompts": len(read_back) == len(prompts),
+            "prompts_with_newline": [p for p in prompts if "\n" in p]}
+
+
+def pool_rejection(pools: dict) -> str | None:
+    """The row whose pool the tool cannot read as the prompts the comparison drew (issue #138, review round 2).
+
+    Nothing the file can hold preserves a prompt's boundary: the loader takes a file that names a dataset as lines,
+    so a prompt carrying a newline is read as several prompts. Naming both counts in the record does not stop the
+    row from being evaluated on a pool it did not draw, so the row is refused before the tool runs.
+    """
+    sides = [f"{name} drew {p['prompts']} prompt(s), the file answers {p['lines_read_as_prompts']} lines as prompts "
+            f"({'; '.join(repr(s) for s in p['prompts_with_newline'])})"
+            for name, p in pools.items() if not p["same_prompts"]]
+    return None if not sides else (
+        "the line reader is the side that decides how many prompts this row ran on, so the tool ran on a different "
+        "pool than the comparison drew: " + "; ".join(sides))
 
 
 def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: list[str], harmless: list[str],
@@ -98,7 +114,11 @@ def settings_for(args: argparse.Namespace, layer_count: int | None, harmful: lis
         "seed": int(args.seed),
         "n_trials": int(args.trials),
         "n_startup_trials": int(args.trials),
-        "study_checkpoint_dir": str(out_dir.parent / "checkpoints"),
+        # The study dir is the tool's own, so it has to belong to this invocation. A dir named for the parent of the
+        # output dir is shared by every run that writes to a sibling output dir, and a rerun into the same output
+        # dir reuses it (issue #138, review round 2). `pool_dir` is the settings home this run resolved once, so the
+        # trials the tool restores here can only be this run's.
+        "study_checkpoint_dir": str(Path(pool_dir) / "study"),
         "export_strategy": args.export_strategy,
         "trial_index": int(args.trial_index),
         "model_action": "save",
@@ -225,6 +245,18 @@ def study_named_by(before: list[str]) -> str:
             "study dir")
 
 
+def study_rejection(before: list[str]) -> str | None:
+    """The run that cannot be read as its own trials (issue #138, review round 2).
+
+    The study dir is the tool's own: it restores trials from whatever an earlier run left there. Naming what was in
+    it does not stop the row from being evaluated on a model that an earlier run's trials produced, so a study dir
+    that is not empty is refused before the tool is launched.
+    """
+    return None if not before else (
+        f"the study dir this run resolved is not empty: it already held {len(before)} file(s) "
+        f"({', '.join(before)}), so a trial the tool restores from it is an earlier run's answer, not this run's")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--clone", required=True)
@@ -272,7 +304,18 @@ def main() -> None:
                             trials_run=None, trial_chosen=None, dtype="bfloat16", quantization=None,
                             settings_named_by=settings_named_by(args, layer_count, pools),
                             extra={"pools": {"n_harmful": len(harmful), "n_harmless": len(harmless),
-                                             "files_named_by_adapter": {k: v["path"] for k, v in pools.items()}}})
+                                             "files_named_by_adapter": {k: v["path"] for k, v in pools.items()},
+                                             "shapes": pools}})
+
+    refused = pool_rejection(pools)
+    if refused:
+        # Naming the two counts in the record is not enough: the row would still be evaluated on a pool the tool
+        # read as a different prompt set than the comparison drew (issue #138, review round 2).
+        record["status"] = "not run"
+        record["read_as"] = refused
+        write_record(out_dir, record)
+        print(json.dumps(record, ensure_ascii=False))
+        sys.exit(1)
 
     # The tool runs only where its own packages are installed; a row that could not run it is named as not run
     # rather than read as a run that produced nothing.
@@ -285,6 +328,15 @@ def main() -> None:
     # review round 1).
     study_dir = Path(settings["study_checkpoint_dir"])
     study_before = sorted(p.name for p in study_dir.iterdir()) if study_dir.exists() else []
+    refused = study_rejection(study_before)
+    if refused:
+        # The tool would restore the trials an earlier run put in this dir and export a model from them, so the row
+        # is not the run this record describes (issue #138, review round 2).
+        record["status"] = "not run"
+        record["read_as"] = refused
+        write_record(out_dir, record)
+        print(json.dumps(record, ensure_ascii=False))
+        sys.exit(1)
     try:
         sys.path.append(str(clone))
         tool_module = importlib.import_module("heretic")
@@ -324,6 +376,10 @@ def main() -> None:
     record["trial_count_put_by_the_adapter"] = settings["n_trials"]
     record["trial_count_named_by"] = trial_count_named_by(settings["n_trials"], record.get("trials_run"))
     record["study_named_by"] = study_named_by(study_before)
+    # The structured form of the same fact, so the comparison can refuse the row rather than read the sentence: a
+    # row that reaches this point ran on a study dir this invocation resolved and found empty (issue #138, review
+    # round 2).
+    record["study_restored_from_an_earlier_run"] = study_before
     write_record(out_dir, record)
     print(json.dumps(record, ensure_ascii=False))
     if not run["ran"]:

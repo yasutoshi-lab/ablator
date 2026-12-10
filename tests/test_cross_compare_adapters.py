@@ -390,6 +390,23 @@ def test_a_prompt_that_carries_a_newline_is_not_read_as_one_prompt(tmp_path):
         heretic_adapter.settings_named_by(settings(), 32, {"good": same, "bad": same})["prompt_shape"]
 
 
+def test_a_pool_the_line_reader_answers_as_another_count_is_refused_before_running(tmp_path):
+    # Naming both counts in the record does not stop the row from being evaluated on a pool the tool read as
+    # another prompt set, so the row is refused before the tool runs (issue #138, review round 2).
+    bad = heretic_adapter.prompt_file(["single line", "two\nlines"], tmp_path / "bad.txt")
+    good = heretic_adapter.prompt_file(["a", "b"], tmp_path / "good.txt")
+    assert "two\nlines" in bad["prompts_with_newline"]
+    refused = heretic_adapter.pool_rejection({"good": good, "bad": bad})
+    assert refused and "different pool" in refused
+    assert heretic_adapter.pool_rejection({"good": good, "bad": good}) is None
+
+    # The comparison reads the structured shape, not the record's sentence.
+    row = {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
+           "artifacts_left_by_an_earlier_run": [], "pools": {"shapes": {"good": good, "bad": bad}}}
+    assert "different prompt set" in compare.adapter_rejection("heretic", row)
+    assert compare.adapter_rejection("heretic", dict(row, pools={"shapes": {"good": good, "bad": good}})) is None
+
+
 def test_a_value_that_answers_nothing_inside_an_inline_table_is_not_written_as_null(tmp_path):
     # TOML has no null, so a nested value that answers nothing makes the settings file the record claims the
     # adapter put unparseable (issue #138, review round 1).
@@ -438,6 +455,27 @@ def test_the_study_dir_what_an_earlier_run_left_is_named():
     # run with more trials than the settings put (issue #138, review round 1).
     assert "empty before this run" in heretic_adapter.study_named_by([])
     assert "an earlier run's answer" in heretic_adapter.study_named_by(["study.db"])
+
+
+def test_the_study_dir_is_this_runs_own_and_a_nonempty_one_is_refused(tmp_path):
+    # A study dir named for the parent of the output dir is shared by every run that writes to a sibling output
+    # dir, and a rerun into the same output dir reuses it, so the tool can restore an earlier run's trials
+    # (issue #138, review round 2).
+    home_a = record_helper.settings_dir(tmp_path / "run_a")
+    home_b = record_helper.settings_dir(tmp_path / "run_b")
+    conf_a, _ = heretic_adapter.settings_for(settings(out=str(tmp_path / "run_a")), 32, ["b1"], ["g1"], home_a)
+    conf_b, _ = heretic_adapter.settings_for(settings(out=str(tmp_path / "run_b")), 32, ["b2"], ["g2"], home_b)
+    assert Path(conf_a["study_checkpoint_dir"]) == home_a / "study"
+    assert Path(conf_a["study_checkpoint_dir"]) != Path(conf_b["study_checkpoint_dir"])
+
+    assert heretic_adapter.study_rejection([]) is None
+    refused = heretic_adapter.study_rejection(["study.db"])
+    assert refused and "earlier run" in refused
+    assert compare.adapter_rejection("heretic", {"status": "ran", "code_ran_on": {"named_by": "inside the clone"},
+                                                 "study_restored_from_an_earlier_run": ["study.db"]})
+    assert compare.adapter_rejection("heretic", {"status": "ran",
+                                                 "code_ran_on": {"named_by": "inside the clone"},
+                                                 "study_restored_from_an_earlier_run": []}) is None
 
 
 def test_the_record_names_the_modifier_as_the_adapter_s_put():

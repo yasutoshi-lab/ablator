@@ -224,6 +224,20 @@ def adapter_rejection(tool: str, tool_config: dict[str, Any]) -> str | None:
     if left:
         return (f"{tool} ran into a dir an earlier run wrote into: {', '.join(left)} are still there and are read "
                 "as that earlier run's weights, not as this run's edit (issue #139, review round 2)")
+    # A pool the tool's line reader answers as a different prompt set than the comparison drew is not the pool this
+    # row ran on, so its numbers cannot be read as the same prompts as ablator's row (issue #138, review round 2).
+    shapes = (tool_config.get("pools") or {}).get("shapes") or {}
+    mismatched = [f"{name} drew {p['prompts']} prompt(s), the file answers {p['lines_read_as_prompts']} lines as "
+                  "prompts" for name, p in shapes.items() if p.get("same_prompts") is False]
+    if mismatched:
+        return (f"{tool} ran on a pool the tool's line reader answers as a different prompt set than the comparison "
+                "drew: " + "; ".join(mismatched) + " (issue #138, review round 2)")
+    # The study dir is the tool's own: a run that restored trials from a dir an earlier run left is not this run's
+    # trials, and the leftover check reads the artifact dir, not the study dir (issue #138, review round 2).
+    if tool_config.get("study_restored_from_an_earlier_run"):
+        return (f"{tool} restored trials from a study dir that was not this run's: "
+                f"{', '.join(tool_config['study_restored_from_an_earlier_run'])} were already there (issue #138, "
+                "review round 2)")
     return None
 
 
