@@ -254,9 +254,10 @@ def null_repeat_record(path: str | Path | None, key: str, run: dict[str, Any] | 
         pairing = row.get("pairing") or {}
         # `prompt` is the name the judging path pairs on, `doc_id` and `sample_id` are the names the harnesses put
         # on an item, and `task_name` is the name Harbor puts on the item an agent benchmark pairs on
-        # (issue #68, PR #80 review round 5; issues #92, #90 and #91). A record that pairs by position does not
-        # show the two reads hit the same items.
-        if pairing.get("paired_by") not in ("prompt", "doc_id", "sample_id", "task_name"):
+        # (issue #68, PR #80 review round 5; issues #92, #90 and #91). `subtask/doc_id` is the name a group's item
+        # carries, as `doc_id` restarts in each subtask (issue #576). A record that pairs by position does not show
+        # the two reads hit the same items.
+        if pairing.get("paired_by") not in ("prompt", "doc_id", "sample_id", "task_name", "subtask/doc_id"):
             return dict(unmeasured, source=str(path),
                         reason=f"the record paired its two reads by {pairing.get('paired_by') or 'nothing'}, "
                                "which does not show the run that the two reads were the same items")

@@ -23,7 +23,10 @@ def _arm(root: Path, results: dict, group_subtasks: dict, logs: dict[str, list[d
     """An arm dir laid out as `run_lm_eval` leaves it: the record and the per-item logs in the model dir."""
     model = root / "m"
     model.mkdir(parents=True)
-    record = {"results": results, "group_subtasks": group_subtasks}
+    # The run names its backend and the cap its tasks ran under, as an lm-eval record does.
+    record = {"results": results, "group_subtasks": group_subtasks,
+              "config": {"model": "hf", "model_args": "pretrained=m", "gen_kwargs": {"max_gen_toks": 256}},
+              "configs": {task: {"generation_kwargs": {"max_gen_toks": 256}} for task in logs}}
     (model / f"lm_eval_results_{STAMP}.json").write_text(json.dumps(record), encoding="utf-8")
     for task, rows in logs.items():
         (model / f"samples_{task}_{STAMP}.jsonl").write_text(
@@ -133,3 +136,21 @@ def test_a_group_whose_subtask_rows_name_no_value_on_the_metric_is_not_read(tmp_
     log = next((arm / "m").glob("samples_mmlu_virology_*"))
     log.write_text(json.dumps({"doc_id": 0, "filter": "none"}) + "\n", encoding="utf-8")
     assert per_item_scores(arm, "mmlu") == {}
+
+
+def test_a_group_noise_record_is_read_by_the_decision(tmp_path, monkeypatch):
+    from ablator.evaluate.noise import null_repeat_record
+
+    nr = importlib.import_module("null_repeat")
+    first = _mmlu_arm(tmp_path / "first", {"mmlu_anatomy": [0, 1], "mmlu_virology": [0, 1]})
+    second = _mmlu_arm(tmp_path / "second", {"mmlu_anatomy": [0, 1], "mmlu_virology": [0, 1]})
+    out = tmp_path / "noise.json"
+    monkeypatch.setattr(sys, "argv", ["null_repeat.py", "--tasks", "mmlu", "--per-item-first", str(first),
+                                      "--per-item-second", str(second), "--out", str(out)])
+    nr.main()
+    row = json.loads(out.read_text(encoding="utf-8"))["rows"][0]
+    assert row["pairing"]["paired_by"] == "subtask/doc_id"
+    assert row["status"] == "measured"
+    # The decision that names the same conditions and items takes the record; on main it refused the pairing name.
+    run = dict(row["conditions"], names=row["pairing"]["names"])
+    assert null_repeat_record(str(out), "mmlu", run)["status"] == "measured"
