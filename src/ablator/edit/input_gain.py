@@ -85,7 +85,10 @@ ATTENTION_INPUT_NORM_FORMS = {
     "llama": "rmsnorm", "mistral": "rmsnorm", "qwen2": "rmsnorm", "qwen2_moe": "rmsnorm",
     "qwen3": "rmsnorm", "qwen3_moe": "rmsnorm", "gemma": "rmsnorm", "gemma2": "rmsnorm",
     "gemma3": "rmsnorm", "gemma3_text": "rmsnorm", "gemma4": "rmsnorm", "gemma4_text": "rmsnorm",
-    "glm4": "rmsnorm", "phi3": "rmsnorm", "starcoder2": "rmsnorm",
+    "glm4": "rmsnorm", "phi3": "rmsnorm",
+    # Starcoder2 puts `nn.LayerNorm` in front of its attention, which subtracts the mean (transformers 5.24.1,
+    # issue #567).
+    "starcoder2": "layernorm",
     "olmo": "layernorm", "falcon": "layernorm",
     # Issue #564. The Qwen3-Next and Qwen3.5 norms multiply by one plus the stored weight, which `norm_gain` reads
     # through `UNIT_OFFSET_NORM_ARCHS`; Cohere's norm subtracts the mean.
