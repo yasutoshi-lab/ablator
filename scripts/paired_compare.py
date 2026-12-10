@@ -591,10 +591,13 @@ def main() -> None:
             arm_flag = _flag_for(args.no_timestamp, r["arm"])
             fmt = (read_format(Path(arm_dir), task, arm_flag)
                    if arm_dir is not None else None)
+            conditions = run_conditions(args, r["generation_budget"], tasks, arm_dir=arm_dir, no_timestamp=arm_flag)
+            # The dataset parameters are named for this task, as the repeat names them on its row (issue #578).
+            if conditions.get("dataset_params") is not None:
+                conditions["dataset_params"] = {task: conditions["dataset_params"].get(task)}
             noise = null_repeat_record(getattr(args, "noise_record", None), task,
-                                       dict(run_conditions(args, r["generation_budget"], tasks,
-                                                          arm_dir=arm_dir, no_timestamp=arm_flag),
-                                       names=cell.get("_names"), **({"dataset_format": fmt} if fmt else {})))
+                                       dict(conditions, names=cell.get("_names"),
+                                            **({"dataset_format": fmt} if fmt else {})))
             cell["noise_repeat"] = noise
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
