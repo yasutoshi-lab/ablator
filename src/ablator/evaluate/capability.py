@@ -360,6 +360,18 @@ def scoring_path_error(runner: str, benchmark: str, judge: dict[str, Any] | None
     return None
 
 
+def evalscope_generation_config(gen_kwargs: str | None) -> dict[str, Any]:
+    """The settings evalscope reads from `--generation-config`. The value is handed as one argument, so a JSON object
+    with spaces in it is one object to evalscope; `parse_gen_kwargs` splits on white space the way the lm-eval CLI
+    does, which would read none of it (PR #626 review round 2)."""
+    text = str(gen_kwargs or "")
+    try:
+        whole = json.loads(text)
+    except ValueError:
+        whole = None
+    return dict(whole) if isinstance(whole, dict) else parse_gen_kwargs(text)
+
+
 def run_agentic(
     runner: str,
     model_endpoint: str,
@@ -441,6 +453,13 @@ def run_agentic(
         if seed is not None:
             cmd += ["--seed", str(seed)]
         if gen_kwargs:
+            named = evalscope_generation_config(gen_kwargs)
+            if "max_new_tokens" in named and "max_tokens" not in named:
+                # evalscope's generation config caps a request through `max_tokens` only; `max_new_tokens` is kept as
+                # an extra field that no request carries, so the run would generate to the server's own limit while
+                # the record reads the cap it named (issue #574).
+                raise RuntimeError(f"The generation config {gen_kwargs!r} names `max_new_tokens`, which evalscope does "
+                                 "not hand the model, and no `max_tokens`; name the cap as `max_tokens` (issue #574)")
             cmd += ["--generation-config", str(gen_kwargs)]
         if eval_batch_size is not None:
             cmd += ["--eval-batch-size", str(eval_batch_size)]
@@ -490,7 +509,7 @@ def run_agentic(
         # For Harbor the budget is what the agent's own kwargs name, since the harness has no generation config of
         # its own to hand the model (issue #91).
         budget = ((agent_kwargs or {}).get("max_tokens") if runner == "harbor"
-                  else parse_gen_kwargs(gen_kwargs or "").get("max_tokens"))
+                  else evalscope_generation_config(gen_kwargs).get("max_tokens"))
         result.update({
             "harness": runner,
             "harness_version": harness_version(runner),

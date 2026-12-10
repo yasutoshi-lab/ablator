@@ -177,7 +177,8 @@ def test_a_run_that_submits_two_benchmarks_records_both(tmp_path, monkeypatch):
                                                            "api_url": "http://127.0.0.1:8000/v1"}]},
                                               ensure_ascii=False, sort_keys=True),
                         "--sandbox", json.dumps({"enabled": True, "engine": "docker"}, sort_keys=True),
-                        "--generation-config", "max_new_tokens=1024"]
+                        # The capability default's cap, handed under the key evalscope reads (issue #574).
+                        "--generation-config", "max_tokens=1024"]
 
     record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
     assert sorted(record["items"]) == ["aa_lcr", "scicode"]

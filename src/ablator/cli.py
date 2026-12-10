@@ -6669,8 +6669,20 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     own container, so the machine has to be able to start that many environments at once; `docker` runs them here,
     and a provider name runs them remotely. The record names which of the two the run used.
     """
-    from .config import BLOCK_FOR, CAPABILITY_BLOCKS, capability_block, generation
-    from .evaluate.capability import MMMU_PRO, run_agentic, takes_image_input
+    from .config import (
+        BLOCK_FOR,
+        CAPABILITY_BLOCKS,
+        _gen_kwargs_items,
+        capability_block,
+        generation,
+        parse_gen_kwargs,
+    )
+    from .evaluate.capability import (
+        MMMU_PRO,
+        evalscope_generation_config,
+        run_agentic,
+        takes_image_input,
+    )
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -6725,11 +6737,66 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     max_context = args.max_context if args.max_context is not None else (blocks.get("aa_lcr") or {}).get("max_context")
     # A benchmark the config has no block for names no settings, so the run falls back to the pipeline's own
     # budget instead of reading a block that is not there (issues #92 and #90).
-    gen_kwargs = (args.gen_kwargs or ((blocks.get(tasks[0]) or {}) if tasks else {}).get("gen_kwargs")
-                  or generation(config_root)["gen_kwargs"])
+    # Every task this call submits runs under one generation config, so the config each task would run under is read
+    # for every task, not for the first one: `ifbench,scicode` and `scicode,ifbench` are the same run, and tasks whose
+    # configs differ cannot be one run (issue #574). A task whose block names no config runs under the capability
+    # default, so that default is what it is compared on (PR #626 review round 4).
+    # evalscope is handed the config as one argument, so it is read the way evalscope reads it (PR #626 review round 3).
+    read_gen = evalscope_generation_config if args.runner == "evalscope" else (lambda text: parse_gen_kwargs(str(text)))
+
+    def for_harness(text: str) -> tuple[str, bool]:
+        """The config as the harness is handed it, and whether a `max_new_tokens` cap was renamed for evalscope."""
+        parsed = read_gen(text)
+        if args.runner != "evalscope" or "max_new_tokens" not in parsed or "max_tokens" in parsed:
+            return text, False
+        # The capability default names the cap as lm-eval reads it; evalscope caps a request through `max_tokens`
+        # only, so the same cap is handed under the key it reads, and the record says so (issue #574). A config
+        # written as JSON is handed on as compact JSON (PR #626 review rounds 1 and 2).
+        if str(text).lstrip().startswith("{"):
+            return json.dumps({("max_tokens" if key == "max_new_tokens" else key): value
+                               for key, value in parsed.items()}, separators=(",", ":")), True
+        # Only an item whose key is `max_new_tokens` is renamed, in place: the same text inside another setting's value
+        # (a stop sequence) is that setting's value (PR #626 review round 5). A quoted value can hold white space that
+        # the item split does not keep whole, so a config with quotes is not rewritten: it is handed on as named and
+        # `run_agentic` refuses it before the harness starts, naming the key to use (PR #626 review round 6).
+        if any(quote in str(text) for quote in "\"'"):
+            return text, False
+        out, pos = str(text), 0
+        for item in _gen_kwargs_items(out):
+            at = out.index(item, pos)
+            if item.split("=", 1)[0] == "max_new_tokens":
+                item = "max_tokens" + item[len("max_new_tokens"):]
+                out = out[:at] + item + out[at + len("max_new_tokens") + len(item) - len("max_tokens"):]
+            pos = at + len(item)
+        return out, True
+
+    default_gen = generation(config_root)["gen_kwargs"]
+    from_block = {benchmark: (blocks.get(benchmark) or {}).get("gen_kwargs") for benchmark in tasks}
+    effective = {benchmark: for_harness(named or default_gen) for benchmark, named in from_block.items()}
+    # Configs are compared on the settings they name, not on how they spell them: `a=1 b=2` and `b=2,a=1` are one
+    # config (PR #626 review round 1).
+    distinct = {json.dumps(read_gen(text), sort_keys=True, default=str) for text, _ in effective.values()}
+    gen_conflict = (f"The tasks run under different generation configs "
+                    f"({ {benchmark: text for benchmark, (text, _) in effective.items()} }), and one harness call runs "
+                    "them under one config; run them in separate calls or name --gen-kwargs (issue #574)"
+                    if not args.gen_kwargs and len(distinct) > 1 else None)
+    if args.gen_kwargs:
+        gen_kwargs, gen_kwargs_read_as = args.gen_kwargs, "the flag the call named"
+    else:
+        gen_kwargs, renamed = next(iter(effective.values()), None) or for_harness(default_gen)
+        defaulted = [benchmark for benchmark, named in from_block.items() if not named]
+        gen_kwargs_read_as = ("the capability default, as no submitted task's block names a generation config"
+                              if len(defaulted) == len(from_block) else
+                              "the config every submitted task's block names" if not defaulted else
+                              f"the config the submitted tasks' blocks name, which is the capability default "
+                              f"{', '.join(defaulted)} reads")
+        if renamed:
+            gen_kwargs_read_as += ("; its `max_new_tokens` was handed to evalscope as `max_tokens`, the key evalscope "
+                                   "caps a request with (issue #574)")
     record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
               "judge": judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
-              "seed": args.seed, "gen_kwargs": gen_kwargs, "eval_batch_size": args.eval_batch_size,
+              "seed": args.seed, "gen_kwargs": gen_kwargs, "gen_kwargs_read_as": gen_kwargs_read_as,
+              "eval_batch_size": args.eval_batch_size,
               "agent": agent, "environment": environment, "trials_per_task": trials_per_task,
               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
               # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the
@@ -6762,6 +6829,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
     try:
+        if gen_conflict:
+            # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
+            # round 1).
+            raise RuntimeError(gen_conflict)
         if args.runner in ("evalscope", "harbor"):
             if not tasks:
                 raise RuntimeError(

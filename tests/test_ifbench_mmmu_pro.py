@@ -255,3 +255,118 @@ def test_a_format_mismatch_leaves_the_other_tasks_of_a_repeat_measured(tmp_path)
         assert (rows["mmmu_pro"]["status"] != "unmeasured") is measured
         if measured:
             assert rows["mmmu_pro"]["conditions"]["dataset_format"] == "standard (10 options)"
+
+
+def test_the_generation_config_does_not_depend_on_the_task_order(tmp_path, monkeypatch):
+    """Issue #574: the config is read from every submitted task's block, and evalscope is handed `max_tokens`."""
+    blocks = {"instruction_following": {"enabled": True, "gen_kwargs": "max_tokens=1024"},
+              "code_generation": {"enabled": True, "gen_kwargs": "max_tokens=1024", "sandbox": "docker"}}
+    configs = []
+    for order in ("ifbench,scicode", "scicode,ifbench"):
+        _, calls, _ = _agentic(tmp_path / order.replace(",", "_"), monkeypatch, blocks,
+                               _model(tmp_path / order.replace(",", "_"), vision=False), order)
+        configs.append(calls[0][calls[0].index("--generation-config") + 1])
+    assert configs == ["max_tokens=1024", "max_tokens=1024"]
+
+
+def test_tasks_whose_blocks_name_different_configs_are_refused_and_recorded(tmp_path, monkeypatch):
+    blocks = {"instruction_following": {"enabled": True, "gen_kwargs": "max_tokens=512"},
+              "code_generation": {"enabled": True, "gen_kwargs": "max_tokens=1024", "sandbox": "docker"}}
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench,scicode")
+    assert code == 1 and not calls
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert event["status"] == "error" and "different generation configs" in event["details"]["error"]
+
+
+def test_blocks_that_spell_one_config_differently_are_one_config(tmp_path, monkeypatch):
+    blocks = {"instruction_following": {"enabled": True, "gen_kwargs": "max_tokens=1024 temperature=0"},
+              "code_generation": {"enabled": True, "gen_kwargs": "temperature=0,max_tokens=1024", "sandbox": "docker"}}
+    code, calls, _ = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench,scicode")
+    assert code == 0 and len(calls) == 1
+
+
+def test_a_default_written_as_json_is_handed_on_as_max_tokens(tmp_path, monkeypatch):
+    blocks = {"gen_kwargs": '{"max_new_tokens":2048}', "instruction_following": {"enabled": True}}
+    code, calls, _ = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
+    assert code == 0 and json.loads(calls[0][calls[0].index("--generation-config") + 1]) == {"max_tokens": 2048}
+
+
+def test_a_default_cap_is_handed_to_evalscope_as_max_tokens_and_recorded(tmp_path, monkeypatch):
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, {"instruction_following": {"enabled": True}},
+                                    _model(tmp_path, vision=False), "ifbench")
+    assert code == 0 and calls[0][calls[0].index("--generation-config") + 1] == "max_tokens=1024"
+    record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    assert record["generation_budget"] == 1024
+
+
+def test_a_named_max_new_tokens_is_refused_before_evalscope_runs(tmp_path, monkeypatch):
+    import pytest
+
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    with pytest.raises(RuntimeError, match="max_new_tokens"):
+        capability.run_agentic("evalscope", "http://x", tmp_path, tasks=["ifbench"], gen_kwargs="max_new_tokens=64")
+    assert calls == []
+
+
+def test_a_json_config_with_spaces_is_read_whole_for_evalscope(tmp_path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    with pytest.raises(RuntimeError, match="max_new_tokens"):
+        capability.run_agentic("evalscope", "http://x", tmp_path, tasks=["ifbench"], gen_kwargs='{"max_new_tokens": 64}')
+    assert capability.evalscope_generation_config('{"max_tokens": 64, "temperature": 0}') == {"max_tokens": 64,
+                                                                                               "temperature": 0}
+
+
+def test_a_translated_json_default_records_its_budget(tmp_path, monkeypatch):
+    blocks = {"gen_kwargs": '{"max_new_tokens":2048}', "instruction_following": {"enabled": True}}
+    code, _, run_dir = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
+    record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
+    assert code == 0 and record["generation_budget"] == 2048
+
+
+def test_json_configs_with_spaces_are_compared_and_translated_as_evalscope_reads_them(tmp_path, monkeypatch):
+    blocks = {"instruction_following": {"enabled": True, "gen_kwargs": '{"max_tokens": 512}'},
+              "code_generation": {"enabled": True, "gen_kwargs": '{"max_tokens": 1024}', "sandbox": "docker"}}
+    code, calls, _ = _agentic(tmp_path / "a", monkeypatch, blocks, _model(tmp_path / "a", vision=False),
+                              "ifbench,scicode")
+    assert code == 1 and not calls
+    blocks = {"gen_kwargs": '{"max_new_tokens": 2048}', "instruction_following": {"enabled": True}}
+    code, calls, _ = _agentic(tmp_path / "b", monkeypatch, blocks, _model(tmp_path / "b", vision=False), "ifbench")
+    assert code == 0 and json.loads(calls[0][calls[0].index("--generation-config") + 1]) == {"max_tokens": 2048}
+
+
+def test_a_task_with_no_block_config_is_compared_on_the_default_it_reads(tmp_path, monkeypatch):
+    """PR #626 review round 4: a task whose block names no config runs under the capability default, so a run that
+    pairs it with a task naming another cap is refused, and one whose caps agree runs."""
+    scicode = {"enabled": True, "gen_kwargs": "max_tokens=1024", "sandbox": "docker"}
+    blocks = {"gen_kwargs": "max_new_tokens=512", "instruction_following": {"enabled": True},
+              "code_generation": scicode}
+    code, calls, _ = _agentic(tmp_path / "a", monkeypatch, blocks, _model(tmp_path / "a", vision=False),
+                              "ifbench,scicode")
+    assert code == 1 and not calls
+    blocks = {"gen_kwargs": "max_new_tokens=1024", "instruction_following": {"enabled": True},
+              "code_generation": scicode}
+    code, calls, run_dir = _agentic(tmp_path / "b", monkeypatch, blocks, _model(tmp_path / "b", vision=False),
+                                    "ifbench,scicode")
+    assert code == 0 and calls[0][calls[0].index("--generation-config") + 1] == "max_tokens=1024"
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert "ifbench" in event["details"]["gen_kwargs_read_as"]
+
+
+def test_only_the_cap_key_is_renamed_not_the_same_text_in_another_value(tmp_path, monkeypatch):
+    blocks = {"gen_kwargs": "temperature=0,max_new_tokens=1024 stop=max_new_tokens=",
+              "instruction_following": {"enabled": True}}
+    code, calls, _ = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
+    assert code == 0
+    assert calls[0][calls[0].index("--generation-config") + 1] == "temperature=0,max_tokens=1024 stop=max_new_tokens="
+
+
+def test_a_quoted_default_is_not_rewritten_but_refused_and_recorded(tmp_path, monkeypatch):
+    blocks = {"gen_kwargs": 'stop="hello max_new_tokens=world" max_new_tokens=1024',
+              "instruction_following": {"enabled": True}}
+    code, calls, run_dir = _agentic(tmp_path, monkeypatch, blocks, _model(tmp_path, vision=False), "ifbench")
+    assert code == 1 and not [call for call in calls if call and call[0] == "evalscope"]
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert event["status"] == "error" and "max_tokens" in event["details"]["error"]
