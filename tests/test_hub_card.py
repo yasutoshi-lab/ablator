@@ -706,17 +706,21 @@ def test_measurement_names_that_carry_token_keep_their_values():
     record = {"first_token_kl": 0.012, "token_budget": 256, "per_token_kl_mean": 0.1, "judge_token_truncation": 3,
               "pad_token": "<pad>", "pad_token_id": 0, "max_new_tokens": 64, "tokenizer": "t",
               "token": "abc", "hf_token": "hf_value", "access_token": "a", "x-auth-token": "b",
-              "access_token_value": "c", "token_secret": "d"}
+              "access_token_value": "c", "token_secret": "d", "accessToken": "e", "access_token_jwt": "eyJ"}
     masked, count = hub_card.redact_data(record)
     kept = ("first_token_kl", "token_budget", "per_token_kl_mean", "judge_token_truncation", "pad_token",
             "pad_token_id", "max_new_tokens", "tokenizer")
     assert {key: masked[key] for key in kept} == {key: record[key] for key in kept}
-    # The words after `token` that name its value keep it a credential (PR #604 review round 1).
-    assert all(masked[key] == hub_card.SECRET_MARK for key in ("token", "hf_token", "access_token", "x-auth-token",
-                                                                "access_token_value", "token_secret"))
-    assert count == 6
-    flags, _ = hub_card.redact_data(["--access-token-value", "v"])
-    assert flags == ["--access-token-value", hub_card.SECRET_MARK]
+    # A name `token` marks keeps a text value masked, whatever words follow and however the name is cased (PR #604
+    # review rounds 1 and 2); only a number under a name that goes on after `token` is kept as a measurement.
+    secret_keys = ("token", "hf_token", "access_token", "x-auth-token", "access_token_value", "token_secret",
+                   "accessToken", "access_token_jwt")
+    assert all(masked[key] == hub_card.SECRET_MARK for key in secret_keys)
+    assert count == len(secret_keys)
+    assert hub_card.redact_data({"token": 123})[0] == {"token": hub_card.SECRET_MARK}
+    flags, _ = hub_card.redact_data(["--access-token-value", "v", "--authToken", "t", "--token-limit", "100"])
+    assert flags == ["--access-token-value", hub_card.SECRET_MARK, "--authToken", hub_card.SECRET_MARK,
+                     "--token-limit", "100"]
 
 
 def test_flags_are_read_by_the_same_credential_names_as_fields():
