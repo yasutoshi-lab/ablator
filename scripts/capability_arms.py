@@ -62,7 +62,8 @@ def main() -> None:
     # The budget is recorded as the integer the interventions were measured under; a value that is not one stops the run
     # with the value named (issue #409).
     try:
-        generation_budget(" ".join(gen_kwargs))
+        # The cap the harness runs under, under whichever key it was named (issue #575).
+        cap = generation_budget(" ".join(gen_kwargs))
     except ValueError as exc:
         raise SystemExit(f"INPUT ERROR: {exc} (issue #409)") from exc
     print(f"generation budget {budget} (issue #8): every arm below was measured under it", flush=True)
@@ -77,7 +78,7 @@ def main() -> None:
 
     base_results = run(args.base, "base")
     rows = [{"arm": "base", "scores": base_results["scores"],
-             "generation_budget": budget.get("max_new_tokens")}]
+             "generation_budget": cap}]
     print(f"base: {json.dumps(base_results['scores'], ensure_ascii=False)}", flush=True)
 
     for name, path in arms:
@@ -88,7 +89,7 @@ def main() -> None:
                          seed=args.bootstrap_seed, n_resamples=args.n_resamples or rules["n_resamples"],
                          method=rules["benchmark_deltas"])["deltas"]
         rows.append({"arm": name, "scores": result["scores"], "deltas": deltas,
-                     "generation_budget": budget.get("max_new_tokens")})
+                     "generation_budget": cap})
         print(f"{name}: " + ", ".join(
             f"{t} {d['before']:.4f} -> {d['after']:.4f} ({d['delta_pp']:+.2f}pp, "
             f"{d['method']} 95% CI [{(d['ci_95_pp'] or [0, 0])[0]:+.2f}, "
@@ -97,7 +98,7 @@ def main() -> None:
 
     out_root.mkdir(parents=True, exist_ok=True)
     payload = {"tasks": tasks, "limit": args.limit, "device": args.device,
-               "generation_budget": budget.get("max_new_tokens"), "gen_kwargs": budget,
+               "generation_budget": cap, "gen_kwargs": budget,
                "lm_eval_version": base_results["lm_eval_version"],
                "reporting": {"method": rules["benchmark_deltas"],
                              "n_resamples": args.n_resamples or rules["n_resamples"],

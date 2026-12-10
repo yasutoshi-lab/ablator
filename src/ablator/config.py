@@ -159,8 +159,9 @@ def generation_budget(gen_kwargs: str) -> int | None:
         raise ValueError(f"the gen kwargs {gen_kwargs!r} hold {bare!r}, which is not `key=value`, and the harness "
                          "refuses it")
     parsed = parse_gen_kwargs(gen_kwargs)
-    # The harness takes the cap as `max_gen_toks` as well, so a run that names it there runs under that cap and records
-    # it; one that names both keys with different values names no one cap (issue #575).
+    # The harness takes the cap under any of its aliases, so a run that names it as `max_gen_toks` runs under that cap
+    # and records it. One that names it twice with different values is refused: the harness would keep one by its
+    # own priority and warn, and the run would not have named the cap it ran under (issue #575).
     named = [key for key in BUDGET_KEYS if key in parsed]
     if len(named) > 1 and len({repr(parsed[key]) for key in named}) > 1:
         raise ValueError(f"the gen kwargs {gen_kwargs!r} name the cap twice with different values "
@@ -180,25 +181,23 @@ def generation_budget(gen_kwargs: str) -> int | None:
     return value
 
 
-# The keys lm-eval reads a generation cap from, in the order a record is read (issue #575).
-BUDGET_KEYS = ("max_new_tokens", "max_gen_toks")
+# The keys lm-eval reads a generation cap from, in the priority its `normalize_gen_kwargs` keeps one by when several
+# are named (lm-eval 0.4.13, `lm_eval/models/utils.py`); every backend that calls it reads them as one cap (issue #575).
+BUDGET_KEYS = ("max_gen_toks", "max_new_tokens", "max_tokens", "max_completion_tokens")
 
 
-def greedy_from(gen: dict, positive_temperature_samples: bool = True) -> bool | None:
+def greedy_from(gen: dict) -> bool | None:
     """Whether a generation config decodes greedily, by the rule both harness readers share (issue #575).
 
     A temperature of 0 or `do_sample` named false is greedy, and `do_sample` named true samples. A temperature above
-    0 with no `do_sample` samples on a backend that samples at any positive temperature (an OpenAI-compatible
-    endpoint, vLLM). The Hugging Face backend instead follows the model's own generation config there, which the
-    record does not carry, so the caller says which it is and the answer there is unknown (PR #628 review round 2).
-    A config that names neither is not known to be either.
+    0 with no `do_sample` samples: an OpenAI-compatible endpoint samples at any positive temperature, and lm-eval sets
+    `do_sample` from the temperature when it is not named (`normalize_gen_kwargs`, lm-eval 0.4.13). A config that
+    names neither is not known to be either from the config alone: a task's own generation settings fill it in.
     """
     if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
         return True
-    if gen.get("do_sample") is True:
+    if gen.get("temperature") is not None or gen.get("do_sample") is not None:
         return False
-    if gen.get("temperature") is not None:
-        return False if positive_temperature_samples else None
     return None
 
 

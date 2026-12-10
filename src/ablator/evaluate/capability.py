@@ -2154,27 +2154,16 @@ def harness_settings(record: dict) -> dict:
     # A record that names no loading settings names none, so an empty dict is not called a condition the run
     # named. What is recorded has to be recorded by both sides to be compared (issue #68, PR #80 review round 22).
     loading = {key: value for key, value in sorted(parts.items()) if key != "pretrained"} or None
-    # The cap is read from either key lm-eval takes it under. Two keys naming different caps name no one cap, and the
-    # record says why it names none (issue #575).
-    caps = {key: gen[key] for key in BUDGET_KEYS if gen.get(key) is not None}
-    budget = next(iter(caps.values())) if len({repr(value) for value in caps.values()}) == 1 else None
+    # The cap is read from any key lm-eval takes it under, and when several are named, from the one lm-eval keeps by
+    # its own priority (`normalize_gen_kwargs`, lm-eval 0.4.13); the others are not read by the harness, so none of
+    # them is a decoding condition (issue #575).
+    budget = next((gen[key] for key in BUDGET_KEYS if gen.get(key) is not None), None)
     settings = {"model": checkpoint, "model_backend": source.get("model"), "model_loading": loading, "seed": seed,
                 "generation_budget": budget,
                 "generation_batch_size": source.get("batch_size"),
-                # Read by the rule the evalscope reader uses. A positive temperature with no `do_sample` samples on
-                # vLLM; the Hugging Face backend follows the model's own generation config there, which the record
-                # does not carry (issue #575, PR #628 review round 2).
-                "greedy": greedy_from(gen, positive_temperature_samples="vllm" in str(source.get("model") or "")),
-                # The cap read into the budget is left out of the decoding only under the key the budget was always
-                # read from. `max_gen_toks` also sets how much context the Hugging Face backend reserves for the
-                # answer, so a run that named it is not the same condition as one that named `max_new_tokens`, and
-                # the key stays (PR #628 review round 2). Caps that disagree stay too, so two such records are not
-                # read as one condition (PR #628 review round 1).
-                "decoding": {key: value for key, value in gen.items()
-                             if key != "max_new_tokens" or budget is None}}
-    if len(caps) > 1 and budget is None:
-        settings["generation_budget_unread"] = (f"the record names the cap twice with different values ({caps}), so "
-                                                "it names no one budget")
+                # Read by the rule the evalscope reader uses (issue #575).
+                "greedy": greedy_from(gen),
+                "decoding": {key: value for key, value in gen.items() if key not in BUDGET_KEYS}}
     return settings
 
 
