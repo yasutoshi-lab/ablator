@@ -1369,16 +1369,18 @@ def apply_edit(
         layer = _layer_index(entry["parameter"])
         refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0))
     # A module the record names as read through a gain the rebuild could not read again is refused before any
-    # weight is written, and only where the loop below would write it: at a nonzero strength, on a tensor the run
-    # holds, with the input width the row carries (issue #568, PR #610 review rounds 1 and 2).
-    if getattr(input_gains, "unread", None):
+    # weight is written, and only where the loop below would write it: at a nonzero strength, with the input width
+    # the row carries (issue #568, PR #610 review rounds 1 and 2). The width is read off the module's own parameter,
+    # whose shape a meta placeholder keeps, so the check loads no offloaded weight (PR #610 review round 3).
+    unread = getattr(input_gains, "unread", None) or {}
+    if unread:
         from .input_gain import refuse_unread_gain
 
         for name in input_modules or []:
-            if (input_alphas or {}).get(_layer_index(name), 0.0) == 0.0:
+            if name not in unread or (input_alphas or {}).get(_layer_index(name), 0.0) == 0.0:
                 continue
-            W = edit_tensor(model, name)
-            if W is None or W.device.type == "meta" or int(W.shape[1]) != int(r.shape[-1]):
+            W = getattr(model.get_submodule(name), "weight", None)
+            if W is None or int(W.shape[1]) != int(r.shape[-1]):
                 continue
             refuse_unread_gain(input_gains, name)
 
