@@ -80,6 +80,7 @@ from .edit.weights import (
     expert_count_from,
     layer_count_from,
     find_edit_modules,
+    hyper_connection_streams,
     apply_edit,
     fused_not_read,
     module_breakdown,
@@ -993,6 +994,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # recorded, not the branch head as it stands now (issue #413).
     extract_base, extract_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
     model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+    # A model that keeps several residual streams hands `output_hidden_states` a row whose stream the family decides,
+    # so a direction estimated on it names no stream. The edit refuses such a model for the same reason, and the
+    # extract is refused here, before a layer is chosen or a prompt is run, so no direction is written that the edit
+    # would refuse (issue #565, issue #135). The block-input reading of issue #200 is not offered by the CLI.
+    streams = hyper_connection_streams(model.config)
+    if streams:
+        raise ValueError(f"The model puts {streams} residual streams. The extract reads one row per layer, so the "
+                         "direction it would write names no stream the model keeps (issue #135, issue #565). The "
+                         "reading of the row the model mixes the streams into (issue #200) is not offered by the "
+                         "CLI, so this model is not extracted.")
     num_layers, layers_named_by = layer_count_from(model.config)
     if num_layers is None:
         raise ValueError("No block put the key `num_hidden_layers`, so the run names the layer "
