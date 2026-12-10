@@ -539,6 +539,11 @@ def run_agentic(
         # Every benchmark the run submitted is recorded, not only the first one it was handed: a run that asked for
         # two benchmarks cannot keep one of their results and lose the other (issue #90, issue #92).
         result["benchmarks"] = {benchmark: benchmark_record(benchmark) for benchmark in benchmarks}
+        for benchmark in benchmarks:
+            # The format the harness's own snapshot names, or the one the run handed it when it wrote none.
+            fmt = read_format(read_from, benchmark, no_timestamp) or dataset_format(benchmark, dataset_args)
+            if fmt:
+                result["benchmarks"][benchmark]["dataset_format"] = fmt
         scores: dict[str, Any] = {}
         items: dict[str, Any] = {}
         checks: dict[str, Any] = {}
@@ -883,6 +888,47 @@ TERMINAL_BENCH = {
     "trials_per_task": 5,
 }
 
+# IFBench (issue #559). The facts are the record's provenance, read from the primary sources on 2026-12-09: the
+# dataset card (row count, license) and the official adapter (the benchmark name, the evaluation version it
+# declares, the metric it names as primary). The dataset has one split, which the adapter reads as its test set.
+IFBENCH = {
+    "harness": "evalscope",
+    "benchmark": "ifbench",
+    "evaluation_version": "v1.5",
+    "dataset": "allenai/IFBench_test",
+    "split": "train",
+    "license": "odc-by-1.0",
+    "items": 300,
+    "primary_metric": "prompt_level_strict",
+    "source": "https://huggingface.co/datasets/allenai/IFBench_test",
+    "revision": "ed7c12452594b7028b15807b86d3938150b663ae",
+}
+
+# MMMU Pro (issue #559), read from the same kind of sources on 2026-12-09. Every question comes with images, so a
+# model that takes no image input has nothing to answer. The three formats ask the same 1,730 questions in
+# different shapes (4 or 10 options beside the images, or the question itself shown as an image), so a rate on one
+# is not a rate on another and the record names the format the run read.
+MMMU_PRO = {
+    "harness": "evalscope",
+    "benchmark": "mmmu_pro",
+    "evaluation_version": "v1.1",
+    # The harness reads ModelScope unless the run names another hub, and the dataset there is the mirror the
+    # adapter names. The Hugging Face dataset is the one the facts below were read from (PR #561 review round 2).
+    "dataset": "AI-ModelScope/MMMU_Pro",
+    "hf_dataset": "MMMU/MMMU_Pro",
+    "split": "test",
+    "license": "apache-2.0",
+    "items": 1730,
+    "formats": ("standard (4 options)", "standard (10 options)", "vision"),
+    # The format the adapter reads when the run names none.
+    "harness_default_format": "standard (4 options)",
+    "primary_metric": "acc",
+    "input": "image",
+    "source": "https://huggingface.co/datasets/MMMU/MMMU_Pro",
+    "paper": "arxiv:2409.02813",
+    "revision": "0d7426df4ccb3d8704a992fe6850abee7c262127",
+}
+
 # What a trial can be read as. The harness's own rule is that an exception whose policy has no valid reward does
 # not carry a score, so a trial that errored is named and not read as a zero (docs/evaluation.md 7-A-5, issue #8,
 # issue #91).
@@ -907,7 +953,7 @@ SCORING_PATH = {AA_LCR["benchmark"]: "judge", SCICODE["benchmark"]: "sandbox",
 # record has no provenance for is named only as what the run asked for, so no other dataset's license or count is
 # written under its name (issue #90, issue #92).
 PROVENANCE = {AA_LCR["benchmark"]: AA_LCR, SCICODE["benchmark"]: SCICODE,
-              "terminal_bench": TERMINAL_BENCH}
+              "terminal_bench": TERMINAL_BENCH, IFBENCH["benchmark"]: IFBENCH, MMMU_PRO["benchmark"]: MMMU_PRO}
 
 
 def benchmark_record(benchmark: str) -> dict[str, Any]:
@@ -938,7 +984,102 @@ def benchmark_record(benchmark: str) -> dict[str, Any]:
         record["trials_per_task_named"] = facts["trials_per_task"]
     else:
         record["items_named"] = facts["items"]
+        if "primary_metric" in facts:
+            record["primary_metric"] = facts["primary_metric"]
+        if benchmark == MMMU_PRO["benchmark"]:
+            record["hf_dataset"] = facts["hf_dataset"]
+            record["formats_named"] = list(facts["formats"])
+            record["input_named"] = facts["input"]
     return record
+
+
+def takes_image_input(model: str | None) -> bool | None:
+    """Whether the model the run names reads images, from its own config: `None` when the config cannot be read
+    here (issue #559).
+
+    A model whose config names a vision tower reads the images MMMU Pro asks about. A model whose config names
+    nothing for images and that transformers registers as a text-only causal LM has nothing to read them with, so
+    the run is refused instead of printing a rate on questions the model could not see. A config that is neither
+    (an architecture the library does not register, or a vision tower named in a field this check does not list)
+    is read as unknown and not refused on a guess (PR #561 review rounds 1 and 3).
+    """
+    if not model:
+        return None
+    path = Path(model) / "config.json"
+    if not path.is_file():
+        try:
+            from huggingface_hub import try_to_load_from_cache
+            cached = try_to_load_from_cache(str(model), "config.json")
+        except Exception:  # noqa: BLE001 - a hub id this machine cannot resolve is read as unknown
+            cached = None
+        if not isinstance(cached, str):
+            return None
+        path = Path(cached)
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(config, dict):
+        return None
+    if any(config.get(key) for key in IMAGE_CONFIG_KEYS):
+        return True
+    return False if text_only_config(config) else None
+
+
+def text_only_config(config: dict) -> bool:
+    """Whether transformers itself registers this config as a text-only causal LM (PR #561 review round 3).
+
+    A class name ending in `ForCausalLM` does not say the model reads no images (Phi-3 Vision is
+    `Phi3VForCausalLM`), so the decision is read from the library's own tables: the model type has a causal-LM
+    class, no image-text class, the config names only that class, and it loads no remote code. Anything else is
+    not called text-only.
+    """
+    try:
+        from transformers.models.auto.modeling_auto import (
+            MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
+            MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
+        )
+    except ImportError:
+        return False
+    model_type = config.get("model_type")
+    causal = MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.get(model_type) if isinstance(model_type, str) else None
+    architectures = config.get("architectures") or []
+    return bool(causal and model_type not in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES and not config.get("auto_map")
+                and architectures and all(name == causal for name in architectures))
+
+
+# Fields a config names an image path under: a nested vision config, the tower a LLaVA-style config names, or
+# the token the processor puts images under (PR #561 review round 1).
+IMAGE_CONFIG_KEYS = ("vision_config", "vision_tower", "mm_vision_tower", "visual", "image_token_id",
+                     "image_token_index")
+
+
+def dataset_format(benchmark: str, dataset_args: dict[str, Any] | None) -> str | None:
+    """The format a run read MMMU Pro in: the one it handed the harness, or the harness's own default (issue #559).
+
+    The formats are not one measurement, so a run that named none is recorded as reading the adapter's default
+    rather than as reading no format.
+    """
+    if benchmark != MMMU_PRO["benchmark"]:
+        return None
+    named = (((dataset_args or {}).get(benchmark) or {}).get("extra_params") or {}).get("dataset_format")
+    return named or MMMU_PRO["harness_default_format"]
+
+
+def read_format(arm_dir: Path, benchmark: str, no_timestamp: bool = False) -> str | None:
+    """The MMMU Pro format a run's own snapshot names, or `None` when its snapshot names none (PR #561 review
+    rounds 2 and 5).
+
+    The format is read from what the harness wrote, not from the flags ablator passed, so two runs are compared
+    on the format each of them actually read. A snapshot that names no format is not read as the harness's
+    default: two such runs cannot be told to have read the same questions.
+    """
+    if benchmark != MMMU_PRO["benchmark"]:
+        return None
+    args = evalscope_snapshot(arm_dir, benchmark, no_timestamp).get("dataset_args")
+    named = (((args if isinstance(args, dict) else {}).get(benchmark) or {}).get("extra_params") or {}) \
+        .get("dataset_format")
+    return named if isinstance(named, str) and named else None
 
 # What the harness can say about a subproblem: the code ran and its tests answered, or the code never ran.
 # The adapter counts a run that errored as 0, so a rate the harness printed includes subproblems the sandbox
@@ -1523,6 +1664,11 @@ HARNESS_FIELDS = {
     # number the record prints and the interval it reports are the same quantity. `pass_at_k` is named separately
     # because its denominator is the tasks holding at least k trials (issue #91, issue #12).
     "terminal_bench": ("mean_reward", None),
+    # IFBench and MMMU Pro are scored by the harness's own checks, one row per item, under the metric the adapter
+    # names as primary (issue #559). The rows carry the same status field a judged row does, so an item the harness
+    # could not score is named and not read as wrong.
+    "ifbench": ("prompt_level_strict", None),
+    "mmmu_pro": ("acc", None),
 }
 
 # The name each harness puts on an item. The pairing a noise record has to be checked against is read on that
@@ -1531,7 +1677,7 @@ HARNESS_FIELDS = {
 # For Terminal-Bench the name the harness puts on an item is the task, not the trial: the trial name carries a
 # random suffix the run drew, so two reads of the same task do not share it (issue #91).
 HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id", "scicode": "sample_id",
-                    "terminal_bench": "task_name"}
+                    "terminal_bench": "task_name", "ifbench": "sample_id", "mmmu_pro": "sample_id"}
 
 
 # A run names its files with a date stamp: `2026-11-22T17-23-42.928938` in current releases, `20261129_163404`

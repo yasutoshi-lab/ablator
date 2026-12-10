@@ -132,13 +132,13 @@ def test_the_command_names_the_sandbox_and_the_prompt_the_run_read_under(tmp_pat
                         "--work-dir", str(run_dir / "agentic"), "--model-id", "fixture",
                         "--datasets", BENCHMARK,
                         "--sandbox", json.dumps({"enabled": True, "engine": "docker"}, sort_keys=True),
-                        "--dataset-args", json.dumps({BENCHMARK: {"provide_background": True}}, sort_keys=True),
+                        "--dataset-args", json.dumps({BENCHMARK: {"extra_params": {"provide_background": True}}}, sort_keys=True),
                         "--seed", "0", "--generation-config", "max_tokens=1024"]
 
     event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
     details = event["details"]
     assert details["harness"] == "evalscope" and details["sandbox"] == {"enabled": True, "engine": "docker"}
-    assert details["dataset_args"] == {BENCHMARK: {"provide_background": True}}
+    assert details["dataset_args"] == {BENCHMARK: {"extra_params": {"provide_background": True}}}
 
     record = json.loads((run_dir / "agentic" / "agentic_evalscope.json").read_text(encoding="utf-8"))
     assert record["benchmarks"][BENCHMARK]["evaluation_version"] == "v1.2"

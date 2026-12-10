@@ -55,6 +55,7 @@ from ablator.evaluate.capability import (
     item_entries,
     item_log,
     per_item_scores,
+    read_format,
     resolve_run_dir,
     run_identity,
     subproblem_pairs,
@@ -470,6 +471,7 @@ def main() -> None:
             if name == "base":
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
+                row[task]["_format"] = read_format(read_from, task, no_timestamp)
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 # The base row is not paired against itself, but its own second-level reading is still the input
@@ -492,6 +494,24 @@ def main() -> None:
                 _keep_pairing(row, task, pairing)
                 _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
                 _flag_for(args.no_timestamp, "base"), no_timestamp)
+                continue
+            # MMMU Pro's formats ask the same questions in different shapes, so rows that share an id across two
+            # formats are not one item read twice (PR #561 review round 2).
+            # A side whose snapshot names no format could have read any of them, so it is not paired either
+            # (PR #561 review round 3).
+            arm_format = read_format(read_from, task, no_timestamp)
+            if task == "mmmu_pro" and (arm_format is None or base_cell.get("_format") is None):
+                row[task] = {"error": f"a side wrote no snapshot naming the {task} format it read (base "
+                                      f"{base_cell.get('_format')!r}, this arm {arm_format!r}), so the two cannot be "
+                                      "told to be the same questions"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
+                continue
+            if arm_format != base_cell.get("_format"):
+                row[task] = {"error": f"the base read {task} in the format {base_cell.get('_format')!r} and this arm "
+                                      f"in {arm_format!r}, so their items are not the same questions"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
                 continue
             common = sorted(set(items) & set(base_items))
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
@@ -557,11 +577,16 @@ def main() -> None:
             # (issue #68, PR #80 review round 3), and the arm's own record names its seed and its budget, so the
             # decision reads the sample the current arm answered, not the last one the loop saw (issue #68, PR #80
             # review rounds 4 and 5; issue #91).
+            # MMMU Pro's format is named for its own task, so a repeat read in another format is not this
+            # comparison's noise (PR #561 review round 6).
+            arm_dir = r.get("_dir")
+            arm_flag = _flag_for(args.no_timestamp, r["arm"])
+            fmt = (read_format(Path(arm_dir), task, arm_flag)
+                   if arm_dir is not None else None)
             noise = null_repeat_record(getattr(args, "noise_record", None), task,
                                        dict(run_conditions(args, r["generation_budget"], tasks,
-                                                          arm_dir=r.get("_dir"),
-                                                          no_timestamp=_flag_for(args.no_timestamp, r["arm"])),
-                                       names=cell.get("_names")))
+                                                          arm_dir=arm_dir, no_timestamp=arm_flag),
+                                       names=cell.get("_names"), **({"dataset_format": fmt} if fmt else {})))
             cell["noise_repeat"] = noise
             if "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
@@ -586,6 +611,7 @@ def main() -> None:
             cell = r.get(task)
             if isinstance(cell, dict):
                 cell.pop("_items", None)
+                cell.pop("_format", None)
                 cell.pop("_names", None)
         r.pop("_dir", None)
         r.pop("_names", None)

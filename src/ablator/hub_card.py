@@ -72,7 +72,7 @@ HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 BENCHMARK_NAMES = {
     "mmlu_pro": "MMLU-Pro", "gsm8k": "GSM8K", "gsm8k_cot": "GSM8K (CoT)",
     "gpqa_diamond_zeroshot": "GPQA Diamond", "mmlu": "MMLU", "ifeval": "IFEval",
-    "scicode": "SciCode", "aa_lcr": "AA-LCR",
+    "scicode": "SciCode", "aa_lcr": "AA-LCR", "ifbench": "IFBench", "mmmu_pro": "MMMU Pro",
     # Harbor reads the one dataset the run pins, so the version shown is the one it read.
     TERMINAL_BENCH["benchmark"]: f"Terminal-Bench {TERMINAL_BENCH['version']}",
 }

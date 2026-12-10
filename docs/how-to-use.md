@@ -163,6 +163,14 @@ uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscop
 uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
     --tasks scicode --noise-record <null repeat record>
 
+# IFBench（見慣れない指示への追従、#559）。判定器も sandbox も要らない
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
+    --tasks ifbench --endpoint http://127.0.0.1:8000/v1 --seed 0
+
+# MMMU Pro（画像つきの問題、#559）。画像を読めるモデルだけ。形式は configs/eval/default.yaml の dataset_format
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
+    --tasks mmmu_pro --endpoint http://127.0.0.1:8000/v1 --seed 0
+
 # Terminal-Bench 2.1（container の中での agent の作業をテストで採点、#91）
 uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
     --tasks terminal_bench --agent terminus-2 --environment docker --endpoint http://127.0.0.1:8000/v1 \

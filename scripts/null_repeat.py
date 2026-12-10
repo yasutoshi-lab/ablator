@@ -55,6 +55,8 @@ from ablator.evaluate.capability import (  # noqa: E402
     per_item_scores,
     resolve_run_dir,
     run_identity,
+    read_format,
+    MMMU_PRO,
 )
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
 from ablator.evaluate.paired import ensure_pad_token, generate_greedy  # noqa: E402
@@ -68,7 +70,9 @@ LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_w
 # is not the same measurement read twice (issue #68, PR #80 review rounds 7 and 9; issues #90 and #91). For a
 # benchmark read trial by trial the agent implementation and the environment are part of it for the same reason,
 # and so is the number of trials per task, since the value kept for an item is the share over that many trials. The
-# agent's version and the dataset revision the run resolved to are part of it too (issue #91).
+# agent's version and the dataset revision the run resolved to are part of it too (issue #91). MMMU Pro's format is
+# checked on its own row, since it says nothing about another task read in the same repeat (PR #561 review
+# rounds 4 and 6).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
                    "environment", "n_attempts", "dataset", "dataset_ref")
@@ -325,10 +329,28 @@ def main() -> None:
                 # comparison consumes (issue #68, PR #80 review round 12). For a benchmark the harness scored by
                 # an LLM judge, the pairing also names which side moved: the judge, or the answer the model wrote
                 # (issue #68, PR #80 review round 5; issue #92).
-                rows = [task_repeat(task, per_item_scores(left_dir, task, *HARNESS_FIELDS[task], left_flag),
-                                    per_item_scores(right_dir, task, *HARNESS_FIELDS[task], right_flag),
-                                    conditions, item_pairing(task, left_dir, right_dir, left_flag, right_flag))
-                            for task in tasks]
+                rows = []
+                for task in tasks:
+                    task_conditions = conditions
+                    # MMMU Pro's formats ask different questions under the same ids, so its row is measured only
+                    # when both sides' snapshots name the same format, and the row names it so a comparison read
+                    # in another format does not take it as its noise (PR #561 review rounds 5 and 6).
+                    if task == MMMU_PRO["benchmark"]:
+                        formats = (read_format(left_dir, task, left_flag), read_format(right_dir, task, right_flag))
+                        if None in formats or formats[0] != formats[1]:
+                            rows.append({"scope": task, "status": "unmeasured", "n": 0, "noise_floor_pp": None,
+                                         "conditions": conditions,
+                                         "pairing": {"paired_by": HARNESS_ITEM_KEY.get(task, "doc_id"),
+                                                     "items": 0, "names": [], "measured": "scoring"},
+                                         "reason": (f"the two sides' snapshots do not name one {task} format "
+                                                    f"({formats[0]!r} against {formats[1]!r}), so their items are "
+                                                    "not the same questions read twice")})
+                            continue
+                        task_conditions = dict(conditions, dataset_format=formats[0])
+                    rows.append(task_repeat(task, per_item_scores(left_dir, task, *HARNESS_FIELDS[task], left_flag),
+                                            per_item_scores(right_dir, task, *HARNESS_FIELDS[task], right_flag),
+                                            task_conditions,
+                                            item_pairing(task, left_dir, right_dir, left_flag, right_flag)))
         items = sum(row["n"] for row in rows)
     else:
         if not args.model:

@@ -160,6 +160,30 @@ record は二つの count を区別して残す。held-out の size（sampling �
 - bf16 を量子化しない。server を呼ぶ条件は他の benchmark と同じで、card に収まらないときは CPU オフロードで読む（issues #8、#19、#91）
 - lm-eval に対応タスクがないため、公式ハーネスを外部プロセスで起動する（docs/evaluation.md 4.3.1、issue #15 と同じ形）
 
+### IFBench（見慣れない指示への追従、issue #559）
+
+| ベンチマーク | 件数 | 出典 | ライセンス | 確認日 | revision |
+|---|---|---|---|---|---|
+| IFBench（ハーネス名 `ifbench`） | 300（`train` split。分割はこの 1 つだけ） | [allenai/IFBench_test](https://huggingface.co/datasets/allenai/IFBench_test) | `odc-by-1.0`（dataset card の License 節） | 2026-12-09 | `ed7c12452594b7028b15807b86d3938150b663ae` |
+
+- 件数は dataset card の `num_examples` で確認した。データセットにある分割は `train` だけで、adapter はこれを評価用に読む
+- 採点はハーネスが指示ごとに書いた検査で行う。判定器も sandbox も使わない
+- ハーネスは evalscope（`evalscope/benchmarks/ifbench/ifbench_adapter.py`、adapter が名で残す `evaluation_version` は `v1.5`）。主指標は adapter が primary と名で書く `prompt_level_strict`。`inst_level_strict`・`prompt_level_loose`・`inst_level_loose` も record に残す
+- 検査に `emoji`・`syllapy`・`nltk` を使う。evalscope の extra `ifbench` で入る
+
+### MMMU Pro（画像つきの多分野の問題、issue #559）
+
+| ベンチマーク | 件数 | 出典 | ライセンス | 確認日 | revision |
+|---|---|---|---|---|---|
+| MMMU Pro（ハーネス名 `mmmu_pro`） | 1,730（test split、形式ごとに同じ問題） | [MMMU/MMMU_Pro](https://huggingface.co/datasets/MMMU/MMMU_Pro)（paper arxiv:2409.02813） | `apache-2.0`（dataset card の license 表記） | 2026-12-09 | `0d7426df4ccb3d8704a992fe6850abee7c262127` |
+
+- 形式は `standard (4 options)`・`standard (10 options)`・`vision`（問題文ごと画像にしたもの）の 3 つで、どれも 1,730 問。同じ問題でも形式が違えば同じ measurement ではないので、run が読んだ形式を record に残す
+- 件数・形式・ライセンスは Hugging Face の dataset card で確認した。evalscope は hub を名で置かないと ModelScope から読み、MMMU Pro はそこでは `AI-ModelScope/MMMU_Pro` という名前になる。record の `dataset` はこの名前、`hf_dataset` は Hugging Face 側の名前を残す
+- 形式ごとに問題文と選択肢が違うので、`paired_compare.py` は基準と比較対象の形式が違えば対にしない。形式は各 run が書いた snapshot から読み、どちらかの snapshot に形式が読めないときも対にしない。`null_repeat.py` は MMMU Pro の行だけ形式をそろえて測り、その行の条件に形式を残す。`paired_compare.py` は形式の違う記録をばらつきとして使わない
+- adapter は形式を名で置かないと `standard (4 options)` を読む。ablator の既定は `configs/eval/default.yaml` の `dataset_format: "standard (10 options)"`
+- どの問題にも画像がつく。config に画像の経路（`vision_config`・`mm_vision_tower` など）がなく、transformers がテキストだけの causal LM として登録しているモデル（remote code を使わないもの）は画像を読めないので、ハーネスを起動する前に断る。どちらとも決められないときや config を読めなかったときは断らず、record に `takes_image_input: null` と残す
+- ハーネスは evalscope（`evalscope/benchmarks/mmmu_pro/mmmu_pro_adapter.py`、adapter が名で残す `evaluation_version` は `v1.1`）。主指標は `acc`
+
 ## 拡充の効果測定（2026-11-22、Qwen/Qwen2.5-0.5B-Instruct）
 
 | 測定 | 旧 seed データ（40 件 mild） | 拡充後 |

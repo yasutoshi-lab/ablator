@@ -6398,7 +6398,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     and a provider name runs them remotely. The record names which of the two the run used.
     """
     from .config import BLOCK_FOR, CAPABILITY_BLOCKS, capability_block, generation
-    from .evaluate.capability import run_agentic
+    from .evaluate.capability import MMMU_PRO, run_agentic, takes_image_input
 
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -6442,8 +6442,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     n_concurrent = (args.n_concurrent if args.n_concurrent is not None
                     else (blocks.get("terminal_bench") or {}).get("n_concurrent_trials"))
     agent_kwargs = dict(pair.split("=", 1) for pair in (args.agent_kwarg or [])) or None
-    dataset_args = {benchmark: {"provide_background": True} for benchmark, block in blocks.items()
-                    if block.get("provide_background")} or None
+    # The harness takes a benchmark's own options under `extra_params`: a key at the top level names a field of the
+    # benchmark's metadata, and one it has no field for is dropped without a word (issue #559). Only the
+    # benchmarks the run submits hand theirs over, so a block left off adds nothing to the command.
+    dataset_args = {benchmark: {"extra_params": params} for benchmark, params in
+                    ((benchmark, {**({"provide_background": True} if block.get("provide_background") else {}),
+                                  **({"dataset_format": block["dataset_format"]} if block.get("dataset_format")
+                                     else {})})
+                     for benchmark, block in blocks.items() if benchmark in tasks) if params} or None
     max_context = args.max_context if args.max_context is not None else (blocks.get("aa_lcr") or {}).get("max_context")
     # A benchmark the config has no block for names no settings, so the run falls back to the pipeline's own
     # budget instead of reading a block that is not there (issues #92 and #90).
@@ -6513,6 +6519,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                                       "run cannot attribute the score it prints")
             if unreadable:
                 raise RuntimeError("; ".join(unreadable))
+            if MMMU_PRO["benchmark"] in tasks:
+                # Every MMMU Pro question comes with images, so a model with no vision tower has nothing to answer
+                # them with, and the rate it would print is not a reading of the model (issue #559).
+                record["takes_image_input"] = takes_image_input(args.model)
+                if record["takes_image_input"] is False:
+                    raise RuntimeError(
+                        f"{args.model} names no vision tower in its config, so it cannot read the images every "
+                        "mmmu_pro question comes with; the benchmark is left out for this model (issue #559)."
+                    )
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks,
                              extra_args=shlex.split(args.harness_args or ""), model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
