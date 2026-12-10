@@ -278,6 +278,10 @@ def main() -> None:
         items = len(set(first) & set(second))
     elif args.per_item_first and args.per_item_second:
         tasks = [t for t in args.tasks.split(",") if t in HARNESS_FIELDS]
+        # A task with no per-item field is named rather than dropped without a word (issue #576).
+        dropped = [t for t in args.tasks.split(",") if t and t not in HARNESS_FIELDS]
+        if dropped:
+            print(f"not read: {', '.join(dropped)} (no per-item field is known for these tasks)", file=sys.stderr)
         first_dir, second_dir = Path(args.per_item_first), Path(args.per_item_second)
         # Each side is read through the dir its own run wrote into. A stamped dir beside that dir is another
         # run's output, and reading it here compares an earlier run against itself (issue #119).

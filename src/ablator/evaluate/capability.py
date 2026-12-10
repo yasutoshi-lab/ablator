@@ -1556,6 +1556,12 @@ def item_log(arm_dir: Path, task: str, no_timestamp: bool = False) -> Path | Non
     rows = judge_rows(arm_dir, task, no_timestamp)
     if rows:
         return rows[0]
+    # A group writes no log under its own name, only its subtasks' logs, so the group's is the first of those when
+    # every subtask wrote one (issue #576).
+    leaves = group_leaves(arm_dir, task, no_timestamp)
+    if leaves:
+        logs = [sample_log(arm_dir, leaf, no_timestamp) for leaf in leaves]
+        return logs[0] if all(log is not None for log in logs) else None
     return sample_log(arm_dir, task, no_timestamp)
 
 
@@ -1711,6 +1717,14 @@ HARNESS_FIELDS = {
     # could not score is named and not read as wrong.
     "ifbench": ("prompt_level_strict", None),
     "mmmu_pro": ("acc", None),
+    # The other default lm-eval tasks, on the metric and filter their score is read on (`primary_metric_key`):
+    # GSM8K CoT prints both filters and the score is read on `flexible-extract`, GPQA prints `acc_norm` before
+    # `acc`, and MMLU-Pro scores under its own `custom-extract` filter (issue #576). MMLU and MMLU-Pro are groups,
+    # read over their subtasks' logs (`group_leaves`).
+    "gsm8k_cot": ("exact_match", "flexible-extract"),
+    "gpqa_diamond_zeroshot": ("acc_norm", None),
+    "mmlu": ("acc", None),
+    "mmlu_pro": ("exact_match", "custom-extract"),
 }
 
 # The name each harness puts on an item. The pairing a noise record has to be checked against is read on that
@@ -1719,7 +1733,11 @@ HARNESS_FIELDS = {
 # For Terminal-Bench the name the harness puts on an item is the task, not the trial: the trial name carries a
 # random suffix the run drew, so two reads of the same task do not share it (issue #91).
 HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id", "scicode": "sample_id",
-                    "terminal_bench": "task_name", "ifbench": "sample_id", "mmmu_pro": "sample_id"}
+                    "terminal_bench": "task_name", "ifbench": "sample_id", "mmmu_pro": "sample_id",
+                    "gsm8k_cot": "doc_id", "gpqa_diamond_zeroshot": "doc_id",
+                    # A group's `doc_id` restarts in each subtask, so an item is named by its subtask and its id
+                    # (issue #576).
+                    "mmlu": "subtask/doc_id", "mmlu_pro": "subtask/doc_id"}
 
 
 # A run names its files with a date stamp: `2026-11-22T17-23-42.928938` in current releases, `20261129_163404`
@@ -1940,7 +1958,13 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
     this run could read for that task, so an exact test that reads 0/1 answers cannot be run on it
     (issue #91).
     """
-    field = field or HARNESS_FIELDS.get(task, (None, None))[0]
+    # The filter comes with the field: GSM8K CoT writes a row per filter, and the score is read on one of them. A
+    # caller that names the task's own metric and no filter reads it on the filter the score is read on; a filter the
+    # caller names is kept (issue #576, PR #634 review rounds 1, 2 and 5).
+    default_field, default_filter = HARNESS_FIELDS.get(task, (None, None))
+    field = field or default_field
+    if filter_name is None and field == default_field:
+        filter_name = default_filter
     if field is None:
         return {}
     entries = item_entries(arm_dir, task, field, no_timestamp)
@@ -1950,9 +1974,31 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
         # `unusable_names` instead of being read as wrong.
         return {key: entry["correct"] for key, entry in entries.items()
                 if entry.get("usable") and entry.get("correct") is not None}
+    leaves = group_leaves(arm_dir, task, no_timestamp)
+    if leaves:
+        # A group's score is read over the items of all its subtasks (lm-eval weights them by size), so its pairs
+        # are read over the same items. A subtask with no log leaves the group unread rather than read on a part
+        # of its items the score was not read on (issue #576).
+        grouped: dict[str | int, bool] = {}
+        for leaf in leaves:
+            leaf_log = sample_log(arm_dir, leaf, no_timestamp)
+            leaf_items = _log_items(leaf_log, field, filter_name, strict=True) if leaf_log is not None else {}
+            # A subtask whose log holds no row on the filter read, or a row with no value on the metric, is not read
+            # either: its items would be read as wrong answers (issue #576).
+            if not leaf_items:
+                return {}
+            grouped.update({f"{leaf}/{key}": value for key, value in leaf_items.items()})
+        return grouped
     log = sample_log(arm_dir, task, no_timestamp)
     if log is None:
         return {}
+    # A row with no value on the metric is a score the log does not hold, not a wrong answer (PR #634 review round 4).
+    return _log_items(log, field, filter_name, strict=True)
+
+
+def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = False) -> dict[str | int, bool]:
+    """doc_id -> correctness from one per-item log, on the metric and filter named. With `strict`, a row on the
+    filter that names no value on the metric leaves the log unread (empty) rather than read as a wrong answer."""
     out: dict[str | int, bool] = {}
     for line in log.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -1960,8 +2006,30 @@ def per_item_scores(arm_dir: Path, task: str, field: str | None = None, filter_n
         rec = json.loads(line)
         if filter_name is not None and rec.get("filter") != filter_name:
             continue
+        if strict and rec.get(field) is None:
+            return {}
         out[rec["doc_id"]] = bool(rec.get(field))
     return out
+
+
+def group_leaves(arm_dir: Path, task: str, no_timestamp: bool = False) -> list[str]:
+    """The subtasks a group task's score was read over, as the run's own record names them (`group_subtasks`), down
+    to the tasks that wrote logs; empty when the record names the task as no group (issue #576)."""
+    subtasks = harness_record(arm_dir, no_timestamp).get("group_subtasks") or {}
+    if not subtasks.get(task):
+        return []
+    leaves: list[str] = []
+    pending, seen = list(subtasks[task]), {task}
+    while pending:
+        name = pending.pop(0)
+        if name in seen:
+            continue
+        seen.add(name)
+        if subtasks.get(name):
+            pending.extend(subtasks[name])
+        else:
+            leaves.append(name)
+    return sorted(leaves)
 
 
 def compare(before: dict[str, Any], after: dict[str, Any], *,
