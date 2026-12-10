@@ -156,3 +156,37 @@ def test_the_conditions_name_the_model_and_the_prompts_the_sets_resolve_to(tmp_p
         assert _resume_conditions_disagree({"resume_conditions": base[section]}, moved[section])
     other_model = conditions("--data-root", str(tmp_path / "one"), "--model", "another")
     assert _resume_conditions_disagree({"resume_conditions": base["refusal"]}, other_model["refusal"]) == ["model"]
+
+
+def test_the_conditions_name_the_resolved_commits_and_the_retained_audit(tmp_path, monkeypatch):
+    """A branch or a judge's default revision that moved, or an audit an earlier call left that was replaced, is
+    another measurement; a judge whose commit nobody could resolve is never read as the same judge (PR #603 review
+    round 2)."""
+    run_dir = tmp_path / "run"
+    (run_dir / "eval" / "paired").mkdir(parents=True)
+    commits = {"base": "c1", "judge": "j1"}
+    monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
+        {"model": model, "resolved_revision": commits["base"]}, commits["base"]))
+    monkeypatch.setattr(cli, "judge_identity", lambda model, revision=None: None if model is None else {
+        "resolved_revision": commits["judge"], "unverified": commits["judge"] is None})
+    args = cli.build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(run_dir), "--paired-n", "0",
+                                          "--asr-judge-model", "judge"])
+
+    def conditions() -> dict:
+        return cli.eval_resume_conditions(args, run_dir, {"events": []})
+
+    (run_dir / "eval" / "paired" / "pairs.jsonl").write_text(json.dumps({"prompt": "a"}) + "\n", encoding="utf-8")
+    first = conditions()
+    commits["base"] = "c2"
+    assert "base_commit" in _resume_conditions_disagree({"resume_conditions": first["refusal"]},
+                                                        conditions()["refusal"])
+    commits.update(base="c1", judge="j2")
+    assert _resume_conditions_disagree({"resume_conditions": first["harmfulness"]},
+                                       conditions()["harmfulness"]) == ["asr_judge_commits"]
+    commits["judge"] = None
+    unresolved = conditions()["harmfulness"]
+    assert "asr_judge_commits" in _resume_conditions_disagree({"resume_conditions": unresolved}, unresolved)
+    commits["judge"] = "j1"
+    (run_dir / "eval" / "paired" / "pairs.jsonl").write_text(json.dumps({"prompt": "b"}) + "\n", encoding="utf-8")
+    assert _resume_conditions_disagree({"resume_conditions": first["divergence"]},
+                                       conditions()["divergence"]) == ["retained_audit_prompts"]

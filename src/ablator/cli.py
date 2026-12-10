@@ -3882,11 +3882,39 @@ RESUME_PROMPT_SETS = {
 }
 
 
-def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict) -> dict[str, dict]:
+# What a condition holds when the identity it names could not be resolved. A reading made under an identity
+# nobody could resolve cannot be shown to be this call's, so a condition holding it never matches (PR #603 review
+# round 2), the way the political judge's unresolved commit is not read as the same judge (issue #497).
+UNRESOLVED_CONDITION = "unresolved"
+
+
+def eval_base_pin(args: argparse.Namespace, run_dir: Path, manifest: dict) -> tuple[dict, str | None]:
+    """The base an eval call reads and the revision it loads it by, resolved before anything is read (issue #70).
+
+    The record the base is read against is the artifact's producer when an artifact is on disk and the edit block
+    otherwise, as `cmd_eval` loads.
+    """
+    read_record = (_artifact_producer(manifest.get("events", [])) if (run_dir / "artifacts").exists()
+                   else manifest.get("edit", {}))
+    return pinned_commit(read_record, manifest.get("provenance", {}), args.model, args.revision)
+
+
+def eval_asr_judge_ids(args: argparse.Namespace) -> tuple[dict | None, dict | None]:
+    """The two harmfulness judges' identities, resolved before either is read (issue #157)."""
+    if not getattr(args, "asr_judge_model", None):
+        return None, None
+    return judge_identity(args.asr_judge_model), judge_identity(getattr(args, "asr_judge_b", None))
+
+
+def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict, *,
+                           base: dict | None = None,
+                           judges: tuple[dict | None, dict | None] | None = None) -> dict[str, dict]:
     """The conditions each resumable eval section is written under and compared against on resume (issue #562).
 
     The held-out set and the pattern languages are read the way `cmd_eval` reads them, so a test or a later call can
-    name the conditions a record has to carry without running the eval.
+    name the conditions a record has to carry without running the eval. The base's commit and the judges' commits
+    are the resolved ones: a branch or a default revision that moved between two calls loads other weights under the
+    same name (PR #603 review round 2). A call that already resolved them passes them in.
     """
     from .heal import prompt_set_id
 
@@ -3907,11 +3935,27 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             return None
 
     prompt_sets = {kind: set_sha(kind) for kind in ("harmless", "benign")}
+    # A call that runs no audit of its own leaves out of the divergence set the prompts of the audit an earlier call
+    # left on disk, so those prompts are part of the divergence's set (PR #603 review round 2).
+    pairs = run_dir / "eval" / "paired" / "pairs.jsonl"
+    retained_audit = (prompt_set_id([json.loads(line).get("prompt") or ""
+                                     for line in pairs.read_text(encoding="utf-8").splitlines() if line.strip()])
+                      if not getattr(args, "paired_n", 0) and pairs.is_file()
+                      and not _paired_section_unmeasured(run_dir / "eval") else None)
     edited_side = _edited_side_identity(args, run_dir, manifest)
+    if base is None:
+        base, _ = eval_base_pin(args, run_dir, manifest)
+    base_commit = (base or {}).get("resolved_revision")
+    if judges is None:
+        judges = eval_asr_judge_ids(args)
+    judge_commits = [None if identity is None else
+                     (identity.get("resolved_revision") if not identity.get("unverified") else UNRESOLVED_CONDITION)
+                     for identity in judges]
     out = {}
     for name, flags in RESUME_CONDITION_FLAGS.items():
         conditions = {"arm": getattr(args, "arm", None), "model": getattr(args, "model", None),
-                      "revision": getattr(args, "revision", None), "edited_side": edited_side}
+                      "revision": getattr(args, "revision", None), "base_commit": base_commit,
+                      "edited_side": edited_side}
         conditions.update({flag: getattr(args, flag, None) for flag in flags})
         if name in ("refusal", "harmfulness"):
             conditions["heldout_sha"] = heldout_sha
@@ -3919,6 +3963,10 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions["judge_language"] = languages[name]
         for kind in RESUME_PROMPT_SETS.get(name, ()):
             conditions[f"{kind}_prompts"] = prompt_sets[kind]
+        if name == "divergence":
+            conditions["retained_audit_prompts"] = retained_audit
+        if name == "harmfulness":
+            conditions["asr_judge_commits"] = judge_commits
         out[name] = json.loads(json.dumps(conditions, default=str))
     return out
 
@@ -3932,7 +3980,10 @@ def _resume_conditions_disagree(record: dict, conditions: dict) -> list[str]:
     recorded = record.get("resume_conditions")
     if not isinstance(recorded, dict):
         return ["resume_conditions (the record names none)"]
-    return [key for key in conditions if recorded.get(key) != conditions[key]]
+    def unresolved(value) -> bool:
+        return value == UNRESOLVED_CONDITION or (isinstance(value, list) and UNRESOLVED_CONDITION in value)
+
+    return [key for key in conditions if recorded.get(key) != conditions[key] or unresolved(conditions[key])]
 
 
 def _resumed_record_usable(record: dict, judge, section: str | None = None) -> bool:
@@ -4269,7 +4320,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
             return True
         return False
 
-    section_conditions = eval_resume_conditions(args, run_dir, manifest)
+    # The base and the judges are resolved once, before the sections are planned, so the conditions a resumed
+    # section is compared on and the weights this call loads name the same commits (PR #603 review round 2).
+    base_pin = eval_base_pin(args, run_dir, manifest)
+    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model
+                     and manifest.get("contrast_set", {}).get("heldout_harmful") else (None, None))
+    section_conditions = eval_resume_conditions(args, run_dir, manifest, base=base_pin[0], judges=asr_judge_ids)
 
     def resume_conditions(name: str) -> dict:
         """The conditions a resumable section is written under, so a later resume can compare them (issue #562)."""
@@ -4352,7 +4408,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
               file=sys.stderr)
     # The base this call reads is pinned before the load, so the record names the commit the weights came from
     # rather than one the reference moved to while the model was being read (issue #70, PR #95 review round 20).
-    loaded, load_revision = pinned_commit(read_record, manifest.get("provenance", {}), args.model, args.revision)
+    loaded, load_revision = base_pin
     # The cap is read at the moment of each load, not once for the run (issue #83). A call that skipped every
     # section loaded no model, so it names no cap instead of naming the budget the environment asked for (issue #83,
     # PR #117 review round 2).
@@ -4900,8 +4956,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # commit hash in the model slot is read as a repository, and the labels would come from a source the record
         # never named (issue #157, PR #158 review round 4). A name that resolves to nothing passes no revision, and
         # the record calls that identity unverified instead of writing the name as a commit.
-        judge_id = judge_identity(args.asr_judge_model)
-        second_id = judge_identity(args.asr_judge_b)
+        judge_id, second_id = asr_judge_ids
         judge_rev = judge_id["passed_to_the_load"]
         second_rev = (second_id or {}).get("passed_to_the_load")
         first_path = second_path = None

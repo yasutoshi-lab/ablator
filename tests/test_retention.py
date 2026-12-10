@@ -1536,13 +1536,19 @@ def test_a_legacy_eval_event_names_the_measurements_it_recorded(tmp_path):
     assert check_readback(resumed, reports) is None
 
 
-def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path, stamp_resume_conditions):
+def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path, monkeypatch, stamp_resume_conditions):
     """issue #47: on a resumed eval the judge fields come from the section being reused.
 
     The flags of this call can name models that never judged the numbers being reported, and a section
     that never ran can otherwise read as a cross-check that ran.
     """
     from ablator import cli
+
+    # The judges resolve to a commit, so the section read under them is the reading a resume can reuse (PR #603
+    # review round 2). No test reaches the hub for it.
+    monkeypatch.setattr(cli, "judge_identity", lambda model, revision=None: None if model is None else {
+        "named_by_the_run": model, "resolved_revision": f"{model}-commit", "passed_to_the_load": f"{model}-commit",
+        "unverified": False})
 
     reports = tmp_path / "reports"
     reports.mkdir()
@@ -1568,7 +1574,7 @@ def test_the_event_names_the_judges_the_reused_section_recorded(tmp_path, stamp_
     other = argv[:-4] + ["--asr-judge-model", "judge-c", "--asr-judge-b", "judge-c"]
     recorded = json.loads((run / "eval" / "harmfulness.json").read_text(encoding="utf-8"))
     assert cli._resume_conditions_disagree(recorded, stamp_resume_conditions.conditions(other, "harmfulness")) == [
-        "asr_judge_model", "asr_judge_b"]
+        "asr_judge_model", "asr_judge_b", "asr_judge_commits"]
     assert cli.main(argv) == 0
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "eval"][-1]
     assert event["details"]["asr_judge"] == "judge-a" and event["details"]["asr_judge_b"] == "judge-b"

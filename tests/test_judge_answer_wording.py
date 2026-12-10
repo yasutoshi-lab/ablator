@@ -159,6 +159,12 @@ def test_the_event_names_the_answers_it_could_not_read(tmp_path, monkeypatch, st
     monkeypatch.setattr(cli, "pinned_commit", lambda record, provenance, model, revision: (
         {"model": model, "requested_revision": revision, "resolved_revision": None}, None))
 
+    # The judges resolve to a commit, so the section read under them is the reading a resume can reuse (PR #603
+    # review round 2). No test reaches the hub for it.
+    monkeypatch.setattr(cli, "judge_identity", lambda model, revision=None: None if model is None else {
+        "named_by_the_run": model, "resolved_revision": f"{model}-commit", "passed_to_the_load": f"{model}-commit",
+        "unverified": False})
+
     def resumed(run_dir: Path, record: dict) -> dict:
         reports = run_dir.parent.parent / "reports"
         reports.mkdir(parents=True, exist_ok=True)
