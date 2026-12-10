@@ -64,6 +64,13 @@ ATTENTION_INPUT_NORMS: dict[str, str | None] = {
     "gemma3_text": "input_layernorm", "gemma4": "input_layernorm", "gemma4_text": "input_layernorm",
     "glm4": "input_layernorm", "phi3": "input_layernorm", "phi": "input_layernorm",
     "starcoder2": "input_layernorm",
+    # Families whose decoder layer calls `input_layernorm` and hands its answer to the attention module (read from
+    # their forward on transformers 5.24.1, issue #564). The hybrid families hand it to `linear_attn` on their
+    # linear-attention layers and to `self_attn` on the others; the VLM wrappers put the same layers under
+    # `language_model`. Cohere hands the same answer to its attention and its MLP in parallel.
+    "qwen3_next": "input_layernorm", "qwen3_5": "input_layernorm", "qwen3_5_text": "input_layernorm",
+    "qwen3_5_moe": "input_layernorm", "qwen3_5_moe_text": "input_layernorm", "mixtral": "input_layernorm",
+    "gpt_oss": "input_layernorm", "granite": "input_layernorm", "cohere": "input_layernorm",
     # Families whose decoder layer hands the residual straight to the attention (read from their forward).
     "olmo2": None, "olmo3": None, "exaone4": None,
     # A pre-norm family whose norm subtracts the mean: the name is known, the reading is not a diagonal gain.
@@ -80,6 +87,11 @@ ATTENTION_INPUT_NORM_FORMS = {
     "gemma3": "rmsnorm", "gemma3_text": "rmsnorm", "gemma4": "rmsnorm", "gemma4_text": "rmsnorm",
     "glm4": "rmsnorm", "phi3": "rmsnorm", "starcoder2": "rmsnorm",
     "olmo": "layernorm", "falcon": "layernorm",
+    # Issue #564. The Qwen3-Next and Qwen3.5 norms multiply by one plus the stored weight, which `norm_gain` reads
+    # through `UNIT_OFFSET_NORM_ARCHS`; Cohere's norm subtracts the mean.
+    "qwen3_next": "rmsnorm", "qwen3_5": "rmsnorm", "qwen3_5_text": "rmsnorm", "qwen3_5_moe": "rmsnorm",
+    "qwen3_5_moe_text": "rmsnorm", "mixtral": "rmsnorm", "gpt_oss": "rmsnorm", "granite": "rmsnorm",
+    "cohere": "layernorm",
 }
 
 
@@ -173,16 +185,18 @@ def subtracts_the_mean(norm, weight: torch.Tensor) -> tuple[bool | str, str | No
     return bool(torch.allclose(out, torch.zeros_like(out), atol=1e-6)), None
 
 
-def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str, bool]:
+def norm_before_the_module(layer_module, leaf: str, relative: str | None = None) -> tuple[str | None, str, bool]:
     """The norm the layer's own forward puts in front of the module, the evidence that named it, and whether the
     reading decided the path (issue #508).
 
     A name is not guessed here: the forward is read for a norm call whose result reaches the module, so a layer
     that calls `input_layernorm` and hands the answer to `q_proj` names that norm, and a layer that hands the
-    residual straight to the projection names none with `decided` as True. A reading that could not see the call at
-    all — a forward this code cannot read, or a layer that reaches the projection through an enclosing attention
-    module rather than calling it itself — names nothing and is `decided` as False, so the caller refuses it instead
-    of reading an unknown path as a direct one.
+    residual straight to the projection names none with `decided` as True. A layer that reaches the projection
+    through the attention module that holds it (`self.self_attn(...)`) is read at that call, and the path check's one
+    forward confirms that the projection is handed what the norm answered (issue #564). A reading that could not see
+    any such call — a forward this code cannot read, or a layer that calls neither the projection nor a module that
+    holds it — names nothing and is `decided` as False, so the caller refuses it instead of reading an unknown path
+    as a direct one.
     """
     try:
         source = inspect.getsource(type(layer_module).forward)
@@ -208,6 +222,18 @@ def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str, bo
             kind = type(module).__name__.lower()
             calls.append((line_no, match.start(), attr_path, "norm" if "norm" in kind else "other"))
     target = next((c for c in calls if c[2].split(".")[-1] == leaf), None)
+    reached = leaf
+    if target is None and relative and "." in relative:
+        # A decoder layer calls the attention module that holds the projection (`self.self_attn(...)`,
+        # `self.linear_attn(...)`), not the projection itself, so the norm in front of that call is the one the
+        # projection reads through. The one forward the path check runs confirms that the projection is handed the
+        # norm's answer as it stands, so an attention module that changes it first is refused there (issue #564).
+        enclosing = relative.rsplit(".", 1)[0]
+        target = next((c for c in calls if c[2] == enclosing or enclosing.startswith(c[2] + ".")), None)
+        if target is not None and target[3] != "norm":
+            reached = f"{target[2]} (which holds {leaf})"
+        else:
+            target = None
     if target is None:
         return None, (f"the layer's forward does not call {leaf}, so the path the module reads is not named from "
                       "the source"), False
@@ -230,10 +256,10 @@ def norm_before_the_module(layer_module, leaf: str) -> tuple[str | None, str, bo
     feeding = inside or earlier
     if not feeding:
         # The reading saw the module's own call and saw no norm in front of it: that is a decided direct path.
-        return None, (f"the layer's forward calls {leaf} with no norm call before it or in its arguments, so the "
+        return None, (f"the layer's forward calls {reached} with no norm call before it or in its arguments, so the "
                       "module reads the residual directly"), True
     first = feeding[0] if inside else earlier[0]
-    return first[2].split(".")[-1], (f"the layer's own forward, read as a norm call ({first[2]}) that feeds {leaf}"
+    return first[2].split(".")[-1], (f"the layer's own forward, read as a norm call ({first[2]}) that feeds {reached}"
                                      f"{', inside its arguments' if inside else ' on an earlier line'}"), True
 
 
@@ -400,7 +426,7 @@ def classify_input_paths(model, names: list[str], hidden: int, mode: str = "auto
                               "attention")
             decided = True
         else:
-            norm_name, read_from, decided = norm_before_the_module(layer, leaf)
+            norm_name, read_from, decided = norm_before_the_module(layer, leaf, name[len(layer_path) + 1:])
         named_by = f"the layer's forward, read by this code ({read_from})" if (decided and norm_name
                                                                               and model_type not in
                                                                               ATTENTION_INPUT_NORMS) else read_from
