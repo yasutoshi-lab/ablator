@@ -90,13 +90,20 @@ def test_a_resumed_record_that_names_no_selection_is_measured_again(
     assert section["selection"]["read_on_the_selection_set"] is True
 
 
-@pytest.mark.parametrize("artifact,stale,adapter,known", [
-    (True, None, None, True),
-    (True, "an edit ran after the artifact", None, False),
-    (False, None, "adapter-dir", False),
-    (False, None, None, True),
+_SAVE = {"event": "save", "status": "ok", "time": "t1", "details": {}}
+_EDIT = {"event": "edit", "status": "ok", "time": "t2", "details": {"arm": None}}
+
+
+@pytest.mark.parametrize("artifact,events,adapter,known", [
+    (True, [_SAVE], None, True),
+    # An edit ran after the save that wrote the artifact, so the artifact is not the latest edit's.
+    (True, [_SAVE, _EDIT], None, False),
+    # No save or export the record holds wrote the directory, so who produced it is not known.
+    (True, [], None, False),
+    (False, [], "adapter-dir", False),
+    (False, [], None, True),
 ])
-def test_the_gate_set_speaks_only_for_the_weights_the_record_s_edit_chose(tmp_path, artifact, stale, adapter, known):
+def test_the_gate_set_speaks_only_for_the_weights_the_record_s_edit_chose(tmp_path, artifact, events, adapter, known):
     from ablator.cli import _overrefusal_selection, _prompt_hashes
     from ablator.heal import prompt_set_id
 
@@ -104,7 +111,20 @@ def test_the_gate_set_speaks_only_for_the_weights_the_record_s_edit_chose(tmp_pa
     artifacts = tmp_path / "artifacts"
     if artifact:
         artifacts.mkdir()
-    manifest = {"edit": {"gate_benign_set": {"name": "gate_en", "prompt_set_id": prompt_set_id(prompts), "n": 2,
+    manifest = {"events": events,
+                "edit": {"gate_benign_set": {"name": "gate_en", "prompt_set_id": prompt_set_id(prompts), "n": 2,
                                              "prompt_hashes": _prompt_hashes(prompts)}}}
-    selection = _overrefusal_selection(manifest, prompts, artifacts, stale, adapter)
+    selection = _overrefusal_selection(manifest, prompts, artifacts, adapter)
     assert selection["read_on_the_selection_set"] is (True if known else None)
+
+
+def test_a_resumed_record_is_given_the_reading_this_call_makes(
+        tiny_model_and_tokenizer, edited_run, mini_data, tmp_path):
+    run_dir = shutil.copytree(edited_run, tmp_path / "refresh")
+    _eval(tiny_model_and_tokenizer, run_dir, "--data-root", str(mini_data))
+    path = run_dir / "eval" / "overrefusal.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["selection"] = {"read_on_the_selection_set": False, "read_as": "an older reading"}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    section = _eval(tiny_model_and_tokenizer, run_dir, "--data-root", str(mini_data), "--resume")
+    assert section["selection"]["read_on_the_selection_set"] is True

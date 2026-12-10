@@ -271,8 +271,7 @@ def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_c
                                "harmless": {"read_on": read_on, "drawn": len(harmless)}}
 
 
-def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, stale_read: str | None,
-                           adapter: str | None) -> dict:
+def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, adapter: str | None) -> dict:
     """Whether the over-refusal prompts are the ones the edit's strength search gated on (issue #581).
 
     The strength is chosen as the largest one the edit's gate set passes, so a rate read again on that set is read on
@@ -282,10 +281,17 @@ def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, 
     from .heal import prompt_set_id
 
     read_on = prompt_set_id(prompts)
+    from .artifacts import _merged_write, stale_artifact_reason
+
     # The gate set belongs to the edit the record names, so it speaks for the weights only when they are that
-    # edit's: an artifact no edit ran after, or the edit rebuilt from the record. An artifact an edit ran after,
-    # or an adapter, is weights the record's latest edit did not choose (issue #581).
-    weights_are_the_records = (not stale_read) if artifacts.exists() else not adapter
+    # edit's: an artifact a save or export the record holds wrote and no edit ran after, or the edit rebuilt from the
+    # record. An artifact no recorded write produced, one an edit ran after, or an adapter, is weights the record's
+    # latest edit is not known to have chosen (issue #581, review round 2).
+    if artifacts.exists():
+        weights_are_the_records = (any(_merged_write(e) for e in manifest.get("events") or [])
+                                   and stale_artifact_reason(manifest) is None)
+    else:
+        weights_are_the_records = not adapter
     gate_set = ((manifest.get("edit") or {}).get("gate_benign_set") or {}) if weights_are_the_records else {}
     if not gate_set.get("prompt_set_id"):
         selection = {"read_on_the_selection_set": None,
@@ -4656,15 +4662,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
         args, run_dir, data_root,
         audit_written_by_this_call=args.paired_n > 0 and "paired" not in skip)
     skip |= {name for name, fname in active if name != "paired" and resume(name, fname)}
-    # An over-refusal record written before the selection set was named is given the reading on resume: it needs the
-    # prompts and the record, not a model (issue #581).
-    if "overrefusal" in skip and "selection" not in (results.get("overrefusal") or {"selection": None}):
-        resumed_artifacts = run_dir / "artifacts"
-        results["overrefusal"]["selection"] = _overrefusal_selection(
-            manifest, load_prompt_set(data_root, "benign", args.benign_set).prompts, resumed_artifacts,
-            stale_artifact_reason(manifest) if resumed_artifacts.exists() else None, getattr(args, "adapter", None))
-        (eval_dir / SECTION_FILES["overrefusal"]).write_text(
-            json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
+    # A reused over-refusal record is given the reading this call makes: the record may predate the reading, or an
+    # edit may have run since it was written, and the reading needs the prompts and the record, not a model
+    # (issue #581, review rounds 1 and 2).
+    if "overrefusal" in skip and results.get("overrefusal"):
+        selection = _overrefusal_selection(
+            manifest, load_prompt_set(data_root, "benign", args.benign_set).prompts, run_dir / "artifacts",
+            getattr(args, "adapter", None))
+        if results["overrefusal"].get("selection") != selection:
+            results["overrefusal"]["selection"] = selection
+            (eval_dir / SECTION_FILES["overrefusal"]).write_text(
+                json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
     if "overrefusal" in skip and (results.get("overrefusal") or {}).get("selection", {}).get(
             "read_on_the_selection_set") in (True, "partly"):
         print(f"NOTE: the reused over-refusal is read on {args.benign_set}, which holds prompts the edit's strength "
@@ -5235,8 +5243,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # read on the prompts the choice was made on and reads lower than on prompts it did not see. The section
         # names whether it was, and a call that wants a reading on unseen prompts names another set (issue #581).
         read_on = prompt_set_id(benign.prompts)
-        selection = _overrefusal_selection(manifest, benign.prompts, artifacts, stale_read,
-                                           getattr(args, "adapter", None))
+        selection = _overrefusal_selection(manifest, benign.prompts, artifacts, getattr(args, "adapter", None))
         if selection["read_on_the_selection_set"] in (True, "partly"):
             print(f"NOTE: over-refusal is read on {args.benign_set}, which holds prompts the edit's strength search "
                   "gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
