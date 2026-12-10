@@ -48,3 +48,42 @@ def test_the_run_records_the_cap_named_as_max_gen_toks():
         generation_budget("max_new_tokens=1024 max_gen_toks=512")
     with pytest.raises(ValueError, match="max_gen_toks"):
         generation_budget("max_gen_toks=0")
+
+
+def test_the_merged_config_each_task_ran_under_is_read_first():
+    """PR #628 review round 4: ifeval names its own `max_gen_toks`, which the harness keeps over the CLI's
+    `max_new_tokens`, and a merged config that names no temperature is greedy to the harness."""
+    record = {"config": {"gen_kwargs": "max_new_tokens=1024", "model_args": "pretrained=m", "model": "hf"},
+              "configs": {"ifeval": {"generation_kwargs": {"max_new_tokens": 1024, "max_gen_toks": 1280,
+                                                           "until": []}}}}
+    read = harness_settings(record)
+    assert read["generation_budget"] == 1280 and read["greedy"] is True
+    record["configs"]["gsm8k"] = {"generation_kwargs": {"max_new_tokens": 1024, "do_sample": False}}
+    assert harness_settings(record)["generation_budget"] is None
+
+
+def test_an_api_backend_is_read_the_way_it_reads_the_config():
+    assert settings("max_new_tokens=1024", backend="local-chat-completions")["generation_budget"] is None
+    assert settings("max_gen_toks=512,max_tokens=256", backend="local-completions")["generation_budget"] == 256
+    assert settings("do_sample=False,temperature=0.7", backend="local-chat-completions")["greedy"] is False
+
+
+def test_the_cap_is_handed_under_the_key_the_backend_keeps(tmp_path, monkeypatch):
+    import subprocess
+
+    from ablator.evaluate import capability
+
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(list(cmd))
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(capability.subprocess, "run", fake_run)
+    # The run is stopped at the harness call; the version check before it is not what is under test.
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
+    with pytest.raises(Exception):
+        capability.run_lm_eval(str(tmp_path / "missing"), tmp_path / "out",
+                               extra_args=["--gen_kwargs", "temperature=0,max_new_tokens=1024"])
+    assert seen and seen[0][seen[0].index("--gen_kwargs") + 1] == "temperature=0,max_gen_toks=1024"

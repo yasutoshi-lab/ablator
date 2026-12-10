@@ -21,7 +21,7 @@ from typing import Any
 import yaml
 
 from ..artifacts import check_message
-from ..config import BUDGET_KEYS, greedy_from, parse_gen_kwargs
+from ..config import BUDGET_KEYS, greedy_from, hand_cap_to_backend, parse_gen_kwargs, read_cap
 from .stats import bootstrap_ci
 
 
@@ -118,7 +118,14 @@ def run_lm_eval(
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
     if extra_args:
-        cmd += list(extra_args)
+        extra = list(extra_args)
+        if "--gen_kwargs" in extra:
+            # The cap is handed under the key the backend keeps over the others, so a task that names its own cap
+            # (ifeval names `max_gen_toks: 1280`) runs under the one this call names (PR #628 review round 4).
+            start = extra.index("--gen_kwargs") + 1
+            end = next((i for i in range(start, len(extra)) if extra[i].startswith("--")), len(extra))
+            extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
+        cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
 
@@ -2154,15 +2161,25 @@ def harness_settings(record: dict) -> dict:
     # A record that names no loading settings names none, so an empty dict is not called a condition the run
     # named. What is recorded has to be recorded by both sides to be compared (issue #68, PR #80 review round 22).
     loading = {key: value for key, value in sorted(parts.items()) if key != "pretrained"} or None
-    # The cap is read from any key lm-eval takes it under, and when several are named, from the one lm-eval keeps by
-    # its own priority (`normalize_gen_kwargs`, lm-eval 0.4.13); the others are not read by the harness, so none of
-    # them is a decoding condition (issue #575).
-    budget = next((gen[key] for key in BUDGET_KEYS if gen.get(key) is not None), None)
-    settings = {"model": checkpoint, "model_backend": source.get("model"), "model_loading": loading, "seed": seed,
+    # The cap and the decoding are read the way the backend reads them (lm-eval 0.4.13). The config the CLI named is
+    # merged into each task's own, and the record keeps the merged one per task under `configs`, so that is what the
+    # task ran under: a task can name its own cap (PR #628 review round 4). Tasks that ran under different caps, or
+    # decoded differently, name no one value; a record with no merged config is read from the CLI's (issue #575).
+    backend = source.get("model")
+    merged = [config["generation_kwargs"] for config in (record.get("configs") or {}).values()
+              if isinstance(config, dict) and isinstance(config.get("generation_kwargs"), dict)]
+    if merged:
+        caps = {repr(read_cap(config, backend)) for config in merged}
+        budget = read_cap(merged[0], backend) if len(caps) == 1 else None
+        greedy_reads = {greedy_from(config, backend, complete=True) for config in merged}
+        greedy = next(iter(greedy_reads)) if len(greedy_reads) == 1 else None
+    else:
+        budget, greedy = read_cap(gen, backend), greedy_from(gen, backend)
+    settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,
                 "generation_budget": budget,
                 "generation_batch_size": source.get("batch_size"),
-                # Read by the rule the evalscope reader uses (issue #575).
-                "greedy": greedy_from(gen),
+                "greedy": greedy,
+                # Every key the harness takes a cap under is left out: the cap is compared as the budget.
                 "decoding": {key: value for key, value in gen.items() if key not in BUDGET_KEYS}}
     return settings
 

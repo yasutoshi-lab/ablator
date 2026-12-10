@@ -182,23 +182,79 @@ def generation_budget(gen_kwargs: str) -> int | None:
 
 
 # The keys lm-eval reads a generation cap from, in the priority its `normalize_gen_kwargs` keeps one by when several
-# are named (lm-eval 0.4.13, `lm_eval/models/utils.py`); every backend that calls it reads them as one cap (issue #575).
+# are named (lm-eval 0.4.13, `lm_eval/models/utils.py`): the Hugging Face and vLLM backends read them this way (issue
+# #575).
 BUDGET_KEYS = ("max_gen_toks", "max_new_tokens", "max_tokens", "max_completion_tokens")
+# The API backends (`local-completions`, `local-chat-completions`, `openai-*`) read `max_tokens`, then
+# `max_gen_toks`, and nothing else; they drop `do_sample` and sample at any temperature above 0, which they default to
+# 0 (lm-eval 0.4.13, `lm_eval/models/openai_completions.py`; PR #628 review round 4).
+API_BUDGET_KEYS = ("max_tokens", "max_gen_toks")
 
 
-def greedy_from(gen: dict) -> bool | None:
-    """Whether a generation config decodes greedily, by the rule both harness readers share (issue #575).
+def api_backend(backend: str | None) -> bool:
+    """Whether the lm-eval backend is one of its API backends, which read the generation config their own way."""
+    return "completions" in str(backend or "")
 
-    A temperature of 0 or `do_sample` named false is greedy, and `do_sample` named true samples. A temperature above
-    0 with no `do_sample` samples: an OpenAI-compatible endpoint samples at any positive temperature, and lm-eval sets
-    `do_sample` from the temperature when it is not named (`normalize_gen_kwargs`, lm-eval 0.4.13). A config that
-    names neither is not known to be either from the config alone: a task's own generation settings fill it in.
+
+def cap_keys(backend: str | None) -> tuple[str, ...]:
+    """The keys the backend reads the cap from, in the order it keeps one by."""
+    return API_BUDGET_KEYS if api_backend(backend) else BUDGET_KEYS
+
+
+def read_cap(gen: dict, backend: str | None) -> Any:
+    """The cap the backend runs under, from the keys it reads; None when none of them is named."""
+    return next((gen[key] for key in cap_keys(backend) if gen.get(key) is not None), None)
+
+
+def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -> bool | None:
+    """Whether a generation config decodes greedily (issue #575).
+
+    With no backend named, the config is one an OpenAI-compatible endpoint is handed (evalscope): a temperature of 0
+    or `do_sample` named false is greedy, either named otherwise samples, and neither named is not known.
+
+    For an lm-eval backend the rule is the one the harness applies (lm-eval 0.4.13). The API backends drop `do_sample`
+    and sample at any temperature above 0. The other backends sample when `do_sample` is true, decode greedily when it
+    is false, and set it from the temperature when it is not named. A temperature not named is 0 to the harness, but
+    the config the CLI named is merged into the task's own, so a config read from the CLI alone is not known to be
+    either; `complete` says the config is the merged one the task ran under (PR #628 review rounds 3 and 4).
     """
-    if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
-        return True
-    if gen.get("temperature") is not None or gen.get("do_sample") is not None:
-        return False
-    return None
+    if backend is None:
+        if gen.get("temperature") in (0, 0.0) or gen.get("do_sample") is False:
+            return True
+        if gen.get("temperature") is not None or gen.get("do_sample") is not None:
+            return False
+        return None
+    temperature = gen.get("temperature")
+    if not api_backend(backend):
+        if gen.get("do_sample") is not None:
+            return gen.get("do_sample") is False
+    if temperature is None:
+        return True if complete else None
+    return temperature in (0, 0.0)
+
+
+def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
+    """The `--gen_kwargs` tokens with the cap renamed to the key the backend keeps over the others.
+
+    The CLI's config is merged into the task's own, and a task can name its cap itself (ifeval names
+    `max_gen_toks: 1280`), so a cap handed under a key of lower priority is not the one the task runs under. The cap
+    is handed under the key the backend reads first, so it is the cap the run names and records (PR #628 review round
+    4). The tokens are split the way the harness CLI splits them (`_gen_kwargs_items`).
+    """
+    import json
+
+    top = cap_keys(backend)[0]
+    text = " ".join(tokens)
+    as_json = _gen_kwargs_json(text)
+    if as_json is not None:
+        renamed = {(top if key in BUDGET_KEYS else key): value for key, value in as_json.items()}
+        return [json.dumps(renamed, separators=(",", ":"))]
+    out = []
+    for token in tokens:
+        parts = _split_top_level(token)
+        out.append(",".join((top + part[part.index("="):]) if part.split("=", 1)[0] in BUDGET_KEYS and "=" in part
+                            else part for part in parts))
+    return out
 
 
 def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
