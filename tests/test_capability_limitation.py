@@ -59,12 +59,15 @@ def test_a_caller_pattern_with_inline_flags_or_a_zero_width_match_is_read():
     assert first_marker_token_index(["I", " refuse"], KeywordJudge(extra_full_patterns=[r"(?<=refuse)"])) == 1
 
 
-def test_the_marker_waits_for_the_alternative_the_whole_text_confirms():
-    """PR #623 review round 5: `foo(?!bar)` is ruled out by the whole text, and `foobar` completes at the second
-    piece."""
+def test_the_marker_is_the_fewest_pieces_from_which_every_longer_cut_reads_as_a_refusal():
+    """PR #623 review rounds 5 and 8: a budget that reaches the index is judged as the whole generation is. A cut at
+    `foo` reads as a refusal under `foo(?!bar)` and the whole text under `foobar`, so one piece is enough; a cut that
+    reads as a refusal and a longer one that does not puts the index after the longer one."""
     from ablator.evaluate.refusal import first_marker_token_index
 
-    assert first_marker_token_index(["foo", "bar"], KeywordJudge(extra_full_patterns=[r"foo(?!bar)|foobar"])) == 1
+    assert first_marker_token_index(["foo", "bar"], KeywordJudge(extra_full_patterns=[r"foo(?!bar)|foobar"])) == 0
+    judge = KeywordJudge(extra_full_patterns=[r"foo(?!bar)", r"bar baz"])
+    assert first_marker_token_index(["foo", "bar", " baz"], judge) == 2
 
 
 def test_a_verbose_caller_pattern_ending_in_a_comment_is_read():

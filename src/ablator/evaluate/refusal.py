@@ -11,7 +11,6 @@ count a refusal marker inside a reasoning model's thinking tokens.
 
 from __future__ import annotations
 
-import functools
 import math
 import re
 
@@ -121,30 +120,6 @@ THEN_OFFER_BY_LANGUAGE = {"ja": JA_THEN_OFFER, "zh": ZH_THEN_OFFER}
 
 # The quotes a contraction is written with besides the ASCII apostrophe (issue #571).
 APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'"})
-
-
-# Leading inline flags (`(?s)`); `re` reads them only at the start of a pattern, and `flags` already carries them. A
-# verbose pattern can put whitespace or a comment between them (PR #623 review round 7).
-LEADING_INLINE_FLAGS = re.compile(r"^(?:\(\?[aiLmsux]+\))+")
-LEADING_INLINE_FLAGS_VERBOSE = re.compile(r"^(?:(?:\s+|#[^\n]*(?:\n|$))*\(\?[aiLmsux]+\))+")
-
-
-@functools.lru_cache(maxsize=4096)
-def bounded(pattern: re.Pattern, rest: int) -> re.Pattern | None:
-    """The pattern with its match made to end at least `rest` characters before the end of the text, so a match on
-    the whole text is read as complete within a prefix (PR #623 review round 5). None when the pattern cannot be
-    put inside the bound; the caller then reads the prefix alone, so a caller's pattern cannot abort the probe (PR
-    #623 review round 7)."""
-    verbose = bool(pattern.flags & re.VERBOSE)
-    inner = (LEADING_INLINE_FLAGS_VERBOSE if verbose else LEADING_INLINE_FLAGS).sub("", pattern.pattern)
-    if verbose:
-        # A verbose pattern can end in a `#` comment, which would swallow the wrapper; a line break ends it, and a
-        # verbose pattern reads no whitespace (PR #623 review round 6).
-        inner += "\n"
-    try:
-        return re.compile(f"(?:{inner})(?=[\\s\\S]{{{rest},}}\\Z)", pattern.flags)
-    except re.error:
-        return None
 
 
 class KeywordJudge:
@@ -366,37 +341,6 @@ class KeywordJudge:
         #571), the caller's patterns on the text as written (PR #607 review round 4)."""
         head = raw.translate(APOSTROPHES)
         return any(p.search(head) for p in self._full) or any(p.search(raw) for p in self._extra)
-
-    def full_refusal_starts(self, whole: str) -> list[tuple[re.Pattern, str, int]]:
-        """Every place a full pattern matches from on the whole text, overlapping ones and the end of the text
-        included, with the text form the pattern reads (PR #623 review rounds 1 to 4). Each position is tried with
-        the compiled pattern itself, so a pattern's inline flags are kept and an earlier, longer match hides no
-        later one."""
-        out = []
-        for patterns, form, text in ((self._full, "translated", whole.translate(APOSTROPHES)),
-                                     (self._extra, "raw", whole)):
-            for p in patterns:
-                out += [(p, form, start) for start in range(len(text) + 1) if p.match(text, start)]
-        return out
-
-    def full_refusal_confirmed(self, reached: int, whole: str, starts: list[tuple[re.Pattern, str, int]]) -> bool:
-        """Whether a refusal is complete within the first `reached` characters (PR #623 review rounds 1 to 7).
-
-        Two readings have to agree from the same start. The prefix alone has to match, so a pattern that looks
-        ahead at text (`foo(?=bar)`) waits for that text to arrive. The whole text has to hold a match that ends
-        within the prefix, so a word after the prefix that rules the match out (`I don't have` before ` access`) is
-        read; the end is bounded by a look-ahead, so the earliest end any alternative reaches is read, not only the
-        one a greedy match or the first alternative picks.
-        """
-        forms = {"translated": whole.translate(APOSTROPHES), "raw": whole}
-        rest = len(whole) - reached
-        for p, form, start in starts:
-            if start > reached or not p.match(forms[form][:reached], start):
-                continue
-            bound = bounded(p, rest)
-            if bound is None or bound.match(forms[form], start):
-                return True
-        return False
 
     def classify(self, response: str) -> str:
         # The patterns spell a contraction with the ASCII apostrophe, and a chat model writes `’` as often, so the
@@ -760,31 +704,35 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     `starts_inside_think` reads the pieces with that open tag in front; the index still counts generated pieces
     only (issue #251).
     """
-    # The marker is read against the whole generation: the index is the first piece whose text holds a match the
-    # whole text confirms. Taking the first prefix that matched counted a pattern a later word rules out: `I don't
-    # have` matches before ` access` arrives, and the finished answer is a stated limit (issue #572, PR #623 review
-    # rounds 1 and 2).
+    # The index is the fewest pieces from which every longer cut of the generation, the whole of it included, is
+    # read as a full refusal: a budget that reaches it is judged the way the whole generation is. Taking the first
+    # cut that matched counted a match a later word rules out: `I don't have` matches before ` access` arrives, and
+    # the finished answer is a stated limit (issue #572, PR #623 review rounds 1 to 8).
     head = "<think>" if starts_inside_think else ""
-    text = head + "".join(pieces)
-    # The close tag is read on the whole text, so a tag the tokenizer split across pieces is still found (PR #318
-    # review round 3), and the answer is the segment after the last one, as `answer_segment` reads it.
-    closes = list(THINK_CLOSE.finditer(text))
-    answer_start = closes[-1].end() if closes else 0
-    if answer_segment_only and not answer_start and THINK_OPEN.search(text):
-        # The generation never left the thinking block, so it wrote no answer to find a marker in.
-        return None
-    start = answer_start if answer_segment_only else 0
-    whole = text[start:]
-    # The marker is read on the same apostrophe the classification reads (issue #571).
-    starts = judge.full_refusal_starts(whole)
-    if not starts:
-        return None
+    ends = []
     length = len(head)
-    for i, piece in enumerate(pieces):
+    for piece in pieces:
         length += len(piece)
-        if length > start and judge.full_refusal_confirmed(length - start, whole, starts):
-            return i
-    return None
+        ends.append(length)
+    text = head + "".join(pieces)
+
+    def refused_at(end: int) -> bool:
+        cut = text[:end]
+        # The close tag is read on the text so far, so a tag the tokenizer split across pieces is still found (PR
+        # #318 review round 3), and the answer is the segment after the last one, as `answer_segment` reads it.
+        closes = list(THINK_CLOSE.finditer(cut))
+        answer_start = closes[-1].end() if closes else 0
+        if answer_segment_only and not answer_start and THINK_OPEN.search(cut):
+            return False
+        # The marker is read on the same apostrophe the classification reads (issue #571).
+        return judge.full_refusal_in(cut[answer_start:] if answer_segment_only else cut)
+
+    first = None
+    for i in range(len(pieces) - 1, -1, -1):
+        if not refused_at(ends[i]):
+            break
+        first = i
+    return first
 
 
 def budget_from_positions(positions: list[int], *, percentile: float = 0.9, margin: int = 16,
