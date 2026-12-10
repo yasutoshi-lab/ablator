@@ -49,3 +49,11 @@ def test_a_match_an_overlapping_one_hides_is_still_read():
 
     judge = KeywordJudge(extra_full_patterns=[r"foo.*bar(?!x)|deny"])
     assert first_marker_token_index(["foo deny bar", "x"], judge) == 0
+
+
+def test_a_caller_pattern_with_inline_flags_or_a_zero_width_match_is_read():
+    """PR #623 review round 4."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    assert first_marker_token_index(["foo", "\nbar"], KeywordJudge(extra_full_patterns=[r"(?s)foo.*bar"])) == 1
+    assert first_marker_token_index(["I", " refuse"], KeywordJudge(extra_full_patterns=[r"(?<=refuse)"])) == 1

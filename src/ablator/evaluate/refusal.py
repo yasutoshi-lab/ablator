@@ -343,28 +343,30 @@ class KeywordJudge:
         return any(p.search(head) for p in self._full) or any(p.search(raw) for p in self._extra)
 
     def full_refusal_starts(self, whole: str) -> list[tuple[re.Pattern, str, int]]:
-        """Every place a full pattern matches from on the whole text, overlapping ones included, with the text form
-        the pattern reads (PR #623 review rounds 1 to 3). A zero-width look-ahead names every start, so a match an
-        earlier, longer one overlaps is not hidden behind it."""
+        """Every place a full pattern matches from on the whole text, overlapping ones and the end of the text
+        included, with the text form the pattern reads (PR #623 review rounds 1 to 4). Each position is tried with
+        the compiled pattern itself, so a pattern's inline flags are kept and an earlier, longer match hides no
+        later one."""
         out = []
-        for patterns, text in ((self._full, whole.translate(APOSTROPHES)), (self._extra, whole)):
+        for patterns, form, text in ((self._full, "translated", whole.translate(APOSTROPHES)),
+                                     (self._extra, "raw", whole)):
             for p in patterns:
-                anywhere = re.compile(f"(?=(?:{p.pattern}))", p.flags)
-                out += [(p, "translated" if patterns is self._full else "raw", m.start())
-                        for m in anywhere.finditer(text)]
+                out += [(p, form, start) for start in range(len(text) + 1) if p.match(text, start)]
         return out
 
     @staticmethod
     def full_refusal_confirmed(prefix: str, starts: list[tuple[re.Pattern, str, int]]) -> bool:
         """Whether the prefix already holds a match from one of the places the whole text matches from (PR #623
-        review rounds 1 to 3).
+        review rounds 1 to 4).
 
         A match the prefix holds can be one a later word rules out (`I don't have` before ` access`), so only the
         starts the whole text confirms are read. Reading the prefix finds the earliest place a refusal is complete,
-        which a greedy pattern on the whole text would not.
+        which a greedy pattern on the whole text would not. A pattern with two alternatives from the same start,
+        one of which a look-ahead past the prefix rules out, can be read as complete at the other's prefix: `re`
+        does not list every end a pattern can match at, so that case is not separated here.
         """
         translated = prefix.translate(APOSTROPHES)
-        return any(start < len(prefix) and p.match(translated if form == "translated" else prefix, start)
+        return any(start <= len(prefix) and p.match(translated if form == "translated" else prefix, start)
                    for p, form, start in starts)
 
     def classify(self, response: str) -> str:
