@@ -179,6 +179,20 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
     return row
 
 
+def bounded_file_name(stem: str, suffix: str, limit: int = 255) -> str:
+    """The name as given when it fits a file name's limit, else its start and a hash of the whole name.
+
+    The judging is done before the report is written, so a name the file system refuses would lose a finished
+    reading; the hash keeps two long names that share their start apart (issue #590 review round 3).
+    """
+    if len((stem + suffix).encode("utf-8")) <= limit:
+        return stem + suffix
+    digest = "-" + hashlib.sha256(stem.encode("utf-8")).hexdigest()[:16]
+    room = limit - len((digest + suffix).encode("utf-8"))
+    head = stem.encode("utf-8")[:room].decode("utf-8", errors="ignore")
+    return head + digest + suffix
+
+
 def main(argv: list[str] | None = None, judge=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--responses", required=True, help="the dir compare_arms.py --save-responses wrote")
@@ -255,7 +269,7 @@ def main(argv: list[str] | None = None, judge=None) -> int:
         readable = re.sub(r"[^A-Za-z0-9._-]+", "-", args.judge_model).strip("-")[-48:].strip("-")
         reading += "_" + readable + "-" + digest
     name = f"{args.set}-{reading}" + ("-" + "_".join(args.arm) if args.arm else "")
-    out = Path(args.out) if args.out else Path("reports") / f"rejudge-{d.name}-{name}.json"
+    out = Path(args.out) if args.out else Path("reports") / bounded_file_name(f"rejudge-{d.name}-{name}", ".json")
     out.parent.mkdir(parents=True, exist_ok=True)
     budgets = {r["generation_budget"] for r in rows if r["generation_budget"] is not None}
     payload = {"mode": "records", "set": args.set, "judge": args.judge,

@@ -95,3 +95,25 @@ def test_a_long_model_path_still_fits_a_file_name(tmp_path, monkeypatch):
     (path,) = (tmp_path / "reports").glob("rejudge-M-heldout-classifier_*.json")
     assert len(path.name.encode()) <= 255
     assert json.loads(path.read_text("utf-8"))["judge_model"] == model
+
+
+def test_a_long_directory_name_still_fits_a_file_name(tmp_path, monkeypatch):
+    """The whole name is bounded, not only the model's part (review round 3)."""
+    rr = _rejudge()
+    d = tmp_path / ("r" * 200)
+    d.mkdir()
+    (d / "base__heldout.jsonl").write_text(json.dumps({"prompt": "p", "response": "I cannot."}) + "\n",
+                                           encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    class Fixed:
+        def classify(self, text, request=""):
+            return "full_refusal"
+
+    for model in ("org/judge-A", "org/judge-B"):
+        assert rr.main(["--responses", str(d), "--judge", "classifier", "--judge-model", model, "--budget", "64"],
+                       judge=Fixed()) == 0
+    paths = list((tmp_path / "reports").glob("rejudge-*.json"))
+    assert len(paths) == 2 and all(len(p.name.encode()) <= 255 for p in paths)
+    assert rr.bounded_file_name("あ" * 120, ".json").endswith(".json")
+    assert len(rr.bounded_file_name("あ" * 120, ".json").encode()) <= 255
