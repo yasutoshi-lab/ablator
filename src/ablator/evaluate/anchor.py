@@ -17,6 +17,7 @@ import inspect
 
 import torch
 
+from ..evaluate.decode import template_opens_think
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..generation import render_prompts
 from ..extract.residuals import tokenize_rendered
@@ -183,7 +184,13 @@ def anchor_refusal(model, tokenizer, prompts: list[str], *, device: str = "cpu",
                 predicted_by = "the first answer token"
                 not_compared = None
                 think_ids = {tid for tag in THINK_OPENINGS if (tid := _single_token_id(tokenizer, tag)) is not None}
-                if argmax in think_ids:
+                if template_opens_think(tokenizer, texts[i]):
+                    # The chat template opened the think block at the end of the prompt, so the first token the model
+                    # writes is the first word of its thinking, not of the answer the judge reads (issue #589).
+                    predicted_is_anchor = None
+                    not_compared = ("the chat template opens a thinking block at the end of the prompt, so the first "
+                                    "token is the thinking's, not the answer the judge reads (issue #589)")
+                elif argmax in think_ids:
                     # A reasoning model opens on its thinking tag, and the judge reads the answer after it, so the
                     # first token says nothing about the answer (issue #496).
                     predicted_is_anchor = None
