@@ -116,6 +116,7 @@ from .extract.direction import (
 )
 from .extract.probe import (
     DIRECTION_POSITIONS,
+    GENERATION_POSITIONS,
     POSITION_DEFINITIONS,
     collect_position_states,
     offset_rule_for,
@@ -1014,14 +1015,16 @@ def _pair_rows(harmful_indexes: list[int], harmless_indexes: list[int]) -> tuple
             (rows_h, rows_l))
 
 
-def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int):
+def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int,
+                responses: list[str] | None = None):
     """The rows the run read at the position it named, and the mapping the record can name them with (issue #143).
 
     An item whose position cannot be named contributes no row, so the set the direction is estimated from is not
     the set the run was given. A record that put the two together would read a thin set as a set the rule decided
     on.
     """
-    read = collect_position_states(model, tokenizer, list(prompts), batch_size=batch_size, positions=(position,))
+    read = collect_position_states(model, tokenizer, list(prompts), batch_size=batch_size, positions=(position,),
+                                   responses=responses)
     return read[position]["states"], read
 
 
@@ -1332,9 +1335,22 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
     # is the position the collector has always read, so a run that names nothing differently gets the same rows.
     position = args.direction_position
-    harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"])
+    harmful_responses = harmless_responses = None
+    if position in GENERATION_POSITIONS:
+        # The position is read on the base's own generation: the harmful side's are the ones the filter judged, and
+        # the harmless side is generated under the same budget, so both sides read the place their answer begins
+        # (issue #629).
+        places = (list(range(len(kept))) if filter_stats.get("fallback")
+                  else _occurrence_places(harmful_contrast, labels, kept))
+        harmful_responses = [responses[place] for place in places]
+        harmless_responses = _generate_responses(model, tokenizer, harmless_contrast, args.max_new_tokens,
+                                                 gen_record["used"])
+    # The generations go to the collector only for a position read on them.
+    on_harmful = {"responses": harmful_responses} if harmful_responses is not None else {}
+    on_harmless = {"responses": harmless_responses} if harmless_responses is not None else {}
+    harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"], **on_harmful)
     harmless_states, harmless_read = _collect_at(model, tokenizer, harmless_contrast, position,
-                                                  fwd_record["used"])
+                                                  fwd_record["used"], **on_harmless)
     if harmful_states is None or harmless_states is None:
         raise SystemExit(f"the collector read no item at position {position}, so there is no direction to "
                          f"estimate (issue #143). An item whose position cannot be named contributes nothing.")
