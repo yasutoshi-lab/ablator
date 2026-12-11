@@ -80,3 +80,14 @@ def test_a_norm_that_rejects_the_dtype_with_an_assertion_is_read_in_its_own_dtyp
     norm = AssertingRMSNorm(16).to(torch.bfloat16)
     gain = _applied_rms_gain(norm, norm.weight)
     assert gain is not None and torch.allclose(gain, torch.ones(16), atol=1e-2)
+
+
+def test_a_final_norm_that_answers_no_probe_names_its_gain_as_not_read():
+    """The stored weight is not named as the gain the forward applies when the forward answered no probe (issue #587,
+    review round 2)."""
+    from ablator.evaluate.diagnostics import final_gain
+
+    model = _model(StrictRMSNorm)
+    model.model.norm = RefusingRMSNorm(16).to(torch.bfloat16)
+    gain, named_by = final_gain(model)
+    assert gain is None and "answered no probe" in named_by

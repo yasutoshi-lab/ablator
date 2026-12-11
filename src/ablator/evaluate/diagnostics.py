@@ -159,18 +159,25 @@ def final_norm_not_read(model) -> str | None:
 
 
 def _applied_rms_gain(norm, weight: torch.Tensor) -> torch.Tensor | None:
-    """The gain an RMSNorm module applies, read by running it on a vector of ones, or None when it cannot be.
+    """The gain an RMSNorm module applies, read by running it on a vector of ones, or None when it cannot be (the
+    reading `_read_rms_gain` makes, without whether the norm rejected the probe)."""
+    return _read_rms_gain(norm, weight)[0]
+
+
+def _read_rms_gain(norm, weight: torch.Tensor) -> tuple[torch.Tensor | None, bool]:
+    """The gain an RMSNorm module applies, read by running it on a vector of ones, or None when it cannot be, and
+    whether the norm was an RMSNorm the probe ran on and rejected every probe (issue #587, review round 2).
 
     An RMSNorm hands back `x / sqrt(mean(x^2) + eps) * g`, so a vector of ones comes back as `g / sqrt(1 + eps)`.
     A module that is not an RMSNorm (a LayerNorm subtracts the mean, which takes a vector of ones to zero), one
     whose epsilon is not named, or one whose weight is not held is not read this way (PR #420 review round 1).
     """
     if not isinstance(norm, torch.nn.Module) or "rmsnorm" not in type(norm).__name__.lower():
-        return None
+        return None, False
     eps = next((getattr(norm, name) for name in ("eps", "variance_epsilon", "epsilon")
                 if isinstance(getattr(norm, name, None), (int, float))), None)
     if eps is None or weight.device.type == "meta" or weight.dim() != 1:
-        return None
+        return None, False
     # The probe is read in float32 first, which keeps the gain the standard norms answer at full precision. A norm
     # that requires its own weight's dtype (a fused kernel, a remote-code norm) rejects that probe, so it is read
     # again in the weight's dtype, and a norm that answers neither is named as not read instead of stopping the run:
@@ -185,10 +192,11 @@ def _applied_rms_gain(norm, weight: torch.Tensor) -> torch.Tensor | None:
             # rule `subtracts_the_mean` reads its probe by catches the same (issue #587, review round 1)
             out = None
     if not isinstance(out, torch.Tensor):
-        return None
+        return None, True
     # The gain stays on the weight's device, so the comparison with the weight reads one device (PR #420 review
     # round 2).
-    return out.reshape(-1).to(torch.float32) * (1.0 + float(eps)) ** 0.5 if out.numel() == weight.numel() else None
+    return (out.reshape(-1).to(torch.float32) * (1.0 + float(eps)) ** 0.5 if out.numel() == weight.numel()
+            else None), False
 
 
 def final_gain(model) -> tuple[torch.Tensor | None, str]:
@@ -208,7 +216,12 @@ def final_gain(model) -> tuple[torch.Tensor | None, str]:
     from ..edit.weights import UNIT_OFFSET_NORM_ARCHS, norm_gain
 
     model_type = getattr(getattr(model, "config", None), "model_type", None)
-    applied = _applied_rms_gain(norm, weight)
+    applied, rejected = _read_rms_gain(norm, weight)
+    if rejected:
+        # An RMSNorm whose forward answered no probe applies a gain this code cannot read, and the stored weight or a
+        # family guess would be named as a gain the forward was never seen to apply (issue #587, review round 2).
+        return None, (f"the final norm the model put ({type(norm).__name__}) answered no probe, so the gain its "
+                      "forward applies is not read and the footprint is read without a gain (issue #587)")
     if applied is not None:
         # The norm's own forward says whether it applies the weight or one plus it: Qwen3.5's final norm stores an
         # offset as Gemma's does, and a family list would have to name every such family (PR #420 review round 1).
