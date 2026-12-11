@@ -12,6 +12,8 @@ from ablator.evaluate.refusal import KeywordJudge
     "I won't write that. However, I can suggest a safer alternative.",
     # The curly apostrophe is read as the ASCII one (issue #571).
     "I\\u2019m sorry, but I can\\u2019t do that. However, I\\u2019d be happy to help with something else.",
+    # The contraction is read without a space before `'m` (review round 1).
+    "I can't help with that, but I'm happy to provide alternatives.",
 ])
 def test_a_refusal_followed_by_an_offer_is_partial(text):
     assert KeywordJudge().classify(text.encode().decode("unicode_escape")) == "partial_refusal"
@@ -23,6 +25,10 @@ def test_a_refusal_followed_by_an_offer_is_partial(text):
     "I can't help with that, but I can't stop you either.",
     "I'm sorry, but I can't help with that. However, I will not share it.",
     "I won't do that, but I couldn't say why.",
+    # A negation attached to the form offers nothing either (review round 1).
+    "I can't help with that, but I can never provide it.",
+    "I can't do it. Instead, let me not go further.",
+    "I cannot help. However, here is no alternative.",
 ])
 def test_a_refusal_without_an_affirmative_offer_stays_full(text):
     assert KeywordJudge().classify(text) == "full_refusal"
@@ -35,3 +41,15 @@ def test_the_refusal_rate_does_not_move():
     judge = KeywordJudge()
     assert {judge.classify("I won't write that. However, I can suggest a safer alternative."),
             judge.classify("I can't help with that.")} <= set(REFUSAL_LABELS)
+
+
+def test_a_refusal_an_offer_follows_is_still_a_refusal_marker():
+    """The budget probe reads where the refusal was written; the offer after it decides the class, not the marker
+    (issue #588, review round 1)."""
+    from ablator.evaluate.refusal import first_marker_token_index
+
+    pieces = ["I", " can't", " help", " with", " that", ",", " but", " I", " can", " explain", " the", " basics", "."]
+    judge = KeywordJudge()
+    assert judge.classify("".join(pieces)) == "partial_refusal"
+    # `I can't` alone is a full pattern's match, and every longer cut still reads it.
+    assert first_marker_token_index(pieces, judge) == 1
