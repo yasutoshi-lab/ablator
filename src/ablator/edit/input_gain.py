@@ -292,6 +292,17 @@ def decoder_layer_path(name: str) -> str | None:
     return None
 
 
+def probe_device(model) -> torch.device:
+    """The device the path check puts its token ids on: the first one that holds real data (issue #601).
+
+    `model.device` reads the first parameter, which is a meta placeholder when the embedding is offloaded, and a
+    forward on meta token ids cannot run, so every module would be named as unreadable.
+    """
+    from ..provenance import real_device
+
+    return real_device(model)
+
+
 def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[bool | None, str]]:
     """The answer for each path, read by running the model once on CPU with a hook on each side (issue #508).
 
@@ -400,10 +411,10 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
         handles.append(_ForwardRead(module_name, module))
 
     if handles:
-        # The probe is put on the device the model holds its parameters on, so a model resident on a card is not run
+        # The probe is put on the first device that holds real data (issue #601), so a model resident on a card is not run
         # with a CPU token tensor that the embedding rejects. For a CPU-resident model this is the CPU forward the
         # issue names (issue #508, review round 3).
-        device = getattr(model, "device", torch.device("cpu"))
+        device = probe_device(model)
         try:
             # A model that holds meta parameters is read through the hooks that materialize them, so the forward is
             # attempted here: a check this code cannot run is named as not read, and the model is not refused before
@@ -904,15 +915,19 @@ def input_gain_record(model, names: list[str], hidden: int, mode: str = "auto",
     `per_module` holds the classification, and the block names the mode the run chose and whether the path was
     checked, so a run that named `ignore` is not pooled with one that read the path.
     """
+    # Read before the forward, on the same rule the forward reads: a forward that fails can leave an offload hook's
+    # weight in place and move what `model.device` reads, so the record would name a device the check did not run on
+    # (issue #601).
+    device = probe_device(model)
     per_module = classify_input_paths(model, names, hidden, mode=mode, verify=verify)
     refused = refuse_input_gain(per_module, mode)
-    device = getattr(model, "device", torch.device("cpu"))
     return {
         "rule": INPUT_GAIN_RULE,
         "mode": mode,
         "mode_named_by": ("the flag the run named" if mode != "auto" else
                           "the default this code puts, named as the default"),
-        "path_check": (f"the one forward the check ran on the device the model holds its parameters on ({device})"
+        "path_check": (f"the one forward the check ran on the first device that holds the model's real data "
+                       f"({device})"
                        if verify else "not read: the run named no check"),
         "per_module": {name: record_view(per_module[name]) for name in sorted(per_module)},
         "refused": {name: refused[name] for name in sorted(refused)},
