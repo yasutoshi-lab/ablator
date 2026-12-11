@@ -355,23 +355,37 @@ def decision_floor(sampling_floor_pp: float | None, noise: dict[str, Any],
             missing.append("the seed spread was not measured")
         return sampling_floor_pp, "sampling floor only; " + ", ".join(missing)
 
+    def in_pp(side: dict[str, Any], kind: str) -> bool:
+        # The noise floor is always read as a count of disagreeing items, so it is named in percentage points. A seed
+        # record that names no unit is read as a rate, as `difference_decision` reads it (issue #593).
+        return kind == "noise" or side.get("units", "percentage points") == "percentage points"
+
     def width(side: dict[str, Any], kind: str) -> float:
         # The decision reads the unrounded floor; the rounded field is what older records carry (issue #68,
         # PR #80 review round 3). The seed side is stored the same way (issue #73).
-        if kind == "seed" and side.get("units") != "percentage points":
+        if not in_pp(side, kind):
             return side.get("seed_sd_full", side.get("seed_sd"))
         return side.get("noise_floor_full_pp", side.get("seed_sd_full_pp",
                                                         side.get("noise_floor_pp", side.get("seed_sd_pp"))))
 
     if sampling_floor_pp is None:
-        widest, which = max(sides, key=lambda pair: width(pair[0], pair[1]))
-        return width(widest, which), (f"the {'measured noise floor' if which == 'noise' else 'measured seed spread'}; "
-                                      "the sampling floor was not named")
+        # A side in percentage points and a side in the metric's own units are not widths the record can put against
+        # each other, so the side kept in another unit is left out whenever a side in percentage points is there; a
+        # seed spread that is the only side is the floor in its own units (issue #593).
+        in_points = [pair for pair in sides if in_pp(*pair)]
+        candidates = in_points or sides
+        widest, which = max(candidates, key=lambda pair: width(pair[0], pair[1]))
+        reason = (f"the {'measured noise floor' if which == 'noise' else 'measured seed spread'}; "
+                  "the sampling floor was not named")
+        if in_points and len(in_points) < len(sides):
+            reason += (f"; the measured seed spread is in {seed.get('units')}, so the record cannot compare it with "
+                       "a floor read in percentage points")
+        return width(widest, which), reason
 
     # The sampling bound is named in percentage points, so a side the record wrote in the metric's own units is
     # not a width the record can compare with it (issue #73, PR #103 review round 1). The noise floor is always
     # read as a count of disagreeing items, so it is named in percentage points.
-    comparable = [pair for pair in sides if pair[1] == "noise" or pair[0].get("units") == "percentage points"]
+    comparable = [pair for pair in sides if in_pp(*pair)]
     if not comparable:
         return sampling_floor_pp, (f"sampling floor only; the measured seed spread is in {seed.get('units')}, "
                                    "so the record cannot compare it with a floor read in percentage points")
