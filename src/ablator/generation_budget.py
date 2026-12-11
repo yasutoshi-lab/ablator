@@ -186,8 +186,12 @@ def positions_fixed(model) -> bool:
     each position as it goes, so it runs past the number its config names: that is not refused (review round 6).
     """
     config = getattr(model, "config", None)
-    return not any(getattr(config, name, None) is not None for name in ("rope_theta", "rope_parameters",
-                                                                         "rope_scaling"))
+    # GPT-NeoX and its kin name the rotation `rotary_emb_base` / `rotary_pct`, and some configs name the kind of
+    # position they read (review round 17).
+    if getattr(config, "position_embedding_type", None) in ("rotary", "rope"):
+        return False
+    return not any(getattr(config, name, None) is not None for name in (
+        "rope_theta", "rope_parameters", "rope_scaling", "rotary_emb_base", "rotary_pct", "rotary_dim"))
 
 
 def default_does_not_fit(budget: int, model, tokenizer, prompts: list[str]) -> str | None:

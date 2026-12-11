@@ -196,7 +196,7 @@ def test_a_template_that_renders_only_with_the_prompt_is_read_on_that_rendering(
 
 
 def test_a_probe_whose_capped_generations_had_begun_their_answer_is_not_read_again(tiny_model_and_tokenizer,
-                                                                                     tmp_path, monkeypatch):
+                                                                                     tmp_path, monkeypatch, capsys):
     """A probe that cut no answer before it began and saw no marker anywhere is not read again (review rounds 14
     and 16)."""
     from ablator import cli
@@ -217,5 +217,20 @@ def test_a_probe_whose_capped_generations_had_begun_their_answer_is_not_read_aga
     assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                      "--heldout-pool", "pool_seed40_en", "--max-new-tokens", "8"]) == 0
     assert len(caps) == 1
+    # The reading is named as one that can miss a marker past the cap (review round 17).
+    assert "not read again" in capsys.readouterr().err
     recorded = manifest_mod.load(run_dir)["contrast_set"]["b1_filter"]["budget_probe"]
     assert recorded["remeasure"].startswith("not run")
+
+
+def test_a_rotary_model_named_the_neox_way_is_not_read_as_a_fixed_table():
+    """GPT-NeoX names its rotation `rotary_emb_base` / `rotary_pct` (review round 17)."""
+    from types import SimpleNamespace
+
+    neox = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=2048, rotary_emb_base=10000,
+                                                  rotary_pct=0.25))
+    assert gb.positions_fixed(neox) is False
+    named = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=2048, position_embedding_type="rotary"))
+    assert gb.positions_fixed(named) is False
+    table = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1024))
+    assert gb.positions_fixed(table) is True

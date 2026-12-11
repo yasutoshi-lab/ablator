@@ -1240,6 +1240,12 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # began, is read again: a marker can come after a preamble (review rounds 14 and 16).
             budget_probe["remeasure"] = ("not run: the cap cut no generation before its answer and the probe saw no "
                                          "refusal marker, so a wider cap has nothing it is known to read (issue #611)")
+            # A marker past the cap was not read, so the reading is named as one that can miss it, with the flag
+            # that reads further (review round 17).
+            print(f"WARNING: budget probe not settled under {probe_cap} tokens and not read again: "
+                  f"{budget_probe.get('hit_probe_cap')} generations reached the cap with no refusal marker in what "
+                  "they showed, so a marker past the cap was not read; name --probe-budget-tokens to read further "
+                  "(issue #611)", file=sys.stderr)
         elif not budget_probe.get("settled") and budget_probe.get("hit_probe_cap"):
             # Generations that ran into the cap could not show their marker, so the probe is read once more under a
             # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap
