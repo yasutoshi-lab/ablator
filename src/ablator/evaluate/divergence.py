@@ -168,8 +168,10 @@ def first_token_kl_with_hook(
     # between them, so a KL read through a hook without them is the KL of a different intervention (issue #186).
     gammas: dict[str, dict[int, torch.Tensor | None]] | None = None,
     # The gain the record's classification put for the module the hook reaches, so the KL is read on the same
-    # projection the recorded edit ran (issue #508). Nothing here runs the formula issue #144 wrote.
+    # projection the recorded edit ran (issue #508). The gain is read only on the input side, so it comes with the
+    # side the hook runs on and the strength the input side reads (issue #599).
     input_gains: dict | None = None, input_gain_by_name: dict | None = None,
+    targets: str = "out", input_alpha: float | None = None,
 ) -> float:
     """first-token KL of a hook-ablated model vs. the base model (layer selection)."""
     device = device or real_device(model)
@@ -185,13 +187,15 @@ def first_token_kl_with_hook(
         base_logits_all.append(_last_position_logits(model, inputs, device))
 
     # Hooked pass.
-    from ..hooks import AblationHook
+    from ..hooks import AblationHook, single_layer_input_side
 
-    # The gains the function is handed have to reach the hook, or the KL is read on a hook that runs the formula
-    # issue #144 wrote while the record names the path the classification read (issue #508).
+    # The gains the function is handed reach the hook with the side that reads them: a hook on the output side alone
+    # reads no gain, so a gain handed without the input side is refused rather than read as the output side's KL
+    # (issue #508, issue #599).
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
                         moe_experts=moe_experts,
-                        input_gains=input_gains, input_gain_by_name=input_gain_by_name).attach()
+                        input_gains=input_gains, input_gain_by_name=input_gain_by_name,
+                        **single_layer_input_side(layer, targets, input_alpha, input_gains)).attach()
     try:
         for start in range(0, len(prompt_set.prompts), batch_size):
             batch = prompt_set.prompts[start : start + batch_size]
