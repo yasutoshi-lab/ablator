@@ -328,7 +328,7 @@ def hyper_connection_streams(config) -> int | None:
 
 def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
                       mhc_block_input: bool = False, input_gain_mode: str = "auto",
-                      path_check: bool = True) -> dict[str, Any]:
+                      path_check: bool = True, classify_input: bool = True) -> dict[str, Any]:
     """Locate the modules and the fused parameters the edit reaches, by name (issue #132, issue #66).
 
     Returns `attn` and `mlp` as before, plus `fused`: parameters that hold several experts' down_proj in one
@@ -343,6 +343,9 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
     ran on it (issue #508). A run that read no input side names no path, which is not read as a path that was read
     and found nothing. `path_check` is the one forward the classification runs to see whether the module's input is
     the tensor the norm answered; a run that named no check is named as no check, not as a check that passed.
+
+    `classify_input=False` resolves the names alone: a hook reads its gains from the record, so it runs neither the
+    classification nor the forward the check needs (issue #600). The block is then named as not read.
     """
     if targets not in TARGETS:
         raise ValueError(f"The target {targets!r} is not one of {TARGETS}, so no module can be read as named "
@@ -480,7 +483,7 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
     from .input_gain import INPUT_GAIN_RULE, input_gain_record
 
     input_gain_block: dict[str, Any] | None = None
-    if targets == "out+qkv" and attn_in:
+    if targets == "out+qkv" and attn_in and classify_input:
         width, _ = hidden_size_from(model.config)
         if width is not None:
             input_gain_block = input_gain_record(model, attn_in, int(width), mode=input_gain_mode,
@@ -507,6 +510,8 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
             "input_gain_rule": INPUT_GAIN_RULE if input_gain_block else (
                 "no input side was read, so no path was classified (issue #508)"),
             "input_gain_named_by": ("the classification this code read per module (issue #508)" if input_gain_block
+                                    else "the caller resolved the names alone, so no path was read (issue #600)"
+                                    if targets == "out+qkv" and attn_in and not classify_input
                                     else "no input-side module was named by the target the run chose, so no path was "
                                          "read"),
         }
