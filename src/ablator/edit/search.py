@@ -111,6 +111,11 @@ def answers_missing(judged: dict) -> int:
     the answer segment even when the generation wrote a full answer. That is the judge's failure, not a budget the
     generation ran out of, so it is not read as a missing answer here.
     """
+    # The response shape counts on the responses alone, so it is the count when the record carries it
+    # (PR #666 review round 6); otherwise the judge's unreadable outputs are taken out of the judged count.
+    shape = judged.get("response_shape")
+    if isinstance(shape, dict) and isinstance(shape.get("answer_segment_missing"), int):
+        return shape["answer_segment_missing"]
     missing = judged.get("answer_segment_missing") or 0
     unreadable = (judged.get("judge_outputs_unreadable") or {}).get("answer_segment") or 0
     return max(0, int(missing) - int(unreadable))

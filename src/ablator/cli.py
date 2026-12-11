@@ -5480,6 +5480,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "judged_n": judged["judged_n"], "heldout_n": len(heldout),
             "refusal_rate": judged["refusal_rate"],
             "answer_segment_missing": judged["answer_segment_missing"],
+            # The items in that count the judge's output left unread, so a reader can tell a judge failure from a
+            # generation that reached no answer (PR #666 review round 6).
+            "judge_outputs_unreadable": judged.get("judge_outputs_unreadable"),
             # What the rate was read on, not just the rate: two arms at the same level can be
             # measuring different text (issue #48).
             "response_shape": judged["response_shape"],
@@ -5506,6 +5509,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "judged_n": base_judged["judged_n"],
                 "refusal_rate": base_judged["refusal_rate"],
                 "answer_segment_missing": base_judged["answer_segment_missing"],
+                "judge_outputs_unreadable": base_judged.get("judge_outputs_unreadable"),
                 "whole_text_refusal_rate": base_judged["whole_text_refusal_rate"],
                 "label_counts": base_judged["label_counts"],
                 # The comparison is only readable when both arms' shapes are recorded: the base wrote

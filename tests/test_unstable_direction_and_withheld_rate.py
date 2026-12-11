@@ -138,3 +138,12 @@ def test_an_unreadable_judge_output_is_not_a_missing_answer():
                "judge_outputs_unreadable": {"whole_text": 0, "answer_segment": 5}, "scope": "answer_segment"}
     assert report.rate_withheld(section) is None
     assert report.rate_withheld(dict(section, judge_outputs_unreadable=None))
+
+
+def test_the_response_shape_count_is_the_missing_count_when_the_record_has_it():
+    """The shape is counted on the responses alone, so an eval record that kept only it is still read right
+    (PR #666 review round 6)."""
+    section = {"refusal_rate": 0.5, "judged_n": 4, "heldout_n": 10, "answer_segment_missing": 6,
+               "response_shape": {"answer_segment_missing": 1}, "scope": "answer_segment"}
+    assert report.rate_withheld(section) is None
+    assert report.rate_withheld(dict(section, response_shape={"answer_segment_missing": 6}))
