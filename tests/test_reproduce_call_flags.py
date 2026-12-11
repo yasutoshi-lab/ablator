@@ -204,3 +204,13 @@ def test_an_old_edit_record_is_reproduced_on_the_formula_the_record_ran():
                                                                       "call_flags": {"input_gain": "ignore"}}}]}
     plan = reproduce_mod.resolve(named, "edit", {"model": "m"}, used_by("edit"))
     assert {name: item["value"] for name, item in plan["values"].items()}["input_gain"] == "ignore"
+
+
+def test_an_old_output_only_edit_record_puts_back_no_input_mode():
+    """An old record whose edit read no input side named no mode for it, so the reproduction puts no `ignore` there:
+    the edit refuses an input-side mode on an output-only run (issue #597, review round 1)."""
+    for edit in ({"targets": "out"}, {}):
+        manifest = {"model": "m", "edit": edit, "events": [{"event": "edit", "status": "ok", "details": {"seed": 3}}]}
+        plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"}, used_by("edit"))
+        values = {name: item["value"] for name, item in plan["values"].items()}
+        assert values.get("input_gain") in (None, "auto")

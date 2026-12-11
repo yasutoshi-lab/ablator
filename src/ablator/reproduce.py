@@ -224,6 +224,10 @@ def legacy_edit_field(manifest: dict[str, Any], details: dict[str, Any], field: 
         # A record made before issue #508 ran the formula issue #144 wrote, which reads no gain: the record put no
         # rule version, so the reproduction reads `ignore` there instead of this code's `auto` default. A record that
         # put the rule keeps the mode it named (issue #508, review round 9).
+        # A record whose edit read no input side named no mode for it: putting `ignore` back there would hand an
+        # output-only edit a flag it refuses (issue #597, review round 1).
+        if (block.get("targets") or "out") != "out+qkv":
+            return None, "the edit block's targets: the record edited no input side, so it named no mode", "default"
         if not block.get("input_gain_rule"):
             return "ignore", ("the record carries no input-gain rule, so the run wrote the formula issue #144 wrote"), "input"
         return None
