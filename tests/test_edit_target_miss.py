@@ -30,12 +30,15 @@ def test_a_missed_target_fails_without_saving(tiny_model_and_tokenizer, tmp_path
     assert "TARGET NOT REACHED" in err and "REFUSED" in err
     assert not (run_dir / "artifacts").exists()
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
-    assert manifest["edit"]["refusal_target_reached"] is False
-    event = [e for e in manifest["events"] if e["event"] == "edit"][-1]["details"]
-    assert event["target_miss"]["rule"] == "refuse"
+    # A refused edit is not one the run applied, so it writes no block eval or export could rebuild it from, and its
+    # event is not read as applied (review round 3).
+    assert "edit" not in manifest
+    entry = [e for e in manifest["events"] if e["event"] == "edit"][-1]
+    assert entry["status"] == "refused"
+    event = entry["details"]
+    assert event["target_miss"]["rule"] == "refuse" and event["refusal_target_reached"] is False
     # The scope is carried on the event, so a card read from it names it (review round 1).
     assert event["moe_experts"] == "shared" and event["routed_experts_left_out"] == 0
-    assert dict(hub_card.settings_rows(manifest, None))["refusal_target_reached"] == "False"
 
 
 def test_a_missed_target_is_saved_when_the_call_names_it(tiny_model_and_tokenizer, tmp_path):
@@ -43,6 +46,8 @@ def test_a_missed_target_is_saved_when_the_call_names_it(tiny_model_and_tokenize
     common = _extract(tiny_model_and_tokenizer, run_dir)
     assert _edit(common, "--target-miss", "save") == 0
     assert (run_dir / "artifacts").is_dir()
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    assert dict(hub_card.settings_rows(manifest, None))["refusal_target_reached"] == "False"
 
 
 def test_the_next_steps_name_the_ceiling_and_the_routed_experts():
@@ -62,10 +67,13 @@ def test_a_refused_save_names_the_earlier_artifact_it_left(tiny_model_and_tokeni
     run_dir = tmp_path / "run"
     common = _extract(tiny_model_and_tokenizer, run_dir)
     assert _edit(common, "--target-miss", "save") == 0
+    saved_block = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]
     assert _edit(common) == 3
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     event = [e for e in manifest["events"] if e["event"] == "edit"][-1]["details"]
     assert event["artifact_left_from_an_earlier_call"]
+    # The block stays the saved edit's (review round 3).
+    assert manifest["edit"] == saved_block
 
 
 def test_a_later_intervention_leaves_the_target_unread():

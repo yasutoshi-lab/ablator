@@ -3194,6 +3194,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
     target_miss = target_miss_reading(result, args, experts, wrote_after)
     # A refused save writes nothing, so it is read as an edit that did not save (review round 1).
     refused_save = target_miss["reached"] is not True and args.target_miss == "refuse"
+    # A refused edit is not an edit the run applied, so the block an earlier edit wrote stays in place and eval or
+    # export does not rebuild this one from it (review round 3).
+    prior_edit_block = manifest.get("edit")
 
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
@@ -3433,8 +3436,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
                      else None)
     if artifact_left:
         print(f"WARNING: {artifact_left} (issue #386)", file=sys.stderr)
+    if refused_save:
+        if prior_edit_block is None:
+            manifest.pop("edit", None)
+        else:
+            manifest["edit"] = prior_edit_block
     manifest_mod.append_event(
-        run_dir, manifest, "edit", arm=args.arm, seed=args.seed,
+        run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
         # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
