@@ -36,6 +36,8 @@ Phase selection (names or numbers; --only cannot be combined with --until or --f
 
 Setup and environment check:
   --setup <core|dev>        core (default): the tool alone. dev: dev + graph output extras
+  --with-capability         also install the capability harnesses: lm-eval into .venv, evalscope and harbor as
+                            uv tools of their own (issue #617)
   --torch-backend <value>   how uv picks the torch build (auto, cpu, cu128, rocm6.4, ...)
   --check-only              environment check only, then stop
   --setup-only              environment check and setup, then stop. <MODEL> may be omitted
@@ -86,6 +88,8 @@ ONLY=""
 DRY_RUN=0
 CHECK_ONLY=0
 SETUP_ONLY=0
+WITH_CAPABILITY=0
+ORIGINAL_PATH="$PATH"
 STOP_ON_EVAL_FAIL=0
 declare -A EXTRA=()
 
@@ -118,6 +122,7 @@ while [ "$#" -gt 0 ]; do
     --torch-backend) need_value "$@"; TORCH_BACKEND="$2"; shift 2 ;;
     --check-only) CHECK_ONLY=1; shift ;;
     --setup-only) SETUP_ONLY=1; shift ;;
+    --with-capability) WITH_CAPABILITY=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --stop-on-eval-fail) STOP_ON_EVAL_FAIL=1; shift ;;
     --run-dir) need_value "$@"; RUN_DIR="$2"; RUN_DIR_GIVEN=1; shift 2 ;;
@@ -283,12 +288,20 @@ fi
 install_for_core="uv pip install --python .venv -e ."
 install_for_dev="uv pip install --python .venv -e \".[dev,report]\""
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
+# lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed the way torch is, not
+# as a locked extra: one resolution for every extra would move the pins the report and dev extras read. evalscope and
+# harbor run as commands on PATH, so each goes in a uv tool environment of its own, where their dependencies do not
+# meet this venv's; the record reads their version from the command it launched (issue #617).
+capability_installs=("uv pip install --python .venv lm-eval" "uv tool install evalscope" "uv tool install harbor")
 
 echo "== setup (mode ${SETUP}, torch backend ${TORCH_BACKEND}) =="
 if [ "$DRY_RUN" = 1 ]; then
   echo "would run: [ -d .venv ] || uv venv .venv"
   echo "would run: ${torch_install}"
   echo "would run: $([ "$SETUP" = dev ] && echo "$install_for_dev" || echo "$install_for_core")"
+  if [ "$WITH_CAPABILITY" = 1 ]; then
+    for c in "${capability_installs[@]}"; do echo "would run: $c"; done
+  fi
   [ -n "$MAX_MEMORY" ] && echo "would set: ABULATOR_MAX_MEMORY=$(printf '%q' "$MAX_MEMORY")"
 else
   if [ ! -d "$REPO_DIR/.venv" ]; then
@@ -302,6 +315,24 @@ else
     (cd "$REPO_DIR" && uv pip install --python .venv -e ".[dev,report]") || die "setup failed: dev + report extras"
   else
     (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
+  fi
+  if [ "$WITH_CAPABILITY" = 1 ]; then
+    (cd "$REPO_DIR" && uv pip install --python .venv lm-eval) || die "setup failed: lm-eval"
+    uv tool install evalscope || die "setup failed: evalscope as a uv tool"
+    uv tool install harbor || die "setup failed: harbor as a uv tool"
+    # The tools are launched by name, so the directory uv put them in goes first on PATH for this run, and the run
+    # stops when the name still resolves elsewhere: an older copy on PATH would be launched and its version recorded
+    # (review round 1).
+    tool_bin="$(uv tool dir --bin)" || die "setup failed: uv tool dir --bin"
+    export PATH="${tool_bin}:${PATH}"
+    for c in evalscope harbor; do
+      [ "$(command -v "$c")" = "${tool_bin}/${c}" ] \
+        || die "setup failed: ${c} resolves to '$(command -v "$c")', not ${tool_bin}/${c}"
+    done
+    case ":${ORIGINAL_PATH}:" in
+      *":${tool_bin}:"*) ;;
+      *) echo "note: ${tool_bin} is not on PATH outside this run; add it (uv tool update-shell) so a later ablator call finds evalscope and harbor" ;;
+    esac
   fi
 fi
 

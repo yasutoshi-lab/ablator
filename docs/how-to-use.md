@@ -15,6 +15,7 @@ READMEの使い方をより詳細にしたものです。
 実施済のインストール作業等はスキップする仕様になっています。
 
 - `--setup`: `core`（既定）は本体だけを入れる。`dev` は pytest と matplotlib もインストールする。
+- `--with-capability`: 能力評価のハーネスも入れる。lm-eval は `.venv` に、evalscope と harbor は依存がぶつからないよう `uv tool install` で別の環境に入れる。record に残すバージョンは、起動したコマンドから読む。
 - `--torch-backend`: torch のビルドを選ぶ。既定の `auto` は GPU とドライバを見て選択します。`cpu`・`cu128`・`rocm6.4` などで上書きが可能です。
 - `--dry-run`: 環境確認だけ行い、実行するコマンド行を表示します。
 

@@ -12,6 +12,7 @@ import importlib
 import json
 import math
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -47,12 +48,46 @@ DEFAULT_TASKS = [
 SMOKE_TASKS = ["gsm8k", "ifeval"]
 
 
+# The harnesses launched as a command on PATH, not as a module of this Python. They are often installed in an
+# environment of their own (`uv tool install`) to keep their dependencies apart, where an import from this process
+# finds nothing (issue #617).
+COMMAND_HARNESSES = ("evalscope", "harbor")
+
+
+def command_version(command: str) -> dict[str, Any]:
+    """The version a harness launched from PATH answers, with the absolute path launched and where the version was
+    read from (issue #617).
+
+    A command that is not on PATH could not be launched, so it is named as not installed. A command that is there but
+    names no version is named as unknown with the reason, rather than as not installed.
+    """
+    path = shutil.which(command)
+    if path is None:
+        return {"version": "not-installed", "command": None,
+                "read_from": f"no `{command}` on PATH, so the run could not launch it"}
+    try:
+        proc = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"version": "unknown", "command": path,
+                "read_from": f"`{path} --version` did not answer ({type(exc).__name__})"}
+    text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    match = re.search(r"\d+(?:\.\d+)+[\w.+-]*", text)
+    if proc.returncode != 0 or match is None:
+        return {"version": "unknown", "command": path,
+                "read_from": f"`{path} --version` exited {proc.returncode} and named no version"}
+    return {"version": match.group(0), "command": path, "read_from": f"`{path} --version`"}
+
+
 def harness_version(harness: str) -> str:
     """The version of the harness the run launched, as this environment has it installed.
 
     The harness is not a dependency of ablator, so a run that cannot import it says so in the record instead of
-    reading as an evaluation that happened (docs/evaluation.md 4.3, issue #92).
+    reading as an evaluation that happened (docs/evaluation.md 4.3, issue #92). A harness launched as a command on
+    PATH is read from that command, since it may live in an environment this process cannot import from
+    (issue #617).
     """
+    if harness in COMMAND_HARNESSES:
+        return command_version(harness)["version"]
     try:
         module = importlib.import_module(harness)
     except ImportError:
@@ -541,9 +576,14 @@ def run_agentic(
         # its own to hand the model (issue #91).
         budget = ((agent_kwargs or {}).get("max_tokens") if runner == "harbor"
                   else evalscope_generation_config(gen_kwargs).get("max_tokens"))
+        # The version is read from the command the run launched, with its absolute path, so a harness installed
+        # in an environment of its own is not recorded as not installed (issue #617).
+        launched = command_version(runner)
         result.update({
             "harness": runner,
-            "harness_version": harness_version(runner),
+            "harness_version": launched["version"],
+            "harness_command": launched["command"],
+            "harness_version_read_from": launched["read_from"],
             "model_id": model_name,
             "judge": judge,
             "judge_version": judge_version(judge),
