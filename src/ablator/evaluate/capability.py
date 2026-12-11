@@ -439,6 +439,9 @@ def run_agentic(
     are part of the measurement: a run that names neither names no way the number could have been produced.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
+    # No task named is the same as an empty list: each runner then reads its default benchmark, as the bfcl and tau2
+    # branches already did (issue #592).
+    tasks = list(tasks or [])
     if runner in ("evalscope", "harbor"):
         benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
         # Harbor reads one dataset per job, and the dataset it reads is the Terminal-Bench one this record names. A
