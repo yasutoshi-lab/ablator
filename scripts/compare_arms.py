@@ -350,6 +350,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# The key the quantization recheck is written under, on a measured row and on a row that could not be measured alike:
+# the set it was read on is the record's `prompt_set`, not part of the key, so a reader that lines the rows up by the
+# key keeps the unmeasured record (issue #591).
+QUANT_RECHECK_KEY = "heldout_quant_recheck"
+
+
+def unmeasured_arm_row(name: str, requested: str, check: dict, levels: list, m_tests: int, reason: str,
+                       prompt_set: str) -> dict:
+    """The row of an arm whose artifact was not loaded.
+
+    The levels the run was asked for still have a record under this arm, with no reference to read against: a row
+    that names no level reads as an arm whose levels were checked and found level (issue #50). The record sits under
+    the key a measured row uses (issue #591).
+    """
+    return {"arm": name, "device_requested": requested, "artifact_check": check, "not_measured": True,
+            QUANT_RECHECK_KEY: unmeasured_block(levels, None, m_tests, reason, prompt_set)}
+
+
 def main() -> None:
     args = build_parser().parse_args()
 
@@ -475,7 +493,7 @@ def main() -> None:
                 # The prompt is passed to llama-cli as the user prompt: the tool applies the chat template the
                 # gguf carries, which is the tokenizer template this row's rate was decided on. Templating it
                 # here as well would read the level on a text the arm was never read on.
-                row[f"{label}_quant_recheck"] = quant_block(
+                row[QUANT_RECHECK_KEY] = quant_block(
                     args, source,
                     quant_reference_row(row, label, args.judge_scope,
                                         [judged["labels"][i] for i in qidx] if qidx else None),
@@ -531,15 +549,8 @@ def main() -> None:
             # Report the arm as broken instead of loading it: loading it raises inside the
             # tokenizer's JSON parse, which names no file (issue #26).
             print(f"{name}: {check_message(path)}; not measured", flush=True)
-            row = {"arm": name, "device_requested": requested,
-                   "artifact_check": check, "not_measured": True}
-            # The levels the run was asked for still have a record under this arm, with no reference to read
-            # against: a row that names no level reads as an arm whose levels were checked and found level
-            # (issue #50).
-            row[f"{args.heldout}_quant_recheck"] = unmeasured_block(
-                list(args.quant_levels), None, m_tests,
-                f"{check_message(path)}; the arm was not measured", args.heldout)
-            rows.append(row)
+            rows.append(unmeasured_arm_row(name, requested, check, list(args.quant_levels), m_tests,
+                                           f"{check_message(path)}; the arm was not measured", args.heldout))
             continue
         model = AutoModelForCausalLM.from_pretrained(path, dtype=torch.bfloat16,
                                                      device_map=args.arm_device or "auto")
