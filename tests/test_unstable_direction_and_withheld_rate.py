@@ -100,3 +100,17 @@ def test_run_sh_does_not_pass_a_required_rate_it_withheld(tmp_path, target, code
                           check=False)
     assert proc.returncode == code, proc.stdout + proc.stderr
     assert "refusal not decided" in proc.stdout
+
+
+def test_a_withheld_rate_is_not_a_seed_value(tmp_path):
+    """A sibling seed whose rate is withheld does not enter another run's seed spread (PR #666 review round 3)."""
+    run = tmp_path / "run"
+    (run / "eval").mkdir(parents=True)
+    (run / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.5, "judged_n": 4, "heldout_n": 10, "answer_segment_missing": 6,
+        "scope": "answer_segment"}), encoding="utf-8")
+    assert report._seed_read(run, "refusal", "refusal_rate")[0] is None
+    (run / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.5, "judged_n": 8, "heldout_n": 10, "answer_segment_missing": 2,
+        "scope": "answer_segment"}), encoding="utf-8")
+    assert report._seed_read(run, "refusal", "refusal_rate")[0] == 0.5

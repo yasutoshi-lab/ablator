@@ -119,6 +119,10 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     value = side.get(metric_key)
     if value is None and edited_side and key in EDITED_READING_KEY and side:
         value = side.get(_rate_key(side) or "")
+    if value is not None and rate_withheld(side):
+        # A rate this run withholds is not a seed value either: it describes the prompts answered quickly, so it
+        # would move another run's spread and decision (PR #666 review round 3).
+        value = None
     return (float(value) if value is not None else None), seed_conditions(manifest, data, side)
 
 

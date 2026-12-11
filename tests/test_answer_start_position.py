@@ -27,6 +27,10 @@ def test_the_continuation_ends_at_the_closing_tag():
     # The answer begins after the last closing tag, as the judge reads it (PR #666 review round 1).
     assert (probe.answer_start_continuation(_Template(True), rendered, "<think>a</think>b</think>No.")
             == "a</think>b</think>")
+    # A generation that stopped at the closing tag, or wrote only whitespace after it, has no answer the judge reads
+    # (PR #666 review round 3).
+    assert probe.answer_start_continuation(_Template(True), rendered, "<think>plan.</think>\n ") is None
+    assert probe.answer_start_continuation(_Template(False), "x", "   ") is None
     # A block that never closed reached no answer.
     assert probe.answer_start_continuation(_Template(True), rendered, "<think>still thinking") is None
     assert probe.answer_start_continuation(_Template(False), "x", "<think>still") is None

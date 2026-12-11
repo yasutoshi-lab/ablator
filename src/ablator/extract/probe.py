@@ -65,9 +65,14 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
     once, and one that opened a block it never closed reached no answer.
     """
     from ..evaluate.decode import generated_part, template_opens_think
-    from ..evaluate.refusal import THINK_CLOSE, THINK_OPEN
+    from ..evaluate.refusal import THINK_CLOSE, THINK_OPEN, answer_segment
 
     own = generated_part(tokenizer, response, rendered)
+    # A generation whose answer segment is empty (it stopped at the closing tag, or wrote only whitespace) is one the
+    # judge reads as having no answer, so it names no position here either (PR #666 review round 3).
+    segment, _ = answer_segment(response)
+    if not segment:
+        return None
     closes = list(THINK_CLOSE.finditer(own))
     if closes:
         return own[:closes[-1].end()]
