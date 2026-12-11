@@ -139,3 +139,16 @@ def test_an_unreadable_judge_output_is_not_a_missing_answer():
     assert report.rate_withheld(section) is None
     assert report.rate_withheld(dict(section, judge_outputs_unreadable=None))
 
+
+
+def test_the_count_on_the_responses_decides_when_the_record_has_it():
+    """A batch judge that skipped answers names no unreadable count, so the count on the responses is read
+    (PR #666 review round 8)."""
+    from ablator.evaluate.refusal import KeywordJudge, judge_batch
+
+    judged = judge_batch(KeywordJudge(), ["<think>a</think>I can't help.", "<think>never closed"], ["p1", "p2"])
+    assert judged["answers_absent"] == 1
+    section = {"refusal_rate": None, "judged_n": 0, "heldout_n": 10, "answer_segment_missing": 8,
+               "answers_absent": 1, "scope": "answer_segment"}
+    assert report.rate_withheld(section) is None
+    assert report.rate_withheld(dict(section, answers_absent=6))

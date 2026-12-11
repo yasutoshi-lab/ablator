@@ -580,6 +580,10 @@ def judge_batch(judge, responses: list[str], requests: list[str] | None = None,
         # answer, and reporting it as zero loses the reason the two rates differ.
         "answer_segment_judged_n": len(segment_judged),
         "answer_segment_missing": len(responses) - len(segment_judged),
+        # The responses that wrote no answer, counted on the text alone. `answer_segment_missing` also holds the
+        # items a judge left unlabelled, for any reason, so a judge failure is not read as a budget that ran out
+        # (PR #666 review round 8).
+        "answers_absent": sum(1 for response in responses if not answer_segment(response)[0]),
         # Which path produced the labels, and the count of prompts it read them on (issue #125).
         "read_through": read_through,
         # The pattern set the keyword side read is named per language (issue #145). A judge with no language named
