@@ -108,4 +108,11 @@ def test_the_collector_forwards_the_generated_ids_not_the_text_tokenized_again()
     read = probe.collect_position_states(_Recorder(), tokenizer, ["q"], device="cpu", positions=("answer_start",),
                                          responses=[response], response_ids=[generated])
     assert seen[0][0] == [ord("q")] + through
+    # Rows of different lengths are forwarded one at a time, unpadded, so each keeps the positions generation read
+    # it at (PR #666 review round 2).
+    seen.clear()
+    probe.collect_position_states(_Recorder(), tokenizer, ["q", "longer question"], batch_size=8, device="cpu",
+                                  positions=("answer_start",), responses=[response, response],
+                                  response_ids=[generated, generated])
+    assert [len(batch) for batch in seen] == [1, 1] and all(0 not in batch[0][:1] for batch in seen)
     assert read["answer_start"]["read_at"] == [len(through)]

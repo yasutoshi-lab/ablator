@@ -2,6 +2,9 @@
 a rate read on less than half the set, the rest cut before their answer, neither passes nor fails. No model is
 loaded for the rules; the edit test runs the tiny fixture with the extraction's record set to an unstable one."""
 
+import json
+
+import pytest
 import yaml
 
 from ablator import cli, report
@@ -70,3 +73,30 @@ def test_the_target_reading_names_a_withheld_rate():
     chosen = {"refusal_rate": None, "kl": 0.01, "refusal_rate_withheld": "5 of 9 generations reached no answer"}
     reading = cli.target_miss_reading({"chosen": chosen, "binding": "ceiling"}, args, {})
     assert reading["reached"] is None and reading["read_as"].startswith("5 of 9")
+
+
+@pytest.mark.parametrize("target,code", [(0.05, 1), (None, 0)])
+def test_run_sh_does_not_pass_a_required_rate_it_withheld(tmp_path, target, code):
+    """A withheld rate is not a pass: a section the run's criteria require stops `--stop-on-eval-fail`, and one no
+    criterion names does not (PR #666 review round 2)."""
+    import re
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parent.parent
+    body = (repo / "run.sh").read_text(encoding="utf-8")
+    body = body[body.index("read_eval_decision() {"):]
+    script = re.search(r"<<'PY'\n(.*?)\nPY\n", body, re.S).group(1)
+
+    run = tmp_path / "run"
+    (run / "eval").mkdir(parents=True)
+    edit = {"refusal_target": target} if target is not None else {}
+    (run / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "edit": edit}), encoding="utf-8")
+    (run / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": None, "judged_n": 4, "heldout_n": 10, "answer_segment_missing": 6,
+        "scope": "answer_segment"}), encoding="utf-8")
+    proc = subprocess.run([sys.executable, "-", str(run)], input=script, text=True, capture_output=True, cwd=repo,
+                          check=False)
+    assert proc.returncode == code, proc.stdout + proc.stderr
+    assert "refusal not decided" in proc.stdout

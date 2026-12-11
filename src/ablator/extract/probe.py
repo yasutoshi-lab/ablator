@@ -324,7 +324,8 @@ def position_indices(tokenizer, prompts: list[str],
 
 
 def _left_padded(tokenizer, rows: list[list[int]], device) -> dict[str, torch.Tensor]:
-    """Rows of ids left-padded the way the batch call pads a rendered batch (PR #666 review round 1)."""
+    """Rows of ids left-padded the way the batch call pads a rendered batch (PR #666 review round 1). The answer_start
+    path hands one row at a time, so nothing is padded there (PR #666 review round 2)."""
     from ..generation import pad_id_for
 
     pad = pad_id_for(tokenizer)
@@ -384,6 +385,10 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
             prompt_ids = list(tokenize_rendered(tokenizer, text)["input_ids"])
             through = ids_through(tokenizer, list(ids), len(cont)) if cont else []
             rows_by_ids.append(prompt_ids + through)
+        # Each row is forwarded alone, so no padding shifts its positions: generation read each row at the positions
+        # its own mask gave, and a direct forward of a left-padded batch would read a shorter row at positions
+        # moved by the longest row in its batch (PR #666 review round 2).
+        batch_size = 1
     # The text's own token list is what an index is taken on. The batch call's list is what the model read, so the
     # two have to be lined up before any position is read (issue #118).
     text_ids = (rows_by_ids if rows_by_ids is not None
