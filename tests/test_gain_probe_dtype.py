@@ -24,6 +24,12 @@ class StrictRMSNorm(torch.nn.Module):
         return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
 
+class AssertingRMSNorm(StrictRMSNorm):
+    def forward(self, x):
+        assert x.dtype == self.weight.dtype, "the kernel reads its own dtype only"
+        return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+
 class RefusingRMSNorm(StrictRMSNorm):
     def forward(self, x):
         raise RuntimeError("this norm answers no probe")
@@ -68,3 +74,9 @@ def test_a_norm_that_answers_no_probe_is_named_as_not_read():
     assert _applied_rms_gain(norm, norm.weight) is None
     entry = input_gain_record(model, [Q], 16, mode="auto")["per_module"][Q]
     assert entry["applied"] is False
+
+
+def test_a_norm_that_rejects_the_dtype_with_an_assertion_is_read_in_its_own_dtype():
+    norm = AssertingRMSNorm(16).to(torch.bfloat16)
+    gain = _applied_rms_gain(norm, norm.weight)
+    assert gain is not None and torch.allclose(gain, torch.ones(16), atol=1e-2)

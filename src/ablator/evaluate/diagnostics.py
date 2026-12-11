@@ -181,7 +181,8 @@ def _applied_rms_gain(norm, weight: torch.Tensor) -> torch.Tensor | None:
             with torch.no_grad():
                 out = norm(torch.ones(1, weight.shape[0], dtype=dtype, device=weight.device))
             break
-        except (RuntimeError, TypeError, ValueError):
+        except Exception:  # noqa: BLE001 - a norm rejects a probe in any form (an assertion, a kernel error); the
+            # rule `subtracts_the_mean` reads its probe by catches the same (issue #587, review round 1)
             out = None
     if not isinstance(out, torch.Tensor):
         return None
