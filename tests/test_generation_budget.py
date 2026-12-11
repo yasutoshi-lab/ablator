@@ -175,3 +175,19 @@ def test_a_default_that_does_not_fit_a_fixed_table_is_named():
     assert gb.default_does_not_fit(64, fixed, tokenizer, ["a b"]) is None
     rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1024, rope_theta=1e4))
     assert gb.default_does_not_fit(1024, rotary, tokenizer, ["a b"]) is None
+
+
+def test_a_template_that_renders_only_with_the_prompt_is_read_on_that_rendering():
+    """A template that raises without the generation prompt is read on the rendering the generation uses (review
+    round 13)."""
+
+    class _OnlyWithPrompt(_Tokenizer):
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            if not add_generation_prompt:
+                raise ValueError("this template always ends on the assistant turn")
+            return super().apply_chat_template(messages, tokenize, add_generation_prompt)
+
+    opens = _OnlyWithPrompt("{{ '<think>' }}", "<|im_start|>assistant\n<think>\n")
+    assert gb.template_thinks(opens)[0] is True
+    closed = _OnlyWithPrompt("{{ '<think></think>' }}", "<|im_start|>assistant\n<think>\n\n</think>\n")
+    assert gb.template_thinks(closed)[0] is False

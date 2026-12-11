@@ -44,11 +44,21 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
     messages = [{"role": "user", "content": "x"}]
     try:
         with_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        without = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-    except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is not read as thinking
+    except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is read from its tokenizer
+        if holds_think_token(tokenizer):
+            return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer holds the "
+                          "think tag as a token of its own")
         return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
-    if not isinstance(with_prompt, str) or not isinstance(without, str):
+    try:
+        without = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    except Exception:  # noqa: BLE001 -- a template that renders only with the prompt is read on that rendering
+        # The generation reads the rendering that succeeded, so its whole text is read for the prompt's tags; the
+        # user turn is a bare `x` and carries none (review round 13).
+        without = ""
+    if not isinstance(with_prompt, str):
         return False, "the template rendered no text"
+    if not isinstance(without, str):
+        without = ""
     # The tags are read without regard to case, the way the decoder reads them (review round 3).
     added = with_prompt.removeprefix(without).lower()
     template = template.lower() if isinstance(template, str) else template
