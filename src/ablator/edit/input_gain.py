@@ -312,6 +312,9 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
     seen_norm: dict[str, Any] = {}
     seen_layer: dict[str, Any] = {}
     seen_input: dict[str, Any] = {}
+    # The values each side held when it was answered, so a tensor changed in place between the norm and the module is
+    # not read as the norm's answer because it is the same object (issue #586).
+    seen_value: dict[str, Any] = {}
     handles: list[Any] = []
     named: dict[str, str] = {}
     side: dict[str, str] = {}
@@ -330,17 +333,45 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
     def catch_norm(key: str):
         def hook(_m, args, kwargs, output):
             seen_norm[key] = output if isinstance(output, torch.Tensor) else None
+            if isinstance(output, torch.Tensor):
+                seen_value[key] = output.detach().clone()
         return hook
 
     def catch_layer_input(layer_path: str):
         def hook(_m, args, kwargs):
             seen_layer[layer_path] = side_tensor(args, kwargs)
+            if seen_layer[layer_path] is not None:
+                seen_value[f"layer:{layer_path}"] = seen_layer[layer_path].detach().clone()
         return hook
 
-    def catch_input(module_name: str):
-        def hook(_m, args, kwargs):
-            seen_input[module_name] = side_tensor(args, kwargs)
-        return hook
+    class _ForwardRead:
+        """The module's input read at the call to its own `forward` (issue #586, review round 1).
+
+        A pre-hook runs in the order it was registered, so one the check puts can run before a hook that replaces or
+        changes the input, and a hook read after the forward sees what the forward itself did to its argument. The
+        call to `forward` is the one point after every pre-hook and before the module's own body, so the object the
+        module was handed and the values it held are read there. The instance attribute is put back afterwards.
+        """
+
+        def __init__(self, module_name: str, module):
+            self.module = module
+            self.had_own = "forward" in module.__dict__
+            self.own = module.__dict__.get("forward")
+            original = module.forward
+
+            def forward(*args, **kwargs):
+                got = side_tensor(args, kwargs)
+                seen_input[module_name] = got
+                seen_value[f"input:{module_name}"] = got.detach().clone() if got is not None else None
+                return original(*args, **kwargs)
+
+            module.forward = forward
+
+        def remove(self):
+            if self.had_own:
+                self.module.forward = self.own
+            else:
+                del self.module.forward
 
     for module_name, (layer_path, norm_name) in checks.items():
         try:
@@ -356,7 +387,7 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             named[module_name] = f"layer:{layer_path}"
             side[module_name] = f"layer {layer_path} was handed"
             handles.append(layer.register_forward_pre_hook(catch_layer_input(layer_path), with_kwargs=True))
-            handles.append(module.register_forward_pre_hook(catch_input(module_name), with_kwargs=True))
+            handles.append(_ForwardRead(module_name, module))
             continue
         norm = getattr(layer, norm_name, None)
         if norm is None:
@@ -366,7 +397,7 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
         named[module_name] = key
         side[module_name] = f"norm {key} answered"
         handles.append(norm.register_forward_hook(catch_norm(key), with_kwargs=True))
-        handles.append(module.register_forward_pre_hook(catch_input(module_name), with_kwargs=True))
+        handles.append(_ForwardRead(module_name, module))
 
     if handles:
         # The probe is put on the device the model holds its parameters on, so a model resident on a card is not run
@@ -385,7 +416,9 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
             for module_name in named:
                 out[module_name] = (None, reason)
         finally:
-            for handle in handles:
+            # Removed last first: two names that resolve to one module put one forward wrapper over the other, and the
+            # outer one has to go before the inner one is put back (issue #586, review round 2).
+            for handle in reversed(handles):
                 handle.remove()
         for module_name, key in named.items():
             if module_name in out:
@@ -402,11 +435,36 @@ def read_paths_on(model, checks: dict[str, tuple[str, str]]) -> dict[str, tuple[
                 out[module_name] = (None, (f"the {side[module_name]} {int(other.shape[-1])} and the module reads "
                                            f"{int(module_in.shape[-1])}, so the two are not the same axis"))
                 continue
-            matched = bool(other is module_in)
-            out[module_name] = (matched, (f"the one forward the check ran on {device}, and the module's input is "
-                                          f"the same tensor the {side[module_name]}" if matched else
-                                          f"the one forward the check ran on {device}, and the module's input is "
-                                          f"not the tensor the {side[module_name]}"))
+            same_object = other is module_in
+            answered, read = seen_value.get(key), seen_value.get(f"input:{module_name}")
+            # The same object is not the same values: a change made in place between the norm and the module leaves
+            # the object and changes what the module reads, so the values the two sides held are compared too
+            # (issue #586).
+            # Values are compared only for the same object: a different object is already not a direct path, and
+            # the copy of an activation moved to another device between the two sides cannot be compared there
+            # (issue #586, review round 3). One object holds one device, so the copies taken of it share it.
+            if same_object and any(t is not None and t.device.type == "meta" for t in (answered, read)):
+                # A meta tensor holds no values, so the comparison cannot be read; the path is named as not read,
+                # not as one that matched or one that was changed (issue #586, review round 4).
+                out[module_name] = (None, (f"the one forward the check ran on {device} answered the same tensor on "
+                                           f"both sides, but it holds no values (meta), so whether it was changed "
+                                           "in place is not read (issue #586)"))
+                continue
+            same_values = (same_object and answered is not None and read is not None
+                           and answered.shape == read.shape and answered.device == read.device
+                           and bool(torch.equal(answered, read)))
+            matched = bool(same_object and same_values)
+            if matched:
+                reason = (f"the one forward the check ran on {device}, and the module's input is the same tensor the "
+                          f"{side[module_name]}, holding the same values")
+            elif same_object:
+                reason = (f"the one forward the check ran on {device}, and the module's input is the tensor the "
+                          f"{side[module_name]}, but its values were changed in place before the module read them, "
+                          "so the module does not read the norm's answer (issue #586)")
+            else:
+                reason = (f"the one forward the check ran on {device}, and the module's input is not the tensor the "
+                          f"{side[module_name]}")
+            out[module_name] = (matched, reason)
     return out
 
 
