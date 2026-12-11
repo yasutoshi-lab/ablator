@@ -108,3 +108,27 @@ def test_a_probe_that_reached_its_cap_is_read_once_more_under_a_wider_cap(tiny_m
     assert recorded["generation_budget"] == 8 and recorded["generation_budget_named_by"] == "the flag the call named"
     assert recorded["budget_probe"]["remeasured_from"]["probe_max_new_tokens"] == 8
     assert gb.step_budget(None, manifest_mod.load(run_dir), "edit")[0] == 8
+
+
+def test_the_tags_are_read_without_regard_to_case():
+    upper = _Tokenizer("{{ '<THINK>' }}", "<|im_start|>assistant\n<THINK>\n")
+    assert gb.extract_budget(None, upper)[0] == gb.THINKING_BUDGET
+
+
+def test_a_default_is_bounded_by_the_context_beside_the_longest_prompt():
+    from types import SimpleNamespace
+
+    class Tokenizer(_Tokenizer):
+        def __call__(self, text, add_special_tokens=True):
+            return {"input_ids": [0] * len(text.split())}
+
+    thinking = Tokenizer("<think>", " <think>")
+    short = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=512))
+    value, named_by = gb.extract_budget(None, thinking, model=short, prompts=["a b c"])
+    assert value < gb.THINKING_BUDGET and value == 512 - len(thinking.apply_chat_template(
+        [{"content": "a b c"}]).split()) and "bounded" in named_by
+    # A budget the call named is the call's.
+    assert gb.extract_budget(2048, thinking, model=short, prompts=["a b c"])[0] == 2048
+    full = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=3))
+    with pytest.raises(SystemExit, match="issue #611"):
+        gb.extract_budget(None, thinking, model=full, prompts=["a b c d e"])

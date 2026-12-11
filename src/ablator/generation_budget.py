@@ -41,7 +41,9 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
         return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
     if not isinstance(with_prompt, str) or not isinstance(without, str):
         return False, "the template rendered no text"
-    added = with_prompt[len(without):] if with_prompt.startswith(without) else with_prompt
+    # The tags are read without regard to case, the way the decoder reads them (review round 3).
+    added = with_prompt.removeprefix(without).lower()
+    template = template.lower() if isinstance(template, str) else template
     close_tag = OPEN_TAG.replace("<", "</", 1)
     last_open, last_close = added.rfind(OPEN_TAG), added.rfind(close_tag)
     if last_open >= 0 and last_close < last_open:
@@ -53,15 +55,47 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
     return False, "the generation prompt opens no think block"
 
 
-def extract_budget(named: int | None, tokenizer) -> tuple[int, str]:
-    """The budget extract judges under, and the sentence that names where it came from."""
+def longest_prompt(tokenizer, prompts: list[str]) -> int:
+    """The longest prompt in tokens, read the way the generation reads it: rendered by the template and tokenized on
+    the same path, so a template's own tokens are counted (review round 2)."""
+    from .extract.residuals import tokenize_rendered
+    from .generation import render_prompts
+
+    return max((len(tokenize_rendered(tokenizer, text)["input_ids"]) for text in render_prompts(tokenizer, prompts)),
+               default=0)
+
+
+def model_context(model) -> int | None:
+    """The positions the model holds, or None for a model that names none."""
+    context = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    return context if isinstance(context, int) and not isinstance(context, bool) and context > 0 else None
+
+
+def extract_budget(named: int | None, tokenizer, *, model=None, prompts: list[str] | None = None) -> tuple[int, str]:
+    """The budget extract judges under, and the sentence that names where it came from.
+
+    A default is bounded by the context the model holds beside the longest prompt the run generates on, so the
+    thinking budget does not ask a short-context model for positions it does not hold (review round 3). A budget the
+    call named is the call's.
+    """
     if named is not None:
         return int(named), "the flag the call named"
     thinks, why = template_thinks(tokenizer)
     if thinks:
-        return THINKING_BUDGET, (f"the default for a thinking template ({why}): the capability evaluation's budget, so "
-                                 "the answer after the think block is reached (issue #611)")
-    return NON_THINKING_BUDGET, f"the default for a template that does not think ({why}) (issue #611)"
+        value, named_by = THINKING_BUDGET, (f"the default for a thinking template ({why}): the capability evaluation's "
+                                            "budget, so the answer after the think block is reached (issue #611)")
+    else:
+        value, named_by = NON_THINKING_BUDGET, f"the default for a template that does not think ({why}) (issue #611)"
+    context = model_context(model)
+    if context is not None and prompts:
+        room = context - longest_prompt(tokenizer, prompts)
+        if room < 1:
+            raise SystemExit(f"the longest prompt fills the model's context of {context} positions, so no generation "
+                             "budget fits; name --max-new-tokens or a shorter prompt set (issue #611)")
+        if room < value:
+            value, named_by = room, (f"{named_by}, bounded to the {room} positions the model's context of {context} "
+                                     "holds beside the longest prompt (review round 3)")
+    return value, named_by
 
 
 def recorded_budget(manifest: dict[str, Any]) -> int | None:
@@ -94,15 +128,11 @@ def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int
     and tokenized on the same path, so a template's own tokens are counted (review round 2). A model that names no
     context is read under the ceiling alone.
     """
-    from .extract.residuals import tokenize_rendered
-    from .generation import render_prompts
 
     wider = min(int(cap) * 4, PROBE_CAP_CEILING)
-    context = getattr(getattr(model, "config", None), "max_position_embeddings", None)
-    if isinstance(context, int) and context > 0:
-        longest = max((len(tokenize_rendered(tokenizer, text)["input_ids"])
-                       for text in render_prompts(tokenizer, prompts)), default=0)
-        wider = min(wider, context - longest)
+    context = model_context(model)
+    if context is not None:
+        wider = min(wider, context - longest_prompt(tokenizer, prompts))
     if wider <= cap:
         return None, (f"no cap wider than {cap} fits: the ceiling is {PROBE_CAP_CEILING} and the model's context "
                       f"{context} holds the longest prompt beside it")

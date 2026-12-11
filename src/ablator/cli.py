@@ -1110,10 +1110,6 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # recorded, not the branch head as it stands now (issue #413).
     extract_base, extract_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
     model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
-    # The budget the filter and the selection judge under is decided from the template when the call names none,
-    # so a thinking model's generations reach the answer after its think block (issue #611).
-    args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
-    print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
     # A model that keeps several residual streams hands `output_hidden_states` a row whose stream the family decides,
     # so a direction estimated on it names no stream. The edit refuses such a model for the same reason, and the
     # extract is refused here, before a layer is chosen or a prompt is run, so no direction is written that the edit
@@ -1162,6 +1158,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if take > 0:
             selection_reserve = list(harmful_heldout[-take:])
             harmful_heldout = list(harmful_heldout[:-take])
+
+    # The budget the filter and the selection judge under is decided from the template when the call names none,
+    # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
+    # batch size, which is searched under it, and bounded by the context the model holds beside the longest prompt
+    # the run generates on (review round 3).
+    args.max_new_tokens, budget_named_by = generation_budget.extract_budget(
+        args.max_new_tokens, tokenizer, model=model,
+        prompts=list(harmful_contrast) + list(harmful_heldout) + list(selection_reserve))
+    print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
 
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the
     # whole batch while a forward-only call holds the activations for one pass, so the same size answers
