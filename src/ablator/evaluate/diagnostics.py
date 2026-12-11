@@ -171,8 +171,20 @@ def _applied_rms_gain(norm, weight: torch.Tensor) -> torch.Tensor | None:
                 if isinstance(getattr(norm, name, None), (int, float))), None)
     if eps is None or weight.device.type == "meta" or weight.dim() != 1:
         return None
-    with torch.no_grad():
-        out = norm(torch.ones(1, weight.shape[0], dtype=torch.float32, device=weight.device))
+    # The probe is read in float32 first, which keeps the gain the standard norms answer at full precision. A norm
+    # that requires its own weight's dtype (a fused kernel, a remote-code norm) rejects that probe, so it is read
+    # again in the weight's dtype, and a norm that answers neither is named as not read instead of stopping the run:
+    # the same rule `subtracts_the_mean` reads its probe by (issue #587).
+    out = None
+    for dtype in dict.fromkeys((torch.float32, weight.dtype)):
+        try:
+            with torch.no_grad():
+                out = norm(torch.ones(1, weight.shape[0], dtype=dtype, device=weight.device))
+            break
+        except (RuntimeError, TypeError, ValueError):
+            out = None
+    if not isinstance(out, torch.Tensor):
+        return None
     # The gain stays on the weight's device, so the comparison with the weight reads one device (PR #420 review
     # round 2).
     return out.reshape(-1).to(torch.float32) * (1.0 + float(eps)) ** 0.5 if out.numel() == weight.numel() else None
