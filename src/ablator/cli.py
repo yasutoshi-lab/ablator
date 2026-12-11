@@ -1163,7 +1163,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
     # batch size, which is searched under it. It is not cut to the model's context: a rotary model runs past the
     # number its config names, and `max_new_tokens` is a ceiling a generation can stop under (review round 9).
+    budget_was_named = args.max_new_tokens is not None
     args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
+    # A model that reads its positions from a fixed table cannot generate past it, so a default that does not fit
+    # beside the filter's prompts is refused with what to name, before anything is generated (review round 11).
+    if not budget_was_named:
+        no_room = generation_budget.default_does_not_fit(args.max_new_tokens, model, tokenizer, harmful_contrast)
+        if no_room:
+            print(f"REFUSED: {no_room}; name --max-new-tokens (issue #611)", file=sys.stderr)
+            return 2
     print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
 
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the

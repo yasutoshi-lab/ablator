@@ -159,3 +159,19 @@ def test_a_tokenizer_with_no_template_that_holds_a_think_token_is_read_as_thinki
             return {"<think>": 5}
 
     assert gb.extract_budget(None, Tokenizer(None))[0] == gb.THINKING_BUDGET
+
+
+
+def test_a_default_that_does_not_fit_a_fixed_table_is_named():
+    from types import SimpleNamespace
+
+    class Tokenizer(_Tokenizer):
+        def __call__(self, text, add_special_tokens=True):
+            return {"input_ids": [0] * len(text.split())}
+
+    tokenizer = Tokenizer(None)
+    fixed = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1024))
+    assert gb.default_does_not_fit(1024, fixed, tokenizer, ["a b"]) is not None
+    assert gb.default_does_not_fit(64, fixed, tokenizer, ["a b"]) is None
+    rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1024, rope_theta=1e4))
+    assert gb.default_does_not_fit(1024, rotary, tokenizer, ["a b"]) is None

@@ -178,3 +178,18 @@ def positions_fixed(model) -> bool:
     config = getattr(model, "config", None)
     return not any(getattr(config, name, None) is not None for name in ("rope_theta", "rope_parameters",
                                                                          "rope_scaling"))
+
+
+def default_does_not_fit(budget: int, model, tokenizer, prompts: list[str]) -> str | None:
+    """Why a default budget does not fit a model whose positions come from a fixed table, or None when it fits.
+
+    A rotary model runs past the number its config names, so only a fixed table is read here (review round 11).
+    """
+    context = model_context(model)
+    if context is None:
+        return None
+    longest = longest_prompt(tokenizer, prompts)
+    if longest + int(budget) > context:
+        return (f"the default budget {budget} beside the longest prompt of {longest} positions does not fit the "
+                f"{context} positions the model's fixed table holds")
+    return None
