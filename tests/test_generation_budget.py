@@ -199,3 +199,20 @@ def test_the_greedy_path_refuses_a_budget_past_a_fixed_table():
     with pytest.raises(ValueError, match="issue #611"):
         next(generate_batches(model, Tokenizer(), ["hello"], max_new_tokens=16, batch_size=1, device="cpu",
                               pad_token_id=0))
+
+
+def test_the_probe_cap_stays_inside_a_fixed_table():
+    from types import SimpleNamespace
+
+    class Tokenizer(_Tokenizer):
+        def __call__(self, text, add_special_tokens=True):
+            return {"input_ids": [0] * len(text.split())}
+
+    tokenizer = Tokenizer(None)
+    fixed = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=200))
+    assert gb.probe_cap(256, 64, fixed, tokenizer, ["a b c"])[0] == 197
+    assert gb.probe_cap(256, 64, fixed, tokenizer, ["a " * 200])[0] is None
+    rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=200, rope_theta=1e4))
+    assert gb.probe_cap(256, 512, rotary, tokenizer, ["a b c"])[0] == 512
+    # A rotary model's default is not cut short by its config's number (review round 6).
+    assert gb.extract_budget(None, Tokenizer("<think>", " <think>"), model=rotary, prompts=["a " * 300])[0] == 1024

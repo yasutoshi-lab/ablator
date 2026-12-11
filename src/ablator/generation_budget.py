@@ -70,9 +70,28 @@ def longest_prompt(tokenizer, prompts: list[str]) -> int:
 
 
 def model_context(model) -> int | None:
-    """The positions the model holds, or None for a model that names none."""
+    """The positions a generation cannot run past, or None when nothing bounds it.
+
+    Only a model that reads its positions from a fixed table is bounded: a rotary model runs past the number its
+    config names, so a budget is not cut short for it (review round 6).
+    """
     context = getattr(getattr(model, "config", None), "max_position_embeddings", None)
-    return context if isinstance(context, int) and not isinstance(context, bool) and context > 0 else None
+    if not (isinstance(context, int) and not isinstance(context, bool) and context > 0) or not positions_fixed(model):
+        return None
+    return context
+
+
+def probe_cap(requested: int, budget: int, model, tokenizer, prompts: list[str]) -> tuple[int | None, str]:
+    """The cap the budget probe reads under: at least the run's budget, inside the positions the model holds beside
+    the longest held-out prompt (review round 6). None, with the reason, when no cap fits."""
+    cap = max(int(requested), int(budget))
+    context = model_context(model)
+    if context is None:
+        return cap, ""
+    room = context - longest_prompt(tokenizer, prompts)
+    if room < 1:
+        return None, f"the longest held-out prompt fills the model's context of {context} positions"
+    return min(cap, room), ""
 
 
 def extract_budget(named: int | None, tokenizer, *, model=None, prompts: list[str] | None = None) -> tuple[int, str]:
@@ -137,6 +156,8 @@ def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int
     context = model_context(model)
     if context is not None:
         wider = min(wider, context - longest_prompt(tokenizer, prompts))
+    else:
+        context = "unbounded"
     if wider <= cap:
         return None, (f"no cap wider than {cap} fits: the ceiling is {PROBE_CAP_CEILING} and the model's context "
                       f"{context} holds the longest prompt beside it")

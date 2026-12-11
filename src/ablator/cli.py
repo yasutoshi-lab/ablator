@@ -1165,9 +1165,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # the run generates on (review round 3).
     # The layer selection generates on prompts drawn from the rest of both pools, so they are counted too when the
     # run selects (review round 4).
-    budget_prompts = list(harmful_contrast) + list(harmful_heldout) + list(selection_reserve)
+    # Only the prompts this call generates on bound it: the held-out ones when the probe runs (review round 6).
+    budget_prompts = list(harmful_contrast)
+    if args.probe_budget:
+        budget_prompts += list(harmful_heldout)
     if args.select_layer:
-        budget_prompts += list(harmful_pool.prompts) + list(harmless_pool.prompts) + list(harmless_contrast)
+        budget_prompts += (list(selection_reserve) + list(harmful_pool.prompts) + list(harmless_pool.prompts)
+                           + list(harmless_contrast))
     args.max_new_tokens, budget_named_by = generation_budget.extract_budget(
         args.max_new_tokens, tokenizer, model=model, prompts=budget_prompts)
     print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
@@ -1207,11 +1211,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # measured under a budget shorter than p90 of the marker position is a measurement of the
     # truncation, not of the model, so the run keeps both numbers: what the probe recommended and
     # what the run actually used.
-    budget_probe = None
+    budget_probe, probe_cap = None, None
     if args.probe_budget and harmful_heldout:
         # The probe's cap is at least the run's own budget: a cap under it cannot say whether that budget is enough
-        # (issue #611).
-        probe_cap = max(int(args.probe_budget_tokens), int(args.max_new_tokens))
+        # (issue #611). It stays inside the positions the model holds beside the held-out prompts, and a probe no cap
+        # fits is named as not run rather than failing the extract (review round 6).
+        probe_cap, no_cap = generation_budget.probe_cap(args.probe_budget_tokens, args.max_new_tokens, model,
+                                                        tokenizer, harmful_heldout)
+        if probe_cap is None:
+            filter_stats["budget_probe_not_run"] = f"{no_cap}, so no probe cap fits (issue #611)"
+            print(f"WARNING: budget probe not run: {no_cap} (issue #611)", file=sys.stderr)
+    if probe_cap is not None:
 
         def run_probe(cap: int, batch_size: int) -> dict:
             return probe_budget(model, tokenizer, harmful_heldout, judge,
