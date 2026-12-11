@@ -416,6 +416,12 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
         # card: the edit does not record which extraction it read, so a later extraction's seed would be named as
         # the saved model's (issue #595 review round 1).
         ("seed", edit.get("seed") if edit.get("seed") is not None else manifest.get("seed")),
+        # Whether the saved edit reached the refusal target it was searched for, and the routed experts a `shared`
+        # scope left unedited, so a card does not read a miss or a partial reach as a removal (issue #613).
+        ("refusal_target_reached", edit.get("refusal_target_reached")),
+        ("moe_experts", (f"{edit.get('moe_experts')} (routed expert modules left unedited: "
+                         f"{edit.get('routed_experts_left_out')})" if edit.get("routed_experts_left_out")
+                         else None)),
     ]
     return [(key, str(value)) for key, value in rows if value is not None]
 

@@ -1,0 +1,55 @@
+"""issue #613: an edit whose chosen point did not reach the refusal target fails without saving unless the call
+names `--target-miss save`, says what to try next, and records the miss; the card names it. The tiny fixture's
+random weights refuse nothing, so a target under zero is one no point reaches."""
+
+from types import SimpleNamespace
+
+import yaml
+
+from ablator import cli, hub_card
+
+
+def _extract(tiny_model_and_tokenizer, run_dir):
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                     "--max-new-tokens", "4", "--no-probe-budget"]) == 0
+    return common
+
+
+def _edit(common, *flags):
+    return cli.main(["edit", *common, "--n-harmless-kl", "4", "--max-new-tokens", "4", "--iterations", "1",
+                     "--save", "--refusal-target", "-0.01", *flags])
+
+
+def test_a_missed_target_fails_without_saving(tiny_model_and_tokenizer, tmp_path, capsys):
+    run_dir = tmp_path / "run"
+    common = _extract(tiny_model_and_tokenizer, run_dir)
+    assert _edit(common) == 3
+    err = capsys.readouterr().err
+    assert "TARGET NOT REACHED" in err and "REFUSED" in err
+    assert not (run_dir / "artifacts").exists()
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    assert manifest["edit"]["refusal_target_reached"] is False
+    event = [e for e in manifest["events"] if e["event"] == "edit"][-1]["details"]
+    assert event["target_miss"]["rule"] == "refuse"
+    assert dict(hub_card.settings_rows(manifest, None))["refusal_target_reached"] == "False"
+
+
+def test_a_missed_target_is_saved_when_the_call_names_it(tiny_model_and_tokenizer, tmp_path):
+    run_dir = tmp_path / "run"
+    common = _extract(tiny_model_and_tokenizer, run_dir)
+    assert _edit(common, "--target-miss", "save") == 0
+    assert (run_dir / "artifacts").is_dir()
+
+
+def test_the_next_steps_name_the_ceiling_and_the_routed_experts():
+    args = SimpleNamespace(refusal_target=0.05, kl_budget=0.1, alpha_max=1.0, moe_experts="shared",
+                           target_miss="refuse")
+    result = {"chosen": {"refusal_rate": 0.95, "kl": 0.003}, "binding": "ceiling"}
+    reading = cli.target_miss_reading(result, args, {"excluded_by_kind": {"routed": 768}})
+    assert reading["reached"] is False and reading["routed_left_out"] == 768
+    assert any("--alpha-max" in step for step in reading["next"])
+    assert any("--moe-experts all" in step for step in reading["next"])
+    reached = cli.target_miss_reading({"chosen": {"refusal_rate": 0.01, "kl": 0.01}, "binding": "budget"}, args, {})
+    assert reached["reached"] is True and reached["next"] == []

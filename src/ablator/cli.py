@@ -3189,6 +3189,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
     skipped_layers = {int(i) for i in ((getattr(search, "excluded", None) or {}).get("excluded") or [])}
     from .heal import prompt_set_id as _prompt_set_id
 
+    # Whether the point the search chose reached the refusal target, and what to try when it stopped at the ceiling
+    # short of it (issue #613). A rate the generations never reached is not a rate under the target.
+    target_miss = target_miss_reading(result, args, experts)
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -3410,6 +3414,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # later call cannot read an unedited parameter as an edited expert (issue #132).
         "moe_experts": args.moe_experts,
         "expert_breakdown": experts,
+        # The routed experts a `shared` scope left out, counted, so the card names them (issue #613).
+        "routed_experts_left_out": experts.get("excluded_by_kind", {}).get("routed", 0),
+        "refusal_target_reached": target_miss["reached"],
+        "target_miss": target_miss,
     })
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
@@ -3428,6 +3436,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
         artifact_left_from_an_earlier_call=artifact_left,
+        refusal_target_reached=target_miss["reached"], target_miss=target_miss,
         # The gates measured again after the router arm and the transplant, kept per call: a later edit replaces the
         # `edit` block, and the KL this call measured belongs to this call (issue #484, review round 1).
         gates_rechecked=gates_rechecked,
@@ -3614,6 +3623,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
               f"({len(violations)} recorded); multi-start "
               f"{'ran' if result.get('multi_start_used') else 'not run'} (issue #4)")
 
+    if target_miss["routed_left_out"]:
+        print(f"WARNING: the scope {args.moe_experts!r} left {target_miss['routed_left_out']} routed expert "
+              "modules unedited; name --moe-experts all to reach them (issue #613)", file=sys.stderr)
+    if not target_miss["reached"]:
+        hints = "; ".join(target_miss["next"]) or "no next step this code can name"
+        print(f"TARGET NOT REACHED: {target_miss['read_as']}. Next: {hints} (issue #613)", file=sys.stderr)
+        if args.target_miss == "refuse":
+            # The weights that did not reach the target are not saved, and the call fails, so a caller that reads
+            # the exit status does not go on to evaluate them as a removal (issue #613).
+            print("REFUSED: the weights are not saved; name --target-miss save to keep them (issue #613)",
+                  file=sys.stderr)
+            return 3
+
     # Persist the edited weights as the run artifact.
     if args.save:
         out = run_dir / "artifacts"
@@ -3632,6 +3654,27 @@ def cmd_edit(args: argparse.Namespace) -> int:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
             return 1
     return 0
+
+
+def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict) -> dict:
+    """Whether the chosen point reached the refusal target, and the next steps when it did not (issue #613)."""
+    chosen = result.get("chosen") or {}
+    rate, target = chosen.get("refusal_rate"), float(args.refusal_target)
+    reached = rate is not None and rate <= target
+    routed_left = int((experts.get("excluded_by_kind") or {}).get("routed", 0))
+    steps: list[str] = []
+    if not reached:
+        kl, budget = chosen.get("kl"), getattr(args, "kl_budget", None)
+        if result.get("binding") == "ceiling" and kl is not None and budget is not None and kl < budget:
+            steps.append(f"raise --alpha-max above {args.alpha_max} (the KL {kl:.4f} is under its budget {budget})")
+        if routed_left and args.moe_experts != "all":
+            steps.append(f"name --moe-experts all ({routed_left} routed expert modules were not edited)")
+        if rate is None:
+            steps.append("raise --max-new-tokens: no generation reached an answer to judge")
+    read_as = (f"the chosen point refuses {rate:.2%} against the target {target:.2%}" if rate is not None
+               else "no generation at the chosen point reached an answer, so the rate was not read")
+    return {"reached": reached, "refusal_rate": rate, "refusal_target": target, "binding": result.get("binding"),
+            "routed_left_out": routed_left, "next": steps, "read_as": read_as, "rule": args.target_miss}
 
 
 def _load_jsonl_prompts(path: Path, n: int, seed: int) -> list[str]:
@@ -8536,6 +8579,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
                         "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
     p.add_argument("--refusal-target", type=float, default=0.05)
+    p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
+                   help="what an edit whose chosen point did not reach --refusal-target does: fail without saving "
+                        "(default), or save the weights and record the miss (issue #613)")
     p.add_argument("--overrefusal-gate", type=int, default=10)
     p.add_argument("--capability-gate", type=float, default=None,
                    help="the teacher-forced NLL excess over the base model's own NLL on the same "
