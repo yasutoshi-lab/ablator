@@ -87,7 +87,7 @@ def test_run_sh_does_not_pass_a_required_rate_it_withheld(tmp_path, target, code
     repo = Path(__file__).resolve().parent.parent
     body = (repo / "run.sh").read_text(encoding="utf-8")
     body = body[body.index("read_eval_decision() {"):]
-    script = re.search(r"<<'PY'\n(.*?)\nPY\n", body, re.S).group(1)
+    script = re.search(r"<<'PY'\n(.*?)\nPY\n", body, re.DOTALL).group(1)
 
     run = tmp_path / "run"
     (run / "eval").mkdir(parents=True)
