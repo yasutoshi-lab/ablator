@@ -3191,7 +3191,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     # Whether the point the search chose reached the refusal target, and what to try when it stopped at the ceiling
     # short of it (issue #613). A rate the generations never reached is not a rate under the target.
-    target_miss = target_miss_reading(result, args, experts, wrote_after)
+    # The search's reading stands unless an intervention wrote on the model after it: a router arm named on a model
+    # whose arm wrote no row left the model the search read (review round 5).
+    router_wrote = any(m.get("row_written") for m in (router_record.get("modules_read") or []))
+    target_miss = target_miss_reading(result, args, experts,
+                                      [name for name, wrote in (("the router arm", router_wrote),
+                                                                ("the transplant", transplant_ran)) if wrote])
     # A refused save writes nothing, so it is read as an edit that did not save (review round 1).
     refused_save = target_miss["reached"] is not True and args.target_miss == "refuse"
     # A refused edit is not an edit the run applied, so the block an earlier edit wrote stays in place and eval or

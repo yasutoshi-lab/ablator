@@ -418,7 +418,10 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
         ("seed", edit.get("seed") if edit.get("seed") is not None else manifest.get("seed")),
         # Whether the saved edit reached the refusal target it was searched for, and the routed experts a `shared`
         # scope left unedited, so a card does not read a miss or a partial reach as a removal (issue #613).
-        ("refusal_target_reached", edit.get("refusal_target_reached")),
+        # A status the run could not read is named as such rather than left off (review round 5).
+        ("refusal_target_reached", ("unknown (not read on the saved model)" if "refusal_target_reached" in edit
+                                    and edit["refusal_target_reached"] is None
+                                    else edit.get("refusal_target_reached"))),
         ("moe_experts", (f"{edit.get('moe_experts')} (routed expert modules left unedited: "
                          f"{edit.get('routed_experts_left_out')})" if edit.get("routed_experts_left_out")
                          else None)),

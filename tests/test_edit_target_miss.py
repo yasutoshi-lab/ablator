@@ -116,3 +116,10 @@ def test_compare_forwards_the_rule_and_both_commands_take_it(monkeypatch, tmp_pa
     assert parser.parse_args(["sweep", "--model", "m", "--target-miss", "save"]).target_miss == "save"
     assert parser.parse_args(["cross-compare", "--model", "m", "--tools", "ablator",
                               "--target-miss", "save"]).target_miss == "save"
+
+
+def test_an_unread_target_is_named_on_the_card():
+    """A saved edit whose target was not read names it as unknown (review round 5)."""
+    rows = dict(hub_card.settings_rows({"edit": {"refusal_target_reached": None}}, None))
+    assert rows["refusal_target_reached"].startswith("unknown")
+    assert "refusal_target_reached" not in dict(hub_card.settings_rows({"edit": {}}, None))
