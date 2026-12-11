@@ -1169,8 +1169,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # prompts under its own cap, which it bounds or skips on its own (review round 7).
     budget_prompts = list(harmful_contrast)
     if args.select_layer:
-        budget_prompts += (list(selection_reserve) + list(harmful_pool.prompts) + list(harmless_pool.prompts)
-                           + list(harmless_contrast))
+        # The prompts the selection draws, read the way the selection reads them below, so a held-out prompt the draw
+        # passes over does not bound the budget (review round 8). A selection with nothing left reads the contrast
+        # sets, which are counted already or here.
+        budget_candidates, budget_harmless, _ = _selection_sets(
+            selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
+            harmful_heldout, args.select_candidates, args.seed)
+        budget_prompts += list(budget_candidates) + (list(budget_harmless) or
+                                                    list(harmless_contrast[:max(args.select_candidates, 0)]))
     args.max_new_tokens, budget_named_by = generation_budget.extract_budget(
         args.max_new_tokens, tokenizer, model=model, prompts=budget_prompts)
     print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")

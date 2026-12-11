@@ -152,10 +152,15 @@ def test_a_selecting_run_counts_the_prompts_the_selection_generates_on(tiny_mode
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
     with pytest.raises(SystemExit, match="stop at the budget"):
-        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "heldout_en_n512",
                   "--select-layer", "--select-candidates", "4"])
     harmless = load_prompt_set(cli.Path("data"), "harmless", "pool_en").prompts
-    assert set(harmless) <= set(seen["prompts"])
+    # A held-out file that shares prompts with the harmful pool, so a draw over the whole pool would count them.
+    heldout = load_prompt_set(cli.Path("data"), "harmful", "heldout_en_n512").prompts
+    # The harmless prompts the selection draws are counted, and the held-out ones it passes over are not (review
+    # round 8).
+    assert set(seen["prompts"]) & set(harmless)
+    assert not (set(seen["prompts"]) & set(heldout))
 
 
 def test_a_named_template_is_read_from_its_default_entry():
