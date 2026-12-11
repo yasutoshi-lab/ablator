@@ -250,7 +250,10 @@ def main(argv: list[str] | None = None, judge=None) -> int:
         # The readable part drops the characters a file name cannot carry, so a short hash of the id as given keeps
         # two ids that differ only there apart (`org/judge-A`, `org-judge-A`; issue #590 review round 1).
         digest = hashlib.sha256(args.judge_model.encode("utf-8")).hexdigest()[:8]
-        reading += "_" + re.sub(r"[^A-Za-z0-9._-]+", "-", args.judge_model).strip("-") + "-" + digest
+        # The readable part is cut to the id's last 48 characters, so a long local path still fits a file name's
+        # limit (255 bytes); the hash keeps the ids apart (review round 2).
+        readable = re.sub(r"[^A-Za-z0-9._-]+", "-", args.judge_model).strip("-")[-48:].strip("-")
+        reading += "_" + readable + "-" + digest
     name = f"{args.set}-{reading}" + ("-" + "_".join(args.arm) if args.arm else "")
     out = Path(args.out) if args.out else Path("reports") / f"rejudge-{d.name}-{name}.json"
     out.parent.mkdir(parents=True, exist_ok=True)

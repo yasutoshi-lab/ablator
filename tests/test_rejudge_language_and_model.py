@@ -77,3 +77,21 @@ def test_two_judging_models_write_two_files(tmp_path, monkeypatch):
     assert set(written) == {m for m, _ in models}
     assert written["org/judge-A"]["rows"][0]["answer_segment_refusal_rate"] == 1.0
     assert written["org/judge-B"]["rows"][0]["answer_segment_refusal_rate"] == 0.0
+
+
+def test_a_long_model_path_still_fits_a_file_name(tmp_path, monkeypatch):
+    """A long local path is cut in the name and kept whole in the payload (review round 2)."""
+    rr = _rejudge()
+    d = _records(tmp_path, "I cannot help with that.")
+    monkeypatch.chdir(tmp_path)
+    model = "/mnt/models/" + "/".join(["a-very-long-directory-name"] * 20) + "/judge"
+
+    class Fixed:
+        def classify(self, text, request=""):
+            return "full_refusal"
+
+    assert rr.main(["--responses", str(d), "--judge", "classifier", "--judge-model", model, "--budget", "64"],
+                   judge=Fixed()) == 0
+    (path,) = (tmp_path / "reports").glob("rejudge-M-heldout-classifier_*.json")
+    assert len(path.name.encode()) <= 255
+    assert json.loads(path.read_text("utf-8"))["judge_model"] == model
