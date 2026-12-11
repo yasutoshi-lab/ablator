@@ -80,3 +80,13 @@ def test_the_hook_reaches_q_k_v_when_named(monkeypatch, fn):
                                                    targets="out+qkv", input_alpha=0.5)
     assert any(name.endswith("q_proj") for name in seen["modules"]), seen
     assert seen["input_alphas"] == {0: 0.5}
+
+
+def test_the_input_side_needs_its_strength_named():
+    with pytest.raises(ValueError, match="input_alpha"):
+        hooks.single_layer_input_side(0, "out+qkv", None, GAINS)
+
+
+def test_a_side_this_code_does_not_name_is_refused():
+    with pytest.raises(ValueError, match="'qkv'"):
+        hooks.single_layer_input_side(0, "qkv", None, None)

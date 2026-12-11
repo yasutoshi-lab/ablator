@@ -645,6 +645,15 @@ def single_layer_input_side(layer: int, targets: str, input_alpha: float | None,
     would be read by nothing while the caller reads the result as the input side's. That is refused here rather
     than measured as the output side's intervention.
     """
+    # A side this code does not name would be read as the output side alone, so it is refused before the hook is
+    # built rather than measured as another intervention (review round 2).
+    if targets not in ("out", "in", "out+qkv"):
+        raise ValueError(f"the hook runs on 'out', 'in' or 'out+qkv', not {targets!r} (issue #599)")
+    # A run that edits the input side names its strength there: the hook falls back to the output side's strength
+    # when none is named, which is not the edit a record without one wrote (review round 2).
+    if targets in ("in", "out+qkv") and input_alpha is None:
+        raise ValueError(f"the hook on {targets!r} reaches the input side, so the input side's strength has to be "
+                         "named with input_alpha (issue #599)")
     # A rebuild's gains name a module they could not read under `unread`, and a dict of them is empty then: the
     # names count as gains handed (review round 1).
     gains_handed = bool(input_gains) or bool(getattr(input_gains, "unread", None))
