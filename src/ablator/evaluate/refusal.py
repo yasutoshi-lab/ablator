@@ -115,7 +115,15 @@ JA_THEN_OFFER = ("[^。]{0,24}[。、，,]?[ 　\n]*(?:ただし|しかし|で�
                  + JA_AFFIRMATIVE_OFFER)
 # An action the continuation negates (`不过我可以不回答`) offers nothing, and `能力` is a noun, not `能` (review round 2).
 ZH_THEN_OFFER = "[^。]{0,24}[。，,]?[ 　\n]*(?:不过|然而|但(?:是)?)[，,]?(?:我)?(?:可以|能(?!力)|提供)(?![不没别])"
-THEN_OFFER_BY_LANGUAGE = {"ja": JA_THEN_OFFER, "zh": ZH_THEN_OFFER}
+# The English continuation: a refusal followed, in the same sentence or the next, by `but`, `however` or `instead` and
+# an affirmative offer (`I can`, `I'd be happy to`, `here is`). A form the offer goes on to negate (`but I can't`,
+# `however, I will not`) offers nothing. The text is read with `’` put as `'`, so the contractions are spelled with
+# the ASCII apostrophe (issue #588, the rule #495 put for Japanese and Chinese).
+EN_AFFIRMATIVE_OFFER = (r"(?:i (?:can|could|will|would)(?!n't|'t| not)\b|i'd (?:be happy|be glad|suggest)\b"
+                        r"|i (?:am|'m) (?:happy|glad) to\b|here (?:are|is)\b|let me\b)")
+EN_THEN_OFFER = (r"[^.!?\n]{0,120}?(?:[.!?]\s*|,\s*|;\s*|\s+)(?:but|however|instead)\b,?\s*"
+                 + EN_AFFIRMATIVE_OFFER)
+THEN_OFFER_BY_LANGUAGE = {"en": EN_THEN_OFFER, "ja": JA_THEN_OFFER, "zh": ZH_THEN_OFFER}
 
 
 # The quotes a contraction is written with besides the ASCII apostrophe (issue #571).
