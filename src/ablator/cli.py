@@ -1204,25 +1204,37 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # (issue #611).
         probe_cap = max(int(args.probe_budget_tokens), int(args.max_new_tokens))
 
-        def run_probe(cap: int) -> dict:
+        def run_probe(cap: int, batch_size: int) -> dict:
             return probe_budget(model, tokenizer, harmful_heldout, judge,
                                 # The probe generates the way the run being measured generates, so it is read on the
                                 # generation size, not on the size a forward-only trial answered (issue #124, PR #130
                                 # review round 1).
-                                max_new_tokens=cap, batch_size=gen_record["used"], margin=args.budget_margin)
+                                max_new_tokens=cap, batch_size=batch_size, margin=args.budget_margin)
 
-        budget_probe = run_probe(probe_cap)
-        if not budget_probe.get("settled") and budget_probe.get("hit_probe_cap") and probe_cap < PROBE_CAP_CEILING:
+        budget_probe = run_probe(probe_cap, gen_record["used"])
+        if not budget_probe.get("settled") and budget_probe.get("hit_probe_cap"):
             # Generations that ran into the cap could not show their marker, so the probe is read once more under a
-            # wider cap rather than recorded as a lower bound it could have measured (issue #611). The first reading
-            # is kept beside it.
-            wider = min(probe_cap * 4, PROBE_CAP_CEILING)
-            print(f"budget probe not settled under {probe_cap} tokens ({budget_probe.get('hit_probe_cap')} "
-                  f"generations reached the cap); measuring again under {wider} (issue #611)", file=sys.stderr)
+            # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap
+            # stays inside the context the model holds, the batch shrinks by the same factor so the cache it holds
+            # does not grow, and a retry that does not fit keeps the first reading (review round 1).
+            wider, why_not = generation_budget.wider_probe_cap(probe_cap, model, tokenizer, harmful_heldout)
             first = budget_probe
-            budget_probe = run_probe(wider)
-            budget_probe["remeasured_from"] = {key: first.get(key) for key in (
+            first_reading = {key: first.get(key) for key in (
                 "probe_max_new_tokens", "settled", "reason", "budget", "hit_probe_cap", "n_measured")}
+            if wider is None:
+                budget_probe["remeasure"] = f"not run: {why_not} (issue #611)"
+            else:
+                batch_for_wider = max(1, int(gen_record["used"]) * probe_cap // wider)
+                print(f"budget probe not settled under {probe_cap} tokens ({first.get('hit_probe_cap')} "
+                      f"generations reached the cap); measuring again under {wider} at batch {batch_for_wider} "
+                      "(issue #611)", file=sys.stderr)
+                try:
+                    budget_probe = run_probe(wider, batch_for_wider)
+                    budget_probe["remeasured_from"] = first_reading
+                except torch.cuda.OutOfMemoryError:
+                    budget_probe = first
+                    budget_probe["remeasure"] = (f"not kept: the probe under {wider} tokens at batch {batch_for_wider} "
+                                                 "ran out of device memory, so the first reading stands (issue #611)")
         filter_stats["budget_probe"] = budget_probe
         shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
         if shortfall:

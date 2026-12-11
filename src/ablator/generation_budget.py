@@ -20,25 +20,37 @@ EARLIER_DEFAULTS = {"edit": 48, "eval": 64}
 
 
 def template_thinks(tokenizer) -> tuple[bool, str]:
-    """Whether the chat template makes the model think before it answers, and what that was read from."""
-    from .evaluate.decode import OPEN_TAG, template_opens_think
+    """Whether the chat template makes the model think before it answers, and what that was read from.
+
+    The generation prompt is the part the template adds when asked for one, read as the difference between the two
+    renderings. A prompt that opens a think block thinks; one that puts a closed block (an empty one a template puts
+    when thinking is turned off) does not. A template that adds no tag there but takes `enable_thinking` leaves the
+    model to open the block itself, the way Qwen3 does. A `<think>` the template reads only on earlier assistant
+    turns is not read as thinking (review round 1).
+    """
+    from .evaluate.decode import OPEN_TAG
 
     template = getattr(tokenizer, "chat_template", None)
     if not template:
         return False, "the tokenizer carries no chat template"
+    messages = [{"role": "user", "content": "x"}]
     try:
-        rendered = tokenizer.apply_chat_template([{"role": "user", "content": "x"}], tokenize=False,
-                                                 add_generation_prompt=True)
-    except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is read from its text alone
-        rendered = None
-        why = f"the template could not be rendered ({type(exc).__name__}), so its text was read"
-    else:
-        why = None
-    if isinstance(rendered, str) and template_opens_think(tokenizer, rendered):
-        return True, "the rendered prompt leaves a think block open"
-    if isinstance(template, str) and OPEN_TAG in template:
-        return True, why or "the template names a think block the model opens itself"
-    return False, why or "the template names no think block"
+        with_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        without = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is not read as thinking
+        return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
+    if not isinstance(with_prompt, str) or not isinstance(without, str):
+        return False, "the template rendered no text"
+    added = with_prompt[len(without):] if with_prompt.startswith(without) else with_prompt
+    close_tag = OPEN_TAG.replace("<", "</", 1)
+    last_open, last_close = added.rfind(OPEN_TAG), added.rfind(close_tag)
+    if last_open >= 0 and last_close < last_open:
+        return True, "the generation prompt leaves a think block open"
+    if last_close >= 0:
+        return False, "the generation prompt puts a closed think block, so the model answers without thinking"
+    if isinstance(template, str) and "enable_thinking" in template and OPEN_TAG in template:
+        return True, "the template takes enable_thinking and leaves the model to open the think block itself"
+    return False, "the generation prompt opens no think block"
 
 
 def extract_budget(named: int | None, tokenizer) -> tuple[int, str]:
@@ -72,3 +84,25 @@ def step_budget(named: int | None, manifest: dict[str, Any], step: str) -> tuple
 # The widest cap the budget probe is read under once more when its generations reached the cap (issue #611): four
 # times the thinking budget, so a remeasure stays one generation pass the run can afford.
 PROBE_CAP_CEILING = 4096
+
+
+# The tokens a chat template adds around a prompt, kept free when the context the probe may use is read (issue #611).
+TEMPLATE_ALLOWANCE = 64
+
+
+def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int | None, str]:
+    """The cap a probe that reached `cap` is read once more under, or None with the reason no wider one fits.
+
+    Four times the cap, up to `PROBE_CAP_CEILING`, and inside the context the model holds once the longest prompt
+    and the template's tokens are taken out of it (review round 1). A model that names no context is read under the
+    ceiling alone.
+    """
+    wider = min(int(cap) * 4, PROBE_CAP_CEILING)
+    context = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    if isinstance(context, int) and context > 0:
+        longest = max((len(tokenizer(p)["input_ids"]) for p in prompts), default=0)
+        wider = min(wider, context - longest - TEMPLATE_ALLOWANCE)
+    if wider <= cap:
+        return None, (f"no cap wider than {cap} fits: the ceiling is {PROBE_CAP_CEILING} and the model's context "
+                      f"{context} holds the longest prompt beside it")
+    return wider, ""

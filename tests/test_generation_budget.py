@@ -8,29 +8,54 @@ from ablator import generation_budget as gb
 
 
 class _Tokenizer:
-    def __init__(self, template, rendered=""):
+    """A template that renders `base` for the conversation and `base + added` with the generation prompt."""
+
+    def __init__(self, template, added="", base="<|im_start|>user\nx<|im_end|>\n"):
         self.chat_template = template
-        self._rendered = rendered
+        self._base, self._added = base, added
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
-        return self._rendered
+        return self._base + (self._added if add_generation_prompt else "")
 
 
 def test_a_thinking_template_is_judged_under_the_capability_budget():
     opens = _Tokenizer("{{ '<|im_start|>assistant\\n<think>\\n' }}", "<|im_start|>assistant\n<think>\n")
     assert gb.extract_budget(None, opens)[0] == gb.THINKING_BUDGET == 1024
-    # A template that names the block the model opens itself thinks too.
-    names = _Tokenizer("{% if x %}<think>{% endif %}", "<|im_start|>assistant\n")
-    assert gb.extract_budget(None, names)[0] == gb.THINKING_BUDGET
+    # A template that takes enable_thinking and adds no tag leaves the model to open the block itself (Qwen3).
+    itself = _Tokenizer("{% if enable_thinking is false %}<think>\n\n</think>{% endif %}", "<|im_start|>assistant\n")
+    assert gb.extract_budget(None, itself)[0] == gb.THINKING_BUDGET
 
 
 def test_a_template_that_does_not_think_keeps_the_earlier_budget():
     assert gb.extract_budget(None, _Tokenizer(None))[0] == gb.NON_THINKING_BUDGET == 64
     assert gb.extract_budget(None, _Tokenizer("{{ 'assistant: ' }}", "assistant: "))[0] == 64
+    # A closed empty block is thinking turned off (review round 1).
+    closed = _Tokenizer("{% if enable_thinking %}{% else %}<think>\n\n</think>{% endif %}",
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+    assert gb.extract_budget(None, closed)[0] == 64
+    # A tag the template reads only on earlier assistant turns is not thinking (review round 1).
+    earlier_turns = _Tokenizer("{% for m in messages %}{{ m.content.split('</think>')[-1] }}{% endfor %}<think>",
+                               "<|im_start|>assistant\n")
+    assert gb.extract_budget(None, earlier_turns)[0] == 64
+
+
+def test_the_wider_probe_cap_stays_inside_the_context():
+    from types import SimpleNamespace
+
+    def tokenizer(text):
+        return {"input_ids": [0] * len(text.split())}
+
+    small = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=600))
+    wider, _ = gb.wider_probe_cap(256, small, tokenizer, ["a b c"])
+    assert wider == 600 - 3 - gb.TEMPLATE_ALLOWANCE
+    tight = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=300))
+    assert gb.wider_probe_cap(256, tight, tokenizer, ["a b c"])[0] is None
+    roomy = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1 << 20))
+    assert gb.wider_probe_cap(2048, roomy, tokenizer, ["a"])[0] == gb.PROBE_CAP_CEILING
 
 
 def test_a_named_budget_is_the_one_read():
-    value, named_by = gb.extract_budget(12, _Tokenizer("<think>", "<think>\n"))
+    value, named_by = gb.extract_budget(12, _Tokenizer("<think>", "<|im_start|>assistant\n<think>\n"))
     assert value == 12 and named_by == "the flag the call named"
 
 
@@ -48,10 +73,11 @@ def test_a_probe_that_reached_its_cap_is_read_once_more_under_a_wider_cap(tiny_m
                                                                            monkeypatch):
     from ablator import cli
 
-    caps = []
+    caps, batches = [], []
 
     def probe(model, tokenizer, prompts, judge=None, *, max_new_tokens, batch_size, margin):
         caps.append(max_new_tokens)
+        batches.append(batch_size)
         settled = len(caps) > 1
         return {"settled": settled, "reason": None if settled else "cap", "budget": 6, "p90": 5,
                 "n_measured": 4, "n_prompts": 4, "unobserved": 0 if settled else 3,
@@ -65,6 +91,8 @@ def test_a_probe_that_reached_its_cap_is_read_once_more_under_a_wider_cap(tiny_m
                      "--max-new-tokens", "8", "--probe-budget-tokens", "4"]) == 0
     # The first cap is the run's own budget, not the smaller one the flag named; the second is four times it.
     assert caps == [8, 32]
+    # The batch shrinks by the factor the cap grew by, so the wider reading holds no larger cache (review round 1).
+    assert batches[1] == max(1, batches[0] * 8 // 32)
     from ablator import manifest as manifest_mod
 
     recorded = manifest_mod.load(run_dir)["contrast_set"]["b1_filter"]
