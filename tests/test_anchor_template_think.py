@@ -1,12 +1,20 @@
 """A chat template that opens the think block at the end of the prompt puts the thinking's first word at the anchor's
 position, so the anchor does not read it as the answer's first token (issue #589)."""
 
+import importlib.util
+from pathlib import Path
+
 from ablator.evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
 
 
 def _fakes():
-    # The fake tokenizer and model of the first-token tests, imported where the tests' own package is on the path.
-    from tests.test_anchor_first_token import Model, Tok
+    # The fake tokenizer and model of the first-token tests, loaded from the file beside this one, so the tests run
+    # whether or not the repository root is on the path (issue #589 review round 1).
+    spec = importlib.util.spec_from_file_location("_anchor_first_token_fakes",
+                                                  Path(__file__).with_name("test_anchor_first_token.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    Model, Tok = module.Model, module.Tok
 
     class ThinkTok(Tok):
         chat_template = "x"
