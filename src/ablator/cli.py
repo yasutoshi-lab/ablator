@@ -2181,6 +2181,18 @@ def cmd_edit(args: argparse.Namespace) -> int:
               f"{getattr(args, 'edit_targets', None) or 'out'} only, so nothing would read it; add "
               "--edit-targets out+qkv (issue #499)")
         return 2
+    # The input side's path is classified only when the run edits the input side, so a mode other than the default,
+    # or the check turned off, would be read by nothing and recorded as the run's choice (issue #597). The default
+    # `auto` is what a reproduce call puts back for a run that named nothing, so it is not refused.
+    if (getattr(args, "edit_targets", None) or "out") != "out+qkv":
+        named = [flag for flag, on in (
+            (f"--input-gain {getattr(args, 'input_gain', 'auto')}", getattr(args, "input_gain", "auto") != "auto"),
+            ("--no-input-path-check", bool(getattr(args, "no_input_path_check", None)))) if on]
+        if named:
+            print(f"REFUSED: {' and '.join(named)} {'names' if len(named) == 1 else 'name'} how the input side is "
+                  f"read, but the run edits {getattr(args, 'edit_targets', None) or 'out'} only, so nothing would "
+                  "read it; add --edit-targets out+qkv (issue #597)")
+            return 2
     if getattr(args, "direction_index", None) is not None and getattr(args, "direction_mode", None) not in (
             "interpolated", "single_layer"):
         print(f"REFUSED: --direction-index {args.direction_index} is read only by --direction-mode interpolated "
@@ -3292,9 +3304,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The mode the run named, and whether it named the path check. A run that named nothing is read as the
         # default this code puts, named as the default, not as a choice the caller made (issue #508).
         "input_gain_mode": args.input_gain,
-        "input_gain_mode_named_by": ("the flag the run named" if args.input_gain != "auto"
+        # A run that edits no input side classifies no path, so neither the mode nor the check was read (issue #597).
+        "input_gain_mode_named_by": ("not read: the run edits no input side, so no path was classified (issue #597)"
+                                     if not (search.modules or {}).get("input_gain") else
+                                     "the flag the run named" if args.input_gain != "auto"
                                      else "the default this code puts, named as the default"),
-        "input_path_check_named_by": ("the one forward the classification ran to read the path"
+        "input_path_check_named_by": ("not run: the run edits no input side, so no path was classified (issue #597)"
+                                      if not (search.modules or {}).get("input_gain") else
+                                      "the one forward the classification ran to read the path"
                                       if not args.no_input_path_check
                                       else "not read: the run named no check (issue #508)"),
         # The layers whose output side the edit reached and whose input side it did not, and the projections that

@@ -446,6 +446,9 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path, monkeypatch):
                  "--overrefusal-gate", "20", "--iterations", "2", "--multi-start", "3"]) == 0
     manifest = json.loads(json.dumps(_yaml_load(run_dir / "manifest.yaml")))
     assert "edit" in manifest and "alpha_attn" in manifest["edit"]
+    # The run edits the output side only, so the input side's mode and path check were not read (issue #597).
+    assert manifest["edit"]["input_path_check_named_by"].startswith("not run")
+    assert manifest["edit"]["input_gain_mode_named_by"].startswith("not read")
     # The kernel is centered on the selected layer, not on the default position (issue #245).
     layers = 3  # the fixture's layer count (tests/conftest.py)
     assert manifest["edit"]["direction_layer"] == sel["layer"]
