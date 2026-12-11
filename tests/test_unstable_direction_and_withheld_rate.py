@@ -152,3 +152,36 @@ def test_the_count_on_the_responses_decides_when_the_record_has_it():
                "answers_absent": 1, "scope": "answer_segment"}
     assert report.rate_withheld(section) is None
     assert report.rate_withheld(dict(section, answers_absent=6))
+
+
+def test_the_sweep_leaves_a_withheld_rate_out_of_its_seed_pool(tmp_path, monkeypatch):
+    """A seed whose rate is withheld is named in the pool's left-out list, not pooled (PR #666 review round 9).
+    The eval step is a stand-in that writes the refusal record, so nothing is loaded."""
+    from pathlib import Path
+
+    def step(cmd):
+        if cmd[0] == "eval":
+            run_dir = Path(cmd[cmd.index("--run-dir") + 1])
+            (run_dir / "eval").mkdir(parents=True, exist_ok=True)
+            withheld = run_dir.name.endswith("1")
+            (run_dir / "eval" / "refusal.json").write_text(json.dumps({
+                # The same judged count on both, so only the withholding keeps the seeds apart.
+                "refusal_rate": 0.9 if withheld else 0.1, "judged_n": 10, "heldout_n": 20 if withheld else 10,
+                "answer_segment_missing": 10 if withheld else 0, "answers_absent": 10 if withheld else 0,
+                "scope": "answer_segment", "generation_budget": 64}), encoding="utf-8")
+        return 0
+
+    monkeypatch.setattr(cli, "main", step)
+    monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: "a" * 40)
+    args = cli.build_parser().parse_args(["sweep", "--model", "m", "--seeds", "0,1", "--tag", "t",
+                                          "--runs-root", str(tmp_path / "runs"),
+                                          "--reports-dir", str(tmp_path / "reports"), "--device", "cpu"])
+    assert cli.cmd_sweep(args) == 0
+    summary = json.loads((tmp_path / "reports" / "sweep-t.json").read_text(encoding="utf-8"))
+    withheld_run = next(run for run in summary["runs"] if run["refusal_rate"] == 0.9)
+    assert "rate_withheld" in withheld_run["refusal_decision"]
+    spread = summary["spread"]["refusal_rate"]
+    assert spread["n"] == 1 and spread["max"] == 0.1
+    left_out = spread["seed_spread"]["conditions"]["left_out"]
+    assert [entry["run"] for entry in left_out] == ["t-seed1"]

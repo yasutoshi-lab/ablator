@@ -8195,8 +8195,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
             # The value pooled is the one the row put, read the way each section names it: the over-refusal
             # block names its rate `refusal_rate`, so reading `overrefusal_rate` off it pooled nothing (issue #385).
+            # A rate the run withholds is not a seed value: it is handed to the pool as no value, so it neither
+            # widens the spread nor moves another seed's floor (PR #666 review round 9).
             info.append({"run": run_dir.name, "key": criterion_key[name],
-                         "value": entry.get(criterion_key[name]),
+                         "value": None if rate_withheld(payload) else entry.get(criterion_key[name]),
                          "conditions": seed_conditions(manifest, data, payload)})
             rows.append((entry, name, payload, crit.get(criterion_key[name]), run_dir.name))
         summary["runs"].append(entry)
