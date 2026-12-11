@@ -1165,10 +1165,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # the run generates on (review round 3).
     # The layer selection generates on prompts drawn from the rest of both pools, so they are counted too when the
     # run selects (review round 4).
-    # Only the prompts this call generates on bound it: the held-out ones when the probe runs (review round 6).
+    # Only the prompts the run generates on under this budget bound it (review round 6). The probe reads the held-out
+    # prompts under its own cap, which it bounds or skips on its own (review round 7).
     budget_prompts = list(harmful_contrast)
-    if args.probe_budget:
-        budget_prompts += list(harmful_heldout)
     if args.select_layer:
         budget_prompts += (list(selection_reserve) + list(harmful_pool.prompts) + list(harmless_pool.prompts)
                            + list(harmless_contrast))
