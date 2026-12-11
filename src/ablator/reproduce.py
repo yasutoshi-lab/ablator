@@ -224,10 +224,6 @@ def legacy_edit_field(manifest: dict[str, Any], details: dict[str, Any], field: 
         # A record made before issue #508 ran the formula issue #144 wrote, which reads no gain: the record put no
         # rule version, so the reproduction reads `ignore` there instead of this code's `auto` default. A record that
         # put the rule keeps the mode it named (issue #508, review round 9).
-        # A record whose edit read no input side named no mode for it: putting `ignore` back there would hand an
-        # output-only edit a flag it refuses (issue #597, review round 1).
-        if (block.get("targets") or "out") != "out+qkv":
-            return None, "the edit block's targets: the record edited no input side, so it named no mode", "default"
         if not block.get("input_gain_rule"):
             return "ignore", ("the record carries no input-gain rule, so the run wrote the formula issue #144 wrote"), "input"
         return None
@@ -281,6 +277,22 @@ def rule_this_code_cannot_read(manifest: dict[str, Any], step: str) -> str | Non
             + f", and this code reads the ridge under {WHITENING_RULE!r}, so the same ridge is another direction")
 
 
+# The flags only the input side's path classification reads (issue #508, issue #597).
+INPUT_SIDE_FLAGS = ("input_gain", "no_input_path_check")
+
+
+def _edited_the_input_side(manifest: dict[str, Any], details: dict[str, Any], flags: Any) -> bool:
+    """Whether the recorded edit named the input side among its targets (issue #597)."""
+    if isinstance(flags, dict) and "edit_targets" in flags:
+        targets = flags["edit_targets"]
+    elif "targets" in details:
+        targets = details["targets"]
+    else:
+        block = manifest.get("edit") if isinstance(manifest.get("edit"), dict) else {}
+        targets = block.get("targets") if last_event_status(manifest, "edit") == "ok" else None
+    return (targets or "out") == "out+qkv"
+
+
 def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, str, str]:
     """The value the record put for this field, where it put it, and what the record put it as.
 
@@ -298,6 +310,10 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     # The flags the call parsed are read first: they are the value the flag carried, under the flag's own name. A
     # call field is the reproducing call's to name (issue #473).
     flags = details.get(CALL_FLAGS)
+    if step == "edit" and field in INPUT_SIDE_FLAGS and not _edited_the_input_side(manifest, details, flags):
+        # An edit that read no input side read neither flag, whatever an older call put there; the edit now refuses
+        # them on such a run, so they are put back as not given (issue #597, review rounds 1 and 2).
+        return None, "the edit's targets: the run edited no input side, so it read no input-side flag", "default"
     if isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS:
         return flags[field], f"the flags the {step} event recorded", "input"
     if step == "edit" and not isinstance(flags, dict):

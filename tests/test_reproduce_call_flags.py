@@ -214,3 +214,15 @@ def test_an_old_output_only_edit_record_puts_back_no_input_mode():
         plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"}, used_by("edit"))
         values = {name: item["value"] for name, item in plan["values"].items()}
         assert values.get("input_gain") in (None, "auto")
+
+
+def test_an_output_only_edit_s_recorded_input_flags_are_not_put_back():
+    """An older output-only call could name the input-side flags, which nothing read; the reproduction puts them back
+    as not given, since the edit now refuses them on such a run (issue #597, review round 2)."""
+    manifest = {"model": "m", "edit": {"targets": "out"},
+                "events": [{"event": "edit", "status": "ok",
+                            "details": {"seed": 3, "call_flags": {"edit_targets": "out", "input_gain": "ignore",
+                                                                  "no_input_path_check": True}}}]}
+    plan = reproduce_mod.resolve(manifest, "edit", {"model": "m"}, used_by("edit"))
+    values = {name: item["value"] for name, item in plan["values"].items()}
+    assert values.get("input_gain") in (None, "auto") and not values.get("no_input_path_check")
