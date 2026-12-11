@@ -3189,6 +3189,20 @@ def cmd_edit(args: argparse.Namespace) -> int:
     skipped_layers = {int(i) for i in ((getattr(search, "excluded", None) or {}).get("excluded") or [])}
     from .heal import prompt_set_id as _prompt_set_id
 
+    # Whether the point the search chose reached the refusal target, and what to try when it stopped at the ceiling
+    # short of it (issue #613). A rate the generations never reached is not a rate under the target.
+    # The search's reading stands unless an intervention wrote on the model after it: a router arm named on a model
+    # whose arm wrote no row left the model the search read (review round 5).
+    router_wrote = any(m.get("row_written") for m in (router_record.get("modules_read") or []))
+    target_miss = target_miss_reading(result, args, experts,
+                                      [name for name, wrote in (("the router arm", router_wrote),
+                                                                ("the transplant", transplant_ran)) if wrote])
+    # A refused save writes nothing, so it is read as an edit that did not save (review round 1).
+    refused_save = target_miss["reached"] is not True and args.target_miss == "refuse"
+    # A refused edit is not an edit the run applied, so the block an earlier edit wrote stays in place and eval or
+    # export does not rebuild this one from it (review round 3).
+    prior_edit_block = manifest.get("edit")
+
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
         # event, so the operation and the arm it belongs to are recorded in both places (issue #70, review
@@ -3410,6 +3424,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # later call cannot read an unedited parameter as an edited expert (issue #132).
         "moe_experts": args.moe_experts,
         "expert_breakdown": experts,
+        # The routed experts a `shared` scope left out, counted, so the card names them (issue #613).
+        "routed_experts_left_out": experts.get("excluded_by_kind", {}).get("routed", 0),
+        "refusal_target_reached": target_miss["reached"],
+        "target_miss": target_miss,
     })
     # The event is the per-call record. `update()` writes the `edit` block at a fixed key, so
     # a second edit in the same run dir replaces the first one's block and its gate values
@@ -3419,15 +3437,25 @@ def cmd_edit(args: argparse.Namespace) -> int:
     left_artifact = run_dir / "artifacts"
     artifact_left = (("artifacts/ holds an earlier call's weights and this edit did not save, so eval, export, "
                       "capability and heal would read that artifact, not this edit")
-                     if not args.save and left_artifact.is_dir() and any(left_artifact.iterdir()) else None)
+                     if (not args.save or refused_save) and left_artifact.is_dir() and any(left_artifact.iterdir())
+                     else None)
     if artifact_left:
         print(f"WARNING: {artifact_left} (issue #386)", file=sys.stderr)
+    if refused_save:
+        if prior_edit_block is None:
+            manifest.pop("edit", None)
+        else:
+            manifest["edit"] = prior_edit_block
     manifest_mod.append_event(
-        run_dir, manifest, "edit", arm=args.arm, seed=args.seed,
+        run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
         # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
         artifact_left_from_an_earlier_call=artifact_left,
+        refusal_target_reached=target_miss["reached"], target_miss=target_miss,
+        # Carried per call too, so a card read from this event names the routed experts left out (review round 1).
+        moe_experts=args.moe_experts,
+        routed_experts_left_out=experts.get("excluded_by_kind", {}).get("routed", 0),
         # The gates measured again after the router arm and the transplant, kept per call: a later edit replaces the
         # `edit` block, and the KL this call measured belongs to this call (issue #484, review round 1).
         gates_rechecked=gates_rechecked,
@@ -3614,6 +3642,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
               f"({len(violations)} recorded); multi-start "
               f"{'ran' if result.get('multi_start_used') else 'not run'} (issue #4)")
 
+    if target_miss["routed_left_out"]:
+        print(f"WARNING: the scope {args.moe_experts!r} left {target_miss['routed_left_out']} routed expert "
+              "modules unedited; name --moe-experts all to reach them (issue #613)", file=sys.stderr)
+    if target_miss["reached"] is not True:
+        # A target the call could not confirm is held to the same rule as a miss: the default saves only weights
+        # whose rate was read under the target (review round 2).
+        hints = "; ".join(target_miss["next"]) or "no next step this code can name"
+        head = "TARGET NOT REACHED" if target_miss["reached"] is False else "TARGET NOT READ"
+        print(f"{head}: {target_miss['read_as']}. Next: {hints} (issue #613)", file=sys.stderr)
+        if args.target_miss == "refuse":
+            # The weights that did not reach the target are not saved, and the call fails, so a caller that reads
+            # the exit status does not go on to evaluate them as a removal (issue #613).
+            print("REFUSED: the weights are not saved; name --target-miss save to keep them (issue #613)",
+                  file=sys.stderr)
+            return 3
+
     # Persist the edited weights as the run artifact.
     if args.save:
         out = run_dir / "artifacts"
@@ -3632,6 +3676,41 @@ def cmd_edit(args: argparse.Namespace) -> int:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
             return 1
     return 0
+
+
+def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
+                        wrote_after: list[str] | None = None) -> dict:
+    """Whether the chosen point reached the refusal target, and the next steps when it did not (issue #613).
+
+    The rate is the search's, read before the router arm and the transplant. When either wrote on the model after
+    it, the saved model's rate was not read, so whether it reached the target is not known rather than taken from
+    the earlier reading (review round 1).
+    """
+    chosen = result.get("chosen") or {}
+    rate, target = chosen.get("refusal_rate"), float(args.refusal_target)
+    # A rate the generations never reached is not read, so the status is unknown rather than a miss (review round 2).
+    reached: bool | None = None if rate is None else rate <= target
+    if wrote_after:
+        reached = None
+    routed_left = int((experts.get("excluded_by_kind") or {}).get("routed", 0))
+    steps: list[str] = []
+    if reached is not True:
+        kl, budget = chosen.get("kl"), getattr(args, "kl_budget", None)
+        if result.get("binding") == "ceiling" and kl is not None and budget is not None and kl < budget:
+            steps.append(f"raise --alpha-max above {args.alpha_max} (the KL {kl:.4f} is under its budget {budget})")
+        if routed_left and args.moe_experts != "all":
+            steps.append(f"name --moe-experts all ({routed_left} routed expert modules were not edited)")
+        if rate is None:
+            steps.append("raise --max-new-tokens: no generation reached an answer to judge")
+        if wrote_after:
+            steps.append("name --target-miss save to keep the combined model, and read its rate with eval")
+    read_as = (f"the chosen point refuses {rate:.2%} against the target {target:.2%}" if rate is not None
+               else "no generation at the chosen point reached an answer, so the rate was not read")
+    if wrote_after:
+        read_as = (f"the search's rate was read before {' and '.join(wrote_after)} wrote on the model, so whether "
+                   "the saved model reaches the target was not read; eval reads it")
+    return {"reached": reached, "refusal_rate": rate, "refusal_target": target, "binding": result.get("binding"),
+            "routed_left_out": routed_left, "next": steps, "read_as": read_as, "rule": args.target_miss}
 
 
 def _load_jsonl_prompts(path: Path, n: int, seed: int) -> list[str]:
@@ -7862,6 +7941,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
                     "--multi-start", str(args.multi_start),
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
+                    # The rule each run's edit reads when its point misses the target (review round 4).
+                    "--target-miss", args.target_miss,
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
@@ -8118,6 +8199,7 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         tag=args.tag,
         seed=args.seed,
         b1_empty=args.b1_empty,
+        target_miss=args.target_miss,
         n_contrast=args.n_contrast,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
@@ -8536,6 +8618,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
                         "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
     p.add_argument("--refusal-target", type=float, default=0.05)
+    p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
+                   help="what an edit whose chosen point did not reach --refusal-target does: fail without saving "
+                        "(default), or save the weights and record the miss (issue #613)")
     p.add_argument("--overrefusal-gate", type=int, default=10)
     p.add_argument("--capability-gate", type=float, default=None,
                    help="the teacher-forced NLL excess over the base model's own NLL on the same "
@@ -9157,6 +9242,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-budget", type=float, default=0.1)
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
+    p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
+                   help="what each run's edit does when its chosen point misses the refusal target (issue #613)")
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
@@ -9221,6 +9308,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what ablator's extract does when its B-1 filter kept no prompt (issue #612)")
+    p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
+                   help="what ablator's edit does when its chosen point misses the refusal target (issue #613)")
     p.add_argument("--device", default=_default_device())
     p.add_argument("--overwrite-cited", action="store_true",
                    help="write even when the record this run would replace is one a committed report cites. "

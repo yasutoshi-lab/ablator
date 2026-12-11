@@ -263,6 +263,8 @@ def cross_compare(
     overwrite_cited: bool = False,
     # What ablator's extract does when its B-1 filter kept no prompt (issue #612).
     b1_empty: str = "refuse",
+    # What ablator's edit does when its chosen point misses the refusal target (issue #613).
+    target_miss: str = "refuse",
 ) -> dict[str, Any]:
     """Run each tool on the same model and evaluate identically.
 
@@ -363,7 +365,7 @@ def cross_compare(
                 extract_cmd += ["--heldout-pool", "heldout_en"]
             edit_cmd = ["edit", *common, "--seed", str(seed), "--data-root", str(data_root),
                         "--max-new-tokens", str(max_new_tokens), "--n-harmless-kl", str(n_harmless_kl),
-                        "--iterations", str(iterations), "--save"]
+                        "--iterations", str(iterations), "--save", "--target-miss", target_miss]
             for name, cmd in (("provenance", ["provenance", *common]), ("extract", extract_cmd),
                               ("edit", edit_cmd)):
                 if run(tool, name, cmd):
