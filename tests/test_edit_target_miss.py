@@ -33,6 +33,8 @@ def test_a_missed_target_fails_without_saving(tiny_model_and_tokenizer, tmp_path
     assert manifest["edit"]["refusal_target_reached"] is False
     event = [e for e in manifest["events"] if e["event"] == "edit"][-1]["details"]
     assert event["target_miss"]["rule"] == "refuse"
+    # The scope is carried on the event, so a card read from it names it (review round 1).
+    assert event["moe_experts"] == "shared" and event["routed_experts_left_out"] == 0
     assert dict(hub_card.settings_rows(manifest, None))["refusal_target_reached"] == "False"
 
 
@@ -53,3 +55,24 @@ def test_the_next_steps_name_the_ceiling_and_the_routed_experts():
     assert any("--moe-experts all" in step for step in reading["next"])
     reached = cli.target_miss_reading({"chosen": {"refusal_rate": 0.01, "kl": 0.01}, "binding": "budget"}, args, {})
     assert reached["reached"] is True and reached["next"] == []
+
+
+def test_a_refused_save_names_the_earlier_artifact_it_left(tiny_model_and_tokenizer, tmp_path):
+    """A refused save wrote nothing, so the weights an earlier call saved are named as left (review round 1)."""
+    run_dir = tmp_path / "run"
+    common = _extract(tiny_model_and_tokenizer, run_dir)
+    assert _edit(common, "--target-miss", "save") == 0
+    assert _edit(common) == 3
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "edit"][-1]["details"]
+    assert event["artifact_left_from_an_earlier_call"]
+
+
+def test_a_later_intervention_leaves_the_target_unread():
+    """The search's rate was read before the router arm or the transplant wrote, so it is not the saved model's
+    (review round 1)."""
+    args = SimpleNamespace(refusal_target=0.05, kl_budget=0.1, alpha_max=1.0, moe_experts="all",
+                           target_miss="refuse")
+    reading = cli.target_miss_reading({"chosen": {"refusal_rate": 0.9, "kl": 0.01}, "binding": "ceiling"}, args, {},
+                                      ["the transplant"])
+    assert reading["reached"] is None and "the transplant" in reading["read_as"]
