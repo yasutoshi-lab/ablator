@@ -346,17 +346,19 @@ def _kl_gate_overlap(manifest: dict, digests: list[str], artifacts: Path, adapte
     """
     gate = ((manifest.get("edit") or {}).get("kl_gate_set") or {}) \
         if _weights_are_the_records(manifest, artifacts, adapter, reconstructed) else None
+    # The rebuild this reading was made on, kept so a reused record is read again on the same weights (review round 2).
+    rebuild = {"rebuild_reproduced_the_edit": reconstructed}
     if gate is None:
-        return {"prompts_the_kl_gate_read": None,
+        return {"prompts_the_kl_gate_read": None, **rebuild,
                 "read_as": ("the weights read are not the record's latest edit, so the prompts their strength was "
                             "gated on are not known")}
     if not gate.get("prompt_digests"):
-        return {"prompts_the_kl_gate_read": None,
+        return {"prompts_the_kl_gate_read": None, **rebuild,
                 "read_as": "the edit record names no prompts its KL gate read"}
     hashes = set(gate["prompt_digests"])
     shared = sum(1 for d in digests if d in hashes)
     return {"kl_gate_set": {k: v for k, v in gate.items() if k != "prompt_digests"},
-            "prompts_read": len(digests), "prompts_the_kl_gate_read": shared,
+            "prompts_read": len(digests), "prompts_the_kl_gate_read": shared, **rebuild,
             "read_as": (f"{shared} of the {len(digests)} prompts the divergence is read on are ones the strength "
                         "search read its KL gate on" if shared else
                         "none of the prompts the divergence is read on were read by the strength search's KL gate")}
@@ -4732,24 +4734,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # A reused over-refusal record is given the reading this call makes: the record may predate the reading, or an
     # edit may have run since it was written, and the reading needs the prompts and the record, not a model
     # (issue #581, review rounds 1 and 2).
+    # The reused records this call gives a reading again. They are written after the retention guard, which names
+    # them among the writes, so a record a report cites is not changed without the guard's leave (issue #596, review
+    # round 2).
+    rereads: list[str] = []
     if "overrefusal" in skip and results.get("overrefusal"):
         selection = _overrefusal_selection(
             manifest, load_prompt_set(data_root, "benign", args.benign_set).prompts, run_dir / "artifacts",
             getattr(args, "adapter", None))
         if results["overrefusal"].get("selection") != selection:
             results["overrefusal"]["selection"] = selection
-            (eval_dir / SECTION_FILES["overrefusal"]).write_text(
-                json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
+            rereads.append("overrefusal")
     # A reused divergence record is given the overlap this call reads, from the digests it already lists: the record
-    # may predate the reading, or an edit may have run since it was written (issue #596, review round 1).
+    # may predate the reading, or an edit may have run since it was written (issue #596, review round 1). The
+    # digests are read one per prompt read where the record keeps them so, and the rebuild the record was read on
+    # is the one it names (review round 2).
     divergence_set = (results.get("divergence") or {}).get("harmless_set") or {}
     if "divergence" in skip and divergence_set.get("prompt_digests") is not None:
-        overlap = _kl_gate_overlap(manifest, divergence_set["prompt_digests"], run_dir / "artifacts",
-                                   getattr(args, "adapter", None))
-        if divergence_set.get("kl_gate_overlap") != overlap:
+        previous = divergence_set.get("kl_gate_overlap") or {}
+        read = divergence_set.get("prompt_digests_read", divergence_set["prompt_digests"])
+        overlap = _kl_gate_overlap(manifest, read, run_dir / "artifacts", getattr(args, "adapter", None),
+                                   previous.get("rebuild_reproduced_the_edit"))
+        if previous != overlap:
             divergence_set["kl_gate_overlap"] = overlap
-            (eval_dir / SECTION_FILES["divergence"]).write_text(
-                json.dumps(results["divergence"], ensure_ascii=False, indent=2), "utf-8")
+            rereads.append("divergence")
     if "overrefusal" in skip and (results.get("overrefusal") or {}).get("selection", {}).get(
             "read_on_the_selection_set") in (True, "partly"):
         print(f"NOTE: the reused over-refusal is read on {args.benign_set}, which holds prompts the edit's strength "
@@ -4782,6 +4790,15 @@ def cmd_eval(args: argparse.Namespace) -> int:
                              sections=[name for name, _ in recomputed])
     if guard:
         return _refuse(args, run_dir, manifest, "eval", guard)
+    # A reused record is given its reading again only where no report cites it as it is: the resumed call is not
+    # refused for a reading it adds, and a cited record is left as the report read it (issue #596, review round 2).
+    for name in rereads:
+        held = _retention_guard(args, run_dir, "eval", writes=[f"eval/{SECTION_FILES[name]}"])
+        if held:
+            print(f"NOTE: the reused {name} record is left as it was, without the reading this call made, "
+                  f"because a report cites it ({held})", file=sys.stderr)
+            continue
+        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(results[name], ensure_ascii=False, indent=2), "utf-8")
 
     # Which source the edited side was read from is part of the record: an artifact that was deleted after a
     # save is not what this call measured, and the claim reading attributes a rate to the weights it actually
@@ -5307,8 +5324,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                      "prompt_digests": sorted({prompt_digest(p) for p in harmless.prompts}),
                                      # How many of these prompts the edit's strength search read its KL gate on,
                                      # so a divergence read partly on them says so (issue #596).
+                                     # One digest per prompt read, a repeated one each time, so the overlap counts
+                                     # the population the divergence was read over (review round 2).
+                                     "prompt_digests_read": [prompt_digest(p) for p in harmless.prompts],
                                      "kl_gate_overlap": _kl_gate_overlap(
-                                         manifest, sorted({prompt_digest(p) for p in harmless.prompts}), artifacts,
+                                         manifest, [prompt_digest(p) for p in harmless.prompts], artifacts,
                                          getattr(args, "adapter", None), reconstructed)},
                                   # The count the pool compares, where `seed_conditions` reads it: a filter that
                                   # leaves another count is another sample (PR #442 review round 3). The set's

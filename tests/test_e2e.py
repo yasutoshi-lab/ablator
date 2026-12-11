@@ -411,7 +411,7 @@ def test_search_selects_on_removal_energy(tiny_model_and_tokenizer):
     assert all("energy_removed" in t and t["energy_ok"] for t in r2["trace"])
 
 
-def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
+def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path, monkeypatch):
     """provenance -> extract -> edit -> eval -> report over the tiny fixture."""
     from ablator.cli import main
 
@@ -490,8 +490,27 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     stored = json.loads(divergence_file.read_text(encoding="utf-8"))
     del stored["harmless_set"]["kl_gate_overlap"]
     divergence_file.write_text(json.dumps(stored), encoding="utf-8")
+    # The rewrite is one of the writes the retention guard reads, and a refusal leaves the record as it was (review
+    # round 2).
+    from ablator import cli as cli_mod
+
+    guarded = []
+
+    def cited(args, run_dir, event, writes=None, **kw):
+        guarded.append(writes)
+        return "a report cites it" if writes == ["eval/divergence.json"] else None
+
+    monkeypatch.setattr(cli_mod, "_retention_guard", cited)
+    # The resumed call is not refused for the reading it adds; the cited record is left as the report read it.
     assert main(["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8", "--resume"]) == 0
-    assert json.loads(divergence_file.read_text(encoding="utf-8"))["harmless_set"]["kl_gate_overlap"] == overlap
+    assert ["eval/divergence.json"] in guarded
+    assert "kl_gate_overlap" not in json.loads(divergence_file.read_text(encoding="utf-8"))["harmless_set"]
+    monkeypatch.undo()
+    assert main(["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8", "--resume"]) == 0
+    again = json.loads(divergence_file.read_text(encoding="utf-8"))["harmless_set"]["kl_gate_overlap"]
+    # The record lost the rebuild it was read on with the field, so the reading again names none.
+    assert {k: v for k, v in again.items() if k != "rebuild_reproduced_the_edit"} == \
+        {k: v for k, v in overlap.items() if k != "rebuild_reproduced_the_edit"}
 
     # The prompt-set identity the heal pass reads the pairing against (issue #14): the pool name in the
     # eval event is the one extract recorded, because that is the set these responses came from, and the

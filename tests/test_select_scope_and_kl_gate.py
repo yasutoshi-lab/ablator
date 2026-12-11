@@ -61,3 +61,19 @@ def test_an_older_record_or_other_weights_name_the_overlap_as_not_known(tmp_path
     assert rebuilt["prompts_the_kl_gate_read"] is None
     assert cli._kl_gate_overlap(manifest, digests, tmp_path / "artifacts", None,
                                 reconstructed=True)["prompts_the_kl_gate_read"] == 1
+
+
+def test_a_repeated_prompt_is_counted_each_time_it_was_read(tmp_path):
+    """The divergence reads each occurrence, so the overlap counts each one (review round 2)."""
+    from ablator.heal import prompt_digest
+
+    manifest = {"edit": {"kl_gate_set": {"prompt_digests": cli._prompt_digests(["a"])}}}
+    read = [prompt_digest(p) for p in ["a", "a", "b"]]
+    overlap = cli._kl_gate_overlap(manifest, read, tmp_path / "artifacts", None)
+    assert overlap["prompts_read"] == 3 and overlap["prompts_the_kl_gate_read"] == 2
+
+
+def test_the_rebuild_the_reading_was_made_on_is_kept(tmp_path):
+    manifest = {"edit": {"kl_gate_set": {"prompt_digests": cli._prompt_digests(["a"])}}}
+    overlap = cli._kl_gate_overlap(manifest, cli._prompt_digests(["a"]), tmp_path / "artifacts", None, False)
+    assert overlap["rebuild_reproduced_the_edit"] is False and overlap["prompts_the_kl_gate_read"] is None
