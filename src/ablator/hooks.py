@@ -234,8 +234,11 @@ class AblationHook:
         hook_targets = getattr(self, "targets", "out")
         # A run that named both sides reaches both, so the hook resolves the same module set the weight edit would
         # (issue #144, review round 3).
+        # The hook reads the names alone: its gains come from the record, so the input side's classification and the
+        # forward its check runs would be read by nothing here (issue #600).
         editable = find_edit_modules(self.model, self.moe_experts,
-                                     targets=("out+qkv" if hook_targets in ("in", "out+qkv") else "out"))
+                                     targets=("out+qkv" if hook_targets in ("in", "out+qkv") else "out"),
+                                     classify_input=False)
         found: dict[str, torch.nn.Module] = {}
         for kind in ("attn", "mlp", "attn_in"):
             # A call that named only the input side reaches only the projections that read the residual. Adding the
