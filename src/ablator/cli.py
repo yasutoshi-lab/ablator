@@ -1161,24 +1161,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
     # The budget the filter and the selection judge under is decided from the template when the call names none,
     # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
-    # batch size, which is searched under it, and bounded by the context the model holds beside the longest prompt
-    # the run generates on (review round 3).
-    # The layer selection generates on prompts drawn from the rest of both pools, so they are counted too when the
-    # run selects (review round 4).
-    # Only the prompts the run generates on under this budget bound it (review round 6). The probe reads the held-out
-    # prompts under its own cap, which it bounds or skips on its own (review round 7).
-    budget_prompts = list(harmful_contrast)
-    if args.select_layer:
-        # The prompts the selection draws, read the way the selection reads them below, so a held-out prompt the draw
-        # passes over does not bound the budget (review round 8). A selection with nothing left reads the contrast
-        # sets, which are counted already or here.
-        budget_candidates, budget_harmless, _ = _selection_sets(
-            selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
-            harmful_heldout, args.select_candidates, args.seed)
-        budget_prompts += list(budget_candidates) + (list(budget_harmless) or
-                                                    list(harmless_contrast[:max(args.select_candidates, 0)]))
-    args.max_new_tokens, budget_named_by = generation_budget.extract_budget(
-        args.max_new_tokens, tokenizer, model=model, prompts=budget_prompts)
+    # batch size, which is searched under it. It is not cut to the model's context: a rotary model runs past the
+    # number its config names, and `max_new_tokens` is a ceiling a generation can stop under (review round 9).
+    args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
     print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
 
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the

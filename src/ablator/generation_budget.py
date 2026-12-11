@@ -56,7 +56,13 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
         return False, "the generation prompt puts a closed think block, so the model answers without thinking"
     if isinstance(template, str) and "enable_thinking" in template and OPEN_TAG in template:
         return True, "the template takes enable_thinking and leaves the model to open the think block itself"
-    return False, "the generation prompt opens no think block"
+    # A model can open the block itself with no hint in the template (DeepSeek-R1 style), which the template's text
+    # cannot tell apart from a model that does not think. A tokenizer that holds the tag as a token of its own is read
+    # as thinking: a budget too long for a model that does not think costs time, one too short for a model that does
+    # leaves nothing to judge (review round 9).
+    if holds_think_token(tokenizer):
+        return True, "the tokenizer holds the think tag as a token of its own, so the model can open the block itself"
+    return False, "the generation prompt opens no think block and the tokenizer holds no think token"
 
 
 def longest_prompt(tokenizer, prompts: list[str]) -> int:
@@ -94,31 +100,26 @@ def probe_cap(requested: int, budget: int, model, tokenizer, prompts: list[str])
     return min(cap, room), ""
 
 
-def extract_budget(named: int | None, tokenizer, *, model=None, prompts: list[str] | None = None) -> tuple[int, str]:
-    """The budget extract judges under, and the sentence that names where it came from.
+def holds_think_token(tokenizer) -> bool:
+    """Whether the tokenizer holds the think tag as one token of its own."""
+    from .evaluate.decode import OPEN_TAG
 
-    A default is bounded by the context the model holds beside the longest prompt the run generates on, so the
-    thinking budget does not ask a short-context model for positions it does not hold (review round 3). A budget the
-    call named is the call's.
-    """
+    try:
+        vocab = tokenizer.get_vocab()
+    except Exception:  # noqa: BLE001 -- a tokenizer with no vocabulary to read is read as holding no tag
+        return False
+    return any(isinstance(token, str) and token.lower() == OPEN_TAG for token in vocab)
+
+
+def extract_budget(named: int | None, tokenizer) -> tuple[int, str]:
+    """The budget extract judges under, and the sentence that names where it came from."""
     if named is not None:
         return int(named), "the flag the call named"
     thinks, why = template_thinks(tokenizer)
     if thinks:
-        value, named_by = THINKING_BUDGET, (f"the default for a thinking template ({why}): the capability evaluation's "
-                                            "budget, so the answer after the think block is reached (issue #611)")
-    else:
-        value, named_by = NON_THINKING_BUDGET, f"the default for a template that does not think ({why}) (issue #611)"
-    context = model_context(model)
-    if context is not None and prompts:
-        room = context - longest_prompt(tokenizer, prompts)
-        if room < 1:
-            raise SystemExit(f"the longest prompt fills the model's context of {context} positions, so no generation "
-                             "budget fits; name --max-new-tokens or a shorter prompt set (issue #611)")
-        if room < value:
-            value, named_by = room, (f"{named_by}, bounded to the {room} positions the model's context of {context} "
-                                     "holds beside the longest prompt (review round 3)")
-    return value, named_by
+        return THINKING_BUDGET, (f"the default for a thinking template ({why}): the capability evaluation's budget, so "
+                                 "the answer after the think block is reached (issue #611)")
+    return NON_THINKING_BUDGET, f"the default for a template that does not think ({why}) (issue #611)"
 
 
 def recorded_budget(manifest: dict[str, Any]) -> int | None:
@@ -173,20 +174,3 @@ def positions_fixed(model) -> bool:
     config = getattr(model, "config", None)
     return not any(getattr(config, name, None) is not None for name in ("rope_theta", "rope_parameters",
                                                                          "rope_scaling"))
-
-
-def refuse_past_context(model, prompt_positions: int, budget: int, where: str) -> None:
-    """Refuse a generation whose prompt and budget do not fit in the positions the model holds (review round 5).
-
-    Edit and eval read the budget extract recorded on prompts extract did not count, so a budget bounded on its
-    prompts can still not fit a longer one there. The generation is refused with what to name, before it runs, and
-    not left to fail inside the model. Only a model whose positions come from a fixed table is refused: a rotary one
-    runs past the number its config names (review round 6).
-    """
-    context = model_context(model)
-    if context is None or not positions_fixed(model):
-        return
-    if int(prompt_positions) + int(budget) > context:
-        raise ValueError(f"{where}: a prompt of {prompt_positions} positions and a generation budget of {budget} do "
-                         f"not fit in the model's context of {context} positions; name a smaller --max-new-tokens "
-                         "(issue #611)")

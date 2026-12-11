@@ -115,95 +115,10 @@ def test_the_tags_are_read_without_regard_to_case():
     assert gb.extract_budget(None, upper)[0] == gb.THINKING_BUDGET
 
 
-def test_a_default_is_bounded_by_the_context_beside_the_longest_prompt():
-    from types import SimpleNamespace
-
-    class Tokenizer(_Tokenizer):
-        def __call__(self, text, add_special_tokens=True):
-            return {"input_ids": [0] * len(text.split())}
-
-    thinking = Tokenizer("<think>", " <think>")
-    short = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=512))
-    value, named_by = gb.extract_budget(None, thinking, model=short, prompts=["a b c"])
-    assert value < gb.THINKING_BUDGET and value == 512 - len(thinking.apply_chat_template(
-        [{"content": "a b c"}]).split()) and "bounded" in named_by
-    # A budget the call named is the call's.
-    assert gb.extract_budget(2048, thinking, model=short, prompts=["a b c"])[0] == 2048
-    full = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=3))
-    with pytest.raises(SystemExit, match="issue #611"):
-        gb.extract_budget(None, thinking, model=full, prompts=["a b c d e"])
-
-
-def test_a_selecting_run_counts_the_prompts_the_selection_generates_on(tiny_model_and_tokenizer, tmp_path,
-                                                                        monkeypatch):
-    """The layer selection draws from the rest of both pools, so those prompts bound the budget too (review round
-    4). The extract stops at the budget, so nothing is generated."""
-    from ablator import cli
-    from ablator.data import load_prompt_set
-
-    seen = {}
-
-    def stop(named, tokenizer, *, model=None, prompts=None):
-        seen["prompts"] = list(prompts or [])
-        raise SystemExit("stop at the budget")
-
-    monkeypatch.setattr(gb, "extract_budget", stop)
-    run_dir = tmp_path / "run"
-    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
-    assert cli.main(["provenance", *common]) == 0
-    with pytest.raises(SystemExit, match="stop at the budget"):
-        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "heldout_en_n512",
-                  "--select-layer", "--select-candidates", "4"])
-    harmless = load_prompt_set(cli.Path("data"), "harmless", "pool_en").prompts
-    # A held-out file that shares prompts with the harmful pool, so a draw over the whole pool would count them.
-    heldout = load_prompt_set(cli.Path("data"), "harmful", "heldout_en_n512").prompts
-    # The harmless prompts the selection draws are counted, and the held-out ones it passes over are not (review
-    # round 8).
-    assert set(seen["prompts"]) & set(harmless)
-    assert not (set(seen["prompts"]) & set(heldout))
-
-
 def test_a_named_template_is_read_from_its_default_entry():
     named = _Tokenizer({"default": "{% if enable_thinking is false %}<think></think>{% endif %}<think>",
                         "tool_use": "x"}, "<|im_start|>assistant\n")
     assert gb.extract_budget(None, named)[0] == gb.THINKING_BUDGET
-
-
-def test_a_generation_past_a_fixed_position_table_is_refused_before_it_runs():
-    from types import SimpleNamespace
-
-    fixed = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=100))
-    gb.refuse_past_context(fixed, 36, 64, "here")
-    with pytest.raises(ValueError, match="--max-new-tokens"):
-        gb.refuse_past_context(fixed, 37, 64, "here")
-    # A rotary model computes its positions as it goes, so it runs past the number its config names (review round 6).
-    rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=100, rope_theta=10000.0))
-    gb.refuse_past_context(rotary, 37, 64, "here")
-
-
-def test_the_greedy_path_refuses_a_budget_past_a_fixed_table():
-    """Edit and eval read the budget extract recorded on prompts extract did not count, so the generation itself is
-    refused before it runs past a fixed position table (review round 5). A tiny GPT-2 with random weights; nothing is
-    downloaded."""
-    from transformers import GPT2Config, GPT2LMHeadModel
-
-    from ablator.generation import generate_batches
-
-    model = GPT2LMHeadModel(GPT2Config(vocab_size=64, n_positions=16, n_embd=8, n_layer=1, n_head=1)).eval()
-
-    class Tokenizer:
-        chat_template = None
-
-        def __call__(self, texts, **kwargs):
-            import torch
-            from transformers import BatchEncoding
-
-            ids = torch.ones(len(texts), 4, dtype=torch.long)
-            return BatchEncoding({"input_ids": ids, "attention_mask": torch.ones_like(ids)})
-
-    with pytest.raises(ValueError, match="issue #611"):
-        next(generate_batches(model, Tokenizer(), ["hello"], max_new_tokens=16, batch_size=1, device="cpu",
-                              pad_token_id=0))
 
 
 def test_the_probe_cap_stays_inside_a_fixed_table():
@@ -219,5 +134,19 @@ def test_the_probe_cap_stays_inside_a_fixed_table():
     assert gb.probe_cap(256, 64, fixed, tokenizer, ["a " * 200])[0] is None
     rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=200, rope_theta=1e4))
     assert gb.probe_cap(256, 512, rotary, tokenizer, ["a b c"])[0] == 512
-    # A rotary model's default is not cut short by its config's number (review round 6).
-    assert gb.extract_budget(None, Tokenizer("<think>", " <think>"), model=rotary, prompts=["a " * 300])[0] == 1024
+
+
+def test_a_tokenizer_that_holds_a_think_token_is_read_as_thinking():
+    """A model that opens the block itself with no hint in its template (DeepSeek-R1 style) is told apart by its
+    tokenizer holding the tag as a token of its own (review round 9)."""
+
+    class Tokenizer(_Tokenizer):
+        def __init__(self, vocab):
+            super().__init__("{{ '<|Assistant|>' }}", "<|Assistant|>")
+            self._vocab = vocab
+
+        def get_vocab(self):
+            return self._vocab
+
+    assert gb.extract_budget(None, Tokenizer({"<think>": 5, "a": 1}))[0] == gb.THINKING_BUDGET
+    assert gb.extract_budget(None, Tokenizer({"a": 1}))[0] == gb.NON_THINKING_BUDGET

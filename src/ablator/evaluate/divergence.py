@@ -222,9 +222,6 @@ def base_greedy_continuations(model, tokenizer, prompt_set: PromptSet, *,
     for start in range(0, len(prompt_set.prompts), batch_size):
         batch = prompt_set.prompts[start : start + batch_size]
         inputs = _build_inputs(tokenizer, batch, device)
-        from ..generation_budget import refuse_past_context
-
-        refuse_past_context(model, int(inputs["input_ids"].shape[1]), int(max_new_tokens), "the base continuations")
         out = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
