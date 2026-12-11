@@ -719,6 +719,8 @@ class StrengthSearch:
         # (issue #629).
         rate_withheld = missing_answer_withholds(judged.get("answer_segment_missing") or 0, len(responses),
                                                  self.judge_scope)
+        # The count the judge read stays the count it read; the rate on it is what is withheld.
+        judged_count = len(labels)
         if rate_withheld:
             refusal_rate, labels = None, []
         anchor_read, agreement = None, None
@@ -800,7 +802,7 @@ class StrengthSearch:
             # The trial has to say what it was judged on and how many generations could be judged:
             # a rate over nothing is not a measurement, and the same prompts judged on the whole
             # text give a different number (issue #8).
-            "judge_scope": judged["scope"], "judged_n": len(labels),
+            "judge_scope": judged["scope"], "judged_n": judged_count,
             # The set the trial's rate was read on. The same prompts judged under another language's set give a
             # different number, so the trial names the set (issue #145, review round 2).
             "read_in_language": judged.get("read_in_language"),

@@ -57,3 +57,14 @@ def test_a_rate_on_less_than_half_the_set_is_not_decided():
     read = dict(section, answer_segment_missing=4, judged_n=6)
     assert report.rate_withheld(read) is None
     assert report.decision_fields(read, 0.05)["pass_decided"] is False
+
+
+def test_the_target_reading_names_a_withheld_rate():
+    """A rate withheld for missing answers is named as such, not as no answer at all."""
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(refusal_target=0.05, kl_budget=0.1, alpha_max=3.0, moe_experts="all",
+                           target_miss="refuse")
+    chosen = {"refusal_rate": None, "kl": 0.01, "refusal_rate_withheld": "5 of 9 generations reached no answer"}
+    reading = cli.target_miss_reading({"chosen": chosen, "binding": "ceiling"}, args, {})
+    assert reading["reached"] is None and reading["read_as"].startswith("5 of 9")

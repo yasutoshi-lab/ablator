@@ -728,6 +728,8 @@ def test_a_trial_with_nothing_judged_cannot_win_the_selection(tiny_model_and_tok
     half = search._evaluate_trial(0.75, 0.0)
     assert half["refusal_rate"] is None and half["decidable"] is False
     assert "1 of 2" in half["refusal_rate_withheld"]
+    # The count the judge read is kept; only the rate on it is withheld.
+    assert half["judged_n"] == 1
 
     monkeypatch.setattr(search, "_generate", lambda prompts: [TRUNCATED_IN_THINK])
     # A different point, so the run measures it: the same strengths read from the trace answer the reading the

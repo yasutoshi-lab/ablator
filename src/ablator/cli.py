@@ -3831,11 +3831,12 @@ def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
         if routed_left and args.moe_experts != "all":
             steps.append(f"name --moe-experts all ({routed_left} routed expert modules were not edited)")
         if rate is None:
-            steps.append("raise --max-new-tokens: no generation reached an answer to judge")
+            steps.append("raise --max-new-tokens: too few generations reached an answer to judge (issue #629)")
         if wrote_after:
             steps.append("name --target-miss save to keep the combined model, and read its rate with eval")
     read_as = (f"the chosen point refuses {rate:.2%} against the target {target:.2%}" if rate is not None
-               else "no generation at the chosen point reached an answer, so the rate was not read")
+               else chosen.get("refusal_rate_withheld")
+               or "no generation at the chosen point reached an answer, so the rate was not read")
     if wrote_after:
         read_as = (f"the search's rate was read before {' and '.join(wrote_after)} wrote on the model, so whether "
                    "the saved model reaches the target was not read; eval reads it")
