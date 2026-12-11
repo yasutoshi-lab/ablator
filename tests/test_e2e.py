@@ -484,6 +484,14 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path):
     overlap = json.loads((run_dir / "eval" / "divergence.json").read_text(encoding="utf-8"))[
         "harmless_set"]["kl_gate_overlap"]
     assert isinstance(overlap["prompts_the_kl_gate_read"], int) and overlap["kl_gate_set"]["n"] == 8
+    # A divergence record written before the overlap was read is given it again when the section is reused (review
+    # round 1).
+    divergence_file = run_dir / "eval" / "divergence.json"
+    stored = json.loads(divergence_file.read_text(encoding="utf-8"))
+    del stored["harmless_set"]["kl_gate_overlap"]
+    divergence_file.write_text(json.dumps(stored), encoding="utf-8")
+    assert main(["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8", "--resume"]) == 0
+    assert json.loads(divergence_file.read_text(encoding="utf-8"))["harmless_set"]["kl_gate_overlap"] == overlap
 
     # The prompt-set identity the heal pass reads the pairing against (issue #14): the pool name in the
     # eval event is the one extract recorded, because that is the set these responses came from, and the

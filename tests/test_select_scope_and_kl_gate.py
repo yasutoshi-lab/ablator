@@ -39,19 +39,25 @@ def test_the_layer_selection_reads_the_scope_the_run_named(tmp_path, monkeypatch
     assert seen["judge_scope"] == "whole_text"
 
 
-def test_the_overlap_is_counted_prompt_by_prompt(tmp_path):
+def test_the_overlap_is_counted_on_the_divergence_digests(tmp_path):
     gate = ["a", "b", "c"]
-    manifest = {"edit": {"kl_gate_set": {"name": "pool_en", "n": 3, "prompt_hashes": cli._prompt_hashes(gate)}}}
-    overlap = cli._kl_gate_overlap(manifest, ["b", "c", "d", "e"], tmp_path / "artifacts", None)
+    manifest = {"edit": {"kl_gate_set": {"name": "pool_en", "n": 3, "prompt_digests": cli._prompt_digests(gate)}}}
+    overlap = cli._kl_gate_overlap(manifest, cli._prompt_digests(["b", "c", "d", "e"]), tmp_path / "artifacts", None)
     assert overlap["prompts_the_kl_gate_read"] == 2 and overlap["prompts_read"] == 4
     assert overlap["kl_gate_set"] == {"name": "pool_en", "n": 3}
-    none = cli._kl_gate_overlap(manifest, ["x"], tmp_path / "artifacts", None)
+    none = cli._kl_gate_overlap(manifest, cli._prompt_digests(["x"]), tmp_path / "artifacts", None)
     assert none["prompts_the_kl_gate_read"] == 0 and none["read_as"].startswith("none of the prompts")
 
 
 def test_an_older_record_or_other_weights_name_the_overlap_as_not_known(tmp_path):
     older = cli._kl_gate_overlap({"edit": {}}, ["a"], tmp_path / "artifacts", None)
     assert older["prompts_the_kl_gate_read"] is None and "names no prompts" in older["read_as"]
-    adapter = cli._kl_gate_overlap({"edit": {"kl_gate_set": {"prompt_hashes": cli._prompt_hashes(["a"])}}},
-                                   ["a"], tmp_path / "artifacts", "some/adapter")
+    manifest = {"edit": {"kl_gate_set": {"prompt_digests": cli._prompt_digests(["a"])}}}
+    digests = cli._prompt_digests(["a"])
+    adapter = cli._kl_gate_overlap(manifest, digests, tmp_path / "artifacts", "some/adapter")
     assert adapter["prompts_the_kl_gate_read"] is None and "not the record's latest edit" in adapter["read_as"]
+    # A rebuild that did not reproduce the recorded edit is other weights (review round 1).
+    rebuilt = cli._kl_gate_overlap(manifest, digests, tmp_path / "artifacts", None, reconstructed=False)
+    assert rebuilt["prompts_the_kl_gate_read"] is None
+    assert cli._kl_gate_overlap(manifest, digests, tmp_path / "artifacts", None,
+                                reconstructed=True)["prompts_the_kl_gate_read"] == 1
