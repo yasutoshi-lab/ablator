@@ -1028,23 +1028,28 @@ def gain_projection(rows_read: torch.Tensor, gain_read: torch.Tensor, W: torch.T
     return out
 
 
-def energy_between_rows(left: torch.Tensor, proj: torch.Tensor, alpha: float) -> float:
+def wide_dtype(device: torch.device) -> torch.dtype:
+    """The widest float the device holds: float64, except on MPS, which has none (issue #598, review round 1)."""
+    return torch.float32 if torch.device(device).type == "mps" else torch.float64
+
+
+def energy_between_rows(left: torch.Tensor, proj: torch.Tensor, alpha: float) -> torch.Tensor:
     """The part of `||alpha * sum_j outer(proj_j, left_j)||^2` no single row carries: the terms between rows j != k,
     `alpha^2 * (proj_j . proj_k)(left_j . left_k)` (issue #598).
 
     Each row's value is `alpha^2 * ||left_j||^2 ||proj_j||^2`, so the rows sum to the change only where the left
     factors are orthogonal. A gain read on the row (`r_j / g`) leaves them not orthogonal unless the gain is constant,
-    and at rank 2 or more the rows then miss the terms between them. They are read here, in float64, so the record
-    sums to the change the edit wrote.
+    and at rank 2 or more the rows then miss the terms between them.
+
+    The value stays a tensor on the factors' device, so a caller that adds it over many experts reads it back once
+    instead of synchronizing on each (review round 2).
     """
     if left.shape[0] < 2:
-        return 0.0
-    # The factors are a row per basis direction, so they are small; they are read on the CPU, where float64 is
-    # there on every backend (MPS has none), after the weight was written (issue #598, review round 1).
-    l64 = left.detach().to(device="cpu", dtype=torch.float64)
-    p64 = proj.detach().to(device="cpu", dtype=torch.float64)
-    both = (l64 @ l64.T) * (p64 @ p64.T)
-    return float(alpha) ** 2 * float(both.sum() - both.diagonal().sum())
+        return torch.zeros((), device=left.device, dtype=wide_dtype(left.device))
+    dtype = wide_dtype(left.device)
+    lw, pw = left.detach().to(dtype), proj.detach().to(device=left.device, dtype=dtype)
+    both = (lw @ lw.T) * (pw @ pw.T)
+    return float(alpha) ** 2 * (both.sum() - both.diagonal().sum())
 
 
 def safe_gain(gain: torch.Tensor) -> torch.Tensor:
@@ -1476,7 +1481,8 @@ def apply_edit(
         left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
         moved = torch.moveaxis(param, axis, 0)
         energy = [0.0] * len(row_numbers)
-        between = 0.0
+        # Added on the device over the experts and read back once after the loop (review round 2).
+        between = None
         fro_before = float(moved.detach().norm().item())
         with torch.no_grad():
             for i in range(moved.shape[0]):
@@ -1503,7 +1509,8 @@ def apply_edit(
                 taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
                 for j in range(len(row_numbers)):
                     energy[j] += float(alpha ** 2 * taken[j])
-                between += energy_between_rows(left_all, proj_all, alpha)
+                term = energy_between_rows(left_all, proj_all, alpha)
+                between = term if between is None else between + term.to(between.device)
             # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
             # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
             # reading the record names (issue #195).
@@ -1517,7 +1524,7 @@ def apply_edit(
             "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
             "removed_energy_by_row": [round(v, 6) for v in energy],
             # The terms between rows no row carries, summed over the experts (issue #598).
-            "removed_energy_between_rows": round(between, 6),
+            "removed_energy_between_rows": round(float(between) if between is not None else 0.0, 6),
             "energy_read_on": "the mlp kind the row list reports. A fused parameter is not a module, so the "
                                "record has no module kind to name it under (issue #132)",
             "read_on": "one slice per expert, read as the tensor the parameter holds for that expert",
@@ -1627,7 +1634,7 @@ def apply_edit(
             values = (float(alpha) ** 2 * taken).tolist()
             # The terms between rows, which no row carries once a gain leaves the left factors not orthogonal (issue
             # #598). They belong to no basis row, so they are put with the rescale among the terms apart.
-            between = energy_between_rows(left_all, proj_all, alpha)
+            between = float(energy_between_rows(left_all, proj_all, alpha))
             for j, v in enumerate(values):
                 stats["by_row"].setdefault(kind, [0.0] * rows.shape[0])[row_numbers[j]] += v
             # The rescale under `full` moves the weight and belongs to no basis row, so it is recorded apart and

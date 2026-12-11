@@ -62,23 +62,13 @@ def test_no_gain_leaves_nothing_between_the_rows():
     assert abs(stats["mlp"][name]["removed_energy_between_rows"]) < 1e-4
 
 
-def test_the_terms_between_rows_are_read_on_the_cpu(monkeypatch):
-    """MPS has no float64, so the factors are moved to the CPU before they are widened (review round 1). The test
-    names the device the factors are handed on: a tensor whose widening on its own device fails."""
+def test_the_terms_between_rows_are_read_in_a_float_the_device_holds():
+    """MPS has no float64, so the terms are read in float32 there and in float64 elsewhere, on the factors' own
+    device (review rounds 1 and 2). The device object is named, not a card."""
     from ablator.edit import weights
 
-    seen = []
-    real_to = torch.Tensor.to
-
-    def to(self, *args, **kwargs):
-        dtype = kwargs.get("dtype") or next((a for a in args if isinstance(a, torch.dtype)), None)
-        device = kwargs.get("device") or next((a for a in args if isinstance(a, (str, torch.device))), None)
-        seen.append((str(device) if device is not None else None, dtype))
-        if dtype is torch.float64 and device is None:
-            raise TypeError("the factors were widened on their own device")
-        return real_to(self, *args, **kwargs)
-
-    monkeypatch.setattr(torch.Tensor, "to", to)
+    assert weights.wide_dtype(torch.device("mps")) is torch.float32
+    assert weights.wide_dtype(torch.device("cpu")) is torch.float64
     rows = _rows()
-    weights.energy_between_rows(rows, rows @ torch.eye(8), 1.0)
-    assert ("cpu", torch.float64) in seen
+    term = weights.energy_between_rows(rows, rows @ torch.eye(8), 1.0)
+    assert isinstance(term, torch.Tensor) and term.device.type == "cpu" and term.dtype is torch.float64
