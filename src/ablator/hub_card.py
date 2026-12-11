@@ -133,7 +133,7 @@ TEXT = {
         "rows": {"arm": "編集の名前", "direction_layer": "拒否の方向を取り出した層",
                  "rank": "取り除いた方向の数（rank）", "alpha": "取り除く強さ（attention / MLP。0 で編集なし）",
                  "norm_mode": "編集後の重みのノルムの復元", "kl_budget": "層を選ぶときの KL ダイバージェンスの上限（設定値）",
-                 "seed": "seed"},
+                 "seed": "seed", "extract_seed": "拒否の方向を取り出したときの seed"},
         "eval": "評価",
         "refusal": "拒否率",
         "refusal_lead": "元モデルとこのモデルに同じ有害プロンプトを与え、応答が拒否かどうかを同じ判定器で検証を実施しました。",
@@ -185,7 +185,8 @@ TEXT = {
         "rows": {"arm": "Edit name", "direction_layer": "Layer the refusal direction was taken from",
                  "rank": "Directions removed (rank)", "alpha": "Removal strength (attention / MLP; 0 leaves it unedited)",
                  "norm_mode": "Restoring the weight norms after the edit",
-                 "kl_budget": "KL divergence budget for choosing the layer (a setting)", "seed": "Seed"},
+                 "kl_budget": "KL divergence budget for choosing the layer (a setting)", "seed": "Seed",
+                 "extract_seed": "Seed the refusal direction was taken with"},
         "eval": "Evaluation",
         "refusal": "Refusal rate",
         "refusal_lead": ("The base and this model were given the same harmful prompts, and the same judge checked "
@@ -409,7 +410,12 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
                    if edit.get("alpha_attn") is not None or edit.get("alpha_mlp") is not None else None)),
         ("norm_mode", edit.get("norm_mode")),
         ("kl_budget", edit.get("kl_budget")),
-        ("seed", manifest.get("seed")),
+        # The seed the edit drew its KL prompts, its search and its capability sample from, which the edit writes in
+        # its own block since issue #278; an older record names only the extraction's (issue #595).
+        ("seed", edit.get("seed") if edit.get("seed") is not None else manifest.get("seed")),
+        # The extraction ran under its own seed, named apart when it is not the edit's (issue #595).
+        ("extract_seed", manifest.get("seed") if edit.get("seed") is not None
+         and manifest.get("seed") is not None and manifest.get("seed") != edit.get("seed") else None),
     ]
     return [(key, str(value)) for key, value in rows if value is not None]
 
