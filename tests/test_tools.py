@@ -154,7 +154,7 @@ def test_cross_compare_accepts_string_paths(tiny_model_and_tokenizer, mini_data,
                             clone_root=str(tmp_path), runs_root=str(tmp_path / "runs"),
                             reports_dir=str(tmp_path / "reports"), data_root=str(mini_data),
                             tag="t2", seed=0, n_contrast=4, max_new_tokens=6, device="cpu",
-                            n_harmless_kl=6, iterations=2)
+                            n_harmless_kl=6, iterations=2, b1_empty="unfiltered")
     # ablator declares no architecture map, so its row reads as unknown, not as yes.
     assert summary["rows"][0]["support_note"].endswith("unknown")
 

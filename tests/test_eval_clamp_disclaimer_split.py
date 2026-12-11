@@ -27,7 +27,7 @@ def staged_run(model_dir, run_dir):
 
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--heldout-pool",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--heldout-pool",
                      "pool_seed40_en"]) == 0
     torch.manual_seed(0)
     d0 = _load_direction(run_dir)

@@ -30,7 +30,7 @@ def test_the_record_names_the_prompts_the_selection_read(tiny_model_and_tokenize
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                  "--select-layer", "--select-candidates", "4", "--max-new-tokens", "4", "--no-probe-budget"]) == 0
     geometry = json.loads((run_dir / "direction" / "geometry.json").read_text())
     prompts = geometry["layer_selection_decision"]["prompts"]
@@ -48,7 +48,7 @@ def test_without_a_heldout_file_part_of_the_heldout_tail_is_set_aside(tiny_model
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--harmful-pool", "pool_seed40_en",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--harmful-pool", "pool_seed40_en",
                  "--select-layer", "--select-candidates", "2", "--max-new-tokens", "4", "--no-probe-budget"]) == 0
     contrast = yaml.safe_load((run_dir / "manifest.yaml").read_text())["contrast_set"]
     assert contrast["selection_reserve_n"] > 0

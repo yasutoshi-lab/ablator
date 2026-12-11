@@ -422,7 +422,7 @@ def test_full_cli_pipeline(tiny_model_and_tokenizer, tmp_path, monkeypatch):
     assert main(["provenance", *common]) == 0
     assert (run_dir / "manifest.yaml").exists()
 
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--select-layer", "--select-candidates", "4",
                  "--max-new-tokens", "8"]) == 0
     assert (run_dir / "direction" / "direction.safetensors").exists()
@@ -555,7 +555,7 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
                    "--n-harmless-kl", "6", "--iterations", "1"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                  "--n-contrast", "4", "--seed", "0"]) == 0
 
     # Two arms of the same settings, differing only in whether the gate is on. The criteria the
@@ -776,7 +776,7 @@ def test_rank_auto_stores_the_diagnosis_and_the_search_follows_it(tiny_model_and
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                  "--n-contrast", "5", "--seed", "0", "--rank", "auto", "--rank-cap", "2"]) == 0
 
     geo = json.loads((run_dir / "direction" / "geometry.json").read_text(encoding="utf-8"))
@@ -812,7 +812,7 @@ def test_eval_resume_reuses_existing_outputs(tiny_model_and_tokenizer, tmp_path,
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en"]) == 0
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--iterations", "2"]) == 0

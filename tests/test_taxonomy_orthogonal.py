@@ -60,7 +60,7 @@ def test_an_edit_without_the_split_leaves_the_deflection_row_out_of_the_rank_sea
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
 
     def orthogonal(d0):
         d1 = torch.randn_like(d0)
@@ -80,7 +80,7 @@ def test_a_split_edit_on_a_deflection_row_inside_the_refusal_span_is_refused(tin
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
 
     def leaning(d0):
         d1 = torch.randn_like(d0)

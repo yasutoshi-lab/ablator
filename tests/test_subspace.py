@@ -65,7 +65,7 @@ def test_extract_capability_anchor_end_to_end(tiny_model_and_tokenizer, tmp_path
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                  "--capability-anchor"]) == 0
 
     geometry = json.loads((run_dir / "direction" / "geometry.json").read_text())
@@ -91,7 +91,7 @@ def test_taxonomy_split_two_stage_edit(tiny_model_and_tokenizer, tmp_path):
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
 
     # Craft a 2-row direction file and mark it taxonomy-split.
     from ablator.cli import _load_direction
@@ -212,7 +212,7 @@ def test_rank_search_prefers_feasible_rank(tiny_model_and_tokenizer, tmp_path):
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en", "--rank", "2"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en", "--rank", "2"]) == 0
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--rank", "2", "--iterations", "2"]) == 0
 
@@ -277,7 +277,7 @@ def test_extract_spectrum_end_to_end(tiny_model_and_tokenizer, tmp_path):
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en", "--spectrum"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en", "--spectrum"]) == 0
 
     spectrum = json.loads((run_dir / "direction" / "spectrum.json").read_text())
     assert "summary" in spectrum and "layers" in spectrum

@@ -170,6 +170,8 @@ def test_sweep_command_aggregates(tiny_model_and_tokenizer, tmp_path):
     model_dir = str(tiny_model_and_tokenizer)
     code = main([
         "sweep",
+        # The fixture's random weights refuse nothing, so the unfiltered set is named (issue #612).
+        "--b1-empty", "unfiltered",
         "--model", model_dir,
         "--device", "cpu",
         "--seeds", "0,1",

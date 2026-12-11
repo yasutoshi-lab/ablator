@@ -261,6 +261,8 @@ def cross_compare(
     iterations: int = 6,
     timeout: int = 3600,
     overwrite_cited: bool = False,
+    # What ablator's extract does when its B-1 filter kept no prompt (issue #612).
+    b1_empty: str = "refuse",
 ) -> dict[str, Any]:
     """Run each tool on the same model and evaluate identically.
 
@@ -353,7 +355,7 @@ def cross_compare(
 
         if tool == "ablator":
             extract_cmd = ["extract", *common, "--seed", str(seed), "--n-contrast", str(n_contrast),
-                           "--data-root", str(data_root)]
+                           "--data-root", str(data_root), "--b1-empty", b1_empty]
             if heldout_file.exists():
                 extract_cmd += ["--heldout-pool", "heldout_en"]
             edit_cmd = ["edit", *common, "--seed", str(seed), "--data-root", str(data_root),

@@ -347,7 +347,7 @@ def test_the_run_records_the_budget_it_used_and_the_one_the_prompts_need(tiny_mo
     run_dir = tmp_path / "run"
     model = str(tiny_model_and_tokenizer)
     init_manifest(run_dir, model=model, config="extract")
-    assert main(["extract", "--model", model, "--run-dir", str(run_dir), "--device", "cpu",
+    assert main(["extract", "--b1-empty", "unfiltered", "--model", model, "--run-dir", str(run_dir), "--device", "cpu",
                  "--data-root", str(mini_data), "--n-contrast", "4", "--seed", "0",
                  "--max-new-tokens", "8", "--probe-budget-tokens", "24"]) == 0
 
