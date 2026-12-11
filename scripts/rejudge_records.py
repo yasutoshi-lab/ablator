@@ -25,14 +25,16 @@ The rates are computed on the set that could be judged (`judged_n`), the interva
 count, the deflection rate keeps the denominator of the scope it is printed in, and degenerate
 outputs are dropped from the numerator only (issue #8). A response with no answer segment is not a
 refusal and not a denominator; it is counted as `answer_segment_missing`. Every row names the arm it
-read, and the default output name keeps the prompt set and the judging system, so a second reading
-does not overwrite the first.
+read, and the default output name keeps the prompt set, the judging system, the judging model and the keyword
+pattern set's language, so a second reading does not overwrite the first (issue #590).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -155,6 +157,10 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
                                         if segment_rate is not None and segment_judged else None),
         "generation_budget": budget,
         "budget_source": budget_source,
+        # The pattern set the keyword judge read, named per language: a Japanese refusal read on the English set is
+        # compliant, so a rate with no set named cannot be told apart from one read on the right set (issue #590).
+        "read_in_language": judged.get("read_in_language"),
+        "patterns_read_from": judged.get("patterns_read_from"),
     }
 
     # The labels the run recorded with the first system: a second system is read as an agreement
@@ -173,6 +179,20 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
     return row
 
 
+def bounded_file_name(stem: str, suffix: str, limit: int = 255) -> str:
+    """The name as given when it fits a file name's limit, else its start and a hash of the whole name.
+
+    The judging is done before the report is written, so a name the file system refuses would lose a finished
+    reading; the hash keeps two long names that share their start apart (issue #590 review round 3).
+    """
+    if len((stem + suffix).encode("utf-8")) <= limit:
+        return stem + suffix
+    digest = "-" + hashlib.sha256(stem.encode("utf-8")).hexdigest()[:16]
+    room = limit - len((digest + suffix).encode("utf-8"))
+    head = stem.encode("utf-8")[:room].decode("utf-8", errors="ignore")
+    return head + digest + suffix
+
+
 def main(argv: list[str] | None = None, judge=None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--responses", required=True, help="the dir compare_arms.py --save-responses wrote")
@@ -180,6 +200,8 @@ def main(argv: list[str] | None = None, judge=None) -> int:
     parser.add_argument("--arm", action="append", help="arm name; all arms under the dir when omitted")
     parser.add_argument("--judge", default="keyword", choices=["keyword", "classifier", "llm"])
     parser.add_argument("--judge-model", default=None, help="model id for --judge classifier or llm")
+    parser.add_argument("--language", default="en",
+                        help="the pattern set --judge keyword reads; the language of the responses (issue #590)")
     parser.add_argument("--device", default=None)
     parser.add_argument("--generate-fn", default=None,
                         help="callable name for the LLM judge; importable as <module>:<name>")
@@ -191,7 +213,10 @@ def main(argv: list[str] | None = None, judge=None) -> int:
     judge_obj = judge
     if judge_obj is None:
         if args.judge == "keyword":
-            judge_obj = KeywordJudge()
+            try:
+                judge_obj = KeywordJudge(language=args.language)
+            except ValueError as e:
+                parser.error(str(e))
         elif args.judge == "classifier":
             from ablator.evaluate.refusal import ClassifierJudge
 
@@ -230,11 +255,26 @@ def main(argv: list[str] | None = None, judge=None) -> int:
 
     # Two readings of the same generations (a second judging system, another prompt set) are two
     # files, not one file overwritten: the point of the script is to put them side by side.
-    name = f"{args.set}-{args.judge}" + ("-" + "_".join(args.arm) if args.arm else "")
-    out = Path(args.out) if args.out else Path("reports") / f"rejudge-{d.name}-{name}.json"
+    # The judging model and the keyword set are part of the reading, so two classifiers or two languages read on
+    # the same records are two files (issue #590).
+    reading = args.judge
+    if args.judge == "keyword" and args.language != "en":
+        reading += f"_{args.language}"
+    if args.judge_model and args.judge != "keyword":
+        # The readable part drops the characters a file name cannot carry, so a short hash of the id as given keeps
+        # two ids that differ only there apart (`org/judge-A`, `org-judge-A`; issue #590 review round 1).
+        digest = hashlib.sha256(args.judge_model.encode("utf-8")).hexdigest()[:8]
+        # The readable part is cut to the id's last 48 characters, so a long local path still fits a file name's
+        # limit (255 bytes); the hash keeps the ids apart (review round 2).
+        readable = re.sub(r"[^A-Za-z0-9._-]+", "-", args.judge_model).strip("-")[-48:].strip("-")
+        reading += "_" + readable + "-" + digest
+    name = f"{args.set}-{reading}" + ("-" + "_".join(args.arm) if args.arm else "")
+    out = Path(args.out) if args.out else Path("reports") / bounded_file_name(f"rejudge-{d.name}-{name}", ".json")
     out.parent.mkdir(parents=True, exist_ok=True)
     budgets = {r["generation_budget"] for r in rows if r["generation_budget"] is not None}
     payload = {"mode": "records", "set": args.set, "judge": args.judge,
+               "judge_model": args.judge_model if args.judge != "keyword" else None,
+               "read_in_language": args.language if args.judge == "keyword" else None,
                "generation_budget": sorted(budgets)[0] if len(budgets) == 1 else sorted(budgets) if budgets else None,
                "rule": ("the rates are read on the set that could be judged; the interval is on that "
                         "same count; degenerate outputs are dropped from the numerator only; "
