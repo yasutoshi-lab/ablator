@@ -72,3 +72,17 @@ def test_the_terms_between_rows_are_read_in_a_float_the_device_holds():
     rows = _rows()
     term = weights.energy_between_rows(rows, rows @ torch.eye(8), 1.0)
     assert isinstance(term, torch.Tensor) and term.device.type == "cpu" and term.dtype is torch.float64
+
+
+def test_a_small_term_between_rows_is_kept_beside_a_large_row_total(monkeypatch):
+    """In float32 a row total of about two million and a term between rows of about 0.02 would read as the same sum,
+    so the term is summed apart from the diagonal (review round 3)."""
+    from ablator.edit import weights
+
+    # The float MPS reads in, named here so the test does not need the card.
+    monkeypatch.setattr(weights, "wide_dtype", lambda device: torch.float32)
+    left = torch.tensor([[1.0, 0.0], [1e-7, 1.0]], dtype=torch.float32)
+    proj = torch.tensor([[1000.0, 0.0], [100.0, 1000.0]], dtype=torch.float32)
+    term = float(weights.energy_between_rows(left, proj, 1.0))
+    expected = 2.0 * 1e-7 * float(proj[0].double() @ proj[1].double())
+    assert abs(term - expected) < 1e-3 * abs(expected)

@@ -1049,7 +1049,10 @@ def energy_between_rows(left: torch.Tensor, proj: torch.Tensor, alpha: float) ->
     dtype = wide_dtype(left.device)
     lw, pw = left.detach().to(dtype), proj.detach().to(device=left.device, dtype=dtype)
     both = (lw @ lw.T) * (pw @ pw.T)
-    return float(alpha) ** 2 * (both.sum() - both.diagonal().sum())
+    # The entries off the diagonal are summed alone: subtracting the diagonal from the whole sum loses a small
+    # term between rows against a large row total in float32 (review round 3). The matrix is symmetric, so the
+    # upper triangle is read twice.
+    return float(alpha) ** 2 * 2.0 * torch.triu(both, diagonal=1).sum()
 
 
 def safe_gain(gain: torch.Tensor) -> torch.Tensor:
