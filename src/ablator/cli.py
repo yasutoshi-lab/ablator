@@ -1231,7 +1231,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                 max_new_tokens=cap, batch_size=batch_size, margin=args.budget_margin)
 
         budget_probe = run_probe(probe_cap, gen_record["used"])
-        if not budget_probe.get("settled") and budget_probe.get("hit_probe_cap"):
+        if (not budget_probe.get("settled") and budget_probe.get("hit_probe_cap")
+                and not budget_probe.get("answer_segment_missing")):
+            # Every generation the cap cut had begun its answer, and a refusal marker sits at the answer's start, so
+            # a wider cap reads no position this one missed. A generation that never ends (a random-weight model)
+            # would run the whole wider cap for nothing (review round 14, CI time).
+            budget_probe["remeasure"] = ("not run: every generation that reached the cap had begun its answer, so a "
+                                         "wider cap reads no marker this one missed (issue #611)")
+        elif not budget_probe.get("settled") and budget_probe.get("hit_probe_cap"):
             # Generations that ran into the cap could not show their marker, so the probe is read once more under a
             # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap
             # stays inside the context the model holds, the batch shrinks by the same factor so the cache it holds
