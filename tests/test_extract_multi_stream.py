@@ -32,7 +32,7 @@ def test_the_extract_refuses_a_multi_stream_model_before_it_runs_a_prompt(multi_
 
     monkeypatch.setattr(cli, "_collect_at", no_prompt)
     with pytest.raises(ValueError, match=r"4 residual streams.*not offered by the CLI"):
-        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"])
+        cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1"])
     assert not (run_dir / "direction" / "direction.safetensors").exists()
 
 
@@ -42,5 +42,5 @@ def test_a_single_stream_model_is_extracted_as_before(tiny_model_and_tokenizer, 
     assert cli.main(["provenance", *common]) == 0
     # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
     # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
     assert (run_dir / "direction" / "direction.safetensors").exists()

@@ -684,7 +684,7 @@ def test_the_event_a_later_run_seeds_from_carries_the_readings_that_study_ranked
     base = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(study), "--device", "cpu"]
     root = ["--data-root", str(mini_data)]
     assert cli.main(["provenance", *base]) == 0
-    assert cli.main(["extract", *base, *root, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *base, *root, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
                      "--rank", "1", "--layer", "1"]) == 0
     assert cli.main(["edit", *base, *root, "--n-harmless-kl", "4", "--max-new-tokens", "12",
                      "--overrefusal-gate", "20", "--iterations", "1", "--kl-budget", "1.0",
@@ -721,7 +721,7 @@ def test_a_run_that_chose_nothing_keeps_the_readings_it_chose_nothing_on(tiny_mo
     root = ["--data-root", str(mini_data)]
     assert cli.main(["provenance", *base]) == 0
     # The rank search is the path that keeps its trials per rank, so the run searched two ranks.
-    assert cli.main(["extract", *base, *root, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *base, *root, "--max-new-tokens", "8", "--n-contrast", "4", "--seed", "0",
                      "--rank", "2", "--layer", "1"]) == 0
     assert cli.main(["edit", *base, *root, "--n-harmless-kl", "4", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1", "--kl-budget", "0.01",

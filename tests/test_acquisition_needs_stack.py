@@ -51,7 +51,7 @@ def test_the_search_draws_only_the_acquisition_a_single_row_answers(tiny_model_a
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True)
     cli.main(["provenance", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"])
-    cli.main(["extract", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+    cli.main(["extract", "--b1-empty", "unfiltered", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
               "--n-contrast", "8", "--seed", "0", "--no-probe-budget"])
     code = cli.main(["edit", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
                      "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
@@ -79,7 +79,7 @@ def test_a_search_that_chose_nothing_names_the_acquisitions_it_left_out(tiny_mod
     run_dir = tmp_path / "run"
     run_dir.mkdir(parents=True)
     cli.main(["provenance", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"])
-    cli.main(["extract", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
+    cli.main(["extract", "--b1-empty", "unfiltered", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
               "--n-contrast", "8", "--seed", "0", "--no-probe-budget"])
     cli.main(["edit", "--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu",
               "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",

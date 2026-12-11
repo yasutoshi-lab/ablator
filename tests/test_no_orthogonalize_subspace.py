@@ -26,7 +26,7 @@ def _extract(monkeypatch, tiny_model_and_tokenizer, mini_data, run_dir, *extra):
     monkeypatch.setattr(cli, "_collect_at", spy_collect)
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                      "--n-contrast", "4", "--seed", "0", "--rank", "2", "--layer", "1", *extra]) == 0
     from safetensors.torch import load_file
     basis = load_file(run_dir / "direction" / "direction.safetensors")["direction"]

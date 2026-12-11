@@ -54,7 +54,7 @@ def test_extract_loads_and_records_the_recorded_commit(tmp_path, monkeypatch, mi
 
     monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
     with pytest.raises(Stop):
-        cli.main(["extract", "--model", "Qwen/A", "--run-dir", str(run_dir), "--data-root", str(mini_data)])
+        cli.main(["extract", "--b1-empty", "unfiltered", "--model", "Qwen/A", "--run-dir", str(run_dir), "--data-root", str(mini_data)])
     assert seen["revision"] == "sha1"
 
 
@@ -62,7 +62,7 @@ def test_extract_records_the_base_it_read(tiny_model_and_tokenizer, mini_data, t
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                      "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
     saved = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     event = [e for e in saved["events"] if e["event"] == "extract"][-1]["details"]
@@ -76,7 +76,7 @@ def test_edit_refuses_a_commit_other_than_the_directions(tiny_model_and_tokenize
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                      "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
     manifest = manifest_mod.load(run_dir)
     manifest_mod.update(manifest, extract_base={"model": str(tiny_model_and_tokenizer), "requested_revision": None,

@@ -21,7 +21,7 @@ def test_the_clamp_leaves_out_the_layers_the_edit_excluded(tiny_model_and_tokeni
     run_dir.mkdir(parents=True)
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--no-probe-budget",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--no-probe-budget",
                      "--layer", "1"]) == 0
     assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1", "--kernel-position", "0.5",
@@ -53,7 +53,7 @@ def test_an_exclusion_that_leaves_no_kernel_layer_stops_the_clamp(tiny_model_and
     run_dir.mkdir(parents=True)
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--no-probe-budget",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--no-probe-budget",
                      "--layer", "1"]) == 0
     cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
               "--overrefusal-gate", "20", "--iterations", "1", "--kernel-position", "1.0",

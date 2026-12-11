@@ -241,7 +241,7 @@ def test_the_cli_save_fails_when_the_artifact_is_partial(tmp_path, tiny_model_an
     run_dir = tmp_path / "run"
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "4", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "4", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--max-new-tokens", "8"]) == 0
 
     model, tokenizer = cli.load_model_and_tokenizer(model_dir, device="cpu")

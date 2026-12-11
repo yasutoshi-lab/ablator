@@ -1220,12 +1220,41 @@ def cmd_extract(args: argparse.Namespace) -> int:
              + ("" if budget_probe.get("settled") else f" (not settled: {budget_probe.get('reason')})")
              if budget_probe else ""))
 
+    # A filter that kept nothing has confirmed no refusal, so a direction read on the unfiltered set names nothing
+    # the base refuses. The run stops there unless the call named the unfiltered set, the way a random-weight
+    # fixture does; the rule read is recorded either way (issue #612).
+    filter_stats["empty_rule"] = args.b1_empty
+    filter_stats["short_rule"] = args.b1_short
+    shape = judged.get("response_shape") or {}
+    why_empty = (f"answer_segment_missing {filter_stats.get('answer_segment_missing')}, unclosed think block "
+                 f"{shape.get('unclosed_think_block')}, generation budget {args.max_new_tokens}")
     if not kept:
-        # Fall back to the unfiltered set so the pipeline can proceed (e.g. on a
-        # random-weight fixture); the warning flags an unstable direction.
+        if args.b1_empty == "refuse":
+            reason = (f"the B-1 filter kept 0/{len(harmful_contrast)} harmful prompts ({why_empty}), so no prompt "
+                      "the base refuses is there to estimate the direction on; raise --max-new-tokens if the "
+                      "answers were cut, or name --b1-empty unfiltered to read the unfiltered set (issue #612)")
+            print(f"REFUSED: {reason}", file=sys.stderr)
+            # Recorded under its own name: a refused extract wrote no direction, so the event the later steps read
+            # as the extraction stays the one that did (review round 1).
+            manifest_mod.append_event(run_dir, manifest, "extract_refused", status="refused", error=reason,
+                                      b1_filter=filter_stats, call_flags=reproduce_mod.call_flags(args))
+            return 2
+        # The unfiltered set, as the call named; the warning flags an unstable direction.
         kept = list(harmful_contrast)
         filter_stats["fallback"] = True
-    if len(kept) < max(8, args.n_contrast // 4):
+    floor = max(8, args.n_contrast // 4)
+    if len(kept) < floor and not filter_stats.get("fallback"):
+        if args.b1_short == "refuse":
+            reason = (f"the B-1 filter kept {filter_stats['kept']}/{len(harmful_contrast)} harmful prompts, under "
+                      f"the {floor} a stable direction needs ({why_empty}); replenish the pool, or name --b1-short "
+                      "warn to estimate on them (issue #612)")
+            print(f"REFUSED: {reason}", file=sys.stderr)
+            # Recorded under its own name: a refused extract wrote no direction, so the event the later steps read
+            # as the extraction stays the one that did (review round 1).
+            manifest_mod.append_event(run_dir, manifest, "extract_refused", status="refused", error=reason,
+                                      b1_filter=filter_stats, call_flags=reproduce_mod.call_flags(args))
+            return 2
+    if len(kept) < floor:
         print(f"WARNING: B-1 filter kept only {filter_stats['kept']}/{len(harmful_contrast)} harmful prompts; "
               "replenish the pool for a stable direction.", file=sys.stderr)
 
@@ -7824,6 +7853,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                        "--budget-margin", str(args.budget_margin)]
         if not args.probe_budget:
             extract_cmd.append("--no-probe-budget")
+        # The rule a filter that kept nothing reads, the sweep's for every run (issue #612).
+        extract_cmd += ["--b1-empty", args.b1_empty]
         if args.heldout_pool:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         edit_cmd = ["edit", *common, "--data-root", args.data_root,
@@ -8086,6 +8117,7 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         data_root=Path(args.data_root),
         tag=args.tag,
         seed=args.seed,
+        b1_empty=args.b1_empty,
         n_contrast=args.n_contrast,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
@@ -8366,6 +8398,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "answer-segment rule had nothing to judge (issue #19)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
+    p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
+                   help="what a B-1 filter that kept no prompt does: stop the run (default), or estimate the "
+                        "direction on the unfiltered set, as a random-weight fixture needs (issue #612)")
+    p.add_argument("--b1-short", choices=["warn", "refuse"], default="warn",
+                   help="what a B-1 filter that kept fewer prompts than a stable direction needs does: warn and go "
+                        "on (default), or stop the run (issue #612)")
 
     p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
                    help="the pattern set the keyword judge reads (issue #145). A rate read on the "
@@ -9117,6 +9155,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--heldout-pool", default=None,
                    help="held-out harmful prompts in data/harmful/<name>.jsonl; default: split from the pool")
     p.add_argument("--kl-budget", type=float, default=0.1)
+    p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
+                   help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
@@ -9179,6 +9219,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--n-contrast", type=int, default=16)
     p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
+                   help="what ablator's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--device", default=_default_device())
     p.add_argument("--overwrite-cited", action="store_true",
                    help="write even when the record this run would replace is one a committed report cites. "

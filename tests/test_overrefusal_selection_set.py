@@ -18,7 +18,7 @@ def edited_run(tiny_model_and_tokenizer, mini_data, tmp_path_factory):
     run_dir = tmp_path_factory.mktemp("selection_set") / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                  "--n-contrast", "4", "--seed", "0"]) == 0
     assert main(["edit", *common, "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless-kl", "6",
                  "--iterations", "2", "--capability-gate", "0.5", "--capability-pool", "gate_en",

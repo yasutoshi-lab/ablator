@@ -24,7 +24,7 @@ def test_the_judge_is_read_by_its_commit_and_not_loaded_on_resume(tiny_model_and
     assert cli.main(["provenance", *common]) == 0
     # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
     # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--layer", "1", "--no-probe-budget"]) == 0
     assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1"]) == 0
 

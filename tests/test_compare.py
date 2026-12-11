@@ -47,6 +47,8 @@ def test_cross_compare_ablator_end_to_end(tiny_model_and_tokenizer, mini_data, t
         model=str(tiny_model_and_tokenizer),
         tools=["ablator"],
         clone_root=tmp_path,  # unused for the ablator tool
+        # The fixture's random weights refuse nothing, so the unfiltered set is named (issue #612).
+        b1_empty="unfiltered",
         runs_root=tmp_path / "runs",
         reports_dir=tmp_path / "reports",
         data_root=mini_data,

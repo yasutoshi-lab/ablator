@@ -371,7 +371,7 @@ def test_the_run_records_the_rank_next_to_the_decided_k_and_the_rule_it_ran_unde
         encoding="utf-8")
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "3"]) == 0
     geometry = json.loads((run_dir / "direction" / "geometry.json").read_text())
     share = geometry["component_energy"]
@@ -436,7 +436,7 @@ def test_a_cap_at_a_decided_k_of_zero_is_not_silently_the_full_basis(tiny_model_
                                                   "splits_used": 2}}), encoding="utf-8")
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "3"]) == 0
     with pytest.raises(SystemExit):
         assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
@@ -464,7 +464,7 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(
                                                   "splits_used": 2}}), encoding="utf-8")
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "4"]) == 0
     torch.manual_seed(3)
     q, _ = torch.linalg.qr(torch.randn(32, 4))
@@ -570,7 +570,7 @@ def test_a_basis_wider_than_the_measured_rows_names_the_row_it_cannot_share(
                                                   "splits_used": 2}}), encoding="utf-8")
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "3"]) == 0
     geo = json.loads((run_dir / "direction" / "geometry.json").read_text())
     assert len(geo["component_energy"]) == 3
@@ -633,7 +633,7 @@ def test_the_card_does_not_print_a_decision_the_run_never_read(tiny_model_and_to
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "2"]) == 0
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--rank", "2", "--iterations", "1"]) == 0
@@ -978,7 +978,7 @@ def test_the_stable_core_cap_stops_when_nothing_was_decided(tiny_model_and_token
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "3"]) == 0
     # Nothing was recorded for the two stopped runs: the manifest has no edit block until a run ran.
     assert "edit" not in yaml.safe_load((run_dir / "manifest.yaml").read_text())
@@ -1162,7 +1162,7 @@ def test_the_record_names_the_part_the_breakdown_cannot_place(tiny_model_and_tok
     run_dir = tmp_path / "run"
     common = ["--model", str(zeroed), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "2"]) == 0
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8",
                  "--overrefusal-gate", "20", "--rank", "2", "--iterations", "1"]) == 0
@@ -1196,7 +1196,7 @@ def test_the_two_stage_record_names_its_stage_without_a_stability_record(tiny_mo
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
 
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0",
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
                  "--heldout-pool", "pool_seed40_en", "--rank", "4"]) == 0
     torch.manual_seed(3)
     q, _ = torch.linalg.qr(torch.randn(32, 4))

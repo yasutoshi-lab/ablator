@@ -46,7 +46,7 @@ def test_the_edit_records_its_seed(tiny_model_and_tokenizer, mini_data, tmp_path
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                      "--n-contrast", "4", "--seed", "0", "--layer", "1"]) == 0
     cli.main(["edit", *common, "--data-root", str(mini_data), "--n-harmless-kl", "4", "--max-new-tokens", "8",
               "--iterations", "1", "--seed", "2"])

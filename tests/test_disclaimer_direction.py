@@ -89,7 +89,7 @@ def test_a_split_edit_that_named_the_disclaimer_reading_applies_both_stages(tiny
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
 
     import safetensors.torch
 
@@ -137,7 +137,7 @@ def test_the_edit_refuses_a_disclaimer_stage_the_extract_estimated_no_row(tiny_m
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
     geo_path = run_dir / "direction" / "geometry.json"
     geometry = json.loads(geo_path.read_text())
     geometry["disclaimer_split"] = {"enabled": False, "row_index": None, "read_in_language": "en",

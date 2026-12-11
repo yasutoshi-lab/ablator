@@ -24,7 +24,7 @@ def eval_events(run_dir: Path) -> list[dict]:
 def prepared_run(model_dir: str, run_dir: Path) -> list[str]:
     common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
-    assert main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en"]) == 0
     assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
                  "--iterations", "2"]) == 0
     return common

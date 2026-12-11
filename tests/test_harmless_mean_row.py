@@ -54,7 +54,7 @@ def _run_extract(monkeypatch, tiny_model_and_tokenizer, mini_data, tmp_path, *ex
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(mini_data), "--max-new-tokens", "8",
                      "--n-contrast", "4", "--seed", "0", *extra]) == 0
     harmless_states = seen["states"][1]  # harmful first, harmless second
     return seen, harmless_states.mean(dim=1)
