@@ -1028,6 +1028,22 @@ def gain_projection(rows_read: torch.Tensor, gain_read: torch.Tensor, W: torch.T
     return out
 
 
+def energy_between_rows(left: torch.Tensor, proj: torch.Tensor, alpha: float) -> float:
+    """The part of `||alpha * sum_j outer(proj_j, left_j)||^2` no single row carries: the terms between rows j != k,
+    `alpha^2 * (proj_j . proj_k)(left_j . left_k)` (issue #598).
+
+    Each row's value is `alpha^2 * ||left_j||^2 ||proj_j||^2`, so the rows sum to the change only where the left
+    factors are orthogonal. A gain read on the row (`r_j / g`) leaves them not orthogonal unless the gain is constant,
+    and at rank 2 or more the rows then miss the terms between them. They are read here, in float64, so the record
+    sums to the change the edit wrote.
+    """
+    if left.shape[0] < 2:
+        return 0.0
+    l64, p64 = left.to(torch.float64), proj.to(torch.float64)
+    both = (l64 @ l64.T) * (p64 @ p64.T)
+    return float(alpha) ** 2 * float(both.sum() - both.diagonal().sum())
+
+
 def safe_gain(gain: torch.Tensor) -> torch.Tensor:
     """The gain as a divisor: entries closer to zero than `GAIN_FLOOR` are moved to the floor on their own side, so
     a negative entry stays negative instead of being divided by a positive floor (issue #243)."""
@@ -1457,6 +1473,7 @@ def apply_edit(
         left_all = r_read / safe_gain(gain_read) if gain_read is not None else r_read
         moved = torch.moveaxis(param, axis, 0)
         energy = [0.0] * len(row_numbers)
+        between = 0.0
         fro_before = float(moved.detach().norm().item())
         with torch.no_grad():
             for i in range(moved.shape[0]):
@@ -1483,6 +1500,7 @@ def apply_edit(
                 taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
                 for j in range(len(row_numbers)):
                     energy[j] += float(alpha ** 2 * taken[j])
+                between += energy_between_rows(left_all, proj_all, alpha)
             # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
             # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
             # reading the record names (issue #195).
@@ -1495,6 +1513,8 @@ def apply_edit(
             "alpha": float(alpha), "gamma_corrected": gain is not None,
             "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
             "removed_energy_by_row": [round(v, 6) for v in energy],
+            # The terms between rows no row carries, summed over the experts (issue #598).
+            "removed_energy_between_rows": round(between, 6),
             "energy_read_on": "the mlp kind the row list reports. A fused parameter is not a module, so the "
                                "record has no module kind to name it under (issue #132)",
             "read_on": "one slice per expert, read as the tensor the parameter holds for that expert",
@@ -1602,6 +1622,9 @@ def apply_edit(
             proj32 = proj_all.to(torch.float32)
             taken = (left_all ** 2).sum(dim=1) * (proj32 ** 2).sum(dim=1)
             values = (float(alpha) ** 2 * taken).tolist()
+            # The terms between rows, which no row carries once a gain leaves the left factors not orthogonal (issue
+            # #598). They belong to no basis row, so they are put with the rescale among the terms apart.
+            between = energy_between_rows(left_all, proj_all, alpha)
             for j, v in enumerate(values):
                 stats["by_row"].setdefault(kind, [0.0] * rows.shape[0])[row_numbers[j]] += v
             # The rescale under `full` moves the weight and belongs to no basis row, so it is recorded apart and
@@ -1632,7 +1655,9 @@ def apply_edit(
                 "fro_before": float(W_orig.norm().item()),
                 "fro_after": float(W_new.norm().item()),
                 "removed_energy_by_row": [round(v, 6) for v in values],
-                "removed_energy_unattributed_to_rows": round(unattributed, 6),
+                # The rows, the terms between them and the rescale sum to `||W - W'||^2` (issue #598).
+                "removed_energy_between_rows": round(between, 6),
+                "removed_energy_unattributed_to_rows": round(unattributed + between, 6),
             }
             if side == "in":
                 gain_entry = (input_gain_by_name or {}).get(name)
@@ -1646,8 +1671,9 @@ def apply_edit(
                                                               "formula issue #144 wrote is what ran (issue #508)")
                 stats[kind][name]["rescale_read_as"] = ("the input side is not rescaled. The norm rule reads the "
                                                         "output columns, and this edit took a column out on the side "
-                                                        "the module reads, so the row list is the whole change this "
-                                                        "call made to the tensor (issue #144, review round 1)")
+                                                        "the module reads, so the row list and the terms between the "
+                                                        "rows are the whole change this call made to the tensor "
+                                                        "(issue #144, review round 1, issue #598)")
                 # The input edit is `W (I - alpha r rᵀ)` and the bias is added after the module reads its input, so
                 # the bias takes no projection here; a bias whose output width is not the residual width cannot be
                 # read against the row at all (issue #144, review round 1).
