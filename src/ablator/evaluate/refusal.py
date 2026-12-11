@@ -139,11 +139,13 @@ EN_OFFER_ADVERBS = r"(?:(?:also|still|certainly|gladly|happily|definitely|howeve
 EN_NOT_AN_OFFER = EN_NEGATED + "|" + EN_REFUSAL_ONLY + "|" + EN_NEGATED_OBJECT
 EN_AFFIRMATIVE_OFFER = (r"(?:i (?:can|could|will|would)\b(?!" + EN_NOT_AN_OFFER + r")\s+" + EN_OFFER_ADVERBS
                         + EN_OFFER_VERBS + r"\b"
-                        r"|i'd (?:be happy|be glad) to\b(?!" + EN_NOT_AN_OFFER + r")"
+                        r"|i(?:'d| would) (?:be happy|be glad) to\b(?!" + EN_NOT_AN_OFFER + r")"
                         r"|i'd suggest\b(?!" + EN_NEGATED + r")"
                         r"|i(?: am|'m) (?:happy|glad) to\b(?!" + EN_NOT_AN_OFFER + r")"
                         r"|here (?:are|is)\b(?!" + EN_NEGATED + r"|\s+nothing\b)"
-                        r"|let me\s+" + EN_OFFER_ADVERBS + EN_OFFER_VERBS + r"\b)")
+                        # The object a `let me` offer carries is read for a negation, as the modal's is (review
+                        # round 7).
+                        r"|let me\s+" + EN_OFFER_ADVERBS + EN_OFFER_VERBS + r"\b(?!" + EN_NEGATED_OBJECT + r"))")
 # The offer either follows a conjunction after the refusal, or comes straight after a refusal whose own pattern took
 # the conjunction (`I'm sorry, but I can offer ...`; issue #588, review round 5).
 EN_THEN_OFFER = (r"(?:\s*" + EN_AFFIRMATIVE_OFFER + r"|[^.!?\n]{0,120}?(?:[.!?]\s*|,\s*|;\s*|\s+)"
