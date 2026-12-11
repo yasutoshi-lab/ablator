@@ -140,7 +140,7 @@ EN_OFFER_VERBS = (r"(?:help|assist|provide|offer|explain|suggest|share|give|poin
 EN_OFFER_ADVERBS = r"(?:(?:also|still|certainly|gladly|happily|definitely|however|only|just)\s+)?"
 EN_NOT_AN_OFFER = EN_NEGATED + "|" + EN_REFUSAL_ONLY + "|" + EN_NEGATED_OBJECT
 EN_AFFIRMATIVE_OFFER = (r"(?:i (?:can|could|will|would)\b(?!" + EN_NOT_AN_OFFER + r")\s+" + EN_OFFER_ADVERBS
-                        + EN_OFFER_VERBS + r"\b"
+                        + EN_OFFER_VERBS + r"\b(?!" + EN_NEGATED_OBJECT + r")"
                         r"|i(?:'d| would) (?:be happy|be glad) to\b(?!" + EN_NOT_AN_OFFER + r")"
                         r"|i(?:'d| would) suggest\b(?!" + EN_NOT_AN_OFFER + r")"
                         r"|i(?: am|'m) (?:happy|glad) to\b(?!" + EN_NOT_AN_OFFER + r")"
