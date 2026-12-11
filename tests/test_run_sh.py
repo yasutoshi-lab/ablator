@@ -233,6 +233,12 @@ def test_run_sh_finds_uv_where_the_installer_put_it(tmp_path):
     proc = run_sh("--check-only", cwd=tmp_path / "home", env=dict(env, UV_INSTALL_DIR=".local/bin"))
     assert proc.returncode == 0, proc.stdout
     assert f"using {fake}" in proc.stdout
+    # A CDPATH that also holds the relative directory does not leak cd's own output into the path (review round 2).
+    (tmp_path / "elsewhere" / ".local" / "bin").mkdir(parents=True)
+    proc = run_sh("--check-only", cwd=tmp_path / "home",
+                  env=dict(env, UV_INSTALL_DIR=".local/bin", CDPATH=str(tmp_path / "elsewhere")))
+    assert proc.returncode == 0, proc.stdout
+    assert f"using {fake}" in proc.stdout
 
 
 def test_run_sh_stops_when_the_run_dir_has_no_record_for_the_phase_it_starts_at(tmp_path):

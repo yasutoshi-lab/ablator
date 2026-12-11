@@ -229,8 +229,9 @@ if ! command -v uv > /dev/null; then
   for uv_dir in ${UV_INSTALL_DIR:+"$UV_INSTALL_DIR"} ${XDG_BIN_HOME:+"$XDG_BIN_HOME"} "$HOME/.local/bin" "$HOME/.cargo/bin"; do
     if [ -x "$uv_dir/uv" ]; then
       # A relative directory names a place from where this check runs, and the later steps run from the repo, so
-      # it is put on PATH as an absolute path (review round 1).
-      uv_dir="$(cd "$uv_dir" && pwd)"
+      # it is put on PATH as an absolute path (review round 1). CDPATH is cleared so cd prints nothing of its own
+      # into the captured path (review round 2).
+      uv_dir="$(CDPATH= cd -- "$uv_dir" && pwd)"
       export PATH="$uv_dir:$PATH"
       echo "uv: not on PATH; using $uv_dir/uv (add $uv_dir to PATH to skip this)"
       break
