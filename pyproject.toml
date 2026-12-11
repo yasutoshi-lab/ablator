@@ -43,3 +43,7 @@ where = ["src"]
 # minute (issue #94); under the 10-minute rule 4 workers are enough, and the CI runners have 4 cores, so 8 workers
 # only fought over them and held twice the memory (issue #374).
 addopts = "-n 4"
+# A bare `pytest` at the repo root collects the suite CI runs (`pytest tests`) and nothing else: a checkout that keeps
+# other repositories in untracked directories would otherwise collect their tests, and their `tests` package could
+# shadow this one (issue #602).
+testpaths = ["tests"]
