@@ -409,7 +409,13 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
                    if edit.get("alpha_attn") is not None or edit.get("alpha_mlp") is not None else None)),
         ("norm_mode", edit.get("norm_mode")),
         ("kl_budget", edit.get("kl_budget")),
-        ("seed", manifest.get("seed")),
+        # The seed the edit drew its KL prompts, its search and its capability sample from, which the edit writes in
+        # its own block since issue #278; an older record names only the extraction's (issue #595). The block is the
+        # edit that wrote the saved weights: `publish.write_cards` puts `report.edit_record(manifest, arm, True)` in
+        # its place, so a later edit that did not save is not read here. The extraction's own seed is not put on the
+        # card: the edit does not record which extraction it read, so a later extraction's seed would be named as
+        # the saved model's (issue #595 review round 1).
+        ("seed", edit.get("seed") if edit.get("seed") is not None else manifest.get("seed")),
     ]
     return [(key, str(value)) for key, value in rows if value is not None]
 
