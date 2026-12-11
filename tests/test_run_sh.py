@@ -228,6 +228,11 @@ def test_run_sh_finds_uv_where_the_installer_put_it(tmp_path):
     proc = run_sh("--check-only", env=env)
     assert proc.returncode == 0, proc.stdout
     assert f"using {fake}" in proc.stdout
+    # A relative UV_INSTALL_DIR is put on PATH as an absolute path, since the later steps run from the repo
+    # (review round 1).
+    proc = run_sh("--check-only", cwd=tmp_path / "home", env=dict(env, UV_INSTALL_DIR=".local/bin"))
+    assert proc.returncode == 0, proc.stdout
+    assert f"using {fake}" in proc.stdout
 
 
 def test_run_sh_stops_when_the_run_dir_has_no_record_for_the_phase_it_starts_at(tmp_path):
