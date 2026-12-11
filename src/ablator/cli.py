@@ -7936,6 +7936,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
                     "--multi-start", str(args.multi_start),
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
+                    # The rule each run's edit reads when its point misses the target (review round 4).
+                    "--target-miss", args.target_miss,
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
@@ -8192,6 +8194,7 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         tag=args.tag,
         seed=args.seed,
         b1_empty=args.b1_empty,
+        target_miss=args.target_miss,
         n_contrast=args.n_contrast,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
@@ -9234,6 +9237,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-budget", type=float, default=0.1)
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
+    p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
+                   help="what each run's edit does when its chosen point misses the refusal target (issue #613)")
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
@@ -9298,6 +9303,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-new-tokens", type=int, default=32)
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what ablator's extract does when its B-1 filter kept no prompt (issue #612)")
+    p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
+                   help="what ablator's edit does when its chosen point misses the refusal target (issue #613)")
     p.add_argument("--device", default=_default_device())
     p.add_argument("--overwrite-cited", action="store_true",
                    help="write even when the record this run would replace is one a committed report cites. "

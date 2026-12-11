@@ -12,7 +12,7 @@ from ablator import cli, hub_card
 def _extract(tiny_model_and_tokenizer, run_dir):
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                      "--max-new-tokens", "4", "--no-probe-budget"]) == 0
     return common
 
@@ -93,3 +93,26 @@ def test_an_unread_rate_is_recorded_as_unknown():
     reading = cli.target_miss_reading({"chosen": {"refusal_rate": None, "kl": 0.01}, "binding": "budget"}, args, {})
     assert reading["reached"] is None
     assert any("--max-new-tokens" in step for step in reading["next"])
+
+
+
+def test_compare_forwards_the_rule_and_both_commands_take_it(monkeypatch, tmp_path, mini_data):
+    """The composite commands take the rule and put it on the edit they build (review round 4)."""
+    from ablator.compare import cross_compare
+
+    calls: list[list[str]] = []
+
+    def fake_main(cmd):
+        calls.append(cmd)
+        return 1 if cmd[0] == "edit" else 0
+
+    monkeypatch.setattr(cli, "main", fake_main)
+    cross_compare(model="m", tools=["ablator"], clone_root=str(tmp_path), runs_root=str(tmp_path / "runs"),
+                  reports_dir=str(tmp_path / "reports"), data_root=str(mini_data), tag="t", n_contrast=4,
+                  device="cpu", target_miss="save")
+    edit = next(c for c in calls if c[0] == "edit")
+    assert edit[edit.index("--target-miss") + 1] == "save"
+    parser = cli.build_parser()
+    assert parser.parse_args(["sweep", "--model", "m", "--target-miss", "save"]).target_miss == "save"
+    assert parser.parse_args(["cross-compare", "--model", "m", "--tools", "ablator",
+                              "--target-miss", "save"]).target_miss == "save"
