@@ -637,6 +637,40 @@ class AblationHook:
             self.clamp.valid_positions = None
 
 
+def single_layer_input_side(layer: int, targets: str, input_alpha: float | None, input_gains: dict | None,
+                            frozen_ega: bool = False) -> dict:
+    """The input side a single-layer hook runs: the side it reaches and the strength it reads there (issue #599).
+
+    A gain is read only by a hook that reaches the input side, so a gain handed to a hook on the output side alone
+    would be read by nothing while the caller reads the result as the input side's. That is refused here rather
+    than measured as the output side's intervention.
+    """
+    # A side this code does not name would be read as the output side alone, so it is refused before the hook is
+    # built rather than measured as another intervention (review round 2).
+    if targets not in ("out", "in", "out+qkv"):
+        raise ValueError(f"the hook runs on 'out', 'in' or 'out+qkv', not {targets!r} (issue #599)")
+    # A run that edits the input side names its strength there: the hook falls back to the output side's strength
+    # when none is named, which is not the edit a record without one wrote (review round 2).
+    if targets in ("in", "out+qkv") and input_alpha is None:
+        raise ValueError(f"the hook on {targets!r} reaches the input side, so the input side's strength has to be "
+                         "named with input_alpha (issue #599)")
+    # A rebuild's gains name a module they could not read under `unread`, and a dict of them is empty then: the
+    # names count as gains handed (review round 1).
+    gains_handed = bool(input_gains) or bool(getattr(input_gains, "unread", None))
+    named = [what for what, on in (("the input side's gains", gains_handed),
+                                   ("an input-side strength", input_alpha is not None)) if on]
+    if named and targets not in ("in", "out+qkv"):
+        raise ValueError(f"{' and '.join(named)} reach a hook only on the input side, but the hook runs on "
+                         f"{targets!r}; name targets='out+qkv' or 'in' (issue #599)")
+    # Frozen EGA hooks the expert outputs alone and leaves every attention input out, so an input side named there
+    # would be read by nothing (review round 1).
+    if frozen_ega and targets in ("in", "out+qkv"):
+        raise ValueError("frozen EGA hooks the expert outputs alone, so it reaches no input side; name targets='out' "
+                         "(issue #599)")
+    return {"targets": targets,
+            "input_alphas": ({layer: float(input_alpha)} if input_alpha is not None else None)}
+
+
 def single_layer_ablation_generation(
     model,
     tokenizer,
@@ -661,8 +695,10 @@ def single_layer_ablation_generation(
     # before it went through the common helper (issue #505).
     batch_size: int | None = None,
     # The gain the record's classification put for the module the hook reaches (issue #508). A run that read no
-    # path, or named `ignore`, runs the formula issue #144 wrote.
+    # path, or named `ignore`, runs the formula issue #144 wrote. The gain is read only on the input side, so it
+    # comes with the side the hook runs on and the strength the input side reads (issue #599).
     input_gains: dict | None = None, input_gain_by_name: dict | None = None,
+    targets: str = "out", input_alpha: float | None = None,
 ):
     """Generate with a single-layer ablation, and return the responses with the conditions they were read on.
 
@@ -679,8 +715,11 @@ def single_layer_ablation_generation(
     hook = AblationHook(model, [layer], direction, {layer: alpha}, gammas=gammas,
                         normalize=normalize, moe_experts=moe_experts, frozen_ega=frozen_ega,
                         operation=operation,
-                        # The gain the record's classification put for the module the hook reaches (issue #508).
-                        input_gains=input_gains, input_gain_by_name=input_gain_by_name).attach()
+                        # The gain the record's classification put for the module the hook reaches (issue #508),
+                        # with the side that reads it (issue #599).
+                        input_gains=input_gains, input_gain_by_name=input_gain_by_name,
+                        **single_layer_input_side(layer, targets, input_alpha, input_gains,
+                                                  frozen_ega=frozen_ega)).attach()
     try:
         return generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                   batch_size=max(size, 1), device=real_device(model),
