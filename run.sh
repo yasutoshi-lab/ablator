@@ -222,8 +222,21 @@ record_present() {
 
 echo "== environment check =="
 FAILED=0
+# The uv installer puts uv in ~/.local/bin (or ~/.cargo/bin for an older one) and adds that to PATH only in an
+# interactive shell's profile, so a run started from ssh or tmux does not see it. Those places are read before the
+# check fails, and the one used is named (issue #618).
 if ! command -v uv > /dev/null; then
-  echo "missing: uv is not on PATH. Install it (https://docs.astral.sh/uv/) and run this again."
+  for uv_dir in ${UV_INSTALL_DIR:+"$UV_INSTALL_DIR"} ${XDG_BIN_HOME:+"$XDG_BIN_HOME"} "$HOME/.local/bin" "$HOME/.cargo/bin"; do
+    if [ -x "$uv_dir/uv" ]; then
+      export PATH="$uv_dir:$PATH"
+      echo "uv: not on PATH; using $uv_dir/uv (add $uv_dir to PATH to skip this)"
+      break
+    fi
+  done
+fi
+if ! command -v uv > /dev/null; then
+  echo "missing: uv is not on PATH, nor in ~/.local/bin or ~/.cargo/bin. If it is installed elsewhere, add its" \
+       "directory to PATH; otherwise install it (https://docs.astral.sh/uv/) and run this again."
   FAILED=1
 else
   echo "uv: $(command -v uv) ($(uv --version 2>/dev/null || echo unknown))"
