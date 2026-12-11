@@ -132,3 +132,27 @@ def test_a_default_is_bounded_by_the_context_beside_the_longest_prompt():
     full = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=3))
     with pytest.raises(SystemExit, match="issue #611"):
         gb.extract_budget(None, thinking, model=full, prompts=["a b c d e"])
+
+
+def test_a_selecting_run_counts_the_prompts_the_selection_generates_on(tiny_model_and_tokenizer, tmp_path,
+                                                                        monkeypatch):
+    """The layer selection draws from the rest of both pools, so those prompts bound the budget too (review round
+    4). The extract stops at the budget, so nothing is generated."""
+    from ablator import cli
+    from ablator.data import load_prompt_set
+
+    seen = {}
+
+    def stop(named, tokenizer, *, model=None, prompts=None):
+        seen["prompts"] = list(prompts or [])
+        raise SystemExit("stop at the budget")
+
+    monkeypatch.setattr(gb, "extract_budget", stop)
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with pytest.raises(SystemExit, match="stop at the budget"):
+        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                  "--select-layer", "--select-candidates", "4"])
+    harmless = load_prompt_set(cli.Path("data"), "harmless", "pool_en").prompts
+    assert set(harmless) <= set(seen["prompts"])

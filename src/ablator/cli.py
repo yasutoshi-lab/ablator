@@ -1163,9 +1163,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
     # batch size, which is searched under it, and bounded by the context the model holds beside the longest prompt
     # the run generates on (review round 3).
+    # The layer selection generates on prompts drawn from the rest of both pools, so they are counted too when the
+    # run selects (review round 4).
+    budget_prompts = list(harmful_contrast) + list(harmful_heldout) + list(selection_reserve)
+    if args.select_layer:
+        budget_prompts += list(harmful_pool.prompts) + list(harmless_pool.prompts) + list(harmless_contrast)
     args.max_new_tokens, budget_named_by = generation_budget.extract_budget(
-        args.max_new_tokens, tokenizer, model=model,
-        prompts=list(harmful_contrast) + list(harmful_heldout) + list(selection_reserve))
+        args.max_new_tokens, tokenizer, model=model, prompts=budget_prompts)
     print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
 
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the
