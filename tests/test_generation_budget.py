@@ -42,12 +42,21 @@ def test_a_template_that_does_not_think_keeps_the_earlier_budget():
 def test_the_wider_probe_cap_stays_inside_the_context():
     from types import SimpleNamespace
 
-    def tokenizer(text):
-        return {"input_ids": [0] * len(text.split())}
+    class Tokenizer:
+        # A template that puts 100 tokens of its own around the prompt: the prompt is read as the generation reads
+        # it, rendered, so those tokens are counted (review round 2).
+        chat_template = "t"
 
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+            return " ".join(["sys"] * 100 + [messages[0]["content"]])
+
+        def __call__(self, text, add_special_tokens=True):
+            return {"input_ids": [0] * len(text.split())}
+
+    tokenizer = Tokenizer()
     small = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=600))
     wider, _ = gb.wider_probe_cap(256, small, tokenizer, ["a b c"])
-    assert wider == 600 - 3 - gb.TEMPLATE_ALLOWANCE
+    assert wider == 600 - 103
     tight = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=300))
     assert gb.wider_probe_cap(256, tight, tokenizer, ["a b c"])[0] is None
     roomy = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1 << 20))

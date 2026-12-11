@@ -86,22 +86,23 @@ def step_budget(named: int | None, manifest: dict[str, Any], step: str) -> tuple
 PROBE_CAP_CEILING = 4096
 
 
-# The tokens a chat template adds around a prompt, kept free when the context the probe may use is read (issue #611).
-TEMPLATE_ALLOWANCE = 64
-
-
 def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int | None, str]:
     """The cap a probe that reached `cap` is read once more under, or None with the reason no wider one fits.
 
-    Four times the cap, up to `PROBE_CAP_CEILING`, and inside the context the model holds once the longest prompt
-    and the template's tokens are taken out of it (review round 1). A model that names no context is read under the
-    ceiling alone.
+    Four times the cap, up to `PROBE_CAP_CEILING`, and inside the context the model holds once the longest prompt is
+    taken out of it (review round 1). The prompt is read the way the generation reads it, rendered by the template
+    and tokenized on the same path, so a template's own tokens are counted (review round 2). A model that names no
+    context is read under the ceiling alone.
     """
+    from .extract.residuals import tokenize_rendered
+    from .generation import render_prompts
+
     wider = min(int(cap) * 4, PROBE_CAP_CEILING)
     context = getattr(getattr(model, "config", None), "max_position_embeddings", None)
     if isinstance(context, int) and context > 0:
-        longest = max((len(tokenizer(p)["input_ids"]) for p in prompts), default=0)
-        wider = min(wider, context - longest - TEMPLATE_ALLOWANCE)
+        longest = max((len(tokenize_rendered(tokenizer, text)["input_ids"])
+                       for text in render_prompts(tokenizer, prompts)), default=0)
+        wider = min(wider, context - longest)
     if wider <= cap:
         return None, (f"no cap wider than {cap} fits: the ceiling is {PROBE_CAP_CEILING} and the model's context "
                       f"{context} holds the longest prompt beside it")
