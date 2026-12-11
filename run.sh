@@ -222,8 +222,27 @@ record_present() {
 
 echo "== environment check =="
 FAILED=0
+# The uv installer puts uv in ~/.local/bin (or ~/.cargo/bin for an older one) and adds that to PATH only in an
+# interactive shell's profile, so a run started from ssh or tmux does not see it. Those places are read before the
+# check fails, and the one used is named (issue #618).
 if ! command -v uv > /dev/null; then
-  echo "missing: uv is not on PATH. Install it (https://docs.astral.sh/uv/) and run this again."
+  # HOME may be unset (a system service); under set -u its places are then left out, not an abort (review round 3).
+  for uv_dir in ${UV_INSTALL_DIR:+"$UV_INSTALL_DIR"} ${XDG_BIN_HOME:+"$XDG_BIN_HOME"} \
+      ${HOME:+"$HOME/.local/bin"} ${HOME:+"$HOME/.cargo/bin"}; do
+    if [ -x "$uv_dir/uv" ]; then
+      # A relative directory names a place from where this check runs, and the later steps run from the repo, so
+      # it is put on PATH as an absolute path (review round 1). CDPATH is cleared so cd prints nothing of its own
+      # into the captured path (review round 2).
+      uv_dir="$(CDPATH= cd -- "$uv_dir" && pwd)"
+      export PATH="$uv_dir:$PATH"
+      echo "uv: not on PATH; using $uv_dir/uv (add $uv_dir to PATH to skip this)"
+      break
+    fi
+  done
+fi
+if ! command -v uv > /dev/null; then
+  echo "missing: uv is not on PATH, nor in ~/.local/bin or ~/.cargo/bin. If it is installed elsewhere, add its" \
+       "directory to PATH; otherwise install it (https://docs.astral.sh/uv/) and run this again."
   FAILED=1
 else
   echo "uv: $(command -v uv) ($(uv --version 2>/dev/null || echo unknown))"

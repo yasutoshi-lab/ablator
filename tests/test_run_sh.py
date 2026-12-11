@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 
@@ -196,12 +197,53 @@ def test_run_sh_check_only_stops_after_the_environment_check(tmp_path):
     assert "check-only" in proc.stdout
 
 
+def _env_without_uv(tmp_path):
+    """A PATH and a HOME that hold no uv, so the places the installer uses are read empty (issue #618)."""
+    env = {k: v for k, v in os.environ.items() if k not in ("UV_INSTALL_DIR", "XDG_BIN_HOME")}
+    return dict(env, PATH="/bin:/usr/bin", HOME=str(tmp_path / "home"))
+
+
 def test_run_sh_stops_before_setup_when_uv_is_not_on_path(tmp_path):
-    env = dict(os.environ, PATH="/bin:/usr/bin")
-    proc = run_sh("--check-only", env=env)
+    proc = run_sh("--check-only", env=_env_without_uv(tmp_path))
     assert proc.returncode == 1
     assert "uv is not on PATH" in proc.stdout
+    # An installed uv the shell does not see is named as a PATH to add, not only as an install (issue #618).
+    assert "add its directory to PATH" in proc.stdout.replace("\n", " ")
     assert "== setup" not in proc.stdout
+
+
+def test_run_sh_finds_uv_where_the_installer_put_it(tmp_path):
+    """A run from ssh or tmux reads no interactive profile, so ~/.local/bin is read when PATH has no uv
+    (issue #618). The uv here answers only what the check asks."""
+    env = _env_without_uv(tmp_path)
+    local_bin = tmp_path / "home" / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake = local_bin / "uv"
+    fake.write_text("#!/bin/sh\n"
+                    'if [ "$1" = "--version" ]; then echo "uv 0.0.0"; fi\n'
+                    'if [ "$1 $2 $3" = "pip install --help" ]; then echo "--torch-backend"; fi\n'
+                    f'if [ "$1 $2" = "python find" ]; then echo "{sys.executable}"; fi\n'
+                    "exit 0\n")
+    fake.chmod(0o755)
+    proc = run_sh("--check-only", env=env)
+    assert proc.returncode == 0, proc.stdout
+    assert f"using {fake}" in proc.stdout
+    # A relative UV_INSTALL_DIR is put on PATH as an absolute path, since the later steps run from the repo
+    # (review round 1).
+    proc = run_sh("--check-only", cwd=tmp_path / "home", env=dict(env, UV_INSTALL_DIR=".local/bin"))
+    assert proc.returncode == 0, proc.stdout
+    assert f"using {fake}" in proc.stdout
+    # With HOME unset, the directory UV_INSTALL_DIR names is still read (review round 3).
+    no_home = {k: v for k, v in env.items() if k != "HOME"}
+    proc = run_sh("--check-only", env=dict(no_home, UV_INSTALL_DIR=str(local_bin)))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"using {fake}" in proc.stdout
+    # A CDPATH that also holds the relative directory does not leak cd's own output into the path (review round 2).
+    (tmp_path / "elsewhere" / ".local" / "bin").mkdir(parents=True)
+    proc = run_sh("--check-only", cwd=tmp_path / "home",
+                  env=dict(env, UV_INSTALL_DIR=".local/bin", CDPATH=str(tmp_path / "elsewhere")))
+    assert proc.returncode == 0, proc.stdout
+    assert f"using {fake}" in proc.stdout
 
 
 def test_run_sh_stops_when_the_run_dir_has_no_record_for_the_phase_it_starts_at(tmp_path):
