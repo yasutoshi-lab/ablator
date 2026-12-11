@@ -96,7 +96,7 @@ def test_a_probe_that_reached_its_cap_is_read_once_more_under_a_wider_cap(tiny_m
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                      "--max-new-tokens", "8", "--probe-budget-tokens", "4"]) == 0
     # The first cap is the run's own budget, not the smaller one the flag named; the second is four times it.
     assert caps == [8, 32]
