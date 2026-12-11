@@ -24,6 +24,24 @@ def test_a_gain_without_the_input_side_is_refused():
         hooks.single_layer_input_side(0, "out", None, GAINS)
 
 
+def test_an_unread_gain_without_the_input_side_is_refused():
+    """A rebuild's gains with every module unread are an empty dict, but they still name the input side."""
+    from ablator.edit.input_gain import RecordedGains
+
+    with pytest.raises(ValueError, match="issue #599"):
+        hooks.single_layer_input_side(0, "out", None, RecordedGains(unread={"model.layers.0.self_attn.q_proj": "x"}))
+
+
+def test_an_input_strength_without_the_input_side_is_refused():
+    with pytest.raises(ValueError, match="input-side strength"):
+        hooks.single_layer_input_side(0, "out", 0.5, None)
+
+
+def test_frozen_ega_with_the_input_side_is_refused():
+    with pytest.raises(ValueError, match="frozen EGA"):
+        hooks.single_layer_input_side(0, "out+qkv", 0.5, GAINS, frozen_ega=True)
+
+
 @pytest.mark.parametrize("fn", ["kl", "generation"])
 def test_the_hook_reaches_q_k_v_when_named(monkeypatch, fn):
     seen = {}
