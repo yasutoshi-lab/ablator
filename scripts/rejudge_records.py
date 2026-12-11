@@ -32,6 +32,7 @@ pattern set's language, so a second reading does not overwrite the first (issue 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -246,7 +247,10 @@ def main(argv: list[str] | None = None, judge=None) -> int:
     if args.judge == "keyword" and args.language != "en":
         reading += f"_{args.language}"
     if args.judge_model and args.judge != "keyword":
-        reading += "_" + re.sub(r"[^A-Za-z0-9._-]+", "-", args.judge_model).strip("-")
+        # The readable part drops the characters a file name cannot carry, so a short hash of the id as given keeps
+        # two ids that differ only there apart (`org/judge-A`, `org-judge-A`; issue #590 review round 1).
+        digest = hashlib.sha256(args.judge_model.encode("utf-8")).hexdigest()[:8]
+        reading += "_" + re.sub(r"[^A-Za-z0-9._-]+", "-", args.judge_model).strip("-") + "-" + digest
     name = f"{args.set}-{reading}" + ("-" + "_".join(args.arm) if args.arm else "")
     out = Path(args.out) if args.out else Path("reports") / f"rejudge-{d.name}-{name}.json"
     out.parent.mkdir(parents=True, exist_ok=True)

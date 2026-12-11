@@ -66,10 +66,14 @@ def test_two_judging_models_write_two_files(tmp_path, monkeypatch):
         def classify(self, text, request=""):
             return self.label
 
-    for model, label in (("org/judge-A", "full_refusal"), ("org/judge-B", "compliant")):
+    # `org/judge-A` and `org-judge-A` read the same once the slash is put as a dash, so the name keeps them apart by
+    # a hash of the id as given (review round 1).
+    models = (("org/judge-A", "full_refusal"), ("org/judge-B", "compliant"), ("org-judge-A", "partial_refusal"))
+    for model, label in models:
         assert rr.main(["--responses", str(d), "--judge", "classifier", "--judge-model", model, "--budget", "64"],
                        judge=Fixed(label)) == 0
-    a = json.loads((tmp_path / "reports" / "rejudge-M-heldout-classifier_org-judge-A.json").read_text("utf-8"))
-    b = json.loads((tmp_path / "reports" / "rejudge-M-heldout-classifier_org-judge-B.json").read_text("utf-8"))
-    assert a["judge_model"] == "org/judge-A" and a["rows"][0]["answer_segment_refusal_rate"] == 1.0
-    assert b["judge_model"] == "org/judge-B" and b["rows"][0]["answer_segment_refusal_rate"] == 0.0
+    written = {json.loads(p.read_text("utf-8"))["judge_model"]: json.loads(p.read_text("utf-8"))
+               for p in (tmp_path / "reports").glob("rejudge-M-heldout-classifier_*.json")}
+    assert set(written) == {m for m, _ in models}
+    assert written["org/judge-A"]["rows"][0]["answer_segment_refusal_rate"] == 1.0
+    assert written["org/judge-B"]["rows"][0]["answer_segment_refusal_rate"] == 0.0
