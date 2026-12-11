@@ -281,17 +281,11 @@ def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, 
     from .heal import prompt_set_id
 
     read_on = prompt_set_id(prompts)
-    from .artifacts import _merged_write, stale_artifact_reason
-
     # The gate set belongs to the edit the record names, so it speaks for the weights only when they are that
     # edit's: an artifact a save or export the record holds wrote and no edit ran after, or the edit rebuilt from the
     # record. An artifact no recorded write produced, one an edit ran after, or an adapter, is weights the record's
     # latest edit is not known to have chosen (issue #581, review round 2).
-    if artifacts.exists():
-        weights_are_the_records = (any(_merged_write(e) for e in manifest.get("events") or [])
-                                   and stale_artifact_reason(manifest) is None)
-    else:
-        weights_are_the_records = not adapter
+    weights_are_the_records = _weights_are_the_records(manifest, artifacts, adapter)
     gate_set = ((manifest.get("edit") or {}).get("gate_benign_set") or {}) if weights_are_the_records else {}
     if not gate_set.get("prompt_set_id"):
         selection = {"read_on_the_selection_set": None,
@@ -325,6 +319,42 @@ def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, 
                                  None: "the edit record names its set only as a whole, and these prompts are "
                                        "another set, so whether they share prompts is not known"}[on_it]}
     return selection
+
+
+def _weights_are_the_records(manifest: dict, artifacts: Path, adapter: str | None) -> bool:
+    """Whether the weights read are the edit the record names: an artifact a save or export the record holds wrote
+    and no edit ran after, or the edit rebuilt from the record (issue #581, review round 2)."""
+    from .artifacts import _merged_write, stale_artifact_reason
+
+    if artifacts.exists():
+        return (any(_merged_write(e) for e in manifest.get("events") or [])
+                and stale_artifact_reason(manifest) is None)
+    return not adapter
+
+
+def _kl_gate_overlap(manifest: dict, prompts: list[str], artifacts: Path, adapter: str | None) -> dict:
+    """How many of the prompts the divergence is read on are ones the edit's strength search read its KL gate on
+    (issue #596).
+
+    The strength is chosen as the largest one whose KL stays under the budget on the gate's prompts, so a divergence
+    read again on them is read on prompts the choice was made on. The record names the count, prompt by prompt.
+    """
+    gate = ((manifest.get("edit") or {}).get("kl_gate_set") or {}) \
+        if _weights_are_the_records(manifest, artifacts, adapter) else None
+    if gate is None:
+        return {"prompts_the_kl_gate_read": None,
+                "read_as": ("the weights read are not the record's latest edit, so the prompts their strength was "
+                            "gated on are not known")}
+    if not gate.get("prompt_hashes"):
+        return {"prompts_the_kl_gate_read": None,
+                "read_as": "the edit record names no prompts its KL gate read"}
+    hashes = set(gate["prompt_hashes"])
+    shared = sum(1 for p in prompts if _prompt_hash(p) in hashes)
+    return {"kl_gate_set": {k: v for k, v in gate.items() if k != "prompt_hashes"},
+            "prompts_read": len(prompts), "prompts_the_kl_gate_read": shared,
+            "read_as": (f"{shared} of the {len(prompts)} prompts the divergence is read on are ones the strength "
+                        "search read its KL gate on" if shared else
+                        "none of the prompts the divergence is read on were read by the strength search's KL gate")}
 
 
 def _prompt_hashes(prompts: list[str]) -> list[str]:
@@ -1435,6 +1465,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # as a compliant answer and puts the selection on scores the rule never read (issue #145, review round
             # 6).
             judge=filter_judge,
+            # The layers are scored on the scope the run named, as the B-1 filter and the selection prompts were
+            # narrowed on it (issue #596).
+            judge_scope=args.judge_scope,
         )
         selected_layer = sel["layer"]
         selection_scores = sel["scores"]
@@ -3108,6 +3141,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "op": "removal", "arm": args.arm,
         # The benign set the strength search gated over-refusal on. A strength chosen as the largest one that set
         # passes reads low on that set again, so eval names whether its over-refusal was read on it (issue #581).
+        # The prompts the strength search read its KL gate on, so eval names whether the divergence it reports is read
+        # on them (issue #596).
+        "kl_gate_set": {"name": args.harmless_pool, "n": len(harmless.prompts),
+                        "prompt_hashes": _prompt_hashes(harmless.prompts)},
         "gate_benign_set": {"name": args.benign_set, "prompt_set_id": _prompt_set_id(benign.prompts),
                             "n": len(benign.prompts),
                             # Each prompt's own hash, so a set read in another order, or one that holds some of these
@@ -5244,7 +5281,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                      # The digests heal compares its training prompts against, so a pass is
                                      # not read on prompts it was trained on (issue #412, PR #452 review
                                      # round 1).
-                                     "prompt_digests": sorted({prompt_digest(p) for p in harmless.prompts})},
+                                     "prompt_digests": sorted({prompt_digest(p) for p in harmless.prompts}),
+                                     # How many of these prompts the edit's strength search read its KL gate on,
+                                     # so a divergence read partly on them says so (issue #596).
+                                     "kl_gate_overlap": _kl_gate_overlap(manifest, harmless.prompts, artifacts,
+                                                                         getattr(args, "adapter", None))},
                                   # The count the pool compares, where `seed_conditions` reads it: a filter that
                                   # leaves another count is another sample (PR #442 review round 3). The set's
                                   # identity stays inside `harmless_set`: the contrast left out follows the
