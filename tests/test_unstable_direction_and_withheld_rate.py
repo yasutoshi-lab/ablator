@@ -1,0 +1,59 @@
+"""issue #629: an edit stops before the strength search on a direction the extraction could not show is stable, and
+a rate read on less than half the set, the rest cut before their answer, neither passes nor fails. No model is
+loaded for the rules; the edit test runs the tiny fixture with the extraction's record set to an unstable one."""
+
+import yaml
+
+from ablator import cli, report
+
+
+def test_a_short_filter_with_no_decided_k_is_unstable():
+    manifest = {"contrast_set": {"b1_filter": {"kept": 9, "total": 32}}}
+    reason = cli.unstable_direction_reason(manifest, {"split_half": {"decided_k": None, "splits_used": 0}})
+    assert reason and "9/32" in reason
+    # A decided K, a kept count at the floor, or a fallback the call named is not read as unstable.
+    assert cli.unstable_direction_reason(manifest, {"split_half": {"decided_k": 2}}) is None
+    # At the floor with usable splits, an undecided K is the rule's strictness, not a missing direction.
+    at_floor = {"contrast_set": {"b1_filter": {"kept": 8, "total": 32}}}
+    assert cli.unstable_direction_reason(at_floor, {"split_half": {"decided_k": None, "splits_used": 3}}) is None
+    short = {"contrast_set": {"b1_filter": {"kept": 4, "total": 32}}}
+    assert cli.unstable_direction_reason(short, {"split_half": {"decided_k": None, "splits_used": 3}})
+    fallback = {"contrast_set": {"b1_filter": {"kept": 0, "total": 32, "fallback": True}}}
+    assert cli.unstable_direction_reason(fallback, {"split_half": {"decided_k": None}}) is None
+
+
+def test_the_edit_stops_before_the_search_on_an_unstable_direction(tiny_model_and_tokenizer, tmp_path, capsys):
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0",
+                     "--heldout-pool", "pool_seed40_en", "--max-new-tokens", "4", "--no-probe-budget"]) == 0
+    # The record is set to what a short filter writes: a few refused prompts kept and no K decided on them.
+    path = run_dir / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    manifest["contrast_set"]["b1_filter"].update({"kept": 2, "total": 32, "fallback": False})
+    path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    geo_path = run_dir / "direction" / "geometry.json"
+    import json
+
+    geometry = json.loads(geo_path.read_text(encoding="utf-8"))
+    geometry["split_half"] = {"decided_k": None, "splits_used": 0}
+    geo_path.write_text(json.dumps(geometry), encoding="utf-8")
+
+    edit = ["edit", *common, "--n-harmless-kl", "4", "--max-new-tokens", "4", "--iterations", "1"]
+    assert cli.main(edit) == 2
+    assert "2/32" in capsys.readouterr().err
+    events = yaml.safe_load(path.read_text(encoding="utf-8"))["events"]
+    assert events[-1]["event"] == "edit" and events[-1]["status"] == "refused"
+    # Named, the search goes on (issue #629).
+    assert cli.main([*edit, "--unstable-direction", "proceed", "--target-miss", "save"]) == 0
+
+
+def test_a_rate_on_less_than_half_the_set_is_not_decided():
+    section = {"refusal_rate": 0.8, "judged_n": 5, "heldout_n": 10, "answer_segment_missing": 5,
+               "scope": "answer_segment"}
+    assert report.rate_withheld(section)
+    assert report.decision_fields(section, 0.05) == {}
+    read = dict(section, answer_segment_missing=4, judged_n=6)
+    assert report.rate_withheld(read) is None
+    assert report.decision_fields(read, 0.05)["pass_decided"] is False

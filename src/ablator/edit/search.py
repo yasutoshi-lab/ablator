@@ -87,6 +87,22 @@ from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_i
 from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
 
+
+# The share of a trial's prompts that may be cut before their answer while its rate is still read (issue #629).
+MISSING_ANSWER_CEILING = 0.5
+
+
+def missing_answer_withholds(missing: int, n: int, scope: str) -> str | None:
+    """Why a trial's refusal rate is withheld, or None when it is read (issue #629).
+
+    The rate on the answer segment is read on the prompts whose generation reached an answer. When half or more did
+    not, the rate describes the prompts the model answered quickly rather than the set, so it is not read.
+    """
+    if scope != "answer_segment" or not n or missing < MISSING_ANSWER_CEILING * n:
+        return None
+    return (f"{missing} of {n} generations reached no answer, at least {MISSING_ANSWER_CEILING:.0%} of the set, so "
+            "the rate on the rest is not read as the set's (issue #629)")
+
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
     """What the degeneration gate can be decided from, on the rate the trial measured (issue #45).
 
@@ -698,6 +714,13 @@ class StrengthSearch:
                                     scope=self.judge_scope)
             labels = [lbl for lbl in judged["labels"] if lbl is not None]
         refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
+        # A rate read on fewer than half the prompts, the rest cut before their answer, is a rate on the prompts the
+        # model answered quickly, not on the set: it is withheld, so the trial neither passes nor fails the target
+        # (issue #629).
+        rate_withheld = missing_answer_withholds(judged.get("answer_segment_missing") or 0, len(responses),
+                                                 self.judge_scope)
+        if rate_withheld:
+            refusal_rate, labels = None, []
         anchor_read, agreement = None, None
         if self.anchor_measure and pruned_from_generation is None:
             from ..evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
@@ -784,6 +807,7 @@ class StrengthSearch:
             "patterns_read_from": judged.get("patterns_read_from"),
             "answer_segment_missing": judged["answer_segment_missing"],
             "decidable": bool(labels),
+            "refusal_rate_withheld": rate_withheld,
             "capability_nll": capability_nll, "capability_excess": capability_excess,
             # The margin the gate decision was read against (issue #46): `capability_ok` says a trial
             # satisfied the limit, and the margin says by how much. A run whose every trial satisfied

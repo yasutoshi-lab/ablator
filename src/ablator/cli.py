@@ -2593,6 +2593,20 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     stored_share = _geometry_cfg().get("component_energy")
 
+    # A direction read on fewer refused prompts than a stable one needs, whose split-half rule decided no K, is a
+    # direction the extraction could not show is there. The strength search would push it to the ceiling and save
+    # what it reached, so the run stops before the search unless the call names going on (issue #629).
+    unstable = unstable_direction_reason(manifest, _geometry_cfg())
+    if unstable:
+        if args.unstable_direction == "refuse":
+            reason = (f"{unstable}; replenish the pool or read the direction at another position, or name "
+                      "--unstable-direction proceed to search on it (issue #629)")
+            print(f"REFUSED: {reason}", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=reason, arm=args.arm,
+                                      call_flags=reproduce_mod.call_flags(args))
+            return 2
+        print(f"WARNING: {unstable}; the search goes on as the call named (issue #629)", file=sys.stderr)
+
     # What the config named for the choice (issue #141). A block the file did not put is read as the default,
     # and the record says which side of the answer came from the file, so a run that ran the default is not read
     # as a run that chose keyword refusal. A measure the file named is not a measurement: the instrument it names
@@ -3751,6 +3765,31 @@ def cmd_edit(args: argparse.Namespace) -> int:
             print(f"INCOMPLETE: {check_message(out)} (issue #26)")
             return 1
     return 0
+
+
+def unstable_direction_reason(manifest: dict, geometry: dict) -> str | None:
+    """Why the extraction's direction is one it could not show is stable, or None (issue #629).
+
+    The B-1 filter kept fewer refused prompts than the floor a stable direction needs, and the split-half rule on
+    them decided no K. A filter that fell back to the unfiltered set read no refusal at all; the call named that, so
+    it is not read here.
+    """
+    b1 = (manifest.get("contrast_set") or {}).get("b1_filter") or {}
+    split = geometry.get("split_half") or {}
+    kept, total = b1.get("kept"), b1.get("total")
+    if b1.get("fallback") or not isinstance(kept, int) or not isinstance(total, int) or not split:
+        return None
+    floor = max(8, total // 4)
+    if split.get("decided_k") is not None:
+        return None
+    # No K was decided. That alone can be a strict rule on a large set; it is read as unstable when the kept set was
+    # under the floor, or too small for the rule to read a single usable split (the Qwen3.5-4B case: 9 of 32 kept,
+    # 0 usable splits).
+    if kept >= floor and split.get("splits_used"):
+        return None
+    under = f", under the {floor} a stable direction needs," if kept < floor else ""
+    return (f"the B-1 filter kept {kept}/{total} refused prompts{under} and the split-half rule decided no K on them "
+            f"({split.get('splits_used')} usable split)")
 
 
 def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
@@ -8030,6 +8069,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
                     # The rule each run's edit reads when its point misses the target (review round 4).
                     "--target-miss", args.target_miss,
+                    # The rule each run's edit reads on a direction the extraction could not show is stable (#629).
+                    "--unstable-direction", args.unstable_direction,
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     *named_budget, "--judge-scope", args.judge_scope,
@@ -8290,6 +8331,7 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         seed=args.seed,
         b1_empty=args.b1_empty,
         target_miss=args.target_miss,
+        unstable_direction=args.unstable_direction,
         n_contrast=args.n_contrast,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
@@ -8711,6 +8753,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
                         "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
     p.add_argument("--refusal-target", type=float, default=0.05)
+    p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
+                   help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
+                        "needs and the split-half rule decided no K: stop before the search (default), or search "
+                        "on it (issue #629)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what an edit whose chosen point did not reach --refusal-target does: fail without saving "
                         "(default), or save the weights and record the miss (issue #613)")
@@ -9341,6 +9387,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what each run's edit does when its chosen point misses the refusal target (issue #613)")
+    p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
+                   help="what each run's edit does on a direction the extraction could not show is stable "
+                        "(issue #629)")
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="the budget every step of every run judges under. Default: each run's extract decides it "
                         "from the template and edit and eval read it (issue #611)")
@@ -9409,6 +9458,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what ablator's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what ablator's edit does when its chosen point misses the refusal target (issue #613)")
+    p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
+                   help="what ablator's edit does on a direction the extraction could not show is stable "
+                        "(issue #629)")
     p.add_argument("--device", default=_default_device())
     p.add_argument("--overwrite-cited", action="store_true",
                    help="write even when the record this run would replace is one a committed report cites. "

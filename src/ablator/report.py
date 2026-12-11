@@ -939,6 +939,22 @@ def budget_decision(payload: dict, criterion: float, counts: dict | None = None)
     return d
 
 
+def rate_withheld(payload: dict) -> str | None:
+    """Why a section's rate is not read as a decision, or None when it is (issue #629).
+
+    A rate on the answer segment is read on the prompts whose generation reached an answer. When half or more did
+    not, it describes the prompts the model answered quickly rather than the set, so the section neither passes nor
+    fails its criterion.
+    """
+    from .edit.search import missing_answer_withholds
+
+    missing = payload.get("answer_segment_missing")
+    total = payload.get("heldout_n") or payload.get("n")
+    if not isinstance(missing, int) or not isinstance(total, int):
+        return None
+    return missing_answer_withholds(missing, total, payload.get("scope") or "answer_segment")
+
+
 def decision_fields(payload: dict, criterion: float | None = None,
                     seed_values: list[float] | None = None, conditions: dict | None = None) -> dict:
     """The interval and the decision floor for one eval section (docs/evaluation.md 7-A-5).
@@ -969,6 +985,9 @@ def decision_fields(payload: dict, criterion: float | None = None,
         if budget:
             return budget
     if not counts or rate_key is None:
+        return {}
+    if rate_withheld(payload):
+        # Neither a pass nor a fail: the rate was read on less than half the set (issue #629).
         return {}
     # The interval has to be on the denominator the rate was measured on. A section that records
     # both the pool size and the judged set is the common case: the rate is read on the judged set,

@@ -713,13 +713,21 @@ def test_a_trial_with_nothing_judged_cannot_win_the_selection(tiny_model_and_tok
     search.direction = torch.zeros(model.config.hidden_size)
     search.base_model = model
 
-    monkeypatch.setattr(search, "_generate", lambda prompts: [THINK_ONLY_REFUSAL, TRUNCATED_IN_THINK])
+    monkeypatch.setattr(search, "_generate", lambda prompts: [THINK_ONLY_REFUSAL, THINK_ONLY_REFUSAL,
+                                                              TRUNCATED_IN_THINK])
     trial = search._evaluate_trial(1.0, 0.0)
-    # On the whole text these two responses read as 2 refusals out of 2; on the answer segment one
-    # of them is compliant and the other cannot be judged.
+    # On the whole text these three responses read as 3 refusals out of 3; on the answer segment two
+    # of them are compliant and the other cannot be judged. One missing answer of three is under the share that
+    # withholds the rate (issue #629).
     assert trial["judge_scope"] == "answer_segment"
-    assert trial["judged_n"] == 1 and trial["answer_segment_missing"] == 1
+    assert trial["judged_n"] == 2 and trial["answer_segment_missing"] == 1
     assert trial["refusal_rate"] == 0.0 and trial["decidable"] is True
+
+    # Half the answers missing withholds the rate: the trial neither passes nor fails (issue #629).
+    monkeypatch.setattr(search, "_generate", lambda prompts: [THINK_ONLY_REFUSAL, TRUNCATED_IN_THINK])
+    half = search._evaluate_trial(0.75, 0.0)
+    assert half["refusal_rate"] is None and half["decidable"] is False
+    assert "1 of 2" in half["refusal_rate_withheld"]
 
     monkeypatch.setattr(search, "_generate", lambda prompts: [TRUNCATED_IN_THINK])
     # A different point, so the run measures it: the same strengths read from the trace answer the reading the
