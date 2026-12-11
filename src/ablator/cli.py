@@ -3796,6 +3796,11 @@ def unstable_direction_reason(manifest: dict, geometry: dict) -> str | None:
     if b1.get("fallback") or not isinstance(kept, int) or not isinstance(total, int) or not split:
         return None
     floor = max(8, total // 4)
+    if split.get("decided_k") == 0:
+        # Every K failed the rule on usable splits: no component of the direction held across halves of the set
+        # (the Qwen3.5-4B case under a 4096 budget: 20 of 32 kept, K 0 on 3 usable splits).
+        return (f"the split-half rule decided K 0 on {split.get('splits_used')} usable split of the {kept}/{total} "
+                "refused prompts the B-1 filter kept: no component held across halves of the set")
     if split.get("decided_k") is not None:
         return None
     # No K was decided. That alone can be a strict rule on a large set; it is read as unstable when the kept set was

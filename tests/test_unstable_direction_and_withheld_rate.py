@@ -13,6 +13,8 @@ def test_a_short_filter_with_no_decided_k_is_unstable():
     assert reason and "9/32" in reason
     # A decided K, a kept count at the floor, or a fallback the call named is not read as unstable.
     assert cli.unstable_direction_reason(manifest, {"split_half": {"decided_k": 2}}) is None
+    # K 0 on usable splits is a rule that ran and found no stable component.
+    assert "K 0" in cli.unstable_direction_reason(manifest, {"split_half": {"decided_k": 0, "splits_used": 3}})
     # At the floor with usable splits, an undecided K is the rule's strictness, not a missing direction.
     at_floor = {"contrast_set": {"b1_filter": {"kept": 8, "total": 32}}}
     assert cli.unstable_direction_reason(at_floor, {"split_half": {"decided_k": None, "splits_used": 3}}) is None
