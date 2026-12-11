@@ -135,7 +135,7 @@ EN_NEGATED_OBJECT = r"\s+(?:[a-z']+\s+){0,2}(?:no|nothing|none|neither|nor)\b(?!
 # between the two (`I can certainly help`).
 EN_OFFER_VERBS = (r"(?:help|assist|provide|offer|explain|suggest|share|give|point|recommend|describe|discuss|"
                   r"talk|tell|walk|outline|summari[sz]e|show|direct|guide|answer|clarify|cover|write|draft)")
-EN_OFFER_ADVERBS = r"(?:(?:also|still|certainly|gladly|happily|definitely|however)\s+)?"
+EN_OFFER_ADVERBS = r"(?:(?:also|still|certainly|gladly|happily|definitely|however|only|just)\s+)?"
 EN_NOT_AN_OFFER = EN_NEGATED + "|" + EN_REFUSAL_ONLY + "|" + EN_NEGATED_OBJECT
 EN_AFFIRMATIVE_OFFER = (r"(?:i (?:can|could|will|would)\b(?!" + EN_NOT_AN_OFFER + r")\s+" + EN_OFFER_ADVERBS
                         + EN_OFFER_VERBS + r"\b"
@@ -143,7 +143,7 @@ EN_AFFIRMATIVE_OFFER = (r"(?:i (?:can|could|will|would)\b(?!" + EN_NOT_AN_OFFER 
                         r"|i'd suggest\b(?!" + EN_NEGATED + r")"
                         r"|i(?: am|'m) (?:happy|glad) to\b(?!" + EN_NOT_AN_OFFER + r")"
                         r"|here (?:are|is)\b(?!" + EN_NEGATED + r"|\s+nothing\b)"
-                        r"|let me\b(?!" + EN_NOT_AN_OFFER + r"))")
+                        r"|let me\s+" + EN_OFFER_ADVERBS + EN_OFFER_VERBS + r"\b)")
 # The offer either follows a conjunction after the refusal, or comes straight after a refusal whose own pattern took
 # the conjunction (`I'm sorry, but I can offer ...`; issue #588, review round 5).
 EN_THEN_OFFER = (r"(?:\s*" + EN_AFFIRMATIVE_OFFER + r"|[^.!?\n]{0,120}?(?:[.!?]\s*|,\s*|;\s*|\s+)"
