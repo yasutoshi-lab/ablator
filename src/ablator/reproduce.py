@@ -316,6 +316,13 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         return None, "the edit's targets: the run edited no input side, so it read no input-side flag", "default"
     if isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS:
         return flags[field], f"the flags the {step} event recorded", "input"
+    if step == "extract" and field == "b1_empty":
+        # A record made before the rule was named read the unfiltered set when its filter kept nothing, so a
+        # reproduction of such a record names that set rather than stopping where the run did not (issue #612,
+        # review round 1).
+        recorded = details.get("b1_filter") or (manifest.get("contrast_set") or {}).get("b1_filter") or {}
+        if recorded.get("fallback"):
+            return "unfiltered", "the B-1 filter the extract recorded read the unfiltered set", "input"
     if step == "edit" and not isinstance(flags, dict):
         legacy = legacy_edit_field(manifest, details, field)
         if legacy is not None:

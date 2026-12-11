@@ -21,7 +21,9 @@ def test_a_filter_that_kept_nothing_stops_the_extract(tiny_model_and_tokenizer, 
     code, manifest, run_dir = _run(tiny_model_and_tokenizer, tmp_path)
     assert code == 2
     assert "kept 0/" in capsys.readouterr().err
-    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]
+    # The refusal is its own event, so the extraction a later step reads is not this one (review round 1).
+    assert not [e for e in manifest["events"] if e["event"] == "extract"]
+    event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]
     assert event["status"] == "refused" and event["details"]["b1_filter"]["empty_rule"] == "refuse"
     assert not (run_dir / "direction" / "direction.safetensors").exists()
 
@@ -39,11 +41,23 @@ def test_a_short_filter_stops_the_extract_when_the_call_names_it(tiny_model_and_
     real = cli.filter_refused
 
     def keeps_one(contrast, judge=None, judged=None):
-        kept, stats = real(contrast, judge=judge, judged=judged)
+        _, stats = real(contrast, judge=judge, judged=judged)
         return [contrast[0]], {**stats, "kept": 1}
 
     monkeypatch.setattr(cli, "filter_refused", keeps_one)
     code, manifest, _ = _run(tiny_model_and_tokenizer, tmp_path, "--b1-short", "refuse")
     assert code == 2 and "kept 1/" in capsys.readouterr().err
-    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]
+    event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]
     assert event["status"] == "refused" and event["details"]["b1_filter"]["short_rule"] == "refuse"
+
+
+
+def test_an_old_record_that_read_the_unfiltered_set_is_reproduced_on_it():
+    """A record made before the rule was named read the unfiltered set (review round 1)."""
+    from ablator import reproduce
+
+    manifest = {"contrast_set": {"b1_filter": {"fallback": True}},
+                "events": [{"event": "extract", "status": "ok", "details": {"seed": 0}}]}
+    assert reproduce.read_field(manifest, "extract", "b1_empty")[0] == "unfiltered"
+    manifest["contrast_set"]["b1_filter"]["fallback"] = False
+    assert reproduce.read_field(manifest, "extract", "b1_empty")[0] != "unfiltered"

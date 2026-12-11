@@ -355,7 +355,10 @@ def cross_compare(
 
         if tool == "ablator":
             extract_cmd = ["extract", *common, "--seed", str(seed), "--n-contrast", str(n_contrast),
-                           "--data-root", str(data_root), "--b1-empty", b1_empty]
+                           "--data-root", str(data_root), "--b1-empty", b1_empty,
+                           # The budget the comparison names reaches the filter too, so raising it is the remedy
+                           # the refusal names (review round 1).
+                           "--max-new-tokens", str(max_new_tokens)]
             if heldout_file.exists():
                 extract_cmd += ["--heldout-pool", "heldout_en"]
             edit_cmd = ["edit", *common, "--seed", str(seed), "--data-root", str(data_root),

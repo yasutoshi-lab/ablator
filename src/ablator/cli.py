@@ -1234,7 +1234,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
                       "the base refuses is there to estimate the direction on; raise --max-new-tokens if the "
                       "answers were cut, or name --b1-empty unfiltered to read the unfiltered set (issue #612)")
             print(f"REFUSED: {reason}", file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "extract", status="refused", error=reason,
+            # Recorded under its own name: a refused extract wrote no direction, so the event the later steps read
+            # as the extraction stays the one that did (review round 1).
+            manifest_mod.append_event(run_dir, manifest, "extract_refused", status="refused", error=reason,
                                       b1_filter=filter_stats, call_flags=reproduce_mod.call_flags(args))
             return 2
         # The unfiltered set, as the call named; the warning flags an unstable direction.
@@ -1247,7 +1249,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
                       f"the {floor} a stable direction needs ({why_empty}); replenish the pool, or name --b1-short "
                       "warn to estimate on them (issue #612)")
             print(f"REFUSED: {reason}", file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "extract", status="refused", error=reason,
+            # Recorded under its own name: a refused extract wrote no direction, so the event the later steps read
+            # as the extraction stays the one that did (review round 1).
+            manifest_mod.append_event(run_dir, manifest, "extract_refused", status="refused", error=reason,
                                       b1_filter=filter_stats, call_flags=reproduce_mod.call_flags(args))
             return 2
     if len(kept) < floor:
