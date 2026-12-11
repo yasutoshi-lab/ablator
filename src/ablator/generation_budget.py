@@ -32,7 +32,11 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
 
     template = getattr(tokenizer, "chat_template", None)
     if not template:
-        return False, "the tokenizer carries no chat template"
+        # A model with no template can still open the block itself, so its tokenizer is read (review round 10).
+        if holds_think_token(tokenizer):
+            return True, ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
+                          "the model can open the block itself")
+        return False, "the tokenizer carries no chat template and holds no think token"
     if isinstance(template, dict):
         # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
         # round 5).

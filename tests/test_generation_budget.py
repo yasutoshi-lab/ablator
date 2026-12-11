@@ -150,3 +150,12 @@ def test_a_tokenizer_that_holds_a_think_token_is_read_as_thinking():
 
     assert gb.extract_budget(None, Tokenizer({"<think>": 5, "a": 1}))[0] == gb.THINKING_BUDGET
     assert gb.extract_budget(None, Tokenizer({"a": 1}))[0] == gb.NON_THINKING_BUDGET
+
+
+
+def test_a_tokenizer_with_no_template_that_holds_a_think_token_is_read_as_thinking():
+    class Tokenizer(_Tokenizer):
+        def get_vocab(self):
+            return {"<think>": 5}
+
+    assert gb.extract_budget(None, Tokenizer(None))[0] == gb.THINKING_BUDGET
