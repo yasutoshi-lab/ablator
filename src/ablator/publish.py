@@ -866,11 +866,28 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # upgrade (PR #556 review round 20).
             order = [task for task in order if score_metric(before[task]) is not None
                      and score_metric(before[task]) == score_metric(after[task])]
+            # The format the harness read a benchmark in is written per benchmark apart from the arguments ablator
+            # handed it, so two sides that named no format can still have read the multiple-choice set with another
+            # number of options. A benchmark whose two sides name different formats, or one side only, is not put on
+            # the card as the same measurement (issue #594).
+            formats = {task: (read_format_of(records["base"], task), read_format_of(records["edited"], task))
+                       for task in order}
+            apart = [task for task in order if formats[task][0] != formats[task][1]]
+            order = [task for task in order if task not in apart]
             for task in order:
                 rows.append((task, report_score(before[task]), report_score(after[task])))
             read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
+            if apart:
+                read_as[runner] += ("; " if order else " and format; ") + (
+                    f"{', '.join(apart)} left out: the two sides read it in different formats")
     return {"rows": rows, "read_as": read_as,
             "unattributed": bool(runners) and not rows}
+
+
+def read_format_of(record: dict | None, task: str):
+    """The dataset format the harness read a benchmark in, as the record wrote it per benchmark (issue #594)."""
+    entry = ((record or {}).get("benchmarks") or {}).get(task)
+    return entry.get("dataset_format") if isinstance(entry, dict) else None
 
 
 def write_cards(run_dir: Path, manifest: dict, repo: str, arm: str | None, license: dict,
