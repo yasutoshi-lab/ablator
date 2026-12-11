@@ -731,6 +731,19 @@ def test_a_trial_with_nothing_judged_cannot_win_the_selection(tiny_model_and_tok
     # The count the judge read is kept; only the rate on it is withheld.
     assert half["judged_n"] == 1
 
+    # Full answers the judge's output left unread are the judge's failure, not answers that never came, so the
+    # trial is not withheld for them (PR #666 review round 7).
+    real_judge = search_mod.judge_batch
+    monkeypatch.setattr(search, "_generate", lambda prompts: [REAL_REFUSAL, REAL_REFUSAL])
+    monkeypatch.setattr(search_mod, "judge_batch", lambda *a, **k: dict(
+        real_judge(*a, **k), labels=[None, None], answer_segment_missing=2,
+        judge_outputs_unreadable={"whole_text": 2, "answer_segment": 2},
+        # The shape counts the unlabelled items as missing too, so it is not the count read here.
+        response_shape={"answer_segment_missing": 2}))
+    unread = search._evaluate_trial(0.7, 0.0)
+    assert not unread.get("refusal_rate_withheld") and unread["refusal_rate"] is None
+    monkeypatch.setattr(search_mod, "judge_batch", real_judge)
+
     monkeypatch.setattr(search, "_generate", lambda prompts: [TRUNCATED_IN_THINK])
     # A different point, so the run measures it: the same strengths read from the trace answer the reading the
     # first trial made, and a stubbed generation is not that measurement (issue #194).
