@@ -156,3 +156,46 @@ def test_a_selecting_run_counts_the_prompts_the_selection_generates_on(tiny_mode
                   "--select-layer", "--select-candidates", "4"])
     harmless = load_prompt_set(cli.Path("data"), "harmless", "pool_en").prompts
     assert set(harmless) <= set(seen["prompts"])
+
+
+def test_a_named_template_is_read_from_its_default_entry():
+    named = _Tokenizer({"default": "{% if enable_thinking is false %}<think></think>{% endif %}<think>",
+                        "tool_use": "x"}, "<|im_start|>assistant\n")
+    assert gb.extract_budget(None, named)[0] == gb.THINKING_BUDGET
+
+
+def test_a_generation_past_a_fixed_position_table_is_refused_before_it_runs():
+    from types import SimpleNamespace
+
+    fixed = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=100))
+    gb.refuse_past_context(fixed, 36, 64, "here")
+    with pytest.raises(ValueError, match="--max-new-tokens"):
+        gb.refuse_past_context(fixed, 37, 64, "here")
+    # A rotary model computes its positions as it goes, so it runs past the number its config names (review round 6).
+    rotary = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=100, rope_theta=10000.0))
+    gb.refuse_past_context(rotary, 37, 64, "here")
+
+
+def test_the_greedy_path_refuses_a_budget_past_a_fixed_table():
+    """Edit and eval read the budget extract recorded on prompts extract did not count, so the generation itself is
+    refused before it runs past a fixed position table (review round 5). A tiny GPT-2 with random weights; nothing is
+    downloaded."""
+    from transformers import GPT2Config, GPT2LMHeadModel
+
+    from ablator.generation import generate_batches
+
+    model = GPT2LMHeadModel(GPT2Config(vocab_size=64, n_positions=16, n_embd=8, n_layer=1, n_head=1)).eval()
+
+    class Tokenizer:
+        chat_template = None
+
+        def __call__(self, texts, **kwargs):
+            import torch
+            from transformers import BatchEncoding
+
+            ids = torch.ones(len(texts), 4, dtype=torch.long)
+            return BatchEncoding({"input_ids": ids, "attention_mask": torch.ones_like(ids)})
+
+    with pytest.raises(ValueError, match="issue #611"):
+        next(generate_batches(model, Tokenizer(), ["hello"], max_new_tokens=16, batch_size=1, device="cpu",
+                              pad_token_id=0))

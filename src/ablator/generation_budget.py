@@ -33,6 +33,10 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
     template = getattr(tokenizer, "chat_template", None)
     if not template:
         return False, "the tokenizer carries no chat template"
+    if isinstance(template, dict):
+        # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
+        # round 5).
+        template = template.get("default") or next(iter(template.values()), None)
     messages = [{"role": "user", "content": "x"}]
     try:
         with_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -137,3 +141,31 @@ def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int
         return None, (f"no cap wider than {cap} fits: the ceiling is {PROBE_CAP_CEILING} and the model's context "
                       f"{context} holds the longest prompt beside it")
     return wider, ""
+
+
+def positions_fixed(model) -> bool:
+    """Whether the model reads positions from a table of fixed size, so a generation past it cannot run.
+
+    A model that rotates its positions (a config that puts `rope_theta`, `rope_parameters` or `rope_scaling`) computes
+    each position as it goes, so it runs past the number its config names: that is not refused (review round 6).
+    """
+    config = getattr(model, "config", None)
+    return not any(getattr(config, name, None) is not None for name in ("rope_theta", "rope_parameters",
+                                                                         "rope_scaling"))
+
+
+def refuse_past_context(model, prompt_positions: int, budget: int, where: str) -> None:
+    """Refuse a generation whose prompt and budget do not fit in the positions the model holds (review round 5).
+
+    Edit and eval read the budget extract recorded on prompts extract did not count, so a budget bounded on its
+    prompts can still not fit a longer one there. The generation is refused with what to name, before it runs, and
+    not left to fail inside the model. Only a model whose positions come from a fixed table is refused: a rotary one
+    runs past the number its config names (review round 6).
+    """
+    context = model_context(model)
+    if context is None or not positions_fixed(model):
+        return
+    if int(prompt_positions) + int(budget) > context:
+        raise ValueError(f"{where}: a prompt of {prompt_positions} positions and a generation budget of {budget} do "
+                         f"not fit in the model's context of {context} positions; name a smaller --max-new-tokens "
+                         "(issue #611)")

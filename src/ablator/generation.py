@@ -12,10 +12,13 @@ on, so a section can write the conditions its numbers came from.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any, Iterator
+from typing import Any
 
 import torch
+
+from .generation_budget import refuse_past_context
 
 
 def render_prompts(tokenizer, prompts: list[str]) -> list[str]:
@@ -78,6 +81,7 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         chunk = texts[start:start + int(batch_size)]
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
+        refuse_past_context(model, int(inputs["input_ids"].shape[1]), int(max_new_tokens), "the greedy generation")
         out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
                              pad_token_id=pad_token_id)
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
@@ -149,6 +153,8 @@ def generate_sampled_draws(model, tokenizer, prompts: list[str], *, max_new_toke
             chunk = texts[start:start + int(batch_size)]
             inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                        padding_side="left").to(device)
+            refuse_past_context(model, int(inputs["input_ids"].shape[1]), int(max_new_tokens),
+                                "the sampled generation")
             out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=True,
                                  temperature=float(temperature), top_p=float(top_p), pad_token_id=pad_token_id)
             generated = out[:, inputs["input_ids"].shape[1]:]
