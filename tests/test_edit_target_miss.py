@@ -76,3 +76,12 @@ def test_a_later_intervention_leaves_the_target_unread():
     reading = cli.target_miss_reading({"chosen": {"refusal_rate": 0.9, "kl": 0.01}, "binding": "ceiling"}, args, {},
                                       ["the transplant"])
     assert reading["reached"] is None and "the transplant" in reading["read_as"]
+
+
+def test_an_unread_rate_is_recorded_as_unknown():
+    """No generation reached an answer, so the target is neither reached nor missed (review round 2)."""
+    args = SimpleNamespace(refusal_target=0.05, kl_budget=0.1, alpha_max=1.0, moe_experts="all",
+                           target_miss="refuse")
+    reading = cli.target_miss_reading({"chosen": {"refusal_rate": None, "kl": 0.01}, "binding": "budget"}, args, {})
+    assert reading["reached"] is None
+    assert any("--max-new-tokens" in step for step in reading["next"])

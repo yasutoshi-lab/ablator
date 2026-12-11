@@ -40,7 +40,7 @@ def run_edit(model_dir, run_dir, *flags):
     # Nothing here reads the generation budget, so the extract leaves the probe out: on the fixture it generates the
     # full 256 tokens for every held-out prompt and was most of the test's time (issue #632).
     assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--layer", "0", "--no-probe-budget"]) == 0
-    assert cli.main(["edit", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
+    assert cli.main(["edit", "--target-miss", "save", *common, "--seed", "0", "--n-harmless-kl", "8", "--max-new-tokens", "8",
                      "--overrefusal-gate", "20", "--iterations", "1", "--transplant-classification",
                      "static_projection", "--transplant-blend", "0.5", *flags]) == 0
     return yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]

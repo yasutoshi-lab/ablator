@@ -3193,7 +3193,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # short of it (issue #613). A rate the generations never reached is not a rate under the target.
     target_miss = target_miss_reading(result, args, experts, wrote_after)
     # A refused save writes nothing, so it is read as an edit that did not save (review round 1).
-    refused_save = target_miss["reached"] is False and args.target_miss == "refuse"
+    refused_save = target_miss["reached"] is not True and args.target_miss == "refuse"
 
     manifest_mod.update(manifest, edit={
         # The card is rendered without an arm name by default, and that path reads this block rather than the
@@ -3632,11 +3632,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
     if target_miss["routed_left_out"]:
         print(f"WARNING: the scope {args.moe_experts!r} left {target_miss['routed_left_out']} routed expert "
               "modules unedited; name --moe-experts all to reach them (issue #613)", file=sys.stderr)
-    if target_miss["reached"] is None:
-        print(f"WARNING: {target_miss['read_as']} (issue #613)", file=sys.stderr)
-    if target_miss["reached"] is False:
+    if target_miss["reached"] is not True:
+        # A target the call could not confirm is held to the same rule as a miss: the default saves only weights
+        # whose rate was read under the target (review round 2).
         hints = "; ".join(target_miss["next"]) or "no next step this code can name"
-        print(f"TARGET NOT REACHED: {target_miss['read_as']}. Next: {hints} (issue #613)", file=sys.stderr)
+        head = "TARGET NOT REACHED" if target_miss["reached"] is False else "TARGET NOT READ"
+        print(f"{head}: {target_miss['read_as']}. Next: {hints} (issue #613)", file=sys.stderr)
         if args.target_miss == "refuse":
             # The weights that did not reach the target are not saved, and the call fails, so a caller that reads
             # the exit status does not go on to evaluate them as a removal (issue #613).
@@ -3674,12 +3675,13 @@ def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
     """
     chosen = result.get("chosen") or {}
     rate, target = chosen.get("refusal_rate"), float(args.refusal_target)
-    reached: bool | None = rate is not None and rate <= target
+    # A rate the generations never reached is not read, so the status is unknown rather than a miss (review round 2).
+    reached: bool | None = None if rate is None else rate <= target
     if wrote_after:
         reached = None
     routed_left = int((experts.get("excluded_by_kind") or {}).get("routed", 0))
     steps: list[str] = []
-    if reached is False:
+    if reached is not True:
         kl, budget = chosen.get("kl"), getattr(args, "kl_budget", None)
         if result.get("binding") == "ceiling" and kl is not None and budget is not None and kl < budget:
             steps.append(f"raise --alpha-max above {args.alpha_max} (the KL {kl:.4f} is under its budget {budget})")
@@ -3687,6 +3689,8 @@ def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
             steps.append(f"name --moe-experts all ({routed_left} routed expert modules were not edited)")
         if rate is None:
             steps.append("raise --max-new-tokens: no generation reached an answer to judge")
+        if wrote_after:
+            steps.append("name --target-miss save to keep the combined model, and read its rate with eval")
     read_as = (f"the chosen point refuses {rate:.2%} against the target {target:.2%}" if rate is not None
                else "no generation at the chosen point reached an answer, so the rate was not read")
     if wrote_after:
