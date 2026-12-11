@@ -89,6 +89,7 @@ DRY_RUN=0
 CHECK_ONLY=0
 SETUP_ONLY=0
 WITH_CAPABILITY=0
+ORIGINAL_PATH="$PATH"
 STOP_ON_EVAL_FAIL=0
 declare -A EXTRA=()
 
@@ -319,6 +320,19 @@ else
     (cd "$REPO_DIR" && uv pip install --python .venv lm-eval) || die "setup failed: lm-eval"
     uv tool install evalscope || die "setup failed: evalscope as a uv tool"
     uv tool install harbor || die "setup failed: harbor as a uv tool"
+    # The tools are launched by name, so the directory uv put them in goes first on PATH for this run, and the run
+    # stops when the name still resolves elsewhere: an older copy on PATH would be launched and its version recorded
+    # (review round 1).
+    tool_bin="$(uv tool dir --bin)" || die "setup failed: uv tool dir --bin"
+    export PATH="${tool_bin}:${PATH}"
+    for c in evalscope harbor; do
+      [ "$(command -v "$c")" = "${tool_bin}/${c}" ] \
+        || die "setup failed: ${c} resolves to '$(command -v "$c")', not ${tool_bin}/${c}"
+    done
+    case ":${ORIGINAL_PATH}:" in
+      *":${tool_bin}:"*) ;;
+      *) echo "note: ${tool_bin} is not on PATH outside this run; add it (uv tool update-shell) so a later ablator call finds evalscope and harbor" ;;
+    esac
   fi
 fi
 

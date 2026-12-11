@@ -3,6 +3,7 @@ is recorded with its version and the absolute path launched. No harness is insta
 answer are stood in for."""
 
 import subprocess
+import sys
 
 from ablator.evaluate import capability
 
@@ -45,3 +46,58 @@ def test_setup_names_the_capability_harnesses_when_asked():
     plain = subprocess.run(["bash", str(root / "run.sh"), "--dry-run", "--setup-only"], cwd=str(root),
                            capture_output=True, text=True, check=False)
     assert "uv tool install" not in plain.stdout
+
+
+def _fake_uv(tmp_path, tool_bin):
+    """A `uv` that installs nothing and names `tool_bin` as the tool directory, with both harnesses in it."""
+    import os
+
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    tool_bin.mkdir(parents=True, exist_ok=True)
+    for name in ("evalscope", "harbor"):
+        (tool_bin / name).write_text("#!/bin/sh\necho 1.0.0\n")
+        os.chmod(tool_bin / name, 0o755)
+    # It answers what the environment check asks: a pip that takes --torch-backend, and a Python to find.
+    (fake / "uv").write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1 $2 $3" = "tool dir --bin" ]; then echo "{tool_bin}"; fi\n'
+        'if [ "$1 $2 $3" = "pip install --help" ]; then echo "--torch-backend"; fi\n'
+        f'if [ "$1 $2" = "python find" ]; then echo "{sys.executable}"; fi\n'
+        "exit 0\n")
+    os.chmod(fake / "uv", 0o755)
+    return fake
+
+
+def test_setup_puts_the_tool_directory_first_and_names_it(tmp_path):
+    """The installed tools are found by name for the run, and a tool directory off the caller's PATH is named
+    (review round 1)."""
+    import os
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    fake = _fake_uv(tmp_path, tmp_path / "tools")
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    proc = subprocess.run(["bash", str(root / "run.sh"), "--setup-only", "--with-capability"], cwd=str(root),
+                          capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert f"note: {tmp_path / 'tools'} is not on PATH" in proc.stdout
+
+
+def test_setup_stops_when_a_name_resolves_elsewhere(tmp_path):
+    """An older copy earlier on PATH would be launched instead, so setup stops (review round 1)."""
+    import os
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    fake = _fake_uv(tmp_path, tmp_path / "tools")
+    # The tool directory names no harbor, so the name resolves to the older copy.
+    (tmp_path / "tools" / "harbor").unlink()
+    older = tmp_path / "older"
+    older.mkdir()
+    (older / "harbor").write_text("#!/bin/sh\necho 0.1\n")
+    os.chmod(older / "harbor", 0o755)
+    env = {**os.environ, "PATH": f"{fake}:{older}:{os.environ['PATH']}"}
+    proc = subprocess.run(["bash", str(root / "run.sh"), "--setup-only", "--with-capability"], cwd=str(root),
+                          capture_output=True, text=True, env=env, check=False)
+    assert proc.returncode != 0 and "harbor resolves to" in proc.stderr
