@@ -55,6 +55,9 @@ class Generation:
     pad_token_id: int | None
     batch_size: int
     extra: dict[str, Any] = field(default_factory=dict)
+    # Each row's generated ids, as the model produced them, for a reading taken on the generation itself rather
+    # than on its decoded text (PR #666 review round 1).
+    generated_ids: list[list[int]] = field(default_factory=list)
 
     def record(self) -> dict[str, Any]:
         return {"max_new_tokens": self.max_new_tokens, "device": self.device, "pad_token_id": self.pad_token_id,
@@ -166,8 +169,10 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
     from .evaluate.decode import decode_generations
 
     responses: list[str] = []
+    generated_ids: list[list[int]] = []
     for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                   batch_size=batch_size, device=device, pad_token_id=pad_token_id):
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
+        generated_ids.extend([int(t) for t in row.tolist()] for row in batch.generated)
     return Generation(responses=responses, max_new_tokens=int(max_new_tokens), device=str(device),
-                      pad_token_id=pad_token_id, batch_size=int(batch_size))
+                      pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids)

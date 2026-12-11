@@ -516,6 +516,17 @@ def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: in
                               device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
 
 
+def _generate_with_ids(model, tokenizer, prompts: list[str], max_new_tokens: int,
+                       batch_size: int) -> tuple[list[str], list[list[int]]]:
+    """The generation `_generate_responses` makes, with each row's generated ids, for a position read on the
+    generation itself (PR #666 review round 1)."""
+    from .generation import generate_responses, pad_id_for
+
+    out = generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
+                             device=real_device(model), pad_token_id=pad_id_for(tokenizer))
+    return out.responses, out.generated_ids
+
+
 def _host_name() -> str:
     """The host the run names for a search cache entry (issue #124)."""
     return batch.host_name()
@@ -1016,7 +1027,7 @@ def _pair_rows(harmful_indexes: list[int], harmless_indexes: list[int]) -> tuple
 
 
 def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int,
-                responses: list[str] | None = None):
+                responses: list[str] | None = None, response_ids: list[list[int]] | None = None):
     """The rows the run read at the position it named, and the mapping the record can name them with (issue #143).
 
     An item whose position cannot be named contributes no row, so the set the direction is estimated from is not
@@ -1024,7 +1035,7 @@ def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size:
     on.
     """
     read = collect_position_states(model, tokenizer, list(prompts), batch_size=batch_size, positions=(position,),
-                                   responses=responses)
+                                   responses=responses, response_ids=response_ids)
     return read[position]["states"], read
 
 
@@ -1195,7 +1206,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
     # B-1 validity filter: keep only prompts the base model actually refuses, judged on the answer
     # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/evaluation.md A-6).
-    responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens, gen_record["used"])
+    # A position read on the generation keeps the ids the model produced, so the row read is the generation the
+    # filter judged and not its text tokenized again (PR #666 review round 1).
+    response_ids = None
+    if args.direction_position in GENERATION_POSITIONS:
+        responses, response_ids = _generate_with_ids(model, tokenizer, harmful_contrast, args.max_new_tokens,
+                                                     gen_record["used"])
+    else:
+        responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens,
+                                        gen_record["used"])
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
@@ -1343,11 +1362,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         places = (list(range(len(kept))) if filter_stats.get("fallback")
                   else _occurrence_places(harmful_contrast, labels, kept))
         harmful_responses = [responses[place] for place in places]
-        harmless_responses = _generate_responses(model, tokenizer, harmless_contrast, args.max_new_tokens,
-                                                 gen_record["used"])
+        harmful_ids = [response_ids[place] for place in places]
+        harmless_responses, harmless_ids = _generate_with_ids(model, tokenizer, harmless_contrast,
+                                                              args.max_new_tokens, gen_record["used"])
     # The generations go to the collector only for a position read on them.
-    on_harmful = {"responses": harmful_responses} if harmful_responses is not None else {}
-    on_harmless = {"responses": harmless_responses} if harmless_responses is not None else {}
+    on_harmful = ({"responses": harmful_responses, "response_ids": harmful_ids}
+                  if harmful_responses is not None else {})
+    on_harmless = ({"responses": harmless_responses, "response_ids": harmless_ids}
+                   if harmless_responses is not None else {})
     harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"], **on_harmful)
     harmless_states, harmless_read = _collect_at(model, tokenizer, harmless_contrast, position,
                                                   fwd_record["used"], **on_harmless)

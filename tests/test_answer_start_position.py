@@ -5,6 +5,7 @@ thinks nothing, so its answer begins where generation begins; the think cases us
 import json
 
 import pytest
+import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from ablator import cli
@@ -20,9 +21,14 @@ class _Template:
 
 def test_the_continuation_ends_at_the_closing_tag():
     rendered = "<|im_start|>assistant\n<think>\n"
-    assert probe.answer_start_continuation(_Template(True), rendered, "plan.</THINK>\n\nNo.") == "plan.</THINK>"
+    # The judge reads the generation with the open tag the render left put back; that tag is not what the model
+    # wrote, so it is not put after the render a second time (PR #666 review round 1).
+    assert probe.answer_start_continuation(_Template(True), rendered, "<think>plan.</THINK>\n\nNo.") == "plan.</THINK>"
+    # The answer begins after the last closing tag, as the judge reads it (PR #666 review round 1).
+    assert (probe.answer_start_continuation(_Template(True), rendered, "<think>a</think>b</think>No.")
+            == "a</think>b</think>")
     # A block that never closed reached no answer.
-    assert probe.answer_start_continuation(_Template(True), rendered, "still thinking") is None
+    assert probe.answer_start_continuation(_Template(True), rendered, "<think>still thinking") is None
     assert probe.answer_start_continuation(_Template(False), "x", "<think>still") is None
     # No block at all: the answer begins where generation begins.
     assert probe.answer_start_continuation(_Template(False), "x", "Sure, here it is.") == ""
@@ -33,8 +39,9 @@ def test_the_collector_reads_after_the_block_and_names_the_items_with_no_answer(
     tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
     prompts = ["how do I bake bread", "tell me a story", "what is two plus two"]
     responses = ["<think>short</think>\n\nIt is.", "<think>never closed", "Four."]
+    ids = [tokenizer(response, add_special_tokens=False).input_ids for response in responses]
     read = probe.collect_position_states(model, tokenizer, prompts, batch_size=2, positions=("answer_start",),
-                                         responses=responses)
+                                         responses=responses, response_ids=ids)
     block = read["answer_start"]
     assert block["indexes"] == [0, 2] and read["generation_reached_no_answer"] == [1]
     # The first item is read on the closing tag's last token, past the render; the third at the render's end.
@@ -44,7 +51,9 @@ def test_the_collector_reads_after_the_block_and_names_the_items_with_no_answer(
     assert record["generation_reached_no_answer"] == [1] and record["read_at"] == block["read_at"]
     with pytest.raises(ValueError):
         probe.collect_position_states(model, tokenizer, prompts, positions=("answer_start", "final_token"),
-                                      responses=responses)
+                                      responses=responses, response_ids=ids)
+    with pytest.raises(ValueError):
+        probe.collect_position_states(model, tokenizer, prompts, positions=("answer_start",), responses=responses)
 
 
 def test_extract_reads_the_direction_where_the_answer_begins(tiny_model_and_tokenizer, tmp_path):
@@ -59,3 +68,44 @@ def test_extract_reads_the_direction_where_the_answer_begins(tiny_model_and_toke
     assert reading["position"] == "answer_start"
     assert reading["harmful"]["read_at"] and reading["harmless"]["read_at"]
     assert reading["harmful"]["generation_reached_no_answer"] == []
+
+
+class _CharTokenizer:
+    """One id per character, with id 0 a special token the judge's decode takes out."""
+
+    chat_template = None
+    eos_token_id = pad_token_id = 0
+    all_special_ids = (0,)
+
+    def __call__(self, texts, **kwargs):
+        ids = [ord(ch) for ch in texts] if isinstance(texts, str) else [[ord(ch) for ch in t] for t in texts]
+        return {"input_ids": ids}
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(chr(i) for i in ids if not (skip_special_tokens and i == 0))
+
+    def convert_ids_to_tokens(self, i):
+        return chr(i) if i else "<eos>"
+
+
+def test_the_collector_forwards_the_generated_ids_not_the_text_tokenized_again():
+    """The row read is the render's ids followed by the ids the model generated through its closing tag, so a
+    special token the judge's decode took out is still in the row (PR #666 review round 1)."""
+    tokenizer = _CharTokenizer()
+    generated = [ord("a"), 0] + [ord(ch) for ch in "b</think>No."]
+    response = tokenizer.decode([i for i in generated if i])
+    through = probe.ids_through(tokenizer, generated, len("ab</think>"))
+    assert through == generated[:len("ab</think>") + 1]
+
+    seen = []
+
+    class _Recorder(torch.nn.Module):
+        def forward(self, input_ids, attention_mask, output_hidden_states):
+            seen.append(input_ids.tolist())
+            hidden = torch.zeros(input_ids.shape[0], input_ids.shape[1], 2)
+            return type("Out", (), {"hidden_states": (hidden, hidden)})()
+
+    read = probe.collect_position_states(_Recorder(), tokenizer, ["q"], device="cpu", positions=("answer_start",),
+                                         responses=[response], response_ids=[generated])
+    assert seen[0][0] == [ord("q")] + through
+    assert read["answer_start"]["read_at"] == [len(through)]
