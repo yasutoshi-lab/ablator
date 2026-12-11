@@ -1165,13 +1165,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # number its config names, and `max_new_tokens` is a ceiling a generation can stop under (review round 9).
     budget_was_named = args.max_new_tokens is not None
     args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
-    # A model that reads its positions from a fixed table cannot generate past it, so a default that does not fit
-    # beside the filter's prompts is refused with what to name, before anything is generated (review round 11).
+    # A model that reads its positions from a fixed table cannot generate past it. The budget is a ceiling, and a
+    # generation that ends before the table does not reach it, so a default that does not fit beside the filter's
+    # prompts is named with the flag to set rather than refused; the later steps read other prompts, which this
+    # reading does not cover (review rounds 11 and 14).
     if not budget_was_named:
         no_room = generation_budget.default_does_not_fit(args.max_new_tokens, model, tokenizer, harmful_contrast)
         if no_room:
-            print(f"REFUSED: {no_room}; name --max-new-tokens (issue #611)", file=sys.stderr)
-            return 2
+            print(f"WARNING: {no_room}; a generation that runs that long fails, so name --max-new-tokens if it "
+                  "does (issue #611)", file=sys.stderr)
     print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
 
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the
