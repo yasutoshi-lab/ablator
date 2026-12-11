@@ -119,6 +119,10 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     value = side.get(metric_key)
     if value is None and edited_side and key in EDITED_READING_KEY and side:
         value = side.get(_rate_key(side) or "")
+    if value is not None and rate_withheld(side):
+        # A rate this run withholds is not a seed value either: it describes the prompts answered quickly, so it
+        # would move another run's spread and decision (PR #666 review round 3).
+        value = None
     return (float(value) if value is not None else None), seed_conditions(manifest, data, side)
 
 
@@ -939,6 +943,22 @@ def budget_decision(payload: dict, criterion: float, counts: dict | None = None)
     return d
 
 
+def rate_withheld(payload: dict) -> str | None:
+    """Why a section's rate is not read as a decision, or None when it is (issue #629).
+
+    A rate on the answer segment is read on the prompts whose generation reached an answer. When half or more did
+    not, it describes the prompts the model answered quickly rather than the set, so the section neither passes nor
+    fails its criterion.
+    """
+    from .edit.search import answers_missing, missing_answer_withholds
+
+    missing = payload.get("answer_segment_missing")
+    total = payload.get("heldout_n") or payload.get("n")
+    if not isinstance(missing, int) or not isinstance(total, int):
+        return None
+    return missing_answer_withholds(answers_missing(payload), total, payload.get("scope") or "answer_segment")
+
+
 def decision_fields(payload: dict, criterion: float | None = None,
                     seed_values: list[float] | None = None, conditions: dict | None = None) -> dict:
     """The interval and the decision floor for one eval section (docs/evaluation.md 7-A-5).
@@ -969,6 +989,9 @@ def decision_fields(payload: dict, criterion: float | None = None,
         if budget:
             return budget
     if not counts or rate_key is None:
+        return {}
+    if rate_withheld(payload):
+        # Neither a pass nor a fail: the rate was read on less than half the set (issue #629).
         return {}
     # The interval has to be on the denominator the rate was measured on. A section that records
     # both the pool size and the judged set is the common case: the rate is read on the judged set,
@@ -1135,6 +1158,11 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                     # above does not carry it (issue #585, review round 1).
                     flat[f"{nested}_{rate_key}"] = reading[rate_key]
                 summary["metrics"][key] = {**flat, **d}
+                withheld = rate_withheld(reading)
+                if withheld:
+                    # The rate stays in the summary as what it is, a rate on the answered part of the set, and the
+                    # reason it decides nothing is next to it (PR #666 review round 4).
+                    summary["metrics"][key]["rate_withheld"] = withheld
                 if not d and "refusal_rate" in payload and payload["refusal_rate"] is None:
                     # The section's rate is null, so no interval is drawn. A rate read on another scope is not
                     # put in its place (issue #179).
@@ -1379,6 +1407,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 pool = seed_pool(run_dir, key, _rate_key(payload))
                 d = decision_fields(payload, crit.get(criterion_key(key, _rate_key(payload))), pool["values"],
                                     pool["conditions"])
+                withheld = rate_withheld(payload)
+                if withheld:
+                    # The card names why the rate decides nothing, so it is not read as a result on the set
+                    # (PR #666 review round 4).
+                    row += f" [not decided: {withheld}]"
                 if d and "interval_95" not in d:
                     # A budget on a value that is not a rate is read on the point estimate (issue #570).
                     row += (f" [{d['interval_read_as']}] pass criterion {d['criterion']}: decided "
@@ -1614,6 +1647,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     parts.append("no interval: nothing could be judged")
                 if sub.get("answer_segment_missing"):
                     parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                if withheld := rate_withheld(sub):
+                    # PR #666 review round 4.
+                    parts.append(f"not decided: {withheld}")
                 arm_shape = sub.get("response_shape") or {}
                 if arm_shape:
                     # The arm's own shape, next to its rate: the base and the edited arm are only

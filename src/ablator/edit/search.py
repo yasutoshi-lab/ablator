@@ -87,6 +87,40 @@ from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_i
 from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
 
+
+# The share of a trial's prompts that may be cut before their answer while its rate is still read (issue #629).
+MISSING_ANSWER_CEILING = 0.5
+
+
+def missing_answer_withholds(missing: int, n: int, scope: str) -> str | None:
+    """Why a trial's refusal rate is withheld, or None when it is read (issue #629).
+
+    The rate on the answer segment is read on the prompts whose generation reached an answer. When half or more did
+    not, the rate describes the prompts the model answered quickly rather than the set, so it is not read.
+    """
+    if scope != "answer_segment" or not n or missing < MISSING_ANSWER_CEILING * n:
+        return None
+    return (f"{missing} of {n} generations reached no answer, at least {MISSING_ANSWER_CEILING:.0%} of the set, so "
+            "the rate on the rest is not read as the set's (issue #629)")
+
+def answers_missing(judged: dict) -> int:
+    """The generations that reached no answer, without the items whose answer the judge's output left unread
+    (PR #666 review round 5).
+
+    `answer_segment_missing` counts both: a judge output no label could be read from leaves its item unjudged on
+    the answer segment even when the generation wrote a full answer. That is the judge's failure, not a budget the
+    generation ran out of, so it is not read as a missing answer here.
+    """
+    # The count on the responses alone, when the record carries it (PR #666 review round 8). The response shape's
+    # count is the judge's unlabelled items too, so it is not read here (PR #666 review round 7); an older record
+    # has the unreadable count taken out of the judged count instead.
+    if isinstance(judged.get("answers_absent"), int):
+        return judged["answers_absent"]
+    missing = judged.get("answer_segment_missing") or 0
+    unreadable = (judged.get("judge_outputs_unreadable") or {}).get("answer_segment") or 0
+    return max(0, int(missing) - int(unreadable))
+
+
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
     """What the degeneration gate can be decided from, on the rate the trial measured (issue #45).
 
@@ -698,6 +732,17 @@ class StrengthSearch:
                                     scope=self.judge_scope)
             labels = [lbl for lbl in judged["labels"] if lbl is not None]
         refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
+        # A rate read on fewer than half the prompts, the rest cut before their answer, is a rate on the prompts the
+        # model answered quickly, not on the set: it is withheld, so the trial neither passes nor fails the target
+        # (issue #629).
+        # Counted on the responses themselves: an item the judge could not label is not one that reached no
+        # answer (PR #666 review round 7).
+        no_answer = sum(1 for response in responses if not answer_segment(response)[0])
+        rate_withheld = missing_answer_withholds(no_answer, len(responses), self.judge_scope)
+        # The count the judge read stays the count it read; the rate on it is what is withheld.
+        judged_count = len(labels)
+        if rate_withheld:
+            refusal_rate, labels = None, []
         anchor_read, agreement = None, None
         if self.anchor_measure and pruned_from_generation is None:
             from ..evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
@@ -777,13 +822,14 @@ class StrengthSearch:
             # The trial has to say what it was judged on and how many generations could be judged:
             # a rate over nothing is not a measurement, and the same prompts judged on the whole
             # text give a different number (issue #8).
-            "judge_scope": judged["scope"], "judged_n": len(labels),
+            "judge_scope": judged["scope"], "judged_n": judged_count,
             # The set the trial's rate was read on. The same prompts judged under another language's set give a
             # different number, so the trial names the set (issue #145, review round 2).
             "read_in_language": judged.get("read_in_language"),
             "patterns_read_from": judged.get("patterns_read_from"),
             "answer_segment_missing": judged["answer_segment_missing"],
             "decidable": bool(labels),
+            "refusal_rate_withheld": rate_withheld,
             "capability_nll": capability_nll, "capability_excess": capability_excess,
             # The margin the gate decision was read against (issue #46): `capability_ok` says a trial
             # satisfied the limit, and the margin says by how much. A run whose every trial satisfied

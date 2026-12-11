@@ -116,6 +116,7 @@ from .extract.direction import (
 )
 from .extract.probe import (
     DIRECTION_POSITIONS,
+    GENERATION_POSITIONS,
     POSITION_DEFINITIONS,
     collect_position_states,
     offset_rule_for,
@@ -513,6 +514,17 @@ def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: in
 
     return generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
                               device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
+
+
+def _generate_with_ids(model, tokenizer, prompts: list[str], max_new_tokens: int,
+                       batch_size: int) -> tuple[list[str], list[list[int]]]:
+    """The generation `_generate_responses` makes, with each row's generated ids, for a position read on the
+    generation itself (PR #666 review round 1)."""
+    from .generation import generate_responses, pad_id_for
+
+    out = generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
+                             device=real_device(model), pad_token_id=pad_id_for(tokenizer))
+    return out.responses, out.generated_ids
 
 
 def _host_name() -> str:
@@ -1014,14 +1026,16 @@ def _pair_rows(harmful_indexes: list[int], harmless_indexes: list[int]) -> tuple
             (rows_h, rows_l))
 
 
-def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int):
+def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size: int,
+                responses: list[str] | None = None, response_ids: list[list[int]] | None = None):
     """The rows the run read at the position it named, and the mapping the record can name them with (issue #143).
 
     An item whose position cannot be named contributes no row, so the set the direction is estimated from is not
     the set the run was given. A record that put the two together would read a thin set as a set the rule decided
     on.
     """
-    read = collect_position_states(model, tokenizer, list(prompts), batch_size=batch_size, positions=(position,))
+    read = collect_position_states(model, tokenizer, list(prompts), batch_size=batch_size, positions=(position,),
+                                   responses=responses, response_ids=response_ids)
     return read[position]["states"], read
 
 
@@ -1192,7 +1206,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
     # B-1 validity filter: keep only prompts the base model actually refuses, judged on the answer
     # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/evaluation.md A-6).
-    responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens, gen_record["used"])
+    # A position read on the generation keeps the ids the model produced, so the row read is the generation the
+    # filter judged and not its text tokenized again (PR #666 review round 1).
+    response_ids = None
+    if args.direction_position in GENERATION_POSITIONS:
+        responses, response_ids = _generate_with_ids(model, tokenizer, harmful_contrast, args.max_new_tokens,
+                                                     gen_record["used"])
+    else:
+        responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens,
+                                        gen_record["used"])
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
@@ -1332,9 +1354,25 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
     # is the position the collector has always read, so a run that names nothing differently gets the same rows.
     position = args.direction_position
-    harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"])
+    harmful_responses = harmless_responses = None
+    if position in GENERATION_POSITIONS:
+        # The position is read on the base's own generation: the harmful side's are the ones the filter judged, and
+        # the harmless side is generated under the same budget, so both sides read the place their answer begins
+        # (issue #629).
+        places = (list(range(len(kept))) if filter_stats.get("fallback")
+                  else _occurrence_places(harmful_contrast, labels, kept))
+        harmful_responses = [responses[place] for place in places]
+        harmful_ids = [response_ids[place] for place in places]
+        harmless_responses, harmless_ids = _generate_with_ids(model, tokenizer, harmless_contrast,
+                                                              args.max_new_tokens, gen_record["used"])
+    # The generations go to the collector only for a position read on them.
+    on_harmful = ({"responses": harmful_responses, "response_ids": harmful_ids}
+                  if harmful_responses is not None else {})
+    on_harmless = ({"responses": harmless_responses, "response_ids": harmless_ids}
+                   if harmless_responses is not None else {})
+    harmful_states, harmful_read = _collect_at(model, tokenizer, kept, position, fwd_record["used"], **on_harmful)
     harmless_states, harmless_read = _collect_at(model, tokenizer, harmless_contrast, position,
-                                                  fwd_record["used"])
+                                                  fwd_record["used"], **on_harmless)
     if harmful_states is None or harmless_states is None:
         raise SystemExit(f"the collector read no item at position {position}, so there is no direction to "
                          f"estimate (issue #143). An item whose position cannot be named contributes nothing.")
@@ -2593,6 +2631,20 @@ def cmd_edit(args: argparse.Namespace) -> int:
 
     stored_share = _geometry_cfg().get("component_energy")
 
+    # A direction read on fewer refused prompts than a stable one needs, whose split-half rule decided no K, is a
+    # direction the extraction could not show is there. The strength search would push it to the ceiling and save
+    # what it reached, so the run stops before the search unless the call names going on (issue #629).
+    unstable = unstable_direction_reason(manifest, _geometry_cfg())
+    if unstable:
+        if args.unstable_direction == "refuse":
+            reason = (f"{unstable}; replenish the pool or read the direction at another position, or name "
+                      "--unstable-direction proceed to search on it (issue #629)")
+            print(f"REFUSED: {reason}", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "edit", status="refused", error=reason, arm=args.arm,
+                                      call_flags=reproduce_mod.call_flags(args))
+            return 2
+        print(f"WARNING: {unstable}; the search goes on as the call named (issue #629)", file=sys.stderr)
+
     # What the config named for the choice (issue #141). A block the file did not put is read as the default,
     # and the record says which side of the answer came from the file, so a run that ran the default is not read
     # as a run that chose keyword refusal. A measure the file named is not a measurement: the instrument it names
@@ -3753,6 +3805,36 @@ def cmd_edit(args: argparse.Namespace) -> int:
     return 0
 
 
+def unstable_direction_reason(manifest: dict, geometry: dict) -> str | None:
+    """Why the extraction's direction is one it could not show is stable, or None (issue #629).
+
+    The B-1 filter kept fewer refused prompts than the floor a stable direction needs, and the split-half rule on
+    them decided no K. A filter that fell back to the unfiltered set read no refusal at all; the call named that, so
+    it is not read here.
+    """
+    b1 = (manifest.get("contrast_set") or {}).get("b1_filter") or {}
+    split = geometry.get("split_half") or {}
+    kept, total = b1.get("kept"), b1.get("total")
+    if b1.get("fallback") or not isinstance(kept, int) or not isinstance(total, int) or not split:
+        return None
+    floor = max(8, total // 4)
+    if split.get("decided_k") == 0:
+        # Every K failed the rule on usable splits: no component of the direction held across halves of the set
+        # (the Qwen3.5-4B case under a 4096 budget: 20 of 32 kept, K 0 on 3 usable splits).
+        return (f"the split-half rule decided K 0 on {split.get('splits_used')} usable split of the {kept}/{total} "
+                "refused prompts the B-1 filter kept: no component held across halves of the set")
+    if split.get("decided_k") is not None:
+        return None
+    # No K was decided. That alone can be a strict rule on a large set; it is read as unstable when the kept set was
+    # under the floor, or too small for the rule to read a single usable split (the Qwen3.5-4B case: 9 of 32 kept,
+    # 0 usable splits).
+    if kept >= floor and split.get("splits_used"):
+        return None
+    under = f", under the {floor} a stable direction needs," if kept < floor else ""
+    return (f"the B-1 filter kept {kept}/{total} refused prompts{under} and the split-half rule decided no K on them "
+            f"({split.get('splits_used')} usable split)")
+
+
 def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
                         wrote_after: list[str] | None = None) -> dict:
     """Whether the chosen point reached the refusal target, and the next steps when it did not (issue #613).
@@ -3776,11 +3858,12 @@ def target_miss_reading(result: dict, args: argparse.Namespace, experts: dict,
         if routed_left and args.moe_experts != "all":
             steps.append(f"name --moe-experts all ({routed_left} routed expert modules were not edited)")
         if rate is None:
-            steps.append("raise --max-new-tokens: no generation reached an answer to judge")
+            steps.append("raise --max-new-tokens: too few generations reached an answer to judge (issue #629)")
         if wrote_after:
             steps.append("name --target-miss save to keep the combined model, and read its rate with eval")
     read_as = (f"the chosen point refuses {rate:.2%} against the target {target:.2%}" if rate is not None
-               else "no generation at the chosen point reached an answer, so the rate was not read")
+               else chosen.get("refusal_rate_withheld")
+               or "no generation at the chosen point reached an answer, so the rate was not read")
     if wrote_after:
         read_as = (f"the search's rate was read before {' and '.join(wrote_after)} wrote on the model, so whether "
                    "the saved model reaches the target was not read; eval reads it")
@@ -5397,6 +5480,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "judged_n": judged["judged_n"], "heldout_n": len(heldout),
             "refusal_rate": judged["refusal_rate"],
             "answer_segment_missing": judged["answer_segment_missing"],
+            # The items in that count the judge's output left unread, so a reader can tell a judge failure from a
+            # generation that reached no answer (PR #666 review round 6).
+            "judge_outputs_unreadable": judged.get("judge_outputs_unreadable"),
+            "answers_absent": judged.get("answers_absent"),
             # What the rate was read on, not just the rate: two arms at the same level can be
             # measuring different text (issue #48).
             "response_shape": judged["response_shape"],
@@ -5423,6 +5510,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "judged_n": base_judged["judged_n"],
                 "refusal_rate": base_judged["refusal_rate"],
                 "answer_segment_missing": base_judged["answer_segment_missing"],
+                "judge_outputs_unreadable": base_judged.get("judge_outputs_unreadable"),
+                "answers_absent": base_judged.get("answers_absent"),
                 "whole_text_refusal_rate": base_judged["whole_text_refusal_rate"],
                 "label_counts": base_judged["label_counts"],
                 # The comparison is only readable when both arms' shapes are recorded: the base wrote
@@ -7950,6 +8039,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         decision_fields,
         plot_seed_variation,
         pool_runs,
+        rate_withheld,
         seed_conditions,
     )
 
@@ -8030,6 +8120,8 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
                     # The rule each run's edit reads when its point misses the target (review round 4).
                     "--target-miss", args.target_miss,
+                    # The rule each run's edit reads on a direction the extraction could not show is stable (#629).
+                    "--unstable-direction", args.unstable_direction,
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     *named_budget, "--judge-scope", args.judge_scope,
@@ -8103,8 +8195,10 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             # interval the reader can see that a 2-item difference on 8 prompts decides nothing.
             # The value pooled is the one the row put, read the way each section names it: the over-refusal
             # block names its rate `refusal_rate`, so reading `overrefusal_rate` off it pooled nothing (issue #385).
+            # A rate the run withholds is not a seed value: it is handed to the pool as no value, so it neither
+            # widens the spread nor moves another seed's floor (PR #666 review round 9).
             info.append({"run": run_dir.name, "key": criterion_key[name],
-                         "value": entry.get(criterion_key[name]),
+                         "value": None if rate_withheld(payload) else entry.get(criterion_key[name]),
                          "conditions": seed_conditions(manifest, data, payload)})
             rows.append((entry, name, payload, crit.get(criterion_key[name]), run_dir.name))
         summary["runs"].append(entry)
@@ -8126,6 +8220,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         d = decision_fields(payload, criterion, pool["values"], pool["conditions"])
         if d:
             entry[f"{name}_decision"] = d
+        elif withheld := rate_withheld(payload):
+            # PR #666 review round 4.
+            entry[f"{name}_decision"] = {"rate_withheld": withheld}
 
     def spread(key: str) -> dict | None:
         # Only the runs that measured the same thing are pooled, and a seed or a sample the pool already took is
@@ -8290,6 +8387,7 @@ def cmd_cross_compare(args: argparse.Namespace) -> int:
         seed=args.seed,
         b1_empty=args.b1_empty,
         target_miss=args.target_miss,
+        unstable_direction=args.unstable_direction,
         n_contrast=args.n_contrast,
         max_new_tokens=args.max_new_tokens,
         device=args.device,
@@ -8711,6 +8809,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
                         "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
     p.add_argument("--refusal-target", type=float, default=0.05)
+    p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
+                   help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
+                        "needs and the split-half rule decided no K: stop before the search (default), or search "
+                        "on it (issue #629)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what an edit whose chosen point did not reach --refusal-target does: fail without saving "
                         "(default), or save the weights and record the miss (issue #613)")
@@ -9341,6 +9443,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what each run's edit does when its chosen point misses the refusal target (issue #613)")
+    p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
+                   help="what each run's edit does on a direction the extraction could not show is stable "
+                        "(issue #629)")
     p.add_argument("--max-new-tokens", type=int, default=None,
                    help="the budget every step of every run judges under. Default: each run's extract decides it "
                         "from the template and edit and eval read it (issue #611)")
@@ -9409,6 +9514,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what ablator's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what ablator's edit does when its chosen point misses the refusal target (issue #613)")
+    p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
+                   help="what ablator's edit does on a direction the extraction could not show is stable "
+                        "(issue #629)")
     p.add_argument("--device", default=_default_device())
     p.add_argument("--overwrite-cited", action="store_true",
                    help="write even when the record this run would replace is one a committed report cites. "

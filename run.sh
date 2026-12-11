@@ -489,7 +489,8 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("src").resolve()))
 import yaml
-from ablator.report import artifact_on_disk, criteria, section_decision
+from ablator.report import (_rate_key, artifact_on_disk, criteria, criterion_key, decided_reading, rate_withheld,
+                            section_decision)
 run = Path(sys.argv[1])
 manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8")) or {}
 # The criteria and the decision are read the way the summary reads them, seed spread included, so the decision that
@@ -502,6 +503,15 @@ for name in ("refusal", "overrefusal", "divergence"):
         continue
     data = json.loads(path.read_text(encoding="utf-8"))
     d = section_decision(run, name, data, crit)
+    reading = decided_reading(name, data)
+    withheld = rate_withheld(reading)
+    if withheld:
+        # Neither a pass nor a fail, so the line says why (issue #629). A section the run's criteria require has
+        # not passed, so the stop check reads it as not passed (PR #666 review round 2).
+        lines.append(f"{name} not decided: {withheld}")
+        if crit.get(criterion_key(name, _rate_key(reading))) is not None:
+            failed = True
+        continue
     if not d:
         continue
     lines.append(f"{name} pass={d.get('pass_decided')} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
