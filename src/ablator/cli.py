@@ -1232,12 +1232,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
         budget_probe = run_probe(probe_cap, gen_record["used"])
         if (not budget_probe.get("settled") and budget_probe.get("hit_probe_cap")
-                and not budget_probe.get("answer_segment_missing")):
-            # Every generation the cap cut had begun its answer, and a refusal marker sits at the answer's start, so
-            # a wider cap reads no position this one missed. A generation that never ends (a random-weight model)
-            # would run the whole wider cap for nothing (review round 14, CI time).
-            budget_probe["remeasure"] = ("not run: every generation that reached the cap had begun its answer, so a "
-                                         "wider cap reads no marker this one missed (issue #611)")
+                and not budget_probe.get("answer_segment_missing") and not budget_probe.get("n_measured")
+                and not budget_probe.get("marker_inside_think")):
+            # The cap cut no generation before its answer, and the probe saw no refusal marker anywhere in what it
+            # read, so there is no sign a wider cap would read one. A generation that never ends (a random-weight
+            # model) would run the whole wider cap for nothing. A probe that saw a marker, or cut an answer before it
+            # began, is read again: a marker can come after a preamble (review rounds 14 and 16).
+            budget_probe["remeasure"] = ("not run: the cap cut no generation before its answer and the probe saw no "
+                                         "refusal marker, so a wider cap has nothing it is known to read (issue #611)")
         elif not budget_probe.get("settled") and budget_probe.get("hit_probe_cap"):
             # Generations that ran into the cap could not show their marker, so the probe is read once more under a
             # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap

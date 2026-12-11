@@ -91,8 +91,8 @@ def test_a_probe_that_reached_its_cap_is_read_once_more_under_a_wider_cap(tiny_m
         return {"settled": settled, "reason": None if settled else "cap", "budget": 6, "p90": 5,
                 "n_measured": 4, "n_prompts": 4, "unobserved": 0 if settled else 3,
                 "hit_probe_cap": 0 if settled else 3, "probe_max_new_tokens": max_new_tokens,
-                # The cap cut generations before their answer, the case a wider cap can read.
-                "answer_segment_missing": 0 if settled else 3}
+                # The answers had begun, but the probe saw markers, so one may come after the cap (review round 16).
+                "answer_segment_missing": 0}
 
     monkeypatch.setattr(cli, "probe_budget", probe)
     run_dir = tmp_path / "run"
@@ -197,7 +197,8 @@ def test_a_template_that_renders_only_with_the_prompt_is_read_on_that_rendering(
 
 def test_a_probe_whose_capped_generations_had_begun_their_answer_is_not_read_again(tiny_model_and_tokenizer,
                                                                                      tmp_path, monkeypatch):
-    """A wider cap reads no marker an answer that had begun already showed (review round 14)."""
+    """A probe that cut no answer before it began and saw no marker anywhere is not read again (review rounds 14
+    and 16)."""
     from ablator import cli
     from ablator import manifest as manifest_mod
 
@@ -206,7 +207,7 @@ def test_a_probe_whose_capped_generations_had_begun_their_answer_is_not_read_aga
     def probe(model, tokenizer, prompts, judge=None, *, max_new_tokens, batch_size, margin):
         caps.append(max_new_tokens)
         return {"settled": False, "reason": "cap", "budget": None, "p90": None, "n_measured": 0, "n_prompts": 4,
-                "unobserved": 4, "hit_probe_cap": 4, "answer_segment_missing": 0,
+                "unobserved": 4, "hit_probe_cap": 4, "answer_segment_missing": 0, "marker_inside_think": 0,
                 "probe_max_new_tokens": max_new_tokens}
 
     monkeypatch.setattr(cli, "probe_budget", probe)
