@@ -1039,7 +1039,10 @@ def energy_between_rows(left: torch.Tensor, proj: torch.Tensor, alpha: float) ->
     """
     if left.shape[0] < 2:
         return 0.0
-    l64, p64 = left.to(torch.float64), proj.to(torch.float64)
+    # The factors are a row per basis direction, so they are small; they are read on the CPU, where float64 is
+    # there on every backend (MPS has none), after the weight was written (issue #598, review round 1).
+    l64 = left.detach().to(device="cpu", dtype=torch.float64)
+    p64 = proj.detach().to(device="cpu", dtype=torch.float64)
     both = (l64 @ l64.T) * (p64 @ p64.T)
     return float(alpha) ** 2 * float(both.sum() - both.diagonal().sum())
 
