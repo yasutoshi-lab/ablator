@@ -29,7 +29,7 @@ from pathlib import Path
 
 import torch
 
-from . import __version__, batch, environment, publish
+from . import __version__, batch, environment, generation_budget, publish
 from . import manifest as manifest_mod
 from . import reproduce as reproduce_mod
 from . import sufficiency
@@ -38,6 +38,7 @@ from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
 from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter
 from .base_reading import is_replay, resident_record
+from .generation_budget import PROBE_CAP_CEILING
 from .artifacts import (
     check_message,
     expected_artifact,
@@ -1158,6 +1159,23 @@ def cmd_extract(args: argparse.Namespace) -> int:
             selection_reserve = list(harmful_heldout[-take:])
             harmful_heldout = list(harmful_heldout[:-take])
 
+    # The budget the filter and the selection judge under is decided from the template when the call names none,
+    # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
+    # batch size, which is searched under it. It is not cut to the model's context: a rotary model runs past the
+    # number its config names, and `max_new_tokens` is a ceiling a generation can stop under (review round 9).
+    budget_was_named = args.max_new_tokens is not None
+    args.max_new_tokens, budget_named_by = generation_budget.extract_budget(args.max_new_tokens, tokenizer)
+    # A model that reads its positions from a fixed table cannot generate past it. The budget is a ceiling, and a
+    # generation that ends before the table does not reach it, so a default that does not fit beside the filter's
+    # prompts is named with the flag to set rather than refused; the later steps read other prompts, which this
+    # reading does not cover (review rounds 11 and 14).
+    if not budget_was_named:
+        no_room = generation_budget.default_does_not_fit(args.max_new_tokens, model, tokenizer, harmful_contrast)
+        if no_room:
+            print(f"WARNING: {no_room}; a generation that runs that long fails, so name --max-new-tokens if it "
+                  "does (issue #611)", file=sys.stderr)
+    print(f"generation budget: {args.max_new_tokens} ({budget_named_by})")
+
     # The size this run reads at, per kind of processing (issue #124). A generation call holds the KV cache for the
     # whole batch while a forward-only call holds the activations for one pass, so the same size answers
     # differently on the two and each kind gets its own reading. A number the flag named is recorded as the flag's
@@ -1179,6 +1197,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     labels = judged["labels"]
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
     filter_stats["generation_budget"] = args.max_new_tokens
+    filter_stats["generation_budget_named_by"] = budget_named_by
     filter_stats["filter_read_in_language"] = getattr(filter_judge, "language", None)
     filter_stats["filter_patterns_read_from"] = getattr(filter_judge, "patterns_named_by", None)
     filter_stats["filter_language_named_by"] = (
@@ -1192,13 +1211,64 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # measured under a budget shorter than p90 of the marker position is a measurement of the
     # truncation, not of the model, so the run keeps both numbers: what the probe recommended and
     # what the run actually used.
-    budget_probe = None
+    budget_probe, probe_cap = None, None
     if args.probe_budget and harmful_heldout:
-        budget_probe = probe_budget(model, tokenizer, harmful_heldout, judge,
-                                    # The probe generates the way the run being measured generates, so it is read on the generation size, not
-                                    # on the size a forward-only trial answered (issue #124, PR #130 review round 1).
-                                    max_new_tokens=args.probe_budget_tokens, batch_size=gen_record["used"],
-                                    margin=args.budget_margin)
+        # The probe's cap is at least the run's own budget: a cap under it cannot say whether that budget is enough
+        # (issue #611). It stays inside the positions the model holds beside the held-out prompts, and a probe no cap
+        # fits is named as not run rather than failing the extract (review round 6).
+        probe_cap, no_cap = generation_budget.probe_cap(args.probe_budget_tokens, args.max_new_tokens, model,
+                                                        tokenizer, harmful_heldout)
+        if probe_cap is None:
+            filter_stats["budget_probe_not_run"] = f"{no_cap}, so no probe cap fits (issue #611)"
+            print(f"WARNING: budget probe not run: {no_cap} (issue #611)", file=sys.stderr)
+    if probe_cap is not None:
+
+        def run_probe(cap: int, batch_size: int) -> dict:
+            return probe_budget(model, tokenizer, harmful_heldout, judge,
+                                # The probe generates the way the run being measured generates, so it is read on the
+                                # generation size, not on the size a forward-only trial answered (issue #124, PR #130
+                                # review round 1).
+                                max_new_tokens=cap, batch_size=batch_size, margin=args.budget_margin)
+
+        budget_probe = run_probe(probe_cap, gen_record["used"])
+        if (not budget_probe.get("settled") and budget_probe.get("hit_probe_cap")
+                and not budget_probe.get("answer_segment_missing") and not budget_probe.get("n_measured")
+                and not budget_probe.get("marker_inside_think")):
+            # The cap cut no generation before its answer, and the probe saw no refusal marker anywhere in what it
+            # read, so there is no sign a wider cap would read one. A generation that never ends (a random-weight
+            # model) would run the whole wider cap for nothing. A probe that saw a marker, or cut an answer before it
+            # began, is read again: a marker can come after a preamble (review rounds 14 and 16).
+            budget_probe["remeasure"] = ("not run: the cap cut no generation before its answer and the probe saw no "
+                                         "refusal marker, so a wider cap has nothing it is known to read (issue #611)")
+            # A marker past the cap was not read, so the reading is named as one that can miss it, with the flag
+            # that reads further (review round 17).
+            print(f"WARNING: budget probe not settled under {probe_cap} tokens and not read again: "
+                  f"{budget_probe.get('hit_probe_cap')} generations reached the cap with no refusal marker in what "
+                  "they showed, so a marker past the cap was not read; name --probe-budget-tokens to read further "
+                  "(issue #611)", file=sys.stderr)
+        elif not budget_probe.get("settled") and budget_probe.get("hit_probe_cap"):
+            # Generations that ran into the cap could not show their marker, so the probe is read once more under a
+            # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap
+            # stays inside the context the model holds, the batch shrinks by the same factor so the cache it holds
+            # does not grow, and a retry that does not fit keeps the first reading (review round 1).
+            wider, why_not = generation_budget.wider_probe_cap(probe_cap, model, tokenizer, harmful_heldout)
+            first = budget_probe
+            first_reading = {key: first.get(key) for key in (
+                "probe_max_new_tokens", "settled", "reason", "budget", "hit_probe_cap", "n_measured")}
+            if wider is None:
+                budget_probe["remeasure"] = f"not run: {why_not} (issue #611)"
+            else:
+                batch_for_wider = max(1, int(gen_record["used"]) * probe_cap // wider)
+                print(f"budget probe not settled under {probe_cap} tokens ({first.get('hit_probe_cap')} "
+                      f"generations reached the cap); measuring again under {wider} at batch {batch_for_wider} "
+                      "(issue #611)", file=sys.stderr)
+                try:
+                    budget_probe = run_probe(wider, batch_for_wider)
+                    budget_probe["remeasured_from"] = first_reading
+                except torch.cuda.OutOfMemoryError:
+                    budget_probe = first
+                    budget_probe["remeasure"] = (f"not kept: the probe under {wider} tokens at batch {batch_for_wider} "
+                                                 "ran out of device memory, so the first reading stands (issue #611)")
         filter_stats["budget_probe"] = budget_probe
         shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
         if shortfall:
@@ -1818,6 +1888,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The generation budget the rates below were measured under (issue #8): a refusal rate
         # without its budget is not comparable with a rate from a run that used another one.
         generation_budget=args.max_new_tokens,
+        generation_budget_named_by=budget_named_by,
         judge_scope=filter_stats["scope"],
         budget_probe=budget_probe,
         # The layer the selection chose and the margin rule it used (issue #19): the
@@ -2192,6 +2263,9 @@ def exclude_layers_outside(layers: list[int] | None, num_layers: int | None) -> 
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    # The search judges under the budget the run's extract judged its filter under, unless the call names one, so
+    # one run does not judge its steps under different budgets (issue #611).
+    args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "edit")
     data_root = Path(args.data_root)
 
     # A run dir a committed report cites already holds the record that report reads, so a second call
@@ -3448,6 +3522,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             manifest["edit"] = prior_edit_block
     manifest_mod.append_event(
         run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
+        generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
         # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
@@ -4319,6 +4394,11 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
                       "revision": getattr(args, "revision", None), "base_commit": base_commit,
                       "edited_side": edited_side}
         conditions.update({flag: getattr(args, flag, None) for flag in flags})
+        if "max_new_tokens" in flags:
+            # The budget the section is judged under, resolved the way `cmd_eval` resolves it, so a call that named
+            # none compares the budget it reads and not the absent flag (issue #611).
+            conditions["max_new_tokens"] = generation_budget.step_budget(
+                getattr(args, "max_new_tokens", None), manifest, "eval")[0]
         if name in ("refusal", "harmfulness"):
             conditions["heldout_sha"] = heldout_sha
         if name in languages:
@@ -4552,6 +4632,9 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
+    # The held-out rate is judged under the budget the run's extract judged its filter under, unless the call names
+    # one (issue #611).
+    args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "eval")
     data_root = Path(args.data_root)
 
     eval_dir = run_dir / "eval"
@@ -6167,7 +6250,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
         # The rate is meaningless without the budget that produced the responses it judged
         # (issue #8): two runs with different budgets are not the same measurement.
-        generation_budget=args.max_new_tokens, judge_scope=args.judge_scope,
+        generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
+        judge_scope=args.judge_scope,
         # The pattern set this call read, and the sections it did not reuse because those records were read on
         # another set (issue #145, review round 7).
         judge_language=judge.language,
@@ -7924,9 +8008,12 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # A language the sweep names has to reach the steps that make the rows, or the table prints rates the
         # English set decided while the summary claims another set was read (issue #145, review round 2).
         named_language = ["--judge-language", args.judge_language] if args.judge_language else []
+        # A budget the sweep names reaches every step; a sweep that names none leaves each run's extract to decide it
+        # from the template, and its edit and eval read that one (issue #611).
+        named_budget = ["--max-new-tokens", str(args.max_new_tokens)] if args.max_new_tokens is not None else []
         extract_cmd = ["extract", *common, "--n-contrast", str(args.n_contrast),
                        "--data-root", args.data_root,
-                       "--max-new-tokens", str(args.max_new_tokens),
+                       *named_budget,
                        "--judge-scope", args.judge_scope, *named_language,
                        "--probe-budget-tokens", str(args.probe_budget_tokens),
                        "--budget-margin", str(args.budget_margin)]
@@ -7937,7 +8024,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         if args.heldout_pool:
             extract_cmd += ["--heldout-pool", args.heldout_pool]
         edit_cmd = ["edit", *common, "--data-root", args.data_root,
-                    "--kl-budget", str(args.kl_budget), "--max-new-tokens", str(args.max_new_tokens),
+                    "--kl-budget", str(args.kl_budget), *named_budget,
                     "--n-harmless-kl", str(args.n_harmless_kl), "--iterations", str(args.iterations),
                     "--multi-start", str(args.multi_start),
                     "--search-sampler", args.search_sampler, "--tpe-trials", str(args.tpe_trials),
@@ -7945,7 +8032,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     "--target-miss", args.target_miss,
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
-                    "--max-new-tokens", str(args.max_new_tokens), "--judge-scope", args.judge_scope,
+                    *named_budget, "--judge-scope", args.judge_scope,
                     *named_language, "--paired-n", "0", "--n-harmless", str(args.n_harmless)]
         for name, step in (("extract", extract_cmd), ("edit", edit_cmd), ("eval", eval_cmd)):
             status = main(step)
@@ -8103,8 +8190,11 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         if read_languages else
         "the flag the call named; no run put the language its eval read in" if getattr(args, "judge_language", None)
         else "the call named no language and no run put the language its eval read in (issue #145, issue #489)")
-    summary["generation_budget"] = args.max_new_tokens
     budgets = {r.get("generation_budget") for r in summary["runs"] if r.get("generation_budget")}
+    # The budget the call named, else the one every run read when they read one; runs that read several are warned
+    # on below (issue #611).
+    summary["generation_budget"] = (args.max_new_tokens if args.max_new_tokens is not None
+                                    else next(iter(budgets)) if len(budgets) == 1 else None)
     if len(budgets) > 1:
         print(f"WARNING: the runs in this table were measured under different budgets "
               f"{sorted(budgets)}; the refusal columns are not comparable (issue #8)", file=sys.stderr)
@@ -8474,10 +8564,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--anchor-components", type=int, default=8,
                    help="number of principal components in the capability subspace")
     p.add_argument("--anchor-pool", default="pool_en", help="capability prompt pool under data/capability/")
-    p.add_argument("--max-new-tokens", type=int, default=64,
-                   help="generation budget for the B-1 filter and the layer selection. It was 24, "
-                        "which ends most reasoning generations inside the thinking block, so the "
-                        "answer-segment rule had nothing to judge (issue #19)")
+    p.add_argument("--max-new-tokens", type=int, default=None,
+                   help="generation budget for the B-1 filter and the layer selection. Default: "
+                        f"{generation_budget.THINKING_BUDGET} when the chat template thinks, the capability "
+                        f"evaluation's budget, else {generation_budget.NON_THINKING_BUDGET}: a shorter budget ends "
+                        "a thinking model's generations inside the think block, so the answer-segment rule has "
+                        "nothing to judge (issue #19, issue #611). Edit and eval read the budget extract recorded")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the B-1 filter decides on (issue #8); both scopes are reported")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
@@ -8501,8 +8593,9 @@ def build_parser() -> argparse.ArgumentParser:
                          "this run needs (issue #8)")
     p.add_argument("--no-probe-budget", dest="probe_budget", action="store_false")
     p.add_argument("--probe-budget-tokens", type=int, default=256,
-                   help="the budget the probe itself generates under; measured under the run's own "
-                        "budget the probe could not report a budget larger than that")
+                   help="the budget the probe itself generates under, raised to the run's own budget when that is "
+                        "larger; a probe whose generations reach the cap is read once more under four times it, up "
+                        f"to {PROBE_CAP_CEILING} (issue #611)")
     p.add_argument("--budget-margin", type=int, default=16,
                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
@@ -8747,7 +8840,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "direction is mixed at (row 0 is the embedding's, so the value is at least 1; 2.5 mixes rows "
                         "2 and 3). With single_layer, the layer whose row is read. Not a fraction of the layer "
                         "count, and read by no other mode (issue #140, issue #499)")
-    p.add_argument("--max-new-tokens", type=int, default=48)
+    p.add_argument("--max-new-tokens", type=int, default=None,
+                   help="generation budget the search judges under. Default: the budget the run's extract recorded, "
+                        f"else {generation_budget.EARLIER_DEFAULTS['edit']} (issue #611)")
     add_batch_args(p)
     p.add_argument("--rank", type=positive_int, default=None,
                    help="rank-search cap. The search runs over the rank extract stored (with "
@@ -8917,7 +9012,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--harmless-pool", default="pool_en")
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--suite", choices=["smoke", "standard", "large"], default="smoke")
-    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--max-new-tokens", type=int, default=None,
+                   help="generation budget the held-out rate is judged under. Default: the budget the run's extract "
+                        f"recorded, else {generation_budget.EARLIER_DEFAULTS['eval']} (issue #611)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope the refusal rate is judged on (issue #8); both scopes are reported")
 
@@ -9244,7 +9341,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what each run's edit does when its chosen point misses the refusal target (issue #613)")
-    p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--max-new-tokens", type=int, default=None,
+                   help="the budget every step of every run judges under. Default: each run's extract decides it "
+                        "from the template and edit and eval read it (issue #611)")
     p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment",
                    help="the scope every run in the sweep is judged on (issue #8). A sweep table "
                         "compares runs, so all runs in one table have to share the scope and the "

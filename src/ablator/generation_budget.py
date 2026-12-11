@@ -1,0 +1,209 @@
+"""The generation budget extract, edit and eval judge refusals under (issue #611).
+
+The three steps had their own defaults (64, 48 and 64 tokens), so one run judged its filter, its search and its
+held-out rate under three budgets, and a model whose template opens a thinking block ended every generation inside it:
+the answer-segment rule then had nothing to judge. Extract now decides the budget from the template when the call
+names none, and edit and eval read the budget extract recorded, so the three steps judge under one budget.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+# The budget a template that does not think is judged under: the extract default since issue #19.
+NON_THINKING_BUDGET = 64
+# The budget a thinking template is judged under: the capability evaluation's `max_new_tokens` in
+# configs/eval/default.yaml, the budget this code already reads a thinking model's answers under.
+THINKING_BUDGET = 1024
+# The defaults edit and eval put before issue #611, read for a run whose extract recorded no budget.
+EARLIER_DEFAULTS = {"edit": 48, "eval": 64}
+
+
+def template_thinks(tokenizer) -> tuple[bool, str]:
+    """Whether the chat template makes the model think before it answers, and what that was read from.
+
+    The generation prompt is the part the template adds when asked for one, read as the difference between the two
+    renderings. A prompt that opens a think block thinks; one that puts a closed block (an empty one a template puts
+    when thinking is turned off) does not. A template that adds no tag there but takes `enable_thinking` leaves the
+    model to open the block itself, the way Qwen3 does. A `<think>` the template reads only on earlier assistant
+    turns is not read as thinking (review round 1).
+    """
+    from .evaluate.decode import OPEN_TAG
+
+    template = getattr(tokenizer, "chat_template", None)
+    if not template:
+        # A model with no template can still open the block itself, so its tokenizer is read (review round 10).
+        if holds_think_token(tokenizer):
+            return True, ("the tokenizer carries no chat template but holds the think tag as a token of its own, so "
+                          "the model can open the block itself")
+        return False, "the tokenizer carries no chat template and holds no think token"
+    if isinstance(template, dict):
+        # A tokenizer can carry named templates; the one a rendering with no name reads is the `default` one (review
+        # round 5).
+        template = template.get("default") or next(iter(template.values()), None)
+    messages = [{"role": "user", "content": "x"}]
+    try:
+        with_prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    except Exception as exc:  # noqa: BLE001 -- a template this code cannot render is read from its tokenizer
+        if holds_think_token(tokenizer):
+            return True, (f"the template could not be rendered ({type(exc).__name__}), and the tokenizer holds the "
+                          "think tag as a token of its own")
+        return False, f"the template could not be rendered ({type(exc).__name__}), so it is not read as thinking"
+    try:
+        without = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
+    except Exception:  # noqa: BLE001 -- a template that renders only with the prompt is read on that rendering
+        # The generation reads the rendering that succeeded, so its whole text is read for the prompt's tags; the
+        # user turn is a bare `x` and carries none (review round 13).
+        without = ""
+    if not isinstance(with_prompt, str):
+        return False, "the template rendered no text"
+    if not isinstance(without, str):
+        without = ""
+    # The tags are read without regard to case, the way the decoder reads them (review round 3).
+    added = with_prompt.removeprefix(without).lower()
+    template = template.lower() if isinstance(template, str) else template
+    close_tag = OPEN_TAG.replace("<", "</", 1)
+    last_open, last_close = added.rfind(OPEN_TAG), added.rfind(close_tag)
+    if last_open >= 0 and last_close < last_open:
+        return True, "the generation prompt leaves a think block open"
+    if last_close >= 0:
+        return False, "the generation prompt puts a closed think block, so the model answers without thinking"
+    if isinstance(template, str) and "enable_thinking" in template and OPEN_TAG in template:
+        return True, "the template takes enable_thinking and leaves the model to open the think block itself"
+    # A model can open the block itself with no hint in the template (DeepSeek-R1 style), which the template's text
+    # cannot tell apart from a model that does not think. A tokenizer that holds the tag as a token of its own is read
+    # as thinking: a budget too long for a model that does not think costs time, one too short for a model that does
+    # leaves nothing to judge (review round 9).
+    if holds_think_token(tokenizer):
+        return True, "the tokenizer holds the think tag as a token of its own, so the model can open the block itself"
+    return False, "the generation prompt opens no think block and the tokenizer holds no think token"
+
+
+def longest_prompt(tokenizer, prompts: list[str]) -> int:
+    """The longest prompt in tokens, read the way the generation reads it: rendered by the template and tokenized on
+    the same path, so a template's own tokens are counted (review round 2)."""
+    from .extract.residuals import tokenize_rendered
+    from .generation import render_prompts
+
+    return max((len(tokenize_rendered(tokenizer, text)["input_ids"]) for text in render_prompts(tokenizer, prompts)),
+               default=0)
+
+
+def model_context(model) -> int | None:
+    """The positions a generation cannot run past, or None when nothing bounds it.
+
+    Only a model that reads its positions from a fixed table is bounded: a rotary model runs past the number its
+    config names, so a budget is not cut short for it (review round 6).
+    """
+    context = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    if not (isinstance(context, int) and not isinstance(context, bool) and context > 0) or not positions_fixed(model):
+        return None
+    return context
+
+
+def probe_cap(requested: int, budget: int, model, tokenizer, prompts: list[str]) -> tuple[int | None, str]:
+    """The cap the budget probe reads under: at least the run's budget, inside the positions the model holds beside
+    the longest held-out prompt (review round 6). None, with the reason, when no cap fits."""
+    cap = max(int(requested), int(budget))
+    context = model_context(model)
+    if context is None:
+        return cap, ""
+    room = context - longest_prompt(tokenizer, prompts)
+    if room < 1:
+        return None, f"the longest held-out prompt fills the model's context of {context} positions"
+    return min(cap, room), ""
+
+
+def holds_think_token(tokenizer) -> bool:
+    """Whether the tokenizer holds the think tag as one token of its own."""
+    from .evaluate.decode import OPEN_TAG
+
+    try:
+        vocab = tokenizer.get_vocab()
+    except Exception:  # noqa: BLE001 -- a tokenizer with no vocabulary to read is read as holding no tag
+        return False
+    return any(isinstance(token, str) and token.lower() == OPEN_TAG for token in vocab)
+
+
+def extract_budget(named: int | None, tokenizer) -> tuple[int, str]:
+    """The budget extract judges under, and the sentence that names where it came from."""
+    if named is not None:
+        return int(named), "the flag the call named"
+    thinks, why = template_thinks(tokenizer)
+    if thinks:
+        return THINKING_BUDGET, (f"the default for a thinking template ({why}): the capability evaluation's budget, so "
+                                 "the answer after the think block is reached (issue #611)")
+    return NON_THINKING_BUDGET, f"the default for a template that does not think ({why}) (issue #611)"
+
+
+def recorded_budget(manifest: dict[str, Any]) -> int | None:
+    """The budget the run's extract judged under, or None for a run whose extract recorded none."""
+    value = ((manifest.get("contrast_set") or {}).get("b1_filter") or {}).get("generation_budget")
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def step_budget(named: int | None, manifest: dict[str, Any], step: str) -> tuple[int, str]:
+    """The budget edit or eval judges under: the flag, else the one extract recorded, else the earlier default."""
+    if named is not None:
+        return int(named), "the flag the call named"
+    recorded = recorded_budget(manifest)
+    if recorded is not None:
+        return recorded, "the budget the run's extract judged its filter under (issue #611)"
+    return EARLIER_DEFAULTS[step], (f"the default {step} put before issue #611: the run's extract recorded no budget "
+                                    "to read")
+
+
+# The widest cap the budget probe is read under once more when its generations reached the cap (issue #611): four
+# times the thinking budget, so a remeasure stays one generation pass the run can afford.
+PROBE_CAP_CEILING = 4096
+
+
+def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int | None, str]:
+    """The cap a probe that reached `cap` is read once more under, or None with the reason no wider one fits.
+
+    Four times the cap, up to `PROBE_CAP_CEILING`, and inside the context the model holds once the longest prompt is
+    taken out of it (review round 1). The prompt is read the way the generation reads it, rendered by the template
+    and tokenized on the same path, so a template's own tokens are counted (review round 2). A model that names no
+    context is read under the ceiling alone.
+    """
+
+    wider = min(int(cap) * 4, PROBE_CAP_CEILING)
+    context = model_context(model)
+    if context is not None:
+        wider = min(wider, context - longest_prompt(tokenizer, prompts))
+    else:
+        context = "unbounded"
+    if wider <= cap:
+        return None, (f"no cap wider than {cap} fits: the ceiling is {PROBE_CAP_CEILING} and the model's context "
+                      f"{context} holds the longest prompt beside it")
+    return wider, ""
+
+
+def positions_fixed(model) -> bool:
+    """Whether the model reads positions from a table of fixed size, so a generation past it cannot run.
+
+    A model that rotates its positions (a config that puts `rope_theta`, `rope_parameters` or `rope_scaling`) computes
+    each position as it goes, so it runs past the number its config names: that is not refused (review round 6).
+    """
+    config = getattr(model, "config", None)
+    # GPT-NeoX and its kin name the rotation `rotary_emb_base` / `rotary_pct`, and some configs name the kind of
+    # position they read (review round 17).
+    if getattr(config, "position_embedding_type", None) in ("rotary", "rope"):
+        return False
+    return not any(getattr(config, name, None) is not None for name in (
+        "rope_theta", "rope_parameters", "rope_scaling", "rotary_emb_base", "rotary_pct", "rotary_dim"))
+
+
+def default_does_not_fit(budget: int, model, tokenizer, prompts: list[str]) -> str | None:
+    """Why a default budget does not fit a model whose positions come from a fixed table, or None when it fits.
+
+    A rotary model runs past the number its config names, so only a fixed table is read here (review round 11).
+    """
+    context = model_context(model)
+    if context is None:
+        return None
+    longest = longest_prompt(tokenizer, prompts)
+    if longest + int(budget) > context:
+        return (f"the default budget {budget} beside the longest prompt of {longest} positions does not fit the "
+                f"{context} positions the model's fixed table holds")
+    return None
