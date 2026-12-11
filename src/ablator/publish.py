@@ -36,7 +36,7 @@ import yaml
 from . import hub_card
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, render_model_card
+from .report import CRITERION_BY_SECTION, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, rate_withheld, render_model_card
 
 # docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -280,7 +280,9 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         read_on = side if isinstance(side.get(metric), float) else {**side, metric: float(side[metric])}
         d = decision_fields(read_on, criterion)
         if not d:
-            sections[name] = {"read_as": "no count the interval can be computed on", "in_the_gate": True,
+            # A rate withheld for missing answers is named as such, not as a missing count (PR #666 review round 4).
+            sections[name] = {"read_as": rate_withheld(read_on) or "no count the interval can be computed on",
+                              "in_the_gate": True,
                               "holds": False,
                               "metric": metric, "criterion": criterion, "side_read_from": side_named,
                               "attributed_to": attribution}

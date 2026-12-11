@@ -8033,6 +8033,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         decision_fields,
         plot_seed_variation,
         pool_runs,
+        rate_withheld,
         seed_conditions,
     )
 
@@ -8211,6 +8212,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         d = decision_fields(payload, criterion, pool["values"], pool["conditions"])
         if d:
             entry[f"{name}_decision"] = d
+        elif withheld := rate_withheld(payload):
+            # PR #666 review round 4.
+            entry[f"{name}_decision"] = {"rate_withheld": withheld}
 
     def spread(key: str) -> dict | None:
         # Only the runs that measured the same thing are pooled, and a seed or a sample the pool already took is

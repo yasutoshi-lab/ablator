@@ -1158,6 +1158,11 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
                     # above does not carry it (issue #585, review round 1).
                     flat[f"{nested}_{rate_key}"] = reading[rate_key]
                 summary["metrics"][key] = {**flat, **d}
+                withheld = rate_withheld(reading)
+                if withheld:
+                    # The rate stays in the summary as what it is, a rate on the answered part of the set, and the
+                    # reason it decides nothing is next to it (PR #666 review round 4).
+                    summary["metrics"][key]["rate_withheld"] = withheld
                 if not d and "refusal_rate" in payload and payload["refusal_rate"] is None:
                     # The section's rate is null, so no interval is drawn. A rate read on another scope is not
                     # put in its place (issue #179).
@@ -1402,6 +1407,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 pool = seed_pool(run_dir, key, _rate_key(payload))
                 d = decision_fields(payload, crit.get(criterion_key(key, _rate_key(payload))), pool["values"],
                                     pool["conditions"])
+                withheld = rate_withheld(payload)
+                if withheld:
+                    # The card names why the rate decides nothing, so it is not read as a result on the set
+                    # (PR #666 review round 4).
+                    row += f" [not decided: {withheld}]"
                 if d and "interval_95" not in d:
                     # A budget on a value that is not a rate is read on the point estimate (issue #570).
                     row += (f" [{d['interval_read_as']}] pass criterion {d['criterion']}: decided "
@@ -1637,6 +1647,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     parts.append("no interval: nothing could be judged")
                 if sub.get("answer_segment_missing"):
                     parts.append(f"answer_segment_missing {sub['answer_segment_missing']}")
+                if withheld := rate_withheld(sub):
+                    # PR #666 review round 4.
+                    parts.append(f"not decided: {withheld}")
                 arm_shape = sub.get("response_shape") or {}
                 if arm_shape:
                     # The arm's own shape, next to its rate: the base and the edited arm are only

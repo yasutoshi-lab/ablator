@@ -114,3 +114,18 @@ def test_a_withheld_rate_is_not_a_seed_value(tmp_path):
         "refusal_rate": 0.5, "judged_n": 8, "heldout_n": 10, "answer_segment_missing": 2,
         "scope": "answer_segment"}), encoding="utf-8")
     assert report._seed_read(run, "refusal", "refusal_rate")[0] == 0.5
+
+
+def test_the_summary_and_card_name_a_withheld_rate(tmp_path):
+    """The rate on the answered part stays in the summary and on the card with the reason it decides nothing
+    (PR #666 review round 4)."""
+    run = tmp_path / "run"
+    (run / "eval").mkdir(parents=True)
+    (run / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "edit": {"refusal_target": 0.05}}),
+                                       encoding="utf-8")
+    (run / "eval" / "refusal.json").write_text(json.dumps({
+        "refusal_rate": 0.5, "judged_n": 4, "heldout_n": 10, "answer_segment_missing": 6,
+        "scope": "answer_segment"}), encoding="utf-8")
+    metrics = report.summarize(run)["metrics"]["refusal"]
+    assert "6 of 10" in metrics["rate_withheld"] and "pass_decided" not in metrics
+    assert "not decided: 6 of 10" in report.render_model_card(run)
