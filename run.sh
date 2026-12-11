@@ -226,7 +226,9 @@ FAILED=0
 # interactive shell's profile, so a run started from ssh or tmux does not see it. Those places are read before the
 # check fails, and the one used is named (issue #618).
 if ! command -v uv > /dev/null; then
-  for uv_dir in ${UV_INSTALL_DIR:+"$UV_INSTALL_DIR"} ${XDG_BIN_HOME:+"$XDG_BIN_HOME"} "$HOME/.local/bin" "$HOME/.cargo/bin"; do
+  # HOME may be unset (a system service); under set -u its places are then left out, not an abort (review round 3).
+  for uv_dir in ${UV_INSTALL_DIR:+"$UV_INSTALL_DIR"} ${XDG_BIN_HOME:+"$XDG_BIN_HOME"} \
+      ${HOME:+"$HOME/.local/bin"} ${HOME:+"$HOME/.cargo/bin"}; do
     if [ -x "$uv_dir/uv" ]; then
       # A relative directory names a place from where this check runs, and the later steps run from the repo, so
       # it is put on PATH as an absolute path (review round 1). CDPATH is cleared so cd prints nothing of its own

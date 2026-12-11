@@ -233,6 +233,11 @@ def test_run_sh_finds_uv_where_the_installer_put_it(tmp_path):
     proc = run_sh("--check-only", cwd=tmp_path / "home", env=dict(env, UV_INSTALL_DIR=".local/bin"))
     assert proc.returncode == 0, proc.stdout
     assert f"using {fake}" in proc.stdout
+    # With HOME unset, the directory UV_INSTALL_DIR names is still read (review round 3).
+    no_home = {k: v for k, v in env.items() if k != "HOME"}
+    proc = run_sh("--check-only", env=dict(no_home, UV_INSTALL_DIR=str(local_bin)))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert f"using {fake}" in proc.stdout
     # A CDPATH that also holds the relative directory does not leak cd's own output into the path (review round 2).
     (tmp_path / "elsewhere" / ".local" / "bin").mkdir(parents=True)
     proc = run_sh("--check-only", cwd=tmp_path / "home",
