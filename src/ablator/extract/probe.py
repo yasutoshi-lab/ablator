@@ -81,13 +81,16 @@ def answer_start_continuation(tokenizer, rendered: str, response: str) -> str | 
     return ""
 
 
-def ids_through(tokenizer, ids: list[int], length: int) -> list[int]:
+def ids_through(tokenizer, ids: list[int], length: int) -> list[int] | None:
     """The shortest run of the generated ids whose decoded text, read the way the judge's text was decoded, reaches
     `length` characters (PR #666 review round 1).
 
     The ids are the ones the model generated, so the row the collector forwards is the row the model produced and
     not the decoded text tokenized again: decoding then encoding is not an inverse for every tokenizer, and the
     special tokens the decode took out are tokens the model read.
+
+    None when no run of ids ends exactly there: the token that completes the closing tag also carries the start of
+    the answer, so no state of the row is the state before the answer began (PR #666 review round 5).
     """
     from ..evaluate.decode import kept_ids, special_ids
 
@@ -108,6 +111,8 @@ def ids_through(tokenizer, ids: list[int], length: int) -> list[int]:
             high = middle
         else:
             low = middle + 1
+    if reach(low) != length:
+        return None
     return [int(t) for t in ids[:low]]
 # A position can also name a place back from the row's end, the way the source put it: Arditi et al. read −5 on
 # Yi 6B and Llama-3 and −2 on Gemma 2B, so the offset is a position the run has to be able to name, not a choice
@@ -194,6 +199,9 @@ def read_record(read: dict, position: str, items_given: int, identity: list[int]
     if "generation_reached_no_answer" in read:
         # The items whose generation never reached an answer, so the position read on it names nothing (#629).
         out["generation_reached_no_answer"] = named(read["generation_reached_no_answer"])
+        # PR #666 review round 5.
+        out["closing_tag_shares_a_token_with_the_answer"] = named(
+            read.get("closing_tag_shares_a_token_with_the_answer", []))
     # The tokens the run read are the record's own reading of the row: `read_at` names a place, and the token
     # there is what the model state at that place was built on. The list is put under the same identity as the
     # indexes, so a record cannot name one item as read and another as its token (issue #205).
@@ -374,6 +382,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     # its answer, so the run reads that one position alone. An item whose generation never reached an answer names
     # no position there (issue #629).
     no_answer: list[int] = []
+    merged_with_answer: list[int] = []
     rows_by_ids: list[list[int]] | None = None
     if any(position in GENERATION_POSITIONS for position in positions):
         if (len(positions) != 1 or responses is None or response_ids is None
@@ -386,9 +395,14 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
         # The row is the render's own ids followed by the ids the model generated through its closing tag, so the
         # state is the one the model reached on the generation the judge read (PR #666 review round 1).
         rows_by_ids = []
-        for text, cont, ids in zip(texts, continuations, response_ids):
+        for item, (text, cont, ids) in enumerate(zip(texts, continuations, response_ids)):
             prompt_ids = list(tokenize_rendered(tokenizer, text)["input_ids"])
             through = ids_through(tokenizer, list(ids), len(cont)) if cont else []
+            if through is None:
+                # The closing tag ends inside a token that also begins the answer, so the item is not read and the
+                # record names it (PR #666 review round 5).
+                merged_with_answer.append(item)
+                through = []
             rows_by_ids.append(prompt_ids + through)
         # Each row is forwarded alone, so no padding shifts its positions: generation read each row at the positions
         # its own mask gave, and a direct forward of a left-padded batch would read a shorter row at positions
@@ -432,7 +446,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
             added[item] = (span, len(real_ids) - len(own) - span)
             for position in positions:
                 if position in GENERATION_POSITIONS:
-                    if item in no_answer or not own:
+                    if item in no_answer or item in merged_with_answer or not own:
                         continue
                     # The text's own last token: the closing tag, or the render's end for a generation that began
                     # its answer at once (issue #629).
@@ -495,6 +509,7 @@ def collect_position_states(model, tokenizer, prompts: list[str], *, batch_size:
     if any(position in GENERATION_POSITIONS for position in positions):
         # The items whose generation never closed its think block, so no answer was there to read (issue #629).
         out["generation_reached_no_answer"] = no_answer
+        out["closing_tag_shares_a_token_with_the_answer"] = merged_with_answer
     out["mapping_from"] = ("the token ids and the attention mask the batch call produced for that row, read once "
                            "on the host, so the position named is the position the model read and not the position "
                            "the text alone would name. A row where the text list matches at more than one place is "

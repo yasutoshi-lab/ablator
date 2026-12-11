@@ -129,3 +129,12 @@ def test_the_summary_and_card_name_a_withheld_rate(tmp_path):
     metrics = report.summarize(run)["metrics"]["refusal"]
     assert "6 of 10" in metrics["rate_withheld"] and "pass_decided" not in metrics
     assert "not decided: 6 of 10" in report.render_model_card(run)
+
+
+def test_an_unreadable_judge_output_is_not_a_missing_answer():
+    """Items the judge's output left unread are the judge's failure, not generations that reached no answer
+    (PR #666 review round 5)."""
+    section = {"refusal_rate": 0.5, "judged_n": 4, "heldout_n": 10, "answer_segment_missing": 6,
+               "judge_outputs_unreadable": {"whole_text": 0, "answer_segment": 5}, "scope": "answer_segment"}
+    assert report.rate_withheld(section) is None
+    assert report.rate_withheld(dict(section, judge_outputs_unreadable=None))

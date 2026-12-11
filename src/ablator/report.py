@@ -950,13 +950,13 @@ def rate_withheld(payload: dict) -> str | None:
     not, it describes the prompts the model answered quickly rather than the set, so the section neither passes nor
     fails its criterion.
     """
-    from .edit.search import missing_answer_withholds
+    from .edit.search import answers_missing, missing_answer_withholds
 
     missing = payload.get("answer_segment_missing")
     total = payload.get("heldout_n") or payload.get("n")
     if not isinstance(missing, int) or not isinstance(total, int):
         return None
-    return missing_answer_withholds(missing, total, payload.get("scope") or "answer_segment")
+    return missing_answer_withholds(answers_missing(payload), total, payload.get("scope") or "answer_segment")
 
 
 def decision_fields(payload: dict, criterion: float | None = None,

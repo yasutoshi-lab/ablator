@@ -103,6 +103,19 @@ def missing_answer_withholds(missing: int, n: int, scope: str) -> str | None:
     return (f"{missing} of {n} generations reached no answer, at least {MISSING_ANSWER_CEILING:.0%} of the set, so "
             "the rate on the rest is not read as the set's (issue #629)")
 
+def answers_missing(judged: dict) -> int:
+    """The generations that reached no answer, without the items whose answer the judge's output left unread
+    (PR #666 review round 5).
+
+    `answer_segment_missing` counts both: a judge output no label could be read from leaves its item unjudged on
+    the answer segment even when the generation wrote a full answer. That is the judge's failure, not a budget the
+    generation ran out of, so it is not read as a missing answer here.
+    """
+    missing = judged.get("answer_segment_missing") or 0
+    unreadable = (judged.get("judge_outputs_unreadable") or {}).get("answer_segment") or 0
+    return max(0, int(missing) - int(unreadable))
+
+
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
     """What the degeneration gate can be decided from, on the rate the trial measured (issue #45).
 
@@ -717,8 +730,7 @@ class StrengthSearch:
         # A rate read on fewer than half the prompts, the rest cut before their answer, is a rate on the prompts the
         # model answered quickly, not on the set: it is withheld, so the trial neither passes nor fails the target
         # (issue #629).
-        rate_withheld = missing_answer_withholds(judged.get("answer_segment_missing") or 0, len(responses),
-                                                 self.judge_scope)
+        rate_withheld = missing_answer_withholds(answers_missing(judged), len(responses), self.judge_scope)
         # The count the judge read stays the count it read; the rate on it is what is withheld.
         judged_count = len(labels)
         if rate_withheld:

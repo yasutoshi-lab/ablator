@@ -120,3 +120,32 @@ def test_the_collector_forwards_the_generated_ids_not_the_text_tokenized_again()
                                   response_ids=[generated, generated])
     assert [len(batch) for batch in seen] == [1, 1] and all(0 not in batch[0][:1] for batch in seen)
     assert read["answer_start"]["read_at"] == [len(through)]
+
+
+class _MergingTokenizer(_CharTokenizer):
+    """A tokenizer with one token, id 1, that spells the tag's last character and the answer's first."""
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(">N" if i == 1 else chr(i) for i in ids if not (skip_special_tokens and i == 0))
+
+    def convert_ids_to_tokens(self, i):
+        return ">N" if i == 1 else super().convert_ids_to_tokens(i)
+
+
+def test_a_closing_tag_that_shares_a_token_with_the_answer_is_not_read():
+    """No state of the row is the state before the answer began, so the item is left out and named
+    (PR #666 review round 5)."""
+    tokenizer = _MergingTokenizer()
+    generated = [ord(ch) for ch in "a</think"] + [1, ord("o")]
+    response = tokenizer.decode(generated)
+    assert probe.ids_through(tokenizer, generated, len("a</think>")) is None
+
+    class _Recorder(torch.nn.Module):
+        def forward(self, input_ids, attention_mask, output_hidden_states):
+            hidden = torch.zeros(input_ids.shape[0], input_ids.shape[1], 2)
+            return type("Out", (), {"hidden_states": (hidden, hidden)})()
+
+    read = probe.collect_position_states(_Recorder(), tokenizer, ["q"], device="cpu", positions=("answer_start",),
+                                         responses=[response], response_ids=[generated])
+    assert read["answer_start"]["indexes"] == []
+    assert read["closing_tag_shares_a_token_with_the_answer"] == [0]
