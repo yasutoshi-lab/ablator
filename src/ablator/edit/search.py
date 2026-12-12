@@ -144,6 +144,23 @@ def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: i
     return {"status": "not decidable", "decidable": False, **record}
 
 
+def refuse_unreachable_degeneration_gate(gate: float | None, n: int, m_tests: int) -> None:
+    """Raise when no trial can pass the degeneration gate on `n` dev prompts at `m_tests` comparisons (issue #674).
+
+    A trial passes on the upper bound of its rate, and the smallest bound any trial can have is the one on 0 of n.
+    When even that bound is over the gate, every trial the search would run is infeasible before it is read. The rank
+    and shape searches read each trial at the comparisons they plan, so the check is made on that count, not only on
+    the caller's (PR #740 review round 1).
+    """
+    if gate is None or n <= 0:
+        return
+    floor_bound = exact_rate_bounds(0, n, 0.05 / max(int(m_tests), 1))[1]
+    if floor_bound > gate:
+        raise ValueError(f"the degeneration gate {gate} cannot be passed on {n} dev prompts at {m_tests} "
+                         f"comparison(s): a trial with no degenerate answer still has the upper bound "
+                         f"{floor_bound:.4f}. Name a larger dev set (--n-contrast) or a wider gate (issue #674)")
+
+
 def distinct_strength(trials: list[dict]) -> list[dict]:
     """The trials, one per strength the run read (issue #142, review round 7).
 
@@ -1547,6 +1564,10 @@ class StrengthSearch:
 
         self.direction = normalize_direction(direction)
         self._read_fused_names()
+        # Before any trial: a gate no trial can pass at this run's comparisons is refused (issue #674). The rank and
+        # shape searches set the count they plan before they call this, so it is read at that count (PR #740 review
+        # round 1).
+        refuse_unreachable_degeneration_gate(self.degeneration_gate, len(self.harmful_dev.prompts), self.m_tests)
         self.base_model = base_model
         self._alpha_max = alpha_max
         # The component breakdown is read on the rows this run projected onto, not on the whole stored

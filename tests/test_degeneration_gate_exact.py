@@ -75,3 +75,40 @@ def test_without_the_degeneration_gate_the_fallback_is_kept_as_before(tiny_model
     common = _extract(tiny_model_and_tokenizer, run_dir)
     assert _edit(common, "--overrefusal-gate", "-1") == 0
     assert (run_dir / "artifacts").is_dir()
+
+
+def test_the_search_checks_the_gate_at_the_comparisons_it_plans():
+    """A rank or shape search reads each trial at the comparisons it plans, so 0 of 32 that passes a gate of 0.1 at
+    one comparison is refused at ten (PR #740 review round 1)."""
+    from ablator.edit.search import refuse_unreachable_degeneration_gate
+
+    refuse_unreachable_degeneration_gate(0.1, 32, 1)
+    refuse_unreachable_degeneration_gate(None, 4, 100)
+    with pytest.raises(ValueError, match="issue #674"):
+        refuse_unreachable_degeneration_gate(0.1, 32, 10)
+
+
+def test_a_rank_search_whose_planned_comparisons_rule_the_gate_out_stops_before_a_trial(monkeypatch):
+    import torch
+
+    from ablator.data import PromptSet
+    from ablator.edit import search as search_mod
+
+    class Stub(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = type("C", (), {"num_hidden_layers": 1, "model_type": "llama", "hidden_size": 8})()
+
+    # The stub carries no module; the refusal of an edit that reaches nothing (issue #673) is set aside where the
+    # code has it, so this test reads only the gate's check.
+    monkeypatch.setattr(search_mod, "refuse_empty_edit", lambda *a, **k: None, raising=False)
+    dev = PromptSet("dev/harmful", [f"p{i}" for i in range(32)])
+    empty = PromptSet("e", [])
+    search = search_mod.StrengthSearch(Stub(), None, kernel_weights=torch.ones(1), harmful_dev=dev, harmless=empty,
+                                       benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4,
+                                       batch_size=1, degeneration_gate=0.1, m_tests=1)
+    evaluated = []
+    monkeypatch.setattr(search, "_evaluate_trial", lambda *a, **k: evaluated.append(a))
+    with pytest.raises(ValueError, match="issue #674"):
+        search.run_rank_search(torch.eye(4, 8), None, max_rank=4, iterations=2)
+    assert evaluated == []

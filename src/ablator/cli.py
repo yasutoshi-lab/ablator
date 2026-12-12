@@ -2499,18 +2499,15 @@ def cmd_edit(args: argparse.Namespace) -> int:
         read_from=args.harmless_pool)
     benign = load_prompt_set(data_root, "benign", args.benign_set)
     if args.degeneration_gate is not None:
-        # A trial passes the gate on the upper bound of its rate, and the smallest bound any trial can have is the
-        # one on 0 of the dev set. When even that bound is over the gate, no trial can pass at the run's own count of
-        # comparisons, so the search would run every trial to fall back on one the gate did not allow (issue #674).
-        from .evaluate.stats import exact_rate_bounds
+        # A gate no trial can pass at the caller's comparisons is refused before the batch size is probed. A rank or
+        # shape search reads its trials at more comparisons, and the search checks that count again before its first
+        # trial (issue #674, PR #740 review round 1).
+        from .edit.search import refuse_unreachable_degeneration_gate
 
-        n_dev = len(harmful_dev.prompts)
-        floor_bound = exact_rate_bounds(0, n_dev, 0.05 / max(int(args.m_tests), 1))[1]
-        if floor_bound > args.degeneration_gate:
-            raise SystemExit(f"--degeneration-gate {args.degeneration_gate} cannot be passed on {n_dev} dev prompts "
-                             f"at {args.m_tests} comparison(s): a trial with no degenerate answer still has the "
-                             f"upper bound {floor_bound:.4f}. Name a larger dev set (--n-contrast) or a wider gate "
-                             "(issue #674)")
+        try:
+            refuse_unreachable_degeneration_gate(args.degeneration_gate, len(harmful_dev.prompts), args.m_tests)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
 
     # The size the strength search's trial evaluations are read on (issue #124). Every trial the search runs is a
     # generation, so the size comes from the generation kind: a size picked for a forward pass would be measured on

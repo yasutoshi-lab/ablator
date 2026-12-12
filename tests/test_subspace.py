@@ -469,9 +469,9 @@ def test_degeneration_gate_status_separates_a_pass_from_a_non_measurement():
 
 
 def test_degeneration_gate_records_and_filters(tiny_model_and_tokenizer):
-    """issue #45: with a degeneration gate every trial records its rate, the reference it is read
-    against, and the floor the decision needs. On a dev set this small no rate is decidable, so the
-    run cannot read a trial as having passed the gate."""
+    """issue #45, #674: with a degeneration gate every trial records its rate, the reference it is read
+    against, and the bound the decision is read on. A gate no trial can pass on this small dev set is refused
+    before the search."""
     from ablator.data import PromptSet, load_jsonl
     from ablator.edit.search import StrengthSearch
     from ablator.evaluate.stats import exact_rate_bounds
@@ -501,9 +501,14 @@ def test_degeneration_gate_records_and_filters(tiny_model_and_tokenizer):
             degeneration_gate=gate, m_tests=m_tests,
         )
 
-    search = build(0.0)
+    # A gate of 0.0 cannot be passed on 6 prompts: even 0 of 6 has an upper bound over it, so the search stops
+    # before its first trial instead of reading every trial as infeasible (issue #674).
+    with pytest.raises(ValueError, match="issue #674"):
+        build(0.0).run(direction, base, iterations=1)
+
+    search = build(0.5)
     r = search.run(direction, base, iterations=1)
-    assert r["degeneration_gate"] == 0.0 and r["m_tests"] == 1
+    assert r["degeneration_gate"] == 0.5 and r["m_tests"] == 1
     # The reference is the base's own rate on the same prompts: without it the trial's rate has no
     # comparison, and the record cannot say what the gate was measured against.
     ref = r["degeneration_reference_rate"]
@@ -515,25 +520,18 @@ def test_degeneration_gate_records_and_filters(tiny_model_and_tokenizer):
         # rate's bounds against the limit: a limit inside them is never read as a pass (issue #674).
         lower, upper = exact_rate_bounds(round(t["degeneration_rate"] * 6), 6, 0.05)
         assert t["degeneration_upper_bound"] == round(upper, 6)
-        assert t["degeneration_decidable"] is (lower > 0.0)
-        assert t["degeneration_status"] == ("not decidable" if not t["degeneration_decidable"]
-                                            else "failed")
-        assert t["degeneration_ok"] is (t["degeneration_status"] == "passed")
+        status = "passed" if upper <= 0.5 else ("failed" if lower > 0.5 else "not decidable")
+        assert t["degeneration_status"] == status
+        assert t["degeneration_decidable"] is (status != "not decidable")
+        assert t["degeneration_ok"] is (status == "passed")
 
-    # A pass is unreachable with the gate at 0.0: the rate cannot be under the limit, so a trial is
-    # either a measured violation or a rate that was never decidable. Either way it is not feasible.
-    assert all(t["degeneration_ok"] is False for t in r["trace"])
-    # Nothing was feasible, so the choice is the fallback: the record says which of the two it is,
-    # and the CLI prints it rather than applying an unconstrained choice silently (issue #45).
-    assert r["no_feasible_trial"] is True
-    assert r["chosen"]["degeneration_ok"] is False
-
-    # The trial the run chose passes the other rules, so what excluded it is the gate alone: a
-    # `passed` reading on an undecided rate is the failure this issue is about.
-    chosen = r["chosen"]
-    assert chosen["kl_ok"] and chosen["over_ok"]
-    search.degeneration_gate = None
-    assert search._feasible(chosen)
+    # A trial the gate kept out is kept out by the gate alone: without it the same trial passes the other rules
+    # whenever they hold for it.
+    for t in r["trace"]:
+        if not t["degeneration_ok"] and t["kl_ok"] and t["over_ok"]:
+            search.degeneration_gate = None
+            assert search._feasible(t)
+            break
 
 
 def test_overrefusal_gate_generates_on_the_search_budget(tiny_model_and_tokenizer, monkeypatch):
