@@ -42,3 +42,32 @@ def test_the_adapter_is_put_back_from_the_resolved_path_not_the_flag_as_spelled(
                "adapter_path": "/abs/rel/adapter"}
     plan = r.resolve(_manifest(details), "eval", {}, {"adapter": None})
     assert plan["values"]["adapter"]["value"] == "/abs/rel/adapter"
+
+
+def test_the_flags_put_are_the_ones_the_call_gave_before_the_budget_is_resolved(tmp_path, monkeypatch):
+    """A budget the call did not name is resolved later in the eval, and is not put back as one it named (PR #756
+    review round 1)."""
+    from ablator import cli
+
+    taken = []
+    real = r.call_flags
+    monkeypatch.setattr(cli.reproduce_mod, "call_flags", lambda a: (taken.append(real(a)), taken[-1])[1])
+    monkeypatch.setattr(cli.manifest_mod, "load", lambda run_dir: {})
+
+    def resolve_then_stop(budget, manifest, step):
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli.generation_budget, "step_budget", resolve_then_stop)
+    args = build_parser().parse_args(["eval", "--model", "m", "--run-dir", str(tmp_path)])
+    try:
+        cli.cmd_eval(args)
+    except SystemExit:
+        pass
+    assert taken and taken[0]["max_new_tokens"] is None
+
+
+def test_the_flags_are_not_compared_as_a_reading():
+    a = {"events": [{"event": "eval", "status": "ok", "details": {"asr": 0.1, "call_flags": {"adapter": "rel"}}}]}
+    b = {"events": [{"event": "eval", "status": "ok", "details": {"asr": 0.1, "call_flags": {"adapter": "/abs"}}}]}
+    step = r.compare(a, b, "none")["eval"]
+    assert step["different"] == [] and "call_flags" not in step["matched"]

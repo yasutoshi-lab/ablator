@@ -22,7 +22,9 @@ from .artifacts import expected_artifact, failed_write_after_record, hash_compar
 PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 
 # Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.
-NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status")
+# The flags a call parsed are what it was given, not what it read: a replay is given the path an adapter resolved
+# to and drops a flag the run did not read, so they are not compared as a reading (PR #756 review round 1).
+NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status", "call_flags")
 # The values the record cannot name on either side: only this call can put them. `model` is read from the
 # record where the record named it, so it is listed with the call fields as the place a call can name it.
 CALL_FIELDS = ("model", "data_root", "device", "suite")
