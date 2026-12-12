@@ -200,3 +200,14 @@ def test_the_released_base_refuses_a_reading_it_was_not_asked_for(tiny_model_and
         replay.generate(**seen, max_new_tokens=5, do_sample=False, pad_token_id=0)
     with pytest.raises(BaseNotRead):
         replay(**seen)
+
+
+def test_the_record_names_the_device_the_base_was_read_on(tiny_model_and_tokenizer, edited_run, tmp_path):
+    """A base read first is loaded on the edited side's device, so `read_under.base` names that device and not
+    `--device` (issue #708). `cpu:0` stands for a second device on a machine with no card."""
+    from ablator.cli import main
+
+    first = _copy(edited_run, tmp_path / "first")
+    assert main([*_eval_args(tiny_model_and_tokenizer, first, "precomputed"), "--edited-device", "cpu:0"]) == 0
+    read_under = _events(first, "eval")[-1]["read_under"]
+    assert read_under["base"]["device"] == "cpu:0", read_under["base"]
