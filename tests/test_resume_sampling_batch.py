@@ -61,3 +61,6 @@ def test_zero_is_read_as_auto_and_an_unresolved_auto_size_is_not_compared():
     assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="auto") == []
     assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="4") == []
     assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="5")
+    # A number is read as the batch resolver reads it (PR #800 review round 3).
+    assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="+5")
+    assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="+4") == []

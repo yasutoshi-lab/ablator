@@ -4595,8 +4595,14 @@ def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity
     # The draws are made batch by batch from one seed, so another batch size hands each prompt other draws. A size the
     # call named as a number is read before any load; `auto` is decided after it, so a record made at another size
     # is reused there and the event names the two sizes (issue #727).
-    # `0` is the documented alias for `auto` (PR #800 review round 1).
-    named_size = int(batch_size) if str(batch_size).isdigit() and int(batch_size) > 0 else None
+    # `0` is the documented alias for `auto` (PR #800 review round 1), and a number is read as the batch resolver reads
+    # it, `+3` included (PR #800 review round 3).
+    from .batch import _is_auto
+
+    try:
+        named_size = None if batch_size is None or _is_auto(batch_size) else int(batch_size)
+    except (TypeError, ValueError):
+        named_size = None
     recorded_size = record.get("generation_batch_size")
     if named_size is not None and isinstance(recorded_size, int) and recorded_size != named_size:
         disagreed.append(f"generation batch size ({recorded_size} in the record, {named_size} named)")
