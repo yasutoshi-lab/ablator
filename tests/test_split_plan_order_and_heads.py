@@ -81,3 +81,11 @@ def test_the_cards_are_read_at_the_fraction_the_engine_shares_over_them():
             "ram_available_bytes": 64 * G}
     plan = b.split_plan(snap, 30 * G, heads=HEADS_32_8)
     assert plan["tensor_parallel_size"] == 2 and plan["cards_used"] == [1, 2]
+
+
+def test_a_host_with_many_cards_is_planned_without_reading_every_subset():
+    """PR #762 review round 5: 32 cards, one of them small, and a model the 31 large ones cannot split 32 ways."""
+    sizes = [8] + [24] * 31
+    plan = b.split_plan(_snap(*sizes), 288 * G, heads={"num_attention_heads": 32, "num_key_value_heads": 8,
+                                                          "read_from": "named by the test"})
+    assert plan["tensor_parallel_size"] == 16 and 0 not in plan["cards_used"]

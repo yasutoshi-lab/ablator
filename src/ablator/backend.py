@@ -27,7 +27,6 @@ the tuner weighed.
 from __future__ import annotations
 
 import importlib.util
-import itertools
 import json
 import math
 import os
@@ -476,23 +475,38 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     allowed, tp_named_by = tensor_sizes_allowed(heads)
     # The engine is given one memory fraction for every card, the tightest card's, so a card is read at what that
     # shared fraction leaves it: a free card beside a half-held one is asked for less than its own fraction would
-    # give (PR #762 review round 4). Every set of n cards is read, and the one with the most room on its tightest
-    # card is taken, so the plan does not depend on the order the host numbers its cards in.
+    # give (PR #762 review round 4). The set with the most room on its tightest card is taken, so the plan does not
+    # depend on the order the host numbers its cards in.
     fractions = [card_fraction(c) for c in cards]
 
-    def room_at_shared_fraction(chosen: tuple[int, ...]) -> list[float]:
-        shared = min(fractions[i] for i in chosen)
-        return [caps[i] - (fractions[i] - shared) * int(cards[i]["total_bytes"]) for i in chosen]
+    def room_at(i: int, shared: float) -> float:
+        return caps[i] - (fractions[i] - shared) * int(cards[i]["total_bytes"])
+
+    def best_set(n: int) -> tuple[int, ...] | None:
+        # The shared fraction is one of the cards' own. At each, the cards that can give it are read at what it
+        # leaves them and the n with the most room are taken; the set the engine would be given at its own tightest
+        # fraction is at least as roomy, so a set found here fits, and the best set is found at its own fraction.
+        # This reads each card count once per fraction, not every subset (PR #762 review round 5).
+        best, best_key = None, None
+        for shared in sorted(set(fractions)):
+            eligible = sorted((i for i in range(len(cards)) if fractions[i] >= shared),
+                              key=lambda i: (-room_at(i, shared), cards[i]["index"]))
+            if len(eligible) < n:
+                continue
+            chosen = tuple(sorted(eligible[:n]))
+            actual = min(fractions[i] for i in chosen)
+            rooms = [room_at(i, actual) for i in chosen]
+            if min(rooms) < model_bytes / n:
+                continue
+            key = (min(rooms), [-cards[i]["index"] for i in chosen])
+            if best_key is None or key > best_key:
+                best, best_key = chosen, key
+        return best
 
     tp, tp_cards = 1, None
     for n in range(len(cards), 1, -1):
-        if not allowed(n):
-            continue
-        fitting = [chosen for chosen in itertools.combinations(range(len(cards)), n)
-                   if all(room >= model_bytes / n for room in room_at_shared_fraction(chosen))]
-        if fitting:
-            tp, tp_cards = n, max(fitting, key=lambda chosen: (min(room_at_shared_fraction(chosen)),
-                                                                [-cards[i]["index"] for i in chosen]))
+        if allowed(n) and (chosen := best_set(n)) is not None:
+            tp, tp_cards = n, chosen
             break
     # A model one card holds is not split over cards that have to pipeline it: the card with the most room takes
     # it alone (issue #397).
