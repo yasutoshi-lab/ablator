@@ -59,6 +59,10 @@ def test_an_exclusion_that_leaves_no_kernel_layer_stops_the_clamp(tiny_model_and
               "--overrefusal-gate", "20", "--iterations", "1", "--kernel-position", "1.0",
               "--kernel-half-width", "0.1", "--exclude-layers", "2"])
     monkeypatch.setattr(clamp_mod, "read_clamp", lambda *a, **k: pytest.fail("no layer is left to read"))
-    with pytest.raises(SystemExit, match="issue #478"):
-        cli.main(["eval", *common, "--suite", "smoke", "--max-new-tokens", "8", "--clamp-percentile", "0.9"])
+    # The refusal comes before any section is generated or written, and it is an eval event (issue #706).
+    assert cli.main(["eval", *common, "--suite", "smoke", "--max-new-tokens", "8", "--clamp-percentile", "0.9"]) == 2
+    assert not (run_dir / "eval").exists() or not any((run_dir / "eval").iterdir())
+    events = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"]
+    refused = [e for e in events if e.get("event") == "eval"][-1]
+    assert refused["status"] == "refused" and "issue #478" in refused["details"]["reason"]
 

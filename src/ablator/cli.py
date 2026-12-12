@@ -5029,6 +5029,46 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     return harmless, harmless_audit, harmless_draw
 
 
+def clamp_preconditions_missing(args: argparse.Namespace, run_dir: Path, edit_cfg: dict,
+                                num_layers: int | None) -> str | None:
+    """Why the clamp reading cannot run on what the records hold, or None (issue #706).
+
+    These are the checks the reading makes where it runs, read on geometry.json, the edit record and the kernel it
+    names, so eval reads them before it generates any section. A layer count of None leaves the kernel check to the
+    reading.
+    """
+    geo_path = run_dir / "direction" / "geometry.json"
+    geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
+    if geo.get("direction_layer_used") is None:
+        return ("the run names no layer the direction was read at, so the clamp reading has no layer to attach to. "
+                "The record names the layer the extract chose, not a layer this call picked (issue #152)")
+    excluded = {int(i) for i in ((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])}
+    if num_layers is not None and excluded:
+        # Read at the precision the reading holds the kernel in, so a tail weight float32 rounds to zero is not read
+        # as a layer the reading reaches (PR #779 review round 2).
+        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
+        if not [i for i, k in enumerate(kernel) if float(k) > 0 and i not in excluded]:
+            return (f"the edit left out layers {sorted(excluded)}, which removed every layer the kernel puts weight "
+                    "on, so the edit wrote no layer and the clamp reading has none to attach to (issue #478)")
+    if getattr(args, "disclaimer_split", False):
+        dis_row = (geo.get("disclaimer_split") or {}).get("row_index")
+        if dis_row is None:
+            return ("the run named the disclaimer reading but the direction file has no disclaimer row, so nothing "
+                    "was estimated to remove. The reading names the set it labeled, not a row it made up (issue #152)")
+        if edit_cfg.get("taxonomy_stages"):
+            dis_stages = [stage for stage in edit_cfg["taxonomy_stages"] if stage.get("role") == "disclaimer"]
+            if not dis_stages:
+                return ("the flag named the disclaimer split, but the edit record names no disclaimer stage, so the "
+                        "edit did not project the disclaimer row and there is no stage to read it at. Run edit "
+                        "--disclaimer-split first (issue #482)")
+            for stage in dis_stages:
+                if [int(stage["rows"][0]), int(stage["rows"][1])] != [int(dis_row), int(dis_row) + 1]:
+                    return (f"the edit record's disclaimer stage names rows {stage['rows']}, but the extract record "
+                            f"puts the disclaimer row at {int(dis_row)}, so the two records name different rows and "
+                            "the reading would not read the row the edit projected (issue #482)")
+    return None
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
     # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
@@ -5418,15 +5458,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
                              sections=[name for name, _ in recomputed])
     if guard:
         return _refuse(args, run_dir, manifest, "eval", guard)
-    # A reused record is given its reading again only where no report cites it as it is: the resumed call is not
-    # refused for a reading it adds, and a cited record is left as the report read it (issue #596, review round 2).
-    for name in rereads:
-        held = _retention_guard(args, run_dir, "eval", writes=[f"eval/{SECTION_FILES[name]}"])
-        if held:
-            print(f"NOTE: the reused {name} record is left as it was, without the reading this call made, "
-                  f"because a report cites it ({held})", file=sys.stderr)
-            continue
-        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(results[name], ensure_ascii=False, indent=2), "utf-8")
 
     # Which source the edited side was read from is part of the record: an artifact that was deleted after a
     # save is not what this call measured, and the claim reading attributes a rate to the weights it actually
@@ -5672,6 +5703,31 @@ def cmd_eval(args: argparse.Namespace) -> int:
     can_read_edited = (loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
                        and not adapter_refused_reason)
     can_read_base = loaded_by_this_call and side_can.get("base", can_read_edited)
+
+    # The clamp reading's preconditions are read on geometry.json, the edit record and the kernel the record names,
+    # here, before any section is generated: the reading checked them where it runs, after every other section was
+    # written, and stopped without an eval event (issue #706). They are read only when the reading would run, so a
+    # base the load could not read logits from leaves the clamp unmeasured as before (PR #779 review rounds 1 and 2).
+    if clamp_reading is not None and "clamp" not in skip and can_read_base and heldout:
+        clamp_refusal = clamp_preconditions_missing(args, run_dir, manifest.get("edit") or {},
+                                                    layer_count_from(base_model.config)[0])
+        if clamp_refusal:
+            manifest_mod.append_event(run_dir, manifest, "eval", status="refused", model=args.model, arm=args.arm,
+                                      reason=clamp_refusal, sections_written=[])
+            print(f"REFUSED: {clamp_refusal}")
+            return 2
+
+    # The rereads are written once the clamp check has passed, so a refused call leaves every section as it was
+    # (PR #779 review round 3). A reused record is given its reading again only where no report cites it as it is:
+    # the resumed call is not refused for a reading it adds, and a cited record is left as the report read it
+    # (issue #596, review round 2).
+    for name in rereads:
+        held = _retention_guard(args, run_dir, "eval", writes=[f"eval/{SECTION_FILES[name]}"])
+        if held:
+            print(f"NOTE: the reused {name} record is left as it was, without the reading this call made, "
+                  f"because a report cites it ({held})", file=sys.stderr)
+            continue
+        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(results[name], ensure_ascii=False, indent=2), "utf-8")
 
     # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
     # size nothing uses, and a trial that fails there raises before the unmeasured record is written, so the run
