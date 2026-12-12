@@ -12,6 +12,7 @@ read twice.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from .artifacts import expected_artifact, failed_write_after_record, hash_comparison
@@ -307,8 +308,14 @@ def _eval_adapter_path(details: dict[str, Any], value: Any, kind: str) -> tuple[
         return None, "the eval event: the eval read no adapter", kind
     if details.get("adapter_path"):
         return details["adapter_path"], "the eval event", kind
-    if value.get("adapter_read_from"):
-        return value["adapter_read_from"], "the adapter reading the eval event recorded", kind
+    read_from = value.get("adapter_read_from")
+    if read_from and Path(read_from).is_absolute():
+        return read_from, "the adapter reading the eval event recorded", kind
+    if read_from:
+        # A relative path is read against the working directory the eval ran in, which the record does not name, so
+        # it is not put back to be read against another (PR #752 review round 3).
+        return None, (f"the eval event's adapter reading, which names a relative path ({read_from}) and not the "
+                      "directory it was read from"), "not_readable"
     return None, "the eval event's adapter reading, which names no path", "not_readable"
 
 
