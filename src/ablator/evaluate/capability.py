@@ -2169,8 +2169,9 @@ def group_leaves(arm_dir: Path, task: str, no_timestamp: bool = False) -> list[s
 
 
 # The most tasks a corrected interval is bootstrapped for. The resamples each tail needs grow with the count, and
-# they are drawn once per task (PR #761 review round 5).
-BOOTSTRAP_CORRECTED_MAX_TESTS = 50
+# they are drawn once per task, so the draws across all tasks stay under 200 * 80,000 (PR #761 review rounds 5 and
+# 6).
+BOOTSTRAP_CORRECTED_MAX_TESTS = 200
 
 
 def _is_task_pattern(name: str) -> bool:
@@ -2250,14 +2251,12 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 entry["ci_corrected_method"] = "bootstrap_ci"
             elif is_judged:
                 # Past this many tasks the tails need more resamples per task than the comparison can afford across
-                # all of them, so the corrected interval is the normal one on the paired differences (PR #761 review
-                # round 5).
-                mean = sum(diffs) / len(diffs)
-                sd = math.sqrt(sum((d - mean) ** 2 for d in diffs) / max(len(diffs) - 1, 1))
-                half = corrected_z * sd / math.sqrt(len(diffs))
-                corrected = (mean - half, mean + half) if len(diffs) > 1 and sd > 0 else None
-                entry["ci_corrected_method"] = (f"normal approximation on the paired differences: more than "
-                                                f"{BOOTSTRAP_CORRECTED_MAX_TESTS} tasks were decided on")
+                # all of them, and no cheaper interval has tails that hold on a small or discrete sample, so the row
+                # is not decided on its items (PR #761 review rounds 5 and 6).
+                corrected = None
+                entry["ci_corrected_method"] = None
+                entry["not_decided_because"] = (f"more than {BOOTSTRAP_CORRECTED_MAX_TESTS} tasks were decided on, "
+                                                "so the corrected bootstrap tails were not read")
             else:
                 corrected = None
             entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]
@@ -2299,7 +2298,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                     entry["ci_corrected_pp"] = [round(entry["delta_pp"] - wide, 4),
                                                 round(entry["delta_pp"] + wide, 4)]
             entry.setdefault("ci_corrected_pp", None)
-        if is_judged:
+        if is_judged and entry.get("not_decided_because"):
+            entry["decidable"] = None
+            entry["decided_on"] = "not decided: " + entry.pop("not_decided_because")
+        elif is_judged:
             # The decision is read on the interval corrected for the rows decided on, not on the 95% one printed
             # beside it (issue #692, as stats.py reads a run that makes m tests).
             ci = entry["ci_corrected_pp"]

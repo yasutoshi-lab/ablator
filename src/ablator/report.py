@@ -77,7 +77,8 @@ def capability_decision_text(delta: dict, m_tests) -> str:
     printed beside it; the 95% interval printed before it is not what decided.
     """
     if delta.get("decidable") is None and "decided_on" in delta:
-        return "not decided: not a task the run asked for)"
+        return ("not decided: not a task the run asked for)" if "a row the harness put" in delta["decided_on"]
+                else f"{delta['decided_on']})")
     corrected = delta.get("ci_corrected_pp")
     if corrected and m_tests:
         return (f"decided {delta.get('decidable')} on the interval [{corrected[0]:+.2f}, {corrected[1]:+.2f}]pp "

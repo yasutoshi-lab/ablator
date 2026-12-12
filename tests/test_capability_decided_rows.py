@@ -117,7 +117,7 @@ def test_a_negative_seed_reads_a_corrected_bootstrap():
     assert bootstrap_ci_by_counts([-1.0, 0.0, 1.0, 1.0], -3, 1000, alpha=0.01) is not None
 
 
-def test_past_the_bootstrap_limit_the_corrected_interval_is_the_normal_one(tmp_path, monkeypatch):
+def test_past_the_bootstrap_limit_a_row_is_not_decided_on_its_items(tmp_path, monkeypatch):
     """PR #761 review round 5."""
     from ablator.evaluate import capability as cap
 
@@ -131,4 +131,5 @@ def test_past_the_bootstrap_limit_the_corrected_interval_is_the_normal_one(tmp_p
     out = cap.compare(_record({n: (0.6, 0.01) for n in names}, names), _record({n: (0.5, 0.01) for n in names}, names),
                       base_dir=tmp_path / "b", edited_dir=tmp_path / "a")
     entry = out["deltas"]["t0"]
-    assert entry["ci_corrected_method"].startswith("normal approximation") and entry["ci_corrected_pp"]
+    assert entry["decidable"] is None and "not decided" in entry["decided_on"]
+    assert entry["ci_95_pp"]
