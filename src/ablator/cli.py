@@ -1550,7 +1550,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
             if deflect_states is None:
                 raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
                                  f"row has no samples to estimate on (issue #143).")
-            deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_means)
+            deflect_dirs = difference_of_means(deflect_states, harmless_states)
+            if args.orthogonalize:
+                # The extra rows follow the rule the refusal row follows, so the record's `orthogonalize` holds for
+                # every row it stores (issue #700).
+                deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
             taxonomy_split["enabled"] = True
             taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
@@ -1597,8 +1601,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 disclaimer_split["read_as"] = ("the collector read no labeled item at position "
                                                f"{position}, so the row has no samples to estimate on (issue #152)")
             else:
-                disclaimer_dirs = orthogonalize(difference_of_means(disclaimer_states, harmless_states),
-                                                harmless_means)
+                disclaimer_dirs = difference_of_means(disclaimer_states, harmless_states)
+                if args.orthogonalize:
+                    disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
                 # The record was built naming nothing estimated, because the row did not exist yet. Now that the
                 # extract appended a row, the record has to name the row it estimated on the items this reading
                 # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
