@@ -3546,9 +3546,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # Hybrid models mix full-attention and linear-attention blocks; which leaf
         # names the edit reaches is part of the result, not an implementation detail.
         "modules_reached": module_breakdown(model, args.moe_experts, args.edit_targets or "out"),
-        # The attention output side is named apart, as the MLP side is: a model whose attention projections carry no
-        # name the edit reads edits the MLP side alone, and the record says so (issue #673).
-        "attention_side_reached": bool(find_edit_modules(model, args.moe_experts)["attn"]),
+        # The attention output side is named apart, as the MLP side is: a model whose attention output projections
+        # carry no name the edit reads edits the MLP side (and the input side, when named) alone, and the record says
+        # so. The input side is counted in `modules_reached` (issue #673, PR #737 review round 1).
+        "attention_output_side_reached": bool(find_edit_modules(model, args.moe_experts)["attn"]),
         # The scope the run named, the expert kind each reached module is, and the fused parameters whose shape
         # named the expert axis. A fused parameter that the shape could not name is recorded as not read, so a
         # later call cannot read an unedited parameter as an edited expert (issue #132).
@@ -3690,9 +3691,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         print(f"WARNING: the MLP side was not edited. The scope {experts['scope']!r} reached no module"
               + (f". Excluded: {excluded}" if excluded else ". Nothing was named as excluded."))
     if not find_edit_modules(model, args.moe_experts)["attn"]:
-        # The attention side reaching nothing is said as the MLP side's is (issue #673).
-        print("WARNING: the attention side was not edited. No linear layer carries a name the output side reads "
-              f"({', '.join(ATTENTION_SUFFIXES)})")
+        # The attention output side reaching nothing is said as the MLP side's is (issue #673). The input side is
+        # another side, so the line names the output side only (PR #737 review round 1).
+        print("WARNING: the attention output side was not edited. No linear layer carries a name the output side "
+              f"reads ({', '.join(ATTENTION_SUFFIXES)})")
     sc = stable_block or result.get("rank_against_decided_k")
     if sc:
         prov = sc.get("provenance") or {}

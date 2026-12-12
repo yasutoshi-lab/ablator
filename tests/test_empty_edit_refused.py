@@ -56,3 +56,26 @@ def test_a_fused_parameter_with_no_decided_axis_is_not_a_target():
     with pytest.raises(ValueError, match="issue #673"):
         refuse_empty_edit({"attn": [], "mlp": [], "fused": [{"parameter": "p", "axis": None}]})
     refuse_empty_edit({"attn": [], "mlp": [], "attn_in": ["model.layers.0.self_attn.q_proj"]})
+
+
+def test_a_fused_parameter_whose_slice_does_not_carry_the_width_is_not_a_target():
+    """`apply_edit` skips a fused slice whose output side is not the direction's width, so such a parameter alone is
+    no target once the width is known (PR #737 review round 1)."""
+    holder = torch.nn.Module()
+    holder.down_proj = torch.nn.Parameter(torch.zeros(4, 32, 64))
+    entry = {"parameter": "down_proj", "axis": 0, "output_side": "first"}
+    modules = {"attn": [], "mlp": [], "fused": [entry]}
+    refuse_empty_edit(modules, holder, 32)
+    refuse_empty_edit(modules, holder, None)
+    with pytest.raises(ValueError, match="issue #673"):
+        refuse_empty_edit(modules, holder, 48)
+
+
+def test_an_input_side_fixed_at_zero_is_not_a_target():
+    """A run that fixed the input strength at 0 writes nothing there (PR #737 review round 1)."""
+    modules = {"attn": [], "mlp": [], "attn_in": ["model.layers.0.self_attn.q_proj"]}
+    refuse_empty_edit(modules, input_active=True)
+    with pytest.raises(ValueError, match="fixed its strength at 0"):
+        refuse_empty_edit(modules, input_active=False)
+    # An output side keeps the run going whatever the input strength is.
+    refuse_empty_edit({**modules, "attn": ["model.layers.0.self_attn.o_proj"]}, input_active=False)
