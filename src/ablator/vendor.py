@@ -60,7 +60,10 @@ class Step:
 
 def read_manifest(path: Path) -> dict[str, Engine]:
     """The engines the manifest names, each checked to be pinned. A manifest that does not pin one stops here."""
-    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path}: not YAML: {exc}") from exc
     engines = data.get("engines") if isinstance(data, dict) else None
     if not isinstance(engines, dict) or not engines:
         raise ValueError(f"{path}: names no engines (expected a mapping under `engines`)")
@@ -199,6 +202,29 @@ def artifacts(engine: Engine, dest: Path) -> list[Path]:
     return out
 
 
+def pip_installed(engine: Engine, dest: Path, run: Callable = subprocess.run) -> bool:
+    """Whether the venv of a pip engine holds the pinned distribution at the pinned version."""
+    name, version = engine.pip.split("==", 1)
+    name = name.split("[", 1)[0]
+    python = dest / ".venv" / "bin" / "python"
+    if not python.exists():
+        return False
+    try:
+        res = run([str(python), "-c", "import importlib.metadata as m, sys; print(m.version(sys.argv[1]))", name],
+                  capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return res.returncode == 0 and res.stdout.strip() == version
+
+
+def _finished(engine: Engine, dest: Path, run: Callable) -> list[str]:
+    """What a finished build should hold and does not: its files, and for a pip engine the pinned package."""
+    missing = [str(p) for p in artifacts(engine, dest) if not p.exists()]
+    if engine.pip is not None and not missing and not pip_installed(engine, dest, run):
+        missing.append(f"{engine.pip} in {dest / '.venv'}")
+    return missing
+
+
 def check(vendor_dir: Path, name: str, run: Callable = subprocess.run) -> str | None:
     """Why ``vendor/<name>`` is not the finished engine the manifest pins, or None when it is.
 
@@ -226,7 +252,7 @@ def check(vendor_dir: Path, name: str, run: Callable = subprocess.run) -> str | 
         return f"HEAD is {head}, not the pinned {engine.commit}"
     if dirty:
         return "the tracked files were changed after the checkout"
-    missing = [str(p) for p in artifacts(engine, dest) if not p.exists()]
+    missing = _finished(engine, dest, run)
     if missing:
         return f"the build is missing {missing}"
     return None
@@ -266,8 +292,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
                                "where ablator's own changes go)")
         stamp = read_stamp(dest)
         at_pin = engine.git is None or head == engine.commit
-        built_files = all(p.exists() for p in artifacts(engine, dest))
-        if not force and stamp is not None and stamp.get("key") == key and at_pin and built_files:
+        if (not force and stamp is not None and stamp.get("key") == key and at_pin
+                and not _finished(engine, dest, run)):
             echo(f"{name}: up to date ({_describe(engine, archs)})")
             outcome[name] = "up to date"
             continue

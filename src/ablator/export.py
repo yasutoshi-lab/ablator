@@ -58,16 +58,19 @@ def _vendored_llama_cpp_ready() -> bool:
 
 
 def resolve_llama_cpp(path: str | None = None) -> Path:
+    # Each candidate is looked at only when the ones before it gave nothing, so a vendored checkout that cannot be
+    # checked does not stand in the way of a path the caller named.
     candidates = [
-        Path(path) if path else None,
-        Path(os.environ.get("ABULATOR_LLAMA_CPP", "")) if os.environ.get("ABULATOR_LLAMA_CPP") else None,
+        lambda: Path(path) if path else None,
+        lambda: Path(os.environ["ABULATOR_LLAMA_CPP"]) if os.environ.get("ABULATOR_LLAMA_CPP") else None,
         # The vendored checkout is read only when it is the finished, unchanged build the manifest pins: a fetch
         # that stopped before the build, a checkout moved off the pin or edited, or a build since removed would run
         # programs that are not the pinned engine (issue #778).
-        VENDORED_LLAMA_CPP if _vendored_llama_cpp_ready() else None,
-        Path("llama.cpp"),
+        lambda: VENDORED_LLAMA_CPP if _vendored_llama_cpp_ready() else None,
+        lambda: Path("llama.cpp"),
     ]
-    for candidate in candidates:
+    for make in candidates:
+        candidate = make()
         if candidate and (candidate / "convert_hf_to_gguf.py").exists():
             return candidate
     raise RuntimeError(

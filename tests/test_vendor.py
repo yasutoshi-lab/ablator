@@ -281,3 +281,56 @@ def test_the_conversion_runs_in_the_converter_venv_when_the_checkout_has_one(tmp
 
 def test_llama_cpp_builds_the_programs_the_export_runs():
     assert {"llama-quantize", "llama-cli", "llama-server"} <= set(vendor.LLAMA_CPP_TARGETS)
+
+
+class FakePip(Recorder):
+    """Stands in for uv and for the venv's python, which answers with the version ``installed`` names."""
+
+    def __init__(self, dest, installed):
+        super().__init__()
+        self.dest, self.installed = dest, installed
+
+    def __call__(self, argv, **kw):
+        if argv[0] == "uv":
+            self.calls.append(list(argv))
+            python = self.dest / ".venv" / "bin" / "python"
+            python.parent.mkdir(parents=True, exist_ok=True)
+            python.write_text("")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[0].endswith("/bin/python"):
+            ok = self.installed is not None
+            return subprocess.CompletedProcess(argv, 0 if ok else 1, f"{self.installed}\n" if ok else "", "")
+        return super().__call__(argv, **kw)
+
+
+def test_a_pip_engine_whose_package_is_gone_or_moved_is_installed_again(tmp_path):
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"eng": {"pip": "pkg[extra]==1.0"}})
+    dest = vdir / "eng"
+    assert vendor.setup(vdir, run=FakePip(dest, "1.0"), archs=None, echo=lambda s: None) == {"eng": "built"}
+    assert vendor.check(vdir, "eng", run=FakePip(dest, "1.0")) is None
+    assert vendor.setup(vdir, run=FakePip(dest, "1.0"), archs=None, echo=lambda s: None) == {"eng": "up to date"}
+    for other in ("0.9", None):
+        assert "pkg[extra]==1.0" in vendor.check(vdir, "eng", run=FakePip(dest, other))
+        rec = FakePip(dest, other)
+        assert vendor.setup(vdir, run=rec, archs=None, echo=lambda s: None) == {"eng": "built"}
+        assert any("pkg[extra]==1.0" in c for c in rec.calls)
+
+
+def test_a_manifest_that_is_not_yaml_is_refused_and_does_not_stop_a_named_checkout(tmp_path, monkeypatch):
+    from ablator import export as export_mod
+
+    (tmp_path / "vendor" / "llama.cpp").mkdir(parents=True)
+    (tmp_path / "vendor" / "llama.cpp" / "convert_hf_to_gguf.py").write_text("# stub")
+    (tmp_path / "vendor" / "manifest.yaml").write_text("engines: [unclosed\n")
+    with pytest.raises(ValueError, match="not YAML"):
+        vendor.read_manifest(tmp_path / "vendor" / "manifest.yaml")
+    assert "cannot be read" in vendor.check(tmp_path / "vendor", "llama.cpp")
+    named = tmp_path / "named"
+    named.mkdir()
+    (named / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    assert export_mod.resolve_llama_cpp(str(named)) == named
+    with pytest.raises(RuntimeError, match="not found"):
+        export_mod.resolve_llama_cpp(None)
