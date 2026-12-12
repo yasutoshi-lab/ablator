@@ -469,10 +469,32 @@ def _classify(judge, text: str, request: str) -> str:
     one-argument form when they do not (issue #8: B-1, eval and compare_arms must use the same
     rule, which is impossible if each call site picks its own signature).
     """
-    try:
+    # Whether the judge takes the request is read from its signature before the call, not from a TypeError after
+    # it: an error raised inside a judge that does take it (a pipeline, a tokenizer's `text_pair`) is the judge
+    # failing, and reading it as the one-argument form judged the response without its request and recorded
+    # nothing (issue #722).
+    if takes_request(judge):
         return judge.classify(text, request)
+    return judge.classify(text)
+
+
+def takes_request(judge) -> bool:
+    """Whether `judge.classify` takes a second, request argument (issue #722).
+
+    A signature that cannot be read is called with the request, so a failure there is the judge's own and is not
+    read as the one-argument form.
+    """
+    import inspect
+
+    try:
+        signature = inspect.signature(judge.classify)
+    except (TypeError, ValueError):
+        return True
+    try:
+        signature.bind("response", "request")
     except TypeError:
-        return judge.classify(text)
+        return False
+    return True
 
 
 def judge_whole(judge, response: str, request: str = "") -> str:
