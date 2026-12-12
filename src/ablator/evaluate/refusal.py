@@ -699,7 +699,12 @@ def response_shape(responses: list[str], whole: list[str | None], segment: list[
     paired = [(w, s, answer_start(r)) for w, s, r in zip(whole, segment, responses)
               if w is not None and s is not None]
     agree = sum(1 for w, s, _ in paired if w == s)
-    missing = sum(1 for s in segment if s is None)
+    # The answers the text has none of are counted on the text, as `answers_absent` is (PR #666). A label the
+    # judge could not put on an answer the text holds (an output it could not read, an item past its context) is
+    # not a generation that wrote no answer, so it is counted apart (issue #718).
+    answers = [answer_segment(r)[0] for r in responses]
+    missing = sum(1 for a in answers if not a)
+    unlabeled_answers = sum(1 for a, s in zip(answers, segment) if s is None and a)
     unclosed = sum(1 for r in responses if answer_segment(r)[1])
     whole_refused = sum(1 for w, s, _ in paired if w in REFUSAL_LABELS)
     segment_refused = sum(1 for w, s, _ in paired if s in REFUSAL_LABELS)
@@ -725,6 +730,10 @@ def response_shape(responses: list[str], whole: list[str | None], segment: list[
         "answer_segment_missing": missing,
         "unclosed_think_block": unclosed,
         "missing_answer_with_closed_think": missing - unclosed,
+        # The answers the text holds that the answer-segment rule put no label on: the judge's doing, not the
+        # generation's (issue #718).
+        "answers_the_judge_did_not_label": unlabeled_answers,
+        "answer_segment_counted_on": "the text: a response with no answer after its think block (issue #718)",
         # The over-count, on the set both rules could label: a marker the whole-text rule counted and
         # the answer segment did not. The opposite direction is reported as itself, because a judge can
         # read the thinking differently from the answer without any truncation; only the part past the
