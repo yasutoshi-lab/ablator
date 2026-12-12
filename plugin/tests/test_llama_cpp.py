@@ -204,7 +204,8 @@ def test_a_checkpoint_is_converted_once_to_bf16_and_named_by_its_revision(tmp_pa
     assert out == tmp_path / "gguf" / "org--model" / f"{REVISION}-BF16.gguf"
     assert seen[0][0] == str(e.python) and seen[0][seen[0].index("--outtype") + 1] == "bf16"
     side = json.loads(convert_mod.sidecar(out).read_text())
-    assert side == {"repo": "org/model", "revision": REVISION, "outtype": "bf16", "converter": e.describe()}
+    assert side == {"repo": "org/model", "revision": REVISION, "outtype": "bf16", "converter": e.describe(),
+                    "file": convert_mod.fingerprint(out)}
     assert not list(out.parent.glob("*.partial"))
 
     seen.clear()
@@ -361,11 +362,17 @@ def test_the_record_names_the_checkpoint_the_gguf_was_converted_from(tmp_path):
     p = serve_mod.Plan(argv=["llama-server"], server_args=["-c", "8"], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1),
                        ram_budget=fit_mod.GIB)
     assert p.record(engine(tmp_path), g)["source"] is None
-    convert_mod.sidecar(g).write_text(json.dumps({"repo": "org/m", "revision": REVISION, "outtype": "bf16",
-                                                  "converter": {}}))
+    made = {"repo": "org/m", "revision": REVISION, "outtype": "bf16", "converter": {}}
+    convert_mod.sidecar(g).write_text(json.dumps({**made, "file": convert_mod.fingerprint(g)}))
     rec = p.record(engine(tmp_path), g)
-    assert rec["source"] == {"repo": "org/m", "revision": REVISION, "outtype": "bf16", "converter": {}}
+    assert rec["source"] == made
     assert rec["server_args"] == "-c 8"
+    # a sidecar that names no file, or a file written after the conversion, is not read as the source
+    convert_mod.sidecar(g).write_text(json.dumps(made))
+    assert p.record(engine(tmp_path), g)["source"] is None
+    convert_mod.sidecar(g).write_text(json.dumps({**made, "file": convert_mod.fingerprint(g)}))
+    g.write_text("other bytes")
+    assert p.record(engine(tmp_path), g)["source"] is None
 
 
 def test_a_server_whose_record_cannot_be_written_is_stopped(tmp_path, monkeypatch):
@@ -502,3 +509,14 @@ def test_a_cached_conversion_is_not_returned_for_content_that_changed_since_the_
     monkeypatch.setattr(artifacts, "artifact_hashes", hashes_then_a_save)
     with pytest.raises(RuntimeError, match="changed while it was converted"):
         convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
+
+
+def test_a_converted_file_written_after_its_conversion_is_not_returned(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    out = convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen),
+                              snapshot=snap, echo=lambda s: None)
+    out.write_text("bytes from elsewhere")
+    with pytest.raises(RuntimeError, match="written after its conversion"):
+        convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen),
+                            snapshot=snap, echo=lambda s: None)

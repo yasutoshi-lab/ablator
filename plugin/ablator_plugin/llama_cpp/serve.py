@@ -40,9 +40,10 @@ class Plan:
     def record(self, engine: LlamaCpp, gguf: Path, proc=None) -> dict:
         """What a run names the server by (`ablator agentic --server-record` reads it; ``source`` is the checkpoint
         the GGUF's sidecar names it was converted from, or None for a GGUF converted elsewhere)."""
-        from .convert import read_source
+        from .convert import verified_source
 
-        made_from = read_source(gguf) or {}
+        # only a file the conversion wrote, unchanged since, is read as converted from the sidecar's checkpoint
+        made_from = verified_source(gguf) or {}
         source = ({key: made_from.get(key) for key in ("repo", "revision", "outtype", "converter")}
                   if made_from else None)
         # The process the server runs as, named by its pid and the clock tick it started at, so a run can tell this

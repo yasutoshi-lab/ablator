@@ -30,6 +30,24 @@ def sidecar(gguf: Path) -> Path:
     return gguf.with_suffix(".json")
 
 
+def fingerprint(gguf: Path) -> dict | None:
+    """The file as the filesystem names it: its size, its inode and the time it was last written. A file written or
+    replaced after its conversion has another, so the sidecar's source is not read for it (review round 12)."""
+    try:
+        st = Path(gguf).stat()
+    except OSError:
+        return None
+    return {"size": st.st_size, "inode": st.st_ino, "device": st.st_dev, "mtime_ns": st.st_mtime_ns}
+
+
+def verified_source(gguf: Path) -> dict | None:
+    """The sidecar's source when the file is still the one the conversion wrote, else None."""
+    made_from = read_source(gguf)
+    if not made_from or made_from.get("file") is None or made_from.get("file") != fingerprint(gguf):
+        return None
+    return made_from
+
+
 def read_source(gguf: Path) -> dict | None:
     """The repository, revision and converter a GGUF was made from, as its sidecar names them."""
     try:
@@ -90,7 +108,9 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         fcntl.flock(lock, fcntl.LOCK_EX)
         if out.exists():
             have = read_source(out)
-            if have == want:
+            if have is not None and {k: v for k, v in have.items() if k != "file"} == want:
+                if have.get("file") != fingerprint(out):
+                    raise RuntimeError(f"{out} was written after its conversion; remove it to convert again")
                 if check is not None:
                     check(out)  # the content read before the lock is still the content (review round 6)
                 echo(f"{out}: already converted")
@@ -115,4 +135,10 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         # The sidecar is written before the file takes its name, so a GGUF under its final name always has one.
         sidecar(out).write_text(json.dumps(want, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         partial.rename(out)
+        # The sidecar then names the file it describes, so a file written or replaced after it is not read as the
+        # conversion (review round 12).
+        named = sidecar(out).with_name(sidecar(out).name + ".partial")
+        named.write_text(json.dumps({**want, "file": fingerprint(out)}, indent=2, sort_keys=True) + "\n",
+                         encoding="utf-8")
+        named.rename(sidecar(out))
         return out
