@@ -192,8 +192,12 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
           ram_budget: int | None, log: Path, host: str = "127.0.0.1", port: int = 8000,
           unit: str | None = "ablator-strata-server", run: Callable = subprocess.run,
           popen: Callable = subprocess.Popen, sleep: Callable = time.sleep,
-          is_free: Callable = llama_serve.port_free, lock_dir: Path | None = None, echo: Callable = print):
-    """Make the Python environment and the tokenizer, then start the server and wait for it."""
+          is_free: Callable = llama_serve.port_free, lock_dir: Path | None = None, echo: Callable = print,
+          chosen: tuple[dict | None, dict | None] | None = None):
+    """Make the Python environment and the tokenizer, then start the server and wait for it.
+
+    ``chosen`` is the GGUF's verified source and fingerprint as read when its tokenizer was chosen (from the source
+    the sidecar names); the server is recorded only if the file is still that one once it has loaded."""
     from ..llama_cpp.convert import fingerprint, verified_source
 
     # the server runs in the clone's terminal/ folder, so every path it is handed is absolute
@@ -216,8 +220,8 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
             raise RuntimeError(f"{host}:{port} is already taken; stop the server there or pick another --port")
         p = plan(engine, py, gguf, tok, alias=alias, ctx=ctx, slots=slots, host=host, port=port,
                  ram_budget=ram_budget, unit=unit, workdir=engine.root / "serve", tok_digest=tok_digest)
-        p.loaded_source = verified_source(gguf)
-        loaded_file = fingerprint(gguf)
+        # read before anything else when the caller chose the tokenizer by them, so a file replaced since is caught
+        p.loaded_source, loaded_file = chosen if chosen is not None else (verified_source(gguf), fingerprint(gguf))
         echo(f"starting Strata's server: {shlex.join(p.argv)}")
         proc = start(p, cwd=terminal(engine), log=log, popen=popen, sleep=sleep)
         if proc is None:

@@ -166,12 +166,17 @@ def _serve(args) -> int:
     gguf = Path(args.gguf).resolve()
     if not gguf.is_file():
         raise RuntimeError(f"{gguf} is not a file")
+    from ..llama_cpp.convert import fingerprint, verified_source
+
+    # the file as it was when its source chose the tokenizer: the server is recorded only if it loaded that file
+    chosen = (verified_source(gguf), fingerprint(gguf))
     hf_dir = tokenizer_dir(args, gguf)
     proc, plan = serve_mod.serve(engine, gguf, hf_dir, alias=args.alias or gguf.stem, ctx=args.ctx,
                                  slots=args.parallel,
                                  ram_budget=None if args.no_ram_cap else int(args.ram_gib * GIB),
                                  log=Path(args.log or f"logs/strata-server-{args.port}.log"), host=args.host,
-                                 port=args.port, unit=None if args.no_ram_cap else f"ablator-strata-server-{args.port}")
+                                 port=args.port, unit=None if args.no_ram_cap else f"ablator-strata-server-{args.port}",
+                                 chosen=chosen)
     if args.record_file:
         record = Path(args.record_file)
         try:

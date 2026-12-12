@@ -313,3 +313,23 @@ def test_a_tokenizer_written_while_it_was_converted_is_refused(made, hf):
     # unchanged, the conversion and the digest it names are of the same files
     out, digest = serve_mod.tokenizer(made, py, hf, run=inner)
     assert digest == serve_mod.tokenizer_digest(hf) and (out / "vocab.json").is_file()
+
+
+def test_a_gguf_replaced_after_its_tokenizer_was_chosen_is_refused(made, hf, tmp_path):
+    from ablator_plugin.llama_cpp.convert import fingerprint, verified_source
+
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    chosen = (verified_source(gguf), fingerprint(gguf))
+    gguf.write_bytes(b"GGUF-of-another-checkpoint")   # replaced between choosing the tokenizer and the start
+    servers = []
+
+    def popen(argv, **kw):
+        servers.append(FakeServer(argv, **kw))
+        return servers[-1]
+
+    with pytest.raises(RuntimeError, match="changed while"):
+        serve_mod.serve(made, gguf, hf, alias="b", ctx=8, slots=1, ram_budget=None, log=tmp_path / "log", unit=None,
+                        run=fake_run([]), popen=popen, sleep=lambda s: None, is_free=lambda h, p: True,
+                        lock_dir=tmp_path, echo=lambda s: None, chosen=chosen)
+    assert servers[0].code == -15
