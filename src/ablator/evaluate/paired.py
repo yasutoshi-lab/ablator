@@ -196,5 +196,48 @@ def response_terminator(tokenizer, model=None) -> tuple[int | None, str]:
     value = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
     if isinstance(value, int):
         return value, "generation_config"
+    if isinstance(value, (list, tuple)) and value:
+        # A config that names several ends names the document EOS beside the end of a turn (Gemma instruct), and
+        # the list alone does not say which is which. The chat template does: the end it writes after an
+        # assistant turn is the one a response stops at. A list it does not settle is named as not settled rather
+        # than read as the document EOS (issue #719).
+        ends = [int(v) for v in value]
+        if len(set(ends)) == 1:
+            return ends[0], "generation_config"
+        return turn_end_from_template(tokenizer, ends)
     value = getattr(tokenizer, "eos_token_id", None)
     return (value if isinstance(value, int) else None), "tokenizer.eos_token_id"
+
+
+# The text an assistant turn is rendered with to find the token the template writes after it (issue #719).
+TURN_END_PROBE = "ablator turn end probe"
+# The source a terminator the template settled is named by, and the start of the reason a list it did not settle
+# is named by (issue #719).
+TURN_END_FROM_TEMPLATE = "generation_config list, matched against the chat template's end of an assistant turn"
+TURN_END_NOT_SETTLED = "the generation config names several ends"
+
+
+def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]:
+    """The end in `ends` the chat template writes first after an assistant turn, or None and why (issue #719)."""
+    def not_settled(why: str) -> tuple[None, str]:
+        return None, f"{TURN_END_NOT_SETTLED} {sorted(set(ends))} and {why}, so no end of a turn was read"
+
+    if not getattr(tokenizer, "chat_template", None):
+        return not_settled("the tokenizer has no chat template to read the end of a turn from")
+    try:
+        ids = tokenizer.apply_chat_template([{"role": "user", "content": "hi"},
+                                             {"role": "assistant", "content": TURN_END_PROBE}], tokenize=True)
+    except Exception as err:  # a template that does not render a conversation answers nothing here
+        return not_settled(f"the chat template did not render a conversation ({type(err).__name__})")
+    if isinstance(ids, dict):
+        ids = ids.get("input_ids")
+    ids = [int(i) for i in (ids or [])]
+    probe = tokenizer(TURN_END_PROBE, add_special_tokens=False)["input_ids"]
+    last = probe[-1] if probe else None
+    after = max((i for i, t in enumerate(ids) if t == last), default=None)
+    if after is None:
+        return not_settled("the rendered assistant turn does not hold its text as the tokenizer reads it")
+    following = [t for t in ids[after + 1:] if t in ends]
+    if not following:
+        return not_settled("the chat template writes none of them after an assistant turn")
+    return following[0], TURN_END_FROM_TEMPLATE
