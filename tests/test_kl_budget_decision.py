@@ -59,7 +59,7 @@ def read_eval_decision_script() -> str:
     return re.search(r"<<'PY'\n(.*?)\nPY\n", body, re.S).group(1)
 
 
-@pytest.mark.parametrize("kl,code", [(0.9, 1), (0.05, 0)])
+@pytest.mark.parametrize("kl,code", [(0.9, 10), (0.05, 0)])
 def test_run_sh_stops_on_an_edit_over_its_kl_budget(tmp_path, kl, code):
     run = run_dir(tmp_path, kl)
     proc = subprocess.run([sys.executable, "-", str(run)], input=read_eval_decision_script(), text=True,
