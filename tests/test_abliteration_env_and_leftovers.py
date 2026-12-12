@@ -11,6 +11,13 @@ import pytest
 from ablator import compare
 
 
+# The stand-ins read the output dir with the standard library alone: the venv interpreter the tests link is the
+# test's own Python outside its venv, which has no third-party package on its path (PR #771 CI).
+READ_OUT = ("import os, sys\n"
+            "out = next(line.split(':', 1)[1].strip() for line in open(sys.argv[1]) "
+            "if line.startswith('output_dir:'))\n")
+
+
 def _clone(tmp_path: Path, body: str) -> Path:
     clone = tmp_path / "abliteration"
     clone.mkdir()
@@ -29,16 +36,13 @@ def test_an_earlier_runs_artifacts_stop_the_run_before_the_tool(tmp_path):
 
 
 def test_a_tool_that_writes_nothing_is_not_read_as_a_result(tmp_path):
-    clone = _clone(tmp_path, "import os, sys, yaml\n"
-                             "os.makedirs(yaml.safe_load(open(sys.argv[1]))['output_dir'], exist_ok=True)\n")
+    clone = _clone(tmp_path, READ_OUT + "os.makedirs(out, exist_ok=True)\n")
     with pytest.raises(RuntimeError, match="abliteration tool failed"):
         compare.run_tool_abliteration_orion("m/x", clone, ["h"], ["b"], tmp_path / "run", device="cpu")
 
 
 def test_the_tool_runs_on_the_clones_venv(tmp_path):
-    clone = _clone(tmp_path, "import os, sys, yaml\n"
-                             "out = yaml.safe_load(open(sys.argv[1]))['output_dir']\n"
-                             "os.makedirs(out, exist_ok=True)\n"
+    clone = _clone(tmp_path, READ_OUT + "os.makedirs(out, exist_ok=True)\n"
                              "open(os.path.join(out, 'ran_on.txt'), 'w').write(sys.executable)\n")
     venv_python = clone / ".venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
@@ -72,9 +76,7 @@ def test_the_row_records_the_interpreter(tmp_path, monkeypatch):
 
 def test_a_relative_clone_path_names_an_interpreter_the_tool_can_start(tmp_path, monkeypatch):
     """PR #771 review round 1: the tool runs with the clone as its working directory."""
-    clone = _clone(tmp_path, "import os, sys, yaml\n"
-                             "out = yaml.safe_load(open(sys.argv[1]))['output_dir']\n"
-                             "os.makedirs(out, exist_ok=True)\n"
+    clone = _clone(tmp_path, READ_OUT + "os.makedirs(out, exist_ok=True)\n"
                              "open(os.path.join(out, 'ran_on.txt'), 'w').write(sys.executable)\n")
     venv_python = clone / ".venv" / "bin" / "python"
     venv_python.parent.mkdir(parents=True)
