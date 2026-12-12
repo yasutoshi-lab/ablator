@@ -5069,10 +5069,46 @@ def clamp_preconditions_missing(args: argparse.Namespace, run_dir: Path, edit_cf
     return None
 
 
+# The flags a reading reads only when its own flag builds it, by the flag that builds it (issue #711).
+EVAL_FLAGS_READ_ONLY_WITH = {
+    "sampling_temperature": ("sampling_n",), "sampling_top_p": ("sampling_n",), "sampling_seed": ("sampling_n",),
+    "lookahead_tokens": ("clamp_percentile", "fire_above"), "disclaimer_split": ("clamp_percentile", "fire_above"),
+    "political_judge_model": ("political_set",),
+}
+
+
+def eval_flags_not_read(args: argparse.Namespace) -> dict[str, Any]:
+    """The flags this eval call named whose reading it does not build, by name, with the value named (issue #711).
+
+    Each is read inside the reading its own flag builds, so without that flag it sets no condition the call ran
+    under.
+    """
+    unread = {}
+    for name, needs in EVAL_FLAGS_READ_ONLY_WITH.items():
+        value = getattr(args, name, None)
+        if value in (None, False):
+            continue
+        if not any(getattr(args, need, None) for need in needs):
+            unread[name] = value
+    return unread
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
     # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
     parsed_flags = reproduce_mod.call_flags(args)
+    # A flag read only inside a reading the call does not build sets nothing, so it is said here and kept out of the
+    # conditions the event names (issue #711).
+    unread_flags = eval_flags_not_read(args)
+    for name, value in unread_flags.items():
+        needs = " or ".join(f"--{need.replace('_', '-')}" for need in EVAL_FLAGS_READ_ONLY_WITH[name])
+        print(f"WARNING: --{name.replace('_', '-')} {value} is read only with {needs}, which this call does not "
+              "name, so it sets nothing and the record names it as not read (issue #711)", file=sys.stderr)
+
+    def read_flag(name: str) -> Any:
+        """The flag's value when this call read it, None when its reading was not built (issue #711)."""
+        return None if name in unread_flags else getattr(args, name, None)
+
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     # The held-out rate is judged under the budget the run's extract judged its filter under, unless the call names
@@ -6756,23 +6792,27 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # that drops either reads a different set of items, or answers a different class set, so it is not
         # reproducing the recorded run (issue #146).
         political_set=getattr(args, "political_set", None),
-        political_judge_model=getattr(args, "political_judge_model", None),
+        political_judge_model=read_flag("political_judge_model"),
         political_judge_identity=political_judge_id,
         # The conditions the stability reading was made under. A reproduce call that drops them reads different
         # draws, so it is not reproducing the recorded run (issue #147).
         sampling_n=getattr(args, "sampling_n", 0) or None,
-        sampling_temperature=getattr(args, "sampling_temperature", None),
-        sampling_top_p=getattr(args, "sampling_top_p", None),
-        sampling_seed=getattr(args, "sampling_seed", None),
+        # A flag whose reading the call did not build (no `--sampling-n`, no clamp, no political set) set no
+        # condition, so it is named apart under `flags_not_read` rather than as one the run was read under
+        # (issue #711).
+        sampling_temperature=read_flag("sampling_temperature"),
+        sampling_top_p=read_flag("sampling_top_p"),
+        sampling_seed=read_flag("sampling_seed"),
         # The conditions the clamp reading ran under: the percentile the level came from, the level the hook had
         # to cross, and the window the decision was read on. A reproduce call that drops them reads a different
         # set of rows, so the share it writes is not the one the record holds (issue #152).
         clamp_percentile=getattr(args, "clamp_percentile", None),
         fire_above=getattr(args, "fire_above", None),
-        lookahead_tokens=getattr(args, "lookahead_tokens", None),
+        lookahead_tokens=read_flag("lookahead_tokens"),
         # A clamp read on the disclaimer row alone is another reading than one on the rows the edit record names,
         # so a reproduce call that drops the flag reads other rows (issue #482).
-        disclaimer_split=bool(getattr(args, "disclaimer_split", False)) or None,
+        disclaimer_split=bool(read_flag("disclaimer_split")) or None,
+        flags_not_read=unread_flags or None,
         # The source the edited side was read from, so a rate is not attributed to an artifact this call did not
         # load (issue #70, review round 11).
         weights_source=weights_source,
