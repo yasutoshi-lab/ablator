@@ -62,7 +62,11 @@ def test_an_edit_with_no_trial_inside_the_gates_is_not_saved(tiny_model_and_toke
     run_dir = tmp_path / "run"
     common = _extract(tiny_model_and_tokenizer, run_dir)
     assert _edit(common, "--degeneration-gate", "0.9", "--overrefusal-gate", "-1") == 4
-    assert "REFUSED" in capsys.readouterr().err
+    captured = capsys.readouterr()
+    assert "REFUSED" in captured.err
+    # The output does not call the refused fallback applied (PR #740 review round 2).
+    assert "edit applied" not in captured.out and "edit chosen but not saved" in captured.out
+    assert "the applied edit is the best infeasible trial" not in captured.out
     assert not (run_dir / "artifacts").exists()
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     assert "edit" not in manifest
@@ -112,3 +116,26 @@ def test_a_rank_search_whose_planned_comparisons_rule_the_gate_out_stops_before_
     with pytest.raises(ValueError, match="issue #674"):
         search.run_rank_search(torch.eye(4, 8), None, max_rank=4, iterations=2)
     assert evaluated == []
+
+
+def test_a_gate_the_search_finds_unreachable_ends_the_edit_as_a_refusal(monkeypatch):
+    """A rank or shape search finds the gate unreachable at the comparisons it plans; the edit command turns that one
+    error into the refusal the check at the caller's count makes, and leaves any other error as it is (PR #740
+    review round 2)."""
+    from ablator.edit.search import GateUnreachable
+
+    def unreachable(args):
+        raise GateUnreachable("the degeneration gate 0.1 cannot be passed (issue #674)")
+
+    monkeypatch.setattr(cli, "cmd_edit", unreachable)
+    args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "r"])
+    assert args.fn is cli.cmd_edit_refusing_unreachable_gates
+    with pytest.raises(SystemExit, match="issue #674"):
+        args.fn(args)
+
+    def other(args):
+        raise ValueError("another error")
+
+    monkeypatch.setattr(cli, "cmd_edit", other)
+    with pytest.raises(ValueError, match="another error"):
+        args.fn(args)

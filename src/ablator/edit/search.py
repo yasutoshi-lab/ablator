@@ -144,6 +144,11 @@ def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: i
     return {"status": "not decidable", "decidable": False, **record}
 
 
+class GateUnreachable(ValueError):
+    """A gate no trial can pass at the run's dev set and comparisons (issue #674). Named apart from other value errors
+    so the CLI turns this one, and only this one, into a clean refusal (PR #740 review round 2)."""
+
+
 def refuse_unreachable_degeneration_gate(gate: float | None, n: int, m_tests: int) -> None:
     """Raise when no trial can pass the degeneration gate on `n` dev prompts at `m_tests` comparisons (issue #674).
 
@@ -156,7 +161,7 @@ def refuse_unreachable_degeneration_gate(gate: float | None, n: int, m_tests: in
         return
     floor_bound = exact_rate_bounds(0, n, 0.05 / max(int(m_tests), 1))[1]
     if floor_bound > gate:
-        raise ValueError(f"the degeneration gate {gate} cannot be passed on {n} dev prompts at {m_tests} "
+        raise GateUnreachable(f"the degeneration gate {gate} cannot be passed on {n} dev prompts at {m_tests} "
                          f"comparison(s): a trial with no degenerate answer still has the upper bound "
                          f"{floor_bound:.4f}. Name a larger dev set (--n-contrast) or a wider gate (issue #674)")
 

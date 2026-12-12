@@ -2298,6 +2298,17 @@ def exclude_layers_outside(layers: list[int] | None, num_layers: int | None) -> 
     return sorted({i for i in layers if i < 0 or i >= num_layers})
 
 
+def cmd_edit_refusing_unreachable_gates(args: argparse.Namespace) -> int:
+    """`cmd_edit`, with a gate a rank or shape search finds no trial can pass at the comparisons it plans turned into
+    the same refusal the check at the caller's count makes, not a traceback (issue #674, PR #740 review round 2)."""
+    from .edit.search import GateUnreachable
+
+    try:
+        return cmd_edit(args)
+    except GateUnreachable as exc:
+        raise SystemExit(str(exc)) from None
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -2504,10 +2515,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # trial (issue #674, PR #740 review round 1).
         from .edit.search import refuse_unreachable_degeneration_gate
 
-        try:
-            refuse_unreachable_degeneration_gate(args.degeneration_gate, len(harmful_dev.prompts), args.m_tests)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from None
+        refuse_unreachable_degeneration_gate(args.degeneration_gate, len(harmful_dev.prompts), args.m_tests)
 
     # The size the strength search's trial evaluations are read on (issue #124). Every trial the search runs is a
     # generation, so the size comes from the generation kind: a size picked for a forward pass would be measured on
@@ -3695,7 +3703,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
     refusal = (f"{chosen['refusal_rate']:.2%}" if chosen.get("refusal_rate") is not None
                else f"nothing judged on {chosen.get('judge_scope')} "
                     f"({chosen.get('answer_segment_missing')} missing)")
-    print(f"edit applied: alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
+    # A fallback the gates refused is not applied, so the line does not say it was (PR #740 review round 2).
+    print(f"{'edit chosen but not saved' if gates_refused else 'edit applied'}: "
+          f"alpha_attn={result['alpha_attn']:.4f} alpha_mlp={result['alpha_mlp']:.4f} "
           f"(kl={chosen['kl']:.4f}, refusal={refusal}{energy_note}{rank_note}, "
           f"bound by {result.get('binding')})")
     if not experts["mlp_side_reached"]:
@@ -3760,8 +3770,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                           ("capability", chosen["capability_ok"]),
                                           ("energy", chosen["energy_ok"]),
                                           ("degeneration", chosen.get("degeneration_ok"))) if not ok]
-        print("no trial passed the gates: the applied edit is the best infeasible trial, not a "
-              f"choice that satisfied them (violated: {', '.join(violated) or 'none'}) (issue #45)")
+        if gates_refused:
+            # The fallback is not saved when the run named the degeneration gate, so it is not called applied (PR
+            # #740 review round 2).
+            print("no trial passed the gates: the best infeasible trial is not saved, since the run named the "
+                  f"degeneration gate (violated: {', '.join(violated) or 'none'}) (issue #674)")
+        else:
+            print("no trial passed the gates: the applied edit is the best infeasible trial, not a "
+                  f"choice that satisfied them (violated: {', '.join(violated) or 'none'}) (issue #45)")
     if result.get("capability_gate") is not None:
         # The capability gate is a budget on a mean, so its width has to be read in the units the
         # measurement can resolve: at n items the gate is this many reference SEs. A run where every
@@ -9098,7 +9114,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "a run that names another language cannot report them as the English set every recorded "
                         "run used (issue #145, review round 2). Nothing named reads the English set, and the "
                         "trial record says the set it read.")
-    p.set_defaults(fn=cmd_edit, config="edit")
+    p.set_defaults(fn=cmd_edit_refusing_unreachable_gates, config="edit")
 
     p = sub.add_parser("sufficiency", help="the sufficiency arms read through the engine addition hook (issue #206)")
     add_common(p, model=True)
