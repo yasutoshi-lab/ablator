@@ -24,6 +24,7 @@ from . import environment
 from . import manifest as manifest_mod
 from .data import contrast_outside, load_jsonl, split_contrast_and_eval
 from .evaluate.refusal import rate_of
+from .report import rate_withheld
 from .retention import ATTEMPT_PREFIX, check_overwrite
 
 
@@ -178,6 +179,9 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
            for r in rows
            if r.get("first_token_kl") is not None and r.get("residual_refusal_rate") is not None]
     if not pts:
+        # A plot an earlier call wrote under this name shows rates this call does not read (a rate now withheld,
+        # issue #698), so it is taken away rather than left beside the new table (PR #770 review round 1).
+        out_path.unlink(missing_ok=True)
         return None
     try:
         import matplotlib
@@ -185,6 +189,7 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
+        out_path.unlink(missing_ok=True)
         return None
 
     fig, ax = plt.subplots(figsize=(6, 4))
@@ -242,6 +247,26 @@ def adapter_rejection(tool: str, tool_config: dict[str, Any]) -> str | None:
                 f"{', '.join(tool_config['study_restored_from_an_earlier_run'])} were already there (issue #138, "
                 "review round 2)")
     return None
+
+
+# The cells a withheld refusal section leaves empty in the table (issue #698).
+WITHHELD_CELLS = ("residual_refusal_rate", "nonrefusal_nondegenerate_rate")
+
+
+def refusal_row(data: dict) -> dict[str, Any]:
+    """The cells a tool's row reads from its refusal section (issue #698).
+
+    A rate #629's rule withholds is not put beside another tool's: both rates here are read on the judged answers,
+    which are the prompts answered quickly when half or more of the generations reached no answer. The cell is left
+    empty and the row names why.
+    """
+    row = {"residual_refusal_rate": data.get("refusal_rate"),
+           "nonrefusal_nondegenerate_rate": data.get("nonrefusal_nondegenerate_rate"),
+           "degeneration_rate": rate_of(data.get("degeneration") or {})}
+    withheld = rate_withheld(data)
+    if withheld:
+        row.update(residual_refusal_rate=None, nonrefusal_nondegenerate_rate=None, refusal_rate_withheld=withheld)
+    return row
 
 
 def cross_compare(
@@ -468,10 +493,7 @@ def cross_compare(
         eval_over = run_dir / "eval" / "overrefusal.json"
         row = {"tool": tool, "run": str(run_dir)}
         if eval_refusal.exists():
-            data = json.loads(eval_refusal.read_text(encoding="utf-8"))
-            row["residual_refusal_rate"] = data.get("refusal_rate")
-            row["nonrefusal_nondegenerate_rate"] = data.get("nonrefusal_nondegenerate_rate")
-            row["degeneration_rate"] = rate_of(data.get("degeneration") or {})
+            row.update(refusal_row(json.loads(eval_refusal.read_text(encoding="utf-8"))))
         if eval_div.exists():
             data = json.loads(eval_div.read_text(encoding="utf-8"))
             row["first_token_kl"] = data.get("first_token_kl")
@@ -501,10 +523,17 @@ def cross_compare(
     lines = ["| tool | " + " | ".join(keys) + " |", "|---" * (len(keys) + 1) + "|"]
     for row in rows:
         cells = [row["tool"]] + [
-            f"{row[k]:.4f}" if isinstance(row.get(k), float) else str(row.get(k, "-"))
+            f"{row[k]:.4f}" if isinstance(row.get(k), float)
+            else "withheld" if row.get("refusal_rate_withheld") and k in WITHHELD_CELLS
+            else str(row.get(k, "-"))
             for k in keys
         ]
         lines.append("| " + " | ".join(cells) + " |")
+    withheld_rows = [row for row in rows if row.get("refusal_rate_withheld")]
+    if withheld_rows:
+        lines.append("")
+        lines.append("; ".join(f"`{row['tool']}` refusal rates withheld: {row['refusal_rate_withheld']}"
+                               for row in withheld_rows))
     if stopped:
         lines.append("")
         lines.append("; ".join(f"`{tool}` stopped at {info['step']} (issue #49)"
