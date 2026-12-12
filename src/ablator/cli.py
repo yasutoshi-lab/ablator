@@ -2429,6 +2429,29 @@ def seed_trials_from_study(source: Path) -> list[dict]:
     return seeded
 
 
+def stored_direction_rows(spans: list | None, acquisition: dict | None) -> list | None:
+    """The `[start, end)` spans of the stored direction the edit's rows are, read through a fixed acquisition
+    (issue #716, PR #789 review round 1).
+
+    The spans count rows of the direction the edit read. An acquisition that took stored rows (`read` a list) puts
+    each index back on the stored row it took; one that read every row leaves them as they are. One that mixed rows
+    into a vector no stored row holds names none.
+    """
+    if spans is None or acquisition is None or acquisition.get("read") == "every row":
+        return spans
+    read = acquisition.get("read")
+    if not isinstance(read, list):
+        return None
+    indices = [int(read[i]) for start, end in spans for i in range(int(start), int(end)) if i < len(read)]
+    out: list[list[int]] = []
+    for i in indices:
+        if out and out[-1][1] == i:
+            out[-1][1] = i + 1
+        else:
+            out.append([i, i + 1])
+    return out
+
+
 def final_rows_by_layer(result: dict, searcher_rows: dict | None) -> dict | None:
     """The rows each layer of the final edit is projected against (issue #503).
 
@@ -3495,10 +3518,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "no statistics were put, so the arm picked no expert")
     router_record["statistics_base"] = statistics_base.get("router_scale_record")
     # The stored rows the arm read the direction on: the rows the stages projected (issue #716).
-    router_record["direction_rows"] = edit_direction_rows
+    read_rows = stored_direction_rows(edit_direction_rows, acquisition_record)
+    router_record["direction_rows"] = read_rows
     router_record["direction_rows_named_by"] = (
-        "the rows the stages projected, as [start, end) spans of the stored basis (issue #716)"
-        if edit_direction_rows is not None else "the direction as the call read it")
+        "the rows the stages projected, as [start, end) spans of the stored direction (issue #716)"
+        if read_rows is not None else
+        "the direction as the call read it" if edit_direction_rows is None else
+        "the acquisition mixed the stored rows into a vector no stored row holds, so no stored row is named "
+        "(issue #716)")
     router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
                                                   getattr(args, "router_strength_range", None))
 
@@ -3528,7 +3555,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # shape, dtype and hash, and a reconstruction reads them back from the file (issue #469).
     transplant_record = transplant_arm.keep_tensors(transplant_record, run_dir)
     # The stored rows the arm read the direction on: the rows the stages projected (issue #716).
-    transplant_record["direction_rows"] = edit_direction_rows
+    transplant_record["direction_rows"] = stored_direction_rows(edit_direction_rows, acquisition_record)
     transplant_record["classification_named_by"] = (
         f"the flag the run named ({args.transplant_classification})"
         if getattr(args, "transplant_classification", None) else "the run named no arm on the transplant")

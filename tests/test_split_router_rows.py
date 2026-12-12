@@ -47,3 +47,12 @@ def test_the_router_reads_the_rows_the_stages_projected(tiny_model_and_tokenizer
     assert torch.allclose(seen[0].float(), stack[:2].float())
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
     assert edit["router_arm"]["direction_rows"] == [[0, 1], [1, 2]]
+
+
+def test_the_rows_are_named_on_the_stored_direction_through_the_acquisition():
+    """PR #789 review round 1: a single-layer acquisition took a stored row, so row 0 of the edit is that row."""
+    assert cli.stored_direction_rows([[0, 1]], {"mode": "single_layer", "read": [5]}) == [[5, 6]]
+    assert cli.stored_direction_rows([[0, 2]], {"mode": "per_layer", "read": "every row"}) == [[0, 2]]
+    assert cli.stored_direction_rows([[0, 1]], {"mode": "interpolated", "read": "a mix"}) is None
+    assert cli.stored_direction_rows([[0, 1], [1, 2]], None) == [[0, 1], [1, 2]]
+    assert cli.stored_direction_rows(None, {"read": [3]}) is None
