@@ -339,6 +339,11 @@ def bias_omitted(model, segments: list[dict], modules: dict, kernel,
     return omitted
 
 
+# The task type PEFT reads from `adapter_config.json`, by the name of its `TaskType` member. PEFT refuses any other
+# spelling (`CausalLM` raised "Invalid task type"), so an adapter written with one could not be loaded (issue #675).
+PEFT_TASK_TYPE = "CAUSAL_LM"
+
+
 def write_adapter(pairs: dict[str, dict[str, Any]], out: Path, base: dict, config: dict) -> dict:
     """Write the adapter in PEFT's form and record what the pair could not represent (issue #149).
 

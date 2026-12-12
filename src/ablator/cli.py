@@ -36,7 +36,7 @@ from . import sufficiency
 from .evaluate import diagnostics as diagnostics_mod
 from .evaluate.noise import decision_floor, null_repeat_record, seed_record
 from .evaluate.paired import ensure_pad_token
-from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter
+from .adapter_export import apply_adapter, bias_omitted, fused_omitted, pairs_for_model, write_adapter, PEFT_TASK_TYPE
 from .base_reading import is_replay, resident_record
 from .generation_budget import PROBE_CAP_CEILING
 from .artifacts import (
@@ -7060,7 +7060,8 @@ def export_as_adapter(args: argparse.Namespace, run_dir: Path, manifest: dict) -
     # those parameters apart from the pairs it wrote, and the write is not read as reproducing an edit that
     # acted on them (issue #132, PR #167 review round 1).
     omitted = fused_omitted(model, segments, modules, kernel, excluded=excluded_layers)
-    record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": "CausalLM"})
+    # The task type is PEFT's member name, so `PeftModel.from_pretrained` reads the dir (issue #675).
+    record = write_adapter(pairs, out, loaded, {"peft_type": "LORA", "task_type": PEFT_TASK_TYPE})
     record["fused_not_written"] = omitted
     # A pair is a delta on the weight, so the biases the edit projected are not in the write either (issue #262).
     biases = bias_omitted(model, segments, modules, kernel, excluded=excluded_layers)
