@@ -65,6 +65,9 @@ def test_the_head_counts_are_read_under_each_family_s_key(tmp_path):
                  "new_decoder_architecture": True}) == (48, 8)
     assert read({"model_type": "falcon", "num_attention_heads": 71, "multi_query": True}) == (71, 1)
     assert read({"model_type": "mpt", "n_heads": 32}) == (32, 32)
+    # The original Falcon decoder is multi-query whatever KV count it also names (PR #762 review round 8).
+    assert read({"model_type": "falcon", "num_attention_heads": 48, "num_kv_heads": 8, "multi_query": True,
+                 "new_decoder_architecture": False}) == (48, 1)
     assert read({"model_type": "mpt", "n_heads": 24, "attn_config": {"kv_n_heads": 8}}) == (24, 8)
     assert read({"model_type": "chatglm", "num_attention_heads": 32, "multi_query_attention": True,
                  "multi_query_group_num": 2}) == (32, 2)

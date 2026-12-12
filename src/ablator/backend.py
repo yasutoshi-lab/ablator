@@ -408,7 +408,12 @@ def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any
     # Each family names the counts under its own key: GPT-2 and BLOOM `n_head`, MPT `n_heads`, Falcon `num_kv_heads`
     # or `n_head_kv`; a multi-query config holds one KV head (PR #762 review round 1).
     heads, heads_key = first(HEAD_KEYS)
-    kv, kv_key = first(KV_HEAD_KEYS)
+    if heads is not None and flag("multi_query") and not flag("new_decoder_architecture"):
+        # A multi-query decoder (Falcon's original one, GPT-BigCode) holds one KV head whatever KV count the config
+        # also names, so the flag is read first (PR #762 review round 8).
+        kv, kv_key = 1, "multi_query"
+    else:
+        kv, kv_key = first(KV_HEAD_KEYS)
     if kv is None:
         # MPT names a grouped-query KV count inside its attention block (PR #762 review round 2).
         for _where, block in config_blocks(config):
@@ -422,8 +427,6 @@ def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any
         groups, _ = first(("multi_query_group_num",))
         if groups is not None:
             kv, kv_key = groups, "multi_query_group_num"
-    if kv is None and heads is not None and (flag("multi_query") and not flag("new_decoder_architecture")):
-        kv, kv_key = 1, "multi_query"
     if kv is None:
         kv, kv_key = heads, heads_key
     return {"num_attention_heads": heads, "num_key_value_heads": kv,
