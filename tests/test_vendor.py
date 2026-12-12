@@ -195,18 +195,67 @@ def test_a_new_url_in_the_manifest_is_the_one_fetched_from(tmp_path):
     assert git(vdir / "eng", "remote", "get-url", "origin") == str(new)
 
 
-def test_the_export_reads_the_vendored_llama_cpp_once_it_is_built(tmp_path, monkeypatch):
+class FakeBuild(Recorder):
+    """Runs git for real; stands in for cmake and uv by leaving the files a build leaves."""
+
+    def __init__(self, dest):
+        super().__init__()
+        self.dest = dest
+
+    def __call__(self, argv, **kw):
+        if argv[0] in ("cmake", "uv"):
+            self.calls.append(list(argv))
+            for p in vendor.artifacts(vendor.Engine("x", git="u", commit="a" * 40, build="llama_cpp"), self.dest):
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return super().__call__(argv, **kw)
+
+
+def vendored_llama_cpp(tmp_path):
+    src = tmp_path / "llama-src"
+    src.mkdir()
+    git(src, "init", "-q", "-b", "main")
+    git(src, "config", "user.email", "t@example.invalid")
+    git(src, "config", "user.name", "t")
+    (src / "convert_hf_to_gguf.py").write_text("# stub\n")
+    git(src, "add", ".")
+    git(src, "commit", "-q", "-m", "one")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"llama.cpp": {"git": str(src), "commit": git(src, "rev-parse", "HEAD"),
+                                        "build": "llama_cpp"}})
+    vendor.setup(vdir, run=FakeBuild(vdir / "llama.cpp"), archs="86", echo=lambda s: None)
+    return vdir / "llama.cpp"
+
+
+def test_the_export_reads_the_vendored_llama_cpp_only_while_it_is_the_pinned_build(tmp_path, monkeypatch):
     from ablator import export as export_mod
 
     monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
     monkeypatch.chdir(tmp_path)
-    vendored = tmp_path / "vendor" / "llama.cpp"
-    vendored.mkdir(parents=True)
-    (vendored / "convert_hf_to_gguf.py").write_text("# stub")
+    dest = vendored_llama_cpp(tmp_path)
+    assert export_mod.resolve_llama_cpp(None) == Path("vendor") / "llama.cpp"
+
+    (dest / "convert_hf_to_gguf.py").write_text("# edited\n")
     with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
         export_mod.resolve_llama_cpp(None)
-    (vendored / vendor.STAMP_NAME).write_text("{}")
+    git(dest, "checkout", "--", "convert_hf_to_gguf.py")
     assert export_mod.resolve_llama_cpp(None) == Path("vendor") / "llama.cpp"
+
+    (dest / "build" / "bin" / "llama-quantize").unlink()
+    with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
+        export_mod.resolve_llama_cpp(None)
+    assert "missing" in vendor.check(tmp_path / "vendor", "llama.cpp")
+
+
+def test_a_build_removed_after_its_stamp_is_built_again(tmp_path):
+    dest = vendored_llama_cpp(tmp_path)
+    (dest / ".venv-convert" / "bin" / "python").unlink()
+    rec = FakeBuild(dest)
+    assert vendor.setup(tmp_path / "vendor", run=rec, archs="86", echo=lambda s: None) == {"llama.cpp": "built"}
+    assert any(c[0] == "cmake" for c in rec.calls)
+    assert vendor.setup(tmp_path / "vendor", run=FakeBuild(dest), archs="86",
+                        echo=lambda s: None) == {"llama.cpp": "up to date"}
 
 
 def test_the_conversion_runs_in_the_converter_venv_when_the_checkout_has_one(tmp_path, monkeypatch):

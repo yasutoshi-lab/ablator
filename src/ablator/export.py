@@ -49,13 +49,22 @@ DEFAULT_QUANT_LEVELS = ["Q8_0", "Q4_K_M"]
 VENDORED_LLAMA_CPP = Path("vendor") / "llama.cpp"
 
 
+def _vendored_llama_cpp_ready() -> bool:
+    if not (VENDORED_LLAMA_CPP / "convert_hf_to_gguf.py").exists():
+        return False
+    from .vendor import check
+
+    return check(VENDORED_LLAMA_CPP.parent, VENDORED_LLAMA_CPP.name) is None
+
+
 def resolve_llama_cpp(path: str | None = None) -> Path:
     candidates = [
         Path(path) if path else None,
         Path(os.environ.get("ABULATOR_LLAMA_CPP", "")) if os.environ.get("ABULATOR_LLAMA_CPP") else None,
-        # The vendored checkout is read only when its build finished: a fetch that stopped before the build has
-        # the converter but none of the programs the export runs after it (issue #778).
-        VENDORED_LLAMA_CPP if (VENDORED_LLAMA_CPP / ".ablator-vendor.json").exists() else None,
+        # The vendored checkout is read only when it is the finished, unchanged build the manifest pins: a fetch
+        # that stopped before the build, a checkout moved off the pin or edited, or a build since removed would run
+        # programs that are not the pinned engine (issue #778).
+        VENDORED_LLAMA_CPP if _vendored_llama_cpp_ready() else None,
         Path("llama.cpp"),
     ]
     for candidate in candidates:

@@ -188,6 +188,50 @@ def _source_state(engine: Engine, dest: Path, run: Callable) -> tuple[str | None
     return head, dirty
 
 
+def artifacts(engine: Engine, dest: Path) -> list[Path]:
+    """The files a finished build leaves, so a stamp whose build was since removed is not read as finished."""
+    out = []
+    if engine.build == "llama_cpp":
+        out += [dest / "build" / "bin" / t for t in LLAMA_CPP_TARGETS]
+        out.append(dest / ".venv-convert" / "bin" / "python")
+    if engine.pip is not None:
+        out.append(dest / ".venv" / "bin" / "python")
+    return out
+
+
+def check(vendor_dir: Path, name: str, run: Callable = subprocess.run) -> str | None:
+    """Why ``vendor/<name>`` is not the finished engine the manifest pins, or None when it is.
+
+    A reader that runs a vendored engine asks this first: the stamp alone says a build once finished, not that
+    the checkout is still at the pin, unchanged, and still holds what the build made.
+    """
+    vendor_dir = Path(vendor_dir)
+    try:
+        engine = read_manifest(vendor_dir / MANIFEST_NAME).get(name)
+    except (OSError, ValueError) as exc:
+        return f"the manifest cannot be read: {exc}"
+    if engine is None:
+        return f"{vendor_dir / MANIFEST_NAME} names no engine {name!r}"
+    dest = vendor_dir / name
+    stamp = read_stamp(dest)
+    if stamp is None:
+        return "it has no stamp of a finished build (run `ablator vendor`)"
+    if stamp.get("key") != build_key(engine, stamp.get("cuda_archs")):
+        return "its stamp names another pin than the manifest's (run `ablator vendor`)"
+    try:
+        head, dirty = _source_state(engine, dest, run)
+    except RuntimeError as exc:
+        return str(exc)
+    if engine.git is not None and head != engine.commit:
+        return f"HEAD is {head}, not the pinned {engine.commit}"
+    if dirty:
+        return "the tracked files were changed after the checkout"
+    missing = [str(p) for p in artifacts(engine, dest) if not p.exists()]
+    if missing:
+        return f"the build is missing {missing}"
+    return None
+
+
 def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = False, force: bool = False,
           jobs: int | None = None, run: Callable = subprocess.run, archs: str | None | bool = False,
           echo: Callable[[str], None] = print) -> dict[str, str]:
@@ -222,7 +266,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
                                "where ablator's own changes go)")
         stamp = read_stamp(dest)
         at_pin = engine.git is None or head == engine.commit
-        if not force and stamp is not None and stamp.get("key") == key and at_pin:
+        built_files = all(p.exists() for p in artifacts(engine, dest))
+        if not force and stamp is not None and stamp.get("key") == key and at_pin and built_files:
             echo(f"{name}: up to date ({_describe(engine, archs)})")
             outcome[name] = "up to date"
             continue
