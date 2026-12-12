@@ -30,3 +30,10 @@ def test_a_reading_that_names_no_path_stops_the_step():
 def test_an_eval_without_an_adapter_puts_back_none():
     plan = r.resolve(_manifest(adapter=None, adapter_path=None), "eval", {}, {"adapter": None})
     assert plan["values"].get("adapter", {}).get("value") is None
+
+
+def test_a_path_the_eval_did_not_read_is_not_put_back():
+    """An eval that read the run's artifact recorded no adapter reading, so the path it was given was not read and
+    is not put back (PR #752 review round 1)."""
+    plan = r.resolve(_manifest(adapter=None, adapter_path="given/adapter"), "eval", {}, {"adapter": None})
+    assert plan["values"].get("adapter", {}).get("value") is None

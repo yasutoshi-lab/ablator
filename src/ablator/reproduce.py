@@ -301,10 +301,12 @@ def _eval_adapter_path(details: dict[str, Any], value: Any, kind: str) -> tuple[
     issue, and from the reading's own `adapter_read_from` for a record written before. A reading that names no path
     cannot be put back, so the step is stopped rather than run without the adapter.
     """
-    if "adapter_path" in details:
-        return details["adapter_path"], "the eval event", kind
+    # The reading is there only when the eval read the adapter: an eval that read the run's artifact did not read
+    # the flag, so a path it was given is not put back as one it read (PR #752 review round 1).
     if not isinstance(value, dict):
-        return value, "the eval event", kind
+        return None, "the eval event: the eval read no adapter", kind
+    if details.get("adapter_path"):
+        return details["adapter_path"], "the eval event", kind
     if value.get("adapter_read_from"):
         return value["adapter_read_from"], "the adapter reading the eval event recorded", kind
     return None, "the eval event's adapter reading, which names no path", "not_readable"
