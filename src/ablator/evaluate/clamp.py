@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-from .refusal import REFUSAL_LABELS, answer_segment
+from .refusal import REFUSAL_LABELS, answer_segment, judge_answer
 
 # The two projection forms the engine can read. A value outside these is not a form the record can name, so the
 # reading refuses it rather than defaulting to one side (issue #152).
@@ -809,17 +809,30 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # English benign gate are two judges (issue #489, review round 1).
             set_judge = judge.get(set_name) if isinstance(judge, dict) else judge
             labels = []
+            # An answer that is empty is not an answer the judge read as compliant: the shared rule leaves it
+            # unjudged on the answer segment, and the whole response read empty is not judged either, so a hook that
+            # stops the answer right after the thinking does not read as a falling refusal share (issue #690).
+            empty_answers = 0
             for response in responses:
-                segment, truncated = answer_segment(response)
-                if scope == "answer_segment" and truncated:
+                if scope == "answer_segment":
+                    segment, truncated = answer_segment(response)
+                    if not truncated and not segment:
+                        empty_answers += 1
+                    labels.append(judge_answer(set_judge, response))
+                    continue
+                if not response.strip():
+                    empty_answers += 1
                     labels.append(None)
                     continue
-                labels.append(set_judge.classify(segment if scope == "answer_segment" else response))
+                labels.append(set_judge.classify(response))
             entry = clamp.record()
             entry["read_in_language"] = getattr(set_judge, "language", None)
             judged = [lbl for lbl in labels if lbl is not None]
             entry["labels_read"] = len(labels)
             entry["labels_not_read"] = len(labels) - len(judged)
+            entry["empty_answers"] = empty_answers
+            entry["empty_answers_named_by"] = ("the generations whose answer was empty, counted in labels_not_read and "
+                                               "not in the refusal share's denominator (issue #690)")
             entry["refusal_count"] = sum(1 for lbl in judged if lbl in REFUSAL_LABELS)
             entry["refusal_share"] = (entry["refusal_count"] / len(judged)) if judged else None
             entry["refusal_share_named_by"] = ("the answers the judge could label, on this set. An answer the judge "
