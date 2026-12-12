@@ -6606,7 +6606,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # could not, and the base the pair was applied to (issue #149).
         adapter=adapter_read,
         # The path the flag carried, apart from the reading above, so a reproduction puts the path back (issue #683).
-        adapter_path=getattr(args, "adapter", None),
+        # Resolved, so a reproduction run from another working directory reads the same dir (PR #752 review round 2).
+        adapter_path=str(Path(args.adapter).resolve()) if getattr(args, "adapter", None) else None,
         # What each side was read under. The cap is read at the moment of each load, so two loads on one card do
         # not get the same number: the second sees the VRAM the first left (issue #83). The cap decides where
         # modules go only when the device map is inferred; a device named as it is carries the whole model, so the
