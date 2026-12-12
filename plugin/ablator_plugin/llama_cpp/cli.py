@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -106,7 +107,8 @@ def main(argv: list[str] | None = None) -> int:
         if record is not None:
             try:
                 record.parent.mkdir(parents=True, exist_ok=True)
-                partial = record.with_name(record.name + ".partial")
+                # one temporary file per launch, so two launches naming one record do not write into each other's
+                partial = record.with_name(f"{record.name}.{os.getpid()}.partial")
                 partial.write_text(json.dumps(plan.record(engine, gguf, proc), indent=2, sort_keys=True) + "\n",
                                    encoding="utf-8")
                 partial.rename(record)

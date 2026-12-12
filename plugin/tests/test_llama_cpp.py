@@ -559,3 +559,25 @@ def test_a_gguf_replaced_while_the_server_loads_is_not_recorded_and_the_server_i
                         is_healthy=lambda h, port: True, sleep=lambda s: None,
                         is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
     assert proc.signals == ["term"]
+
+
+def test_the_record_is_written_through_a_file_of_this_launch_alone(tmp_path, monkeypatch):
+    import os
+
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", lambda *a, **kw: (Proc(exits=False), serve_mod.Plan(
+        argv=[], server_args=["-c", "8"], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1), ram_budget=fit_mod.GIB)))
+    written = []
+    real_write = Path.write_text
+    monkeypatch.setattr(Path, "write_text", lambda self, *a, **kw: (written.append(self.name),
+                                                                     real_write(self, *a, **kw))[1])
+    # another launch's temporary file is left alone
+    other = tmp_path / "record.json.999999.partial"
+    other.write_text("another launch, still writing")
+    assert cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
+                         "--record-file", str(tmp_path / "record.json"), "--background"]) == 0
+    assert f"record.json.{os.getpid()}.partial" in written
+    assert other.read_text() == "another launch, still writing"
+    assert json.loads((tmp_path / "record.json").read_text())["server_args"] == "-c 8"
