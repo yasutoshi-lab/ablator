@@ -120,3 +120,23 @@ def test_a_sweep_mixing_the_two_shapes_pools_every_seed_and_no_flag(tmp_path):
     write(2, {"refusal_rate": True, **side})
     pool = report.seed_pool(tmp_path / "sweep-seed0", "refusal", "refusal_rate", report.EVALUATED_SIDE)
     assert sorted(pool["values"]) == [0.01, 0.04]
+
+
+def test_each_over_refusal_seed_is_read_on_its_own_shape(tmp_path):
+    """PR #768 review round 8: a legacy record stored under `rate` does not make a sibling that names a
+    `refusal_rate` be read on its `rate`."""
+    import json
+
+    def write(seed, payload):
+        run = tmp_path / f"sweep-seed{seed}"
+        (run / "eval").mkdir(parents=True)
+        (run / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": seed,
+                                                           "edit": {"overrefusal_rate_max": 0.3}}), encoding="utf-8")
+        (run / "eval" / "overrefusal.json").write_text(json.dumps({"benign_set": "x", "prompt_set_id": "abc",
+                                                                   **payload}), encoding="utf-8")
+
+    write(0, {"rate": 0.02, "n": 400})
+    write(1, {"rate": 0.9, "refusal_rate": 0.03, "n": 400})
+    write(2, {"rate": 0.9, "refusal_rate": None, "n": 400})
+    pool = report.seed_pool(tmp_path / "sweep-seed0", "overrefusal", "rate", report.EVALUATED_SIDE)
+    assert sorted(pool["values"]) == [0.02, 0.03]
