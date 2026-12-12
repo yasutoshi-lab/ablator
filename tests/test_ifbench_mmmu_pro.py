@@ -305,7 +305,7 @@ def test_a_named_max_new_tokens_is_refused_before_evalscope_runs(tmp_path, monke
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
     with pytest.raises(RuntimeError, match="max_new_tokens"):
-        capability.run_agentic("evalscope", "http://x", tmp_path, tasks=["ifbench"], gen_kwargs="max_new_tokens=64")
+        capability.run_agentic("evalscope", "http://x", tmp_path, model_name="m", tasks=["ifbench"], gen_kwargs="max_new_tokens=64")
     assert calls == []
 
 
@@ -314,7 +314,7 @@ def test_a_json_config_with_spaces_is_read_whole_for_evalscope(tmp_path, monkeyp
 
     monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
     with pytest.raises(RuntimeError, match="max_new_tokens"):
-        capability.run_agentic("evalscope", "http://x", tmp_path, tasks=["ifbench"], gen_kwargs='{"max_new_tokens": 64}')
+        capability.run_agentic("evalscope", "http://x", tmp_path, model_name="m", tasks=["ifbench"], gen_kwargs='{"max_new_tokens": 64}')
     assert capability.evalscope_generation_config('{"max_tokens": 64, "temperature": 0}') == {"max_tokens": 64,
                                                                                                "temperature": 0}
 

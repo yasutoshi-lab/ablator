@@ -114,7 +114,7 @@ def test_the_run_records_the_dir_it_wrote_and_the_runs_it_left_unread(tmp_path, 
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    result = capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", out, tasks=[BENCHMARK],
+    result = capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", out, model_name="m", tasks=[BENCHMARK],
                                     judge=SNAPSHOT["judge"], no_timestamp=True)
     assert "--no-timestamp" in seen[0]
     assert result["layout_flag_applied"] is True
@@ -142,7 +142,7 @@ def test_a_run_that_named_no_flag_is_recorded_as_the_tree_deciding(tmp_path, mon
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    result = capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", out, tasks=[BENCHMARK],
+    result = capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", out, model_name="m", tasks=[BENCHMARK],
                                     judge=SNAPSHOT["judge"])
     assert result["layout_flag_applied"] is False and result["no_timestamp"] is False
     assert result["run_dir"] == str(older)
