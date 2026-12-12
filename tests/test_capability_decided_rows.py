@@ -107,7 +107,9 @@ def test_one_task_decided_on_reads_the_printed_95_interval(tmp_path, monkeypatch
     out = cap.compare(_record({"t": (0.6, 0.01)}, ["t"]), _record({"t": (0.5, 0.01)}, ["t"]),
                       base_dir=tmp_path / "b", edited_dir=tmp_path / "a")
     entry = out["deltas"]["t"]
-    assert entry["ci_corrected_pp"] == entry["ci_95_pp"]
+    import pytest
+
+    assert entry["ci_corrected_pp"] == pytest.approx(entry["ci_95_pp"], abs=1e-4)
 
 
 def test_a_negative_seed_reads_a_corrected_bootstrap():
@@ -144,6 +146,8 @@ def test_the_decision_reads_the_unrounded_interval():
     gap = NormalDist().inv_cdf(0.975) * 2 * se + 1e-9
     out = compare(_record({"a": (0.5, se)}, ["a"]), _record({"a": (0.5 + gap, se)}, ["a"]))
     assert out["deltas"]["a"]["decidable"] is True
+    # The record holds the bound the decision read (PR #761 review round 9).
+    assert out["deltas"]["a"]["ci_corrected_pp"][0] > 0
 
 
 def test_a_bound_just_past_zero_is_printed_with_its_sign():

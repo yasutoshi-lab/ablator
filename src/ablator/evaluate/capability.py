@@ -2262,8 +2262,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                                 "so the corrected bootstrap tails were not read")
             else:
                 corrected = None
-            entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]
-                                        if corrected else None)
+            # Kept unrounded: the bound the decision read is the bound the record holds (PR #761 review round 9).
+            entry["ci_corrected_pp"] = [corrected[0] * 100, corrected[1] * 100] if corrected else None
             decided_interval = corrected
         else:
             # The interval is centred on the difference and read from both arms' standard errors on the key the
@@ -2300,7 +2300,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 if is_judged:
                     wide = corrected_z * (se_b + se_a) * 100
                     decided_interval = (entry["delta_pp"] - wide, entry["delta_pp"] + wide)
-                    entry["ci_corrected_pp"] = [round(decided_interval[0], 4), round(decided_interval[1], 4)]
+                    entry["ci_corrected_pp"] = list(decided_interval)
             entry.setdefault("ci_corrected_pp", None)
         if is_judged and entry.get("not_decided_because"):
             entry["decidable"] = None
