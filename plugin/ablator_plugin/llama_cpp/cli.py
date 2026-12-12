@@ -100,7 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return proc.wait()
     except KeyboardInterrupt:
-        proc.terminate()
+        serve_mod.stop(proc)
         return 130
 
 

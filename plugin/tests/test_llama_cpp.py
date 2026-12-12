@@ -6,6 +6,7 @@ writes, so nothing reads the network, a card, or the host's RAM.
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 from pathlib import Path
 
@@ -114,14 +115,24 @@ def test_the_server_runs_the_fitted_placement_unmapped_and_under_the_ram_cap(tmp
 
 
 class Proc:
-    def __init__(self, exits):
-        self.exits = exits
+    def __init__(self, exits, stubborn=False):
+        self.exits, self.stubborn, self.signals = exits, stubborn, []
 
     def poll(self):
         return 1 if self.exits else None
 
     def terminate(self):
-        pass
+        self.signals.append("term")
+        self.exits = not self.stubborn
+
+    def kill(self):
+        self.signals.append("kill")
+        self.exits = True
+
+    def wait(self, timeout=None):
+        if not self.exits:
+            raise subprocess.TimeoutExpired("llama-server", timeout)
+        return 1
 
 
 def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once(tmp_path):
@@ -135,7 +146,8 @@ def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once
     serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3,
                     ram_budget=10 * fit_mod.GIB, log=tmp_path / "s.log", unit=None,
                     run=fit_run("-c 24 -ngl 99\n", seen=seen), popen=popen,
-                    is_healthy=lambda h, port: len(starts) == 2, sleep=lambda s: None, echo=lambda s: None)
+                    is_healthy=lambda h, port: len(starts) == 2, sleep=lambda s: None,
+                    is_free=lambda h, port: True, echo=lambda s: None)
     assert len(starts) == 2
     margins = [c[c.index("-fitt") + 1] for c in seen]
     assert margins == ["1024", "2048"]
@@ -145,15 +157,45 @@ def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once
         serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
                         log=tmp_path / "s.log", unit=None, run=fit_run("-c 24 -ngl 99\n"),
                         popen=lambda argv, **kw: (starts.append(argv), Proc(exits=True))[1],
-                        is_healthy=lambda h, port: False, sleep=lambda s: None, echo=lambda s: None)
+                        is_healthy=lambda h, port: False, sleep=lambda s: None,
+                        is_free=lambda h, port: True, echo=lambda s: None)
 
 
-def test_a_port_something_already_answers_on_is_refused(tmp_path):
+def test_a_port_already_taken_is_refused_even_before_its_server_answers(tmp_path):
     g = small_gguf(tmp_path / "m.gguf")
-    with pytest.raises(RuntimeError, match="already answers"):
+    with pytest.raises(RuntimeError, match="already taken"):
         serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=fit_mod.GIB,
                         log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
-                        is_healthy=lambda h, port: True, echo=lambda s: None)
+                        is_healthy=lambda h, port: False, is_free=lambda h, port: False, echo=lambda s: None)
+    with socket.socket() as listening:
+        listening.bind(("127.0.0.1", 0))
+        listening.listen()
+        assert not serve_mod.port_free("127.0.0.1", listening.getsockname()[1])
+
+
+def plan_for(tmp_path):
+    return serve_mod.Plan(argv=["llama-server"], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1),
+                          ram_budget=fit_mod.GIB)
+
+
+def test_an_interrupt_while_the_server_loads_stops_it(tmp_path):
+    proc = Proc(exits=False)
+
+    def interrupted(seconds):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        serve_mod.start(plan_for(tmp_path), host="127.0.0.1", port=1, log=tmp_path / "s.log",
+                        popen=lambda argv, **kw: proc, is_healthy=lambda h, port: False, sleep=interrupted)
+    assert proc.signals == ["term"] and proc.exits
+
+
+def test_a_server_that_does_not_answer_in_time_is_stopped_and_waited_for(tmp_path):
+    proc = Proc(exits=False, stubborn=True)
+    assert serve_mod.start(plan_for(tmp_path), host="127.0.0.1", port=1, log=tmp_path / "s.log", timeout=10,
+                           popen=lambda argv, **kw: proc, is_healthy=lambda h, port: False,
+                           sleep=lambda s: None) is None
+    assert proc.signals == ["term", "kill"] and proc.exits
 
 
 def convert_run(seen):

@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import time
 import urllib.error
@@ -85,21 +86,52 @@ def healthy(host: str, port: int) -> bool:
         return False
 
 
+def port_free(host: str, port: int) -> bool:
+    """Whether ``host:port`` can be bound: a server already listening there, ready or still loading, holds it."""
+    bind = "127.0.0.1" if host in ("", "0.0.0.0") else ("::1" if host == "::" else host)
+    family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a closed connection still in TIME_WAIT is free
+        try:
+            s.bind((bind.strip("[]"), port))
+        except OSError:
+            return False
+    return True
+
+
+def stop(proc, grace: float = 60) -> None:
+    """Stop the server and wait until it is gone, so the card, the port and the unit name are free again."""
+    if proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
 def start(p: Plan, *, host: str, port: int, log: Path, timeout: float = 1800,
           popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep):
-    """Start the server and wait for it to answer. Returns the process, or None when it exited first."""
+    """Start the server and wait for it to answer. Returns the process, or None when it did not come up, after
+    stopping it. The server runs in a session of its own, so an interrupt while it loads stops it here."""
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "ab") as out:
         proc = popen(p.argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    waited = 0.0
-    while waited < timeout:
-        if proc.poll() is not None:
-            return None
-        if is_healthy(host, port):
-            return proc
-        sleep(5)
-        waited += 5
-    proc.terminate()
+    try:
+        waited = 0.0
+        while waited < timeout:
+            if proc.poll() is not None:
+                return None
+            # the answer counts only while the process started here is alive: the port was free before it started
+            if is_healthy(host, port) and proc.poll() is None:
+                return proc
+            sleep(5)
+            waited += 5
+    except BaseException:
+        stop(proc)
+        raise
+    stop(proc)
     return None
 
 
@@ -107,10 +139,11 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
           log: Path, threads: int | None = None, host: str = "127.0.0.1", port: int = 8000,
           unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
           popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
-          echo: Callable[[str], None] = print):
+          is_free: Callable = port_free, echo: Callable[[str], None] = print):
     """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again."""
-    if is_healthy(host, port):
-        raise RuntimeError(f"something already answers on {host}:{port}; stop it or pick another --port")
+    if not is_free(host, port):
+        raise RuntimeError(f"{host}:{port} is already taken (a server there, ready or still loading); stop it or "
+                           "pick another --port")
     margin = 1024
     for attempt in (1, 2):
         p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
