@@ -119,7 +119,7 @@ def test_the_run_names_the_harness_its_version_and_the_judge_it_scored_with(tmp_
     # The benchmark comes from the toggle when the flag names none, and the judge is passed as the JSON the
     # harness takes.
     assert calls[0] == ["evalscope", "eval", "--api-url", "http://127.0.0.1:8000/v1",
-                        "--work-dir", str(run_dir / "agentic"), "--model-id", "fixture",
+                        "--work-dir", str(run_dir / "agentic"), "--eval-type", "openai_api", "--model", "fixture", "--model-id", "fixture",
                         "--datasets", BENCHMARK,
                         "--judge", json.dumps({"models": [{"model_id": "judge-a",
                                                            "api_url": "http://127.0.0.1:8000/v1"}]},

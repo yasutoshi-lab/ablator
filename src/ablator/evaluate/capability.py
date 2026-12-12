@@ -52,6 +52,26 @@ SMOKE_TASKS = ["gsm8k", "ifeval"]
 # environment of their own (`uv tool install`) to keep their dependencies apart, where an import from this process
 # finds nothing (issue #617).
 COMMAND_HARNESSES = ("evalscope", "harbor")
+# The backend evalscope reaches the run's server through: the OpenAI-compatible endpoint the caller started (issue #667).
+EVALSCOPE_EVAL_TYPE = "openai_api"
+# The evalscope flags that decide which model answered (issue #667). The API key is not one of them: it is the
+# credential the endpoint asks for, so it is still handed on through the harness arguments (review round 2).
+EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url")
+
+
+def evalscope_eval_type(run_dir: Path) -> str | None:
+    """The backend evalscope's own config snapshot names for the run, or None when it wrote none (issue #667)."""
+    path = Path(run_dir) / "configs" / "task_config.yaml"
+    if not path.is_file():
+        return None
+    import yaml
+
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return None
+    value = data.get("eval_type") if isinstance(data, dict) else None
+    return str(value) if value is not None else None
 
 
 def command_version(command: str) -> dict[str, Any]:
@@ -505,9 +525,16 @@ def run_agentic(
         benchmarks = list(tasks) or [AA_LCR["benchmark"]]
         # `--work-dir` is where the harness puts its own run dir, so the record, the config snapshot and the
         # per-item rows stay together and can be resolved as one run (issue #68, PR #80 review round 15).
-        cmd = ["evalscope", "eval", "--api-url", model_endpoint, "--work-dir", str(out_dir)]
-        if model_name:
-            cmd += ["--model-id", model_name]
+        if not model_name:
+            # evalscope calls the server by the model name it is handed. Without one it picks its mock backend, which
+            # answers every item with a fixed string, so the run would record the mock's score (issue #667).
+            raise RuntimeError("evalscope calls the server by the served model's name, and none was named; name it "
+                               "with --server-model (issue #667)")
+        # `--model` is the name the server is called with and `--model-id` only the name the report shows, so both
+        # are named, and the backend is named as the OpenAI-compatible server rather than left to evalscope to infer
+        # (issue #667).
+        cmd = ["evalscope", "eval", "--api-url", model_endpoint, "--work-dir", str(out_dir),
+               "--eval-type", EVALSCOPE_EVAL_TYPE, "--model", model_name, "--model-id", model_name]
         if benchmarks:
             cmd += ["--datasets", *benchmarks]
         if judge:
@@ -556,6 +583,15 @@ def run_agentic(
             cmd += ["--agent-kwarg", f"{key}={value}"]
     else:
         raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl', 'tau2', 'evalscope' or 'harbor')")
+    if runner == "evalscope":
+        # The flags that decide which model answered are this run's own. A harness argument that names one again would
+        # be read after them and send the items elsewhere, while the record names the served model (PR review round 1
+        # of issue #667).
+        named_again = sorted({arg.split("=", 1)[0] for arg in (extra_args or [])
+                              if arg.split("=", 1)[0] in EVALSCOPE_MODEL_FLAGS})
+        if named_again:
+            raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which the run sets itself from the "
+                               "endpoint and --server-model; name the model there instead (issue #667)")
     cmd += extra_args or []
 
     try:
@@ -613,6 +649,18 @@ def run_agentic(
             "run_dir_resolved_from": resolution["chosen_from"],
             "runs_in_the_dir_not_read": resolution["other_runs"],
         })
+        if runner == "evalscope":
+            # The backend the harness says it answered through. A run its config names another backend for (its mock
+            # answers every item with a fixed string) measured no model, so nothing is recorded (issue #667).
+            # The command names the backend, so a snapshot that names none is read as the command's; one that names
+            # another backend is the mismatch this check is for.
+            answered_through = evalscope_eval_type(read_from)
+            if answered_through is not None and answered_through != EVALSCOPE_EVAL_TYPE:
+                raise RuntimeError(
+                    f"evalscope answered through {answered_through or 'a backend its config does not name'}, not "
+                    f"the server at {model_endpoint} ({EVALSCOPE_EVAL_TYPE}), so the run measured no model and "
+                    "nothing is recorded (issue #667)")
+            result["answered_through"] = answered_through
         if no_timestamp and not applied:
             result["reason"] = ("the flag was named but cannot shape this runner's layout, so the run dir came from "
                                 "the tree (issue #119)")

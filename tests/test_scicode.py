@@ -129,7 +129,7 @@ def test_the_command_names_the_sandbox_and_the_prompt_the_run_read_under(tmp_pat
                  "--config-root", str(root), "--seed", "0"])
     assert code == 0
     assert calls[0] == ["evalscope", "eval", "--api-url", "http://127.0.0.1:8000/v1",
-                        "--work-dir", str(run_dir / "agentic"), "--model-id", "fixture",
+                        "--work-dir", str(run_dir / "agentic"), "--eval-type", "openai_api", "--model", "fixture", "--model-id", "fixture",
                         "--datasets", BENCHMARK,
                         "--sandbox", json.dumps({"enabled": True, "engine": "docker"}, sort_keys=True),
                         "--dataset-args", json.dumps({BENCHMARK: {"extra_params": {"provide_background": True}}}, sort_keys=True),
@@ -171,7 +171,7 @@ def test_a_run_that_submits_two_benchmarks_records_both(tmp_path, monkeypatch):
     # Both names are handed to the harness, and both are recorded: reading only the first would lose the other
     # benchmark's items and the path that scored it (issue #90, issue #92).
     assert calls[0] == ["evalscope", "eval", "--api-url", "http://127.0.0.1:8000/v1",
-                        "--work-dir", str(run_dir / "agentic"), "--model-id", "fixture",
+                        "--work-dir", str(run_dir / "agentic"), "--eval-type", "openai_api", "--model", "fixture", "--model-id", "fixture",
                         "--datasets", "aa_lcr", "scicode",
                         "--judge", json.dumps({"models": [{"model_id": "judge-a",
                                                            "api_url": "http://127.0.0.1:8000/v1"}]},

@@ -26,7 +26,7 @@ def launched(monkeypatch):
 @pytest.mark.parametrize("tasks", [None, []])
 def test_evalscope_with_no_task_reads_aa_lcr(tmp_path, launched, tasks):
     with pytest.raises(Launched):
-        capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path, tasks=tasks,
+        capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path, model_name="m", tasks=tasks,
                                judge={"model": "judge"})
     cmd = launched[0]
     assert cmd[cmd.index("--datasets") + 1:cmd.index("--datasets") + 2] == [capability.AA_LCR["benchmark"]]
