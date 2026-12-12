@@ -36,6 +36,10 @@ class Plan:
     server_args: list[str]
     fit: fit_mod.Fit
     ram_budget: int
+    # The file's verified source as read before the server started, so the record names the file the server loaded
+    # and not one put in its place while it loaded (review round 15). Unset, it is read when the record is made.
+    loaded_source: dict | None = None
+    source_read: bool = False
 
     def record(self, engine: LlamaCpp, gguf: Path, proc=None) -> dict:
         """What a run names the server by (`ablator agentic --server-record` reads it; ``source`` is the checkpoint
@@ -43,7 +47,7 @@ class Plan:
         from .convert import verified_source
 
         # only a file the conversion wrote, unchanged since, is read as converted from the sidecar's checkpoint
-        made_from = verified_source(gguf) or {}
+        made_from = (self.loaded_source if self.source_read else verified_source(gguf)) or {}
         source = ({key: made_from.get(key) for key in ("repo", "revision", "outtype", "converter")}
                   if made_from else None)
         # The process the server runs as, named by its pid and the clock tick it started at, so a run can tell this
@@ -213,7 +217,14 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
             p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                      threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run)
             echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
+            from .convert import verified_source
+
+            p.loaded_source, p.source_read = verified_source(gguf), True
             proc = start(p, host=host, port=port, log=log, popen=popen, is_healthy=is_healthy, sleep=sleep)
+            if proc is not None and verified_source(gguf) != p.loaded_source:
+                # the file or its sidecar changed while the server loaded, so which one it read cannot be named
+                stop(proc)
+                raise RuntimeError(f"{gguf} or its sidecar changed while llama-server loaded it; start it again")
             if proc is not None:
                 echo("server: " + json.dumps(p.record(engine, gguf), sort_keys=True))
                 return proc, p

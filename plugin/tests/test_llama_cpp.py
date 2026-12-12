@@ -537,3 +537,25 @@ def test_a_sidecar_from_before_the_file_was_named_is_read_but_not_verified(tmp_p
     # the file may have been written since that sidecar, so the sidecar's checkpoint is not read as its source
     assert convert_mod.verified_source(out) is None
     assert "file" not in json.loads(convert_mod.sidecar(out).read_text())
+
+
+def test_a_gguf_replaced_while_the_server_loads_is_not_recorded_and_the_server_is_stopped(tmp_path):
+    g = tmp_path / "m.gguf"
+    g.write_text("gguf")
+    made = {"repo": "org/m", "revision": REVISION, "outtype": "bf16", "converter": {}}
+    convert_mod.sidecar(g).write_text(json.dumps({**made, "file": convert_mod.fingerprint(g)}))
+    proc = Proc(exits=False)
+
+    def popen(argv, **kw):
+        # another conversion lands in the file's place while the server loads the first
+        g.write_text("other weights")
+        convert_mod.sidecar(g).write_text(json.dumps({**made, "revision": "b" * 40,
+                                                      "file": convert_mod.fingerprint(g)}))
+        return proc
+
+    with pytest.raises(RuntimeError, match="changed while llama-server loaded"):
+        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=40 * fit_mod.GIB,
+                        log=tmp_path / "s.log", unit=None, run=fit_run("-c 8 -ngl 99\n"), popen=popen,
+                        is_healthy=lambda h, port: True, sleep=lambda s: None,
+                        is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert proc.signals == ["term"]

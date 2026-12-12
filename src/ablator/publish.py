@@ -937,7 +937,10 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
         elif written is None or e_at < written:
             read_as[runner] = "the edited side came before the save or export that wrote the artifact"
         elif any((details.get("server") or {}).get("model_id") != details.get("model")
+                 and not (served_engine(details) and served_checkpoint(details))
                  for details in (b_details, e_details)):
+            # A server whose launcher's record names its checkpoint was checked against the side's model above, so
+            # the alias it answers to is a name only (review round 15).
             # The harness asks the server for the served model, so a side that served another name than the
             # model it names cannot be read as that model (PR #556 review round 19).
             read_as[runner] = "a side asked the server for another model than the one it names"

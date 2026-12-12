@@ -835,14 +835,14 @@ def test_a_launched_server_is_read_by_the_checkpoint_its_record_names(tmp_path):
         return {"engine": "llama.cpp", "commit": "b" * 40, "gpu_archs": "86", "gguf": "/g/x.gguf",
                 "source": {"repo": repo, "revision": "f" * 40, "outtype": "bf16"}}
 
-    def case(name, base_repo, edited_repo, digest=None):
+    def case(name, base_repo, edited_repo, digest=None, alias=None):
         root = tmp_path / name
         root.mkdir(parents=True)
         artifacts = str(root / "artifacts")
         events = recorded("edit", "save", "eval", "capability") + [
             agentic_side(root, "base", "test/fixture-base", 0.40),
             agentic_side(root, "edited", artifacts, 0.35)]
-        events[-2]["details"]["server"] = {"model_id": "test/fixture-base", "engine": engine(base_repo),
+        events[-2]["details"]["server"] = {"model_id": alias or "test/fixture-base", "engine": engine(base_repo),
                                            "args": ["-m", "/g/base.gguf", "--alias", "test/fixture-base", "-c", "8"]}
         edited_engine = engine(artifacts if edited_repo is None else edited_repo)
         for event in events:
@@ -860,6 +860,8 @@ def test_a_launched_server_is_read_by_the_checkpoint_its_record_names(tmp_path):
         return result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
 
     assert case("matched", "test/fixture-base", None) == "shown"
+    # the alias a recorded server answers to is a name only: its checkpoint is what the side is checked by
+    assert case("served_under_an_alias", "test/fixture-base", None, alias="base-alias") == "shown"
     assert case("base_from_another", "other/model", None) == \
         "the base side's server read weights converted from another checkpoint"
     assert case("edited_reads_the_base", "test/fixture-base", "test/fixture-base") == \
