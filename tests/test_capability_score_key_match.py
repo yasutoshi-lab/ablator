@@ -68,3 +68,26 @@ def test_evalscope_reports_read_on_different_metrics_name_no_change():
     after["scores"]["scicode"]["metrics"][0]["name"] = "main_problem_pass_rate"
     entry = compare(before, after, method="harness_stderr")["deltas"]["scicode"]
     assert abs(entry["delta_pp"] - 20.0) < 1e-9
+
+
+def test_the_report_names_why_no_interval_was_read_across_keys(tmp_path, monkeypatch):
+    """PR #805 review round 2: the reason the comparison names, not a missing log."""
+    import json
+
+    from ablator import manifest as manifest_mod
+    from ablator.evaluate import capability
+    from ablator.report import render_model_card
+
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a").mkdir()
+    monkeypatch.setattr(capability, "per_item_scores",
+                        lambda arm, *a, **k: {str(i): float(arm.name == "a" and i % 4 != 0) for i in range(40)})
+    before = {"tasks": ["hellaswag"], "scores": {"hellaswag": {"acc_norm,none": 0.80, "acc,none": 0.0}}}
+    after = {"tasks": ["hellaswag"], "scores": {"hellaswag": {"acc,none": 0.75}}}
+    out = capability.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a")
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="m", config="c", seed=0)
+    (run_dir / "eval" / "capability").mkdir(parents=True)
+    (run_dir / "eval" / "capability" / "capability.json").write_text(json.dumps(out), encoding="utf-8")
+    text = render_model_card(run_dir)
+    assert "the per-item log is missing" not in text and "different keys" in text
