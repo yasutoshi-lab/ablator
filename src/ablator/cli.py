@@ -5445,15 +5445,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
                              sections=[name for name, _ in recomputed])
     if guard:
         return _refuse(args, run_dir, manifest, "eval", guard)
-    # A reused record is given its reading again only where no report cites it as it is: the resumed call is not
-    # refused for a reading it adds, and a cited record is left as the report read it (issue #596, review round 2).
-    for name in rereads:
-        held = _retention_guard(args, run_dir, "eval", writes=[f"eval/{SECTION_FILES[name]}"])
-        if held:
-            print(f"NOTE: the reused {name} record is left as it was, without the reading this call made, "
-                  f"because a report cites it ({held})", file=sys.stderr)
-            continue
-        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(results[name], ensure_ascii=False, indent=2), "utf-8")
 
     # Which source the edited side was read from is part of the record: an artifact that was deleted after a
     # save is not what this call measured, and the claim reading attributes a rate to the weights it actually
@@ -5712,6 +5703,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                       reason=clamp_refusal, sections_written=[])
             print(f"REFUSED: {clamp_refusal}")
             return 2
+
+    # The rereads are written once the clamp check has passed, so a refused call leaves every section as it was
+    # (PR #779 review round 3). A reused record is given its reading again only where no report cites it as it is:
+    # the resumed call is not refused for a reading it adds, and a cited record is left as the report read it
+    # (issue #596, review round 2).
+    for name in rereads:
+        held = _retention_guard(args, run_dir, "eval", writes=[f"eval/{SECTION_FILES[name]}"])
+        if held:
+            print(f"NOTE: the reused {name} record is left as it was, without the reading this call made, "
+                  f"because a report cites it ({held})", file=sys.stderr)
+            continue
+        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(results[name], ensure_ascii=False, indent=2), "utf-8")
 
     # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
     # size nothing uses, and a trial that fails there raises before the unmeasured record is written, so the run
