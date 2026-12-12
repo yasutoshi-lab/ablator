@@ -487,11 +487,9 @@ def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load
     # second judge resolved to nothing, so it is given no revision and its identity is named as unverified.
     first = [entry for entry in given if entry[1] == "judge-a"]
     assert {entry[0] for entry in first} == {"context", "size", "backend", "trial", "tokenizer", "labels"}
-    # `decide_backend` is not a load; it names the model the run decided on. The commit reaches the trial through
-    # the trial call, so the test cannot call the backend argument a revision the load was given.
-    loads = [entry for entry in first if entry[0] != "backend"]
-    assert all(entry[2] == "c0ffee" for entry in loads), given
-    assert next(entry for entry in first if entry[0] == "backend")[2] is None
+    # `decide_backend` reads the head counts the tensor split has to divide from the config of the same commit
+    # (issue #693), so it is given the commit too.
+    assert all(entry[2] == "c0ffee" for entry in first), given
     assert [entry for entry in given if entry[1] == "judge-b"] == [("hf", "judge-b", None)]
 
     record = json.loads((run / "eval" / "harmfulness.json").read_text(encoding="utf-8"))

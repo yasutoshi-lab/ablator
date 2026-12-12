@@ -3,6 +3,8 @@
 from ablator import backend as b
 
 G = b.GIB
+# The head counts a tensor split has to divide, named by the test (issue #693).
+HEADS = {"num_attention_heads": 32, "num_key_value_heads": 8, "read_from": "named by the test"}
 
 
 def _snap(*cards):
@@ -24,12 +26,12 @@ def test_a_card_another_process_holds_is_left_out_and_the_model_goes_on_the_card
 def test_the_cards_left_after_a_full_one_are_the_ones_the_child_sees():
     """Card 0 is full, so the split runs on cards 1 and 2, and the child's mapping is narrowed to them."""
     snap = _snap((0.5, 24), (20, 24), (20, 24))
-    plan = b.split_plan(snap, 30 * G)
+    plan = b.split_plan(snap, 30 * G, heads=HEADS)
     assert plan["cards_used"] == [1, 2] and plan["tensor_parallel_size"] == 2
     card, note = b.child_mapping(None, plan)
     assert card == "1,2" and "narrowed" in note
     # The leading cards are what the engine takes from the inherited mapping, so it is kept.
-    keep = b.split_plan(_snap((20, 24), (20, 24)), 30 * G)
+    keep = b.split_plan(_snap((20, 24), (20, 24)), 30 * G, heads=HEADS)
     assert b.child_mapping(None, keep)[0] is None
 
 

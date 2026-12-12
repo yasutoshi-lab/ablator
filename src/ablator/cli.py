@@ -5955,8 +5955,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         judge_size = backend.weights_bytes(args.asr_judge_model, judge_rev)
         decision = backend.decide_backend(args.backend, args.asr_judge_model, backend.JUDGE_ANSWER_TOKENS,
                                           run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
-                                          native_context=native_context,
-
+                                          native_context=native_context, revision=judge_rev,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
                                           logical_card=device_index_of(args.device),
                                           size=judge_size[0], size_from=judge_size[1])
