@@ -335,7 +335,7 @@ index 000000000..9e70f3c59
 +
 +}  // namespace q36bf16
 diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
-index ac5208379..da95687e5 100644
+index ac5208379..b44dfc296 100644
 --- a/engine/src/qwen35/q36_engine.cu
 +++ b/engine/src/qwen35/q36_engine.cu
 @@ -19,6 +19,8 @@
@@ -584,7 +584,7 @@ index ac5208379..da95687e5 100644
      uint8_t* arena = nullptr;
      bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
      if (!pinned) {
-@@ -4440,18 +4539,37 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+@@ -4440,18 +4539,48 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
              continue;
          }
          L.hblobs = arena + off;
@@ -620,10 +620,21 @@ index ac5208379..da95687e5 100644
 +            } else {
 +                CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
 +            }
++        }
++        if (low_ram && E.xchg == nullptr) {
++            // the widest stride, pinned where the driver allows it, else pageable as the host arena falls back to (the
++            // exchange's copies are synchronized before the buffer is read, so either works)
++            const size_t xb = max_layer / (size_t) ne;
++            if (cudaHostAlloc((void**) &E.xchg, xb, cudaHostAllocDefault) != cudaSuccess) {
++                (void) cudaGetLastError();
++                E.xchg = (uint8_t*) std::malloc(xb);
++                if (!E.xchg) {
++                    err = "no host memory for the low-RAM exchange buffer";
++                    return false;
++                }
++            }
          }
 -        Engine::Hy& H = E.hy[li];
-+        if (low_ram && E.xchg == nullptr)
-+            CK(cudaHostAlloc((void**) &E.xchg, max_layer / (size_t) ne, cudaHostAllocDefault));   // the widest stride
          H.slot_of.assign((size_t) ne, -1);
          H.exp_in_slot.assign((size_t) S, 0);
          for (int s = 0; s < S; ++s) {

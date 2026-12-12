@@ -35,9 +35,10 @@ def capped(argv: list[str], *, ram_gib: float | None, unit: str | None) -> list[
     return [*head, f"-pMemoryMax={int(ram_gib * GIB)}", "-pMemorySwapMax=0", *argv]
 
 
-def bench_argv(engine: build_mod.StrataBuild, gguf: Path, *, ctx: int, pp: int, tg: int, mtp: int,
+def bench_argv(engine: build_mod.StrataBuild, gguf: Path, *, ctx: int, pp: int, tg: int,
                cpu_threads: int | None) -> list[str]:
-    argv = [str(engine.program()), "--model", str(gguf), "--max-context", str(ctx), "--mtp", str(mtp)]
+    # The engine's --bench-pp / --bench-tg decode one token a step (no MTP drafts), so no draft count is passed.
+    argv = [str(engine.program()), "--model", str(gguf), "--max-context", str(ctx)]
     if pp:
         argv += ["--bench-pp", str(pp)]
     if tg:
@@ -68,7 +69,6 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--ctx", type=int, default=4096)
     r.add_argument("--pp", type=int, default=512, help="prompt tokens to read (0: none)")
     r.add_argument("--tg", type=int, default=64, help="tokens to decode (0: none)")
-    r.add_argument("--mtp", type=int, default=0, help="MTP drafts per step (0: none)")
     r.add_argument("--cpu-threads", type=int, default=None)
     cap = r.add_mutually_exclusive_group()
     cap.add_argument("--ram-gib", type=float, default=48.0, help="RAM the run may take (default 48)")
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None, *, run=subprocess.run) -> int:
             print(f"built: {made.program()} ({made.commit[:12]}, sm_{made.gpu_archs})")
             return 0
         engine = build_mod.locate(Path(args.out), Path(args.vendor_dir))
-        argv2 = capped(bench_argv(engine, Path(args.gguf), ctx=args.ctx, pp=args.pp, tg=args.tg, mtp=args.mtp,
+        argv2 = capped(bench_argv(engine, Path(args.gguf), ctx=args.ctx, pp=args.pp, tg=args.tg,
                                   cpu_threads=args.cpu_threads),
                        ram_gib=None if args.no_ram_cap else args.ram_gib, unit=args.unit)
         return run(argv2, env=engine_env(), check=False).returncode

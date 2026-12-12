@@ -121,6 +121,8 @@ def test_the_bench_runs_the_low_ram_placement_under_the_ram_cap(tmp_path, monkey
     assert cmd[:2] == ["systemd-run", "--user"] and f"-pMemoryMax={40 * cli_mod.GIB}" in cmd
     assert "-pMemorySwapMax=0" in cmd
     assert cmd[cmd.index("--bench-tg") + 1] == "32" and "--bench-pp" not in cmd
+    # the bench decodes without MTP drafts, so it names no draft count
+    assert "--mtp" not in cmd
     assert env["STRATA_Q36_LOW_RAM"] == "1"
 
     seen.clear()
