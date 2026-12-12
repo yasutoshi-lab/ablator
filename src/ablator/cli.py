@@ -74,6 +74,7 @@ from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
     NORM_RULE,
+    BIAS_ROWS_RULE,
     BIAS_RULE,
     bias_rule_cannot_be_read,
     biases_in_reach,
@@ -3363,16 +3364,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
                             iterations=args.iterations)
         if not result.get("edit_applied", True):
             return _no_choice(result)
+    # The rows the final edit read per layer; a split edit reads none (issue #713).
+    final_rows = None
     if not use_split:
         # The direction the winning trial acquired, not the one the call started from: a run that searched the
         # acquisition has to save the intervention the gates were measured on (issue #140, review round 1).
+        final_rows = final_rows_by_layer(result, search.rows_by_layer)
         edit_stats = apply_final_edit(
             model, (result["direction_acquired"] if result.get("direction_acquired") is not None
                     else edit_direction),
             result["alpha_attn"], result["alpha_mlp"], kernel,
             final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result),
             excluded=search.excluded["excluded"],
-            rows_by_layer=final_rows_by_layer(result, search.rows_by_layer),
+            rows_by_layer=final_rows,
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
@@ -3726,6 +3730,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # none is pooled as before (issue #262, PR #330 review round 1).
         "bias_rule": BIAS_RULE if biases_in_reach(model, find_edit_modules(model, args.moe_experts),
                                                   hidden=_direction_width(direction)) else None,
+        # The rows those biases were read against when the edit read a row per layer, so a per-layer run made before
+        # the bias took its layer's row is told apart (issue #713, PR #786 review round 1).
+        "bias_rows_rule": (BIAS_ROWS_RULE if final_rows and biases_in_reach(
+            model, find_edit_modules(model, args.moe_experts), hidden=_direction_width(direction)) else None),
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,

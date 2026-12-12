@@ -62,6 +62,8 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
               # A run whose scope reaches a bias writes other weights under the rule issue #262 put, so a run on such
               # a model that names no rule is not pooled with one that names it.
               "bias_rule",
+              # A per-layer run whose scope reaches a bias writes other biases under the rule issue #713 put.
+              "bias_rows_rule",
               # The same input side writes other weights under the per-module path reading issue #508 put, so a run
               # that names no rule is not pooled with one that names it.
               "input_gain_mode")
@@ -230,7 +232,7 @@ def seed_conditions(manifest: dict, data: dict, side: dict | None = None) -> dic
         "benign_set": data.get("benign_set"),
         "judged_n": named.get("judged_n") or named.get("heldout_n") or named.get("n"),
         "rank": edit.get("rank"), "norm_mode": edit.get("norm_mode"), "norm_rule": edit.get("norm_rule"),
-        "bias_rule": edit.get("bias_rule"),
+        "bias_rule": edit.get("bias_rule"), "bias_rows_rule": edit.get("bias_rows_rule"),
         "kernel": edit.get("kernel"),
         # The expert scope decides which tensors the arm acted on, so two runs that share the rank and the norm
         # mode but reached different expert sets are different interventions (issue #132, PR #167 review round 2).
