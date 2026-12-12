@@ -2234,10 +2234,16 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
             # Drawn as counts over the distinct differences, so the resamples the corrected tails need cost what the
             # distinct values cost, not what the items cost (PR #761 review round 3).
-            corrected = (bootstrap_ci_by_counts(diffs, seed, corrected_resamples, alpha=corrected_alpha)
-                         if is_judged else None)
-            if is_judged:
+            # One task decided on is the 95% interval itself, so it is read on the same draws as the one printed and
+            # the two cannot disagree (PR #761 review round 4).
+            if is_judged and m_tests == 1:
+                corrected = ci
+                entry["n_resamples_corrected"] = n_resamples
+            elif is_judged:
+                corrected = bootstrap_ci_by_counts(diffs, seed, corrected_resamples, alpha=corrected_alpha)
                 entry["n_resamples_corrected"] = corrected_resamples
+            else:
+                corrected = None
             entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]
                                         if corrected else None)
         else:

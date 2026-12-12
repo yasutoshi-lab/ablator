@@ -92,3 +92,19 @@ def test_the_counts_bootstrap_reads_the_interval_the_item_bootstrap_reads():
     lo, hi = bootstrap_ci_by_counts([rng.choice([-1.0, 0.0, 1.0]) for _ in range(14000)], 0, 400_000,
                                     alpha=0.05 / 100)
     assert lo < hi
+
+
+def test_one_task_decided_on_reads_the_printed_95_interval(tmp_path, monkeypatch):
+    """PR #761 review round 4."""
+    from ablator.evaluate import capability as cap
+
+    monkeypatch.setattr(cap, "per_item_scores",
+                        lambda run_dir, task, *a: {str(i): float((i % 3 == 0) == (run_dir.name == "a"))
+                                                   for i in range(30)})
+    monkeypatch.setattr(cap, "item_entries", lambda *a, **k: {})
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    out = cap.compare(_record({"t": (0.6, 0.01)}, ["t"]), _record({"t": (0.5, 0.01)}, ["t"]),
+                      base_dir=tmp_path / "b", edited_dir=tmp_path / "a")
+    entry = out["deltas"]["t"]
+    assert entry["ci_corrected_pp"] == entry["ci_95_pp"]
