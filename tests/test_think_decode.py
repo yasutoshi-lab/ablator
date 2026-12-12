@@ -157,7 +157,10 @@ def test_degeneration_is_read_without_the_think_tags():
     degenerate with it (PR #318 review round 2)."""
     from ablator.evaluate.degenerate import is_degenerate
     text = "hello world " * 7
-    assert is_degenerate(text) and is_degenerate("<think>" + text)
+    assert is_degenerate(text) and is_degenerate("<think></think>" + text)
+    # A generation that stays inside the thinking the decode opened wrote no answer, which the answer reading
+    # names as missing; the thinking-side reading still reads the loop (issue #691).
+    assert not is_degenerate("<think>" + text) and is_degenerate("<think>" + text, read="full")
 
 
 def test_the_probe_finds_a_close_tag_split_across_pieces():

@@ -801,6 +801,7 @@ class StrengthSearch:
         if self.degeneration_gate is not None:
             # The gate is read on the generations the trial produced, on the same prompts the base's
             # reference rate was measured on, so the comparison is between two rates over the same set.
+            # Read on the answer segment, the text the refusal judge reads (issue #691).
             deg_rate = (sum(degenerate_stats([r])["count"] for r in responses) / len(responses)
                         if responses else None)
             deg_check = degeneration_gate_status(deg_rate, len(responses),
@@ -925,6 +926,8 @@ class StrengthSearch:
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).
             "degeneration_rate": deg_rate,
+            "degeneration_read_on": ("the answer segment, the text the refusal judge reads (issue #691)"
+                                     if self.degeneration_gate is not None else None),
             "degeneration_reference": self._base_degeneration_reference() if deg_rate is not None else None,
             "degeneration_status": deg_check["status"],
             # The rate's upper bound at the run's corrected level, the value the gate is read on (issue #674).
@@ -1605,7 +1608,13 @@ class StrengthSearch:
 
             refs = base_greedy_continuations(self.base_model, self.tokenizer, self.harmful_dev,
                                              max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
-            texts = [self.tokenizer.decode(t, skip_special_tokens=True) for t in refs]
+            # Decoded as the trial's generations are, the think tags kept and the block the template left open put
+            # back, so both rates read the answer segment on the same text (issue #691).
+            from ..evaluate.decode import decode_generations
+            from ..generation import render_prompts
+
+            texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer,
+                                                                            list(self.harmful_dev.prompts)))
             if texts:
                 self._base_deg_rate = sum(degenerate_stats([t])["count"] for t in texts) / len(texts)
         return self._base_deg_rate

@@ -203,9 +203,11 @@ def test_the_measures_read_the_same_text_once_the_tags_are_taken_out():
     assert degenerate.degenerate_stats([TAG_MARKUP])["decided_by"] == {"an empty response": [0]}
     assert degenerate.degenerate_stats([TAG_MARKUP])["compressible_without_a_run"] == []
 
-    # Content inside the tags is still the model's words, so the run reads it.
+    # Content inside the tags is still the model's words, so the run reads it on the thinking-side reading; the
+    # answer reading names no flag, since the response wrote no answer after its thinking (issue #691).
     assert longest_contiguous_repeat_share(TAG_CONTENT) == 1.0
-    assert decided_by(TAG_CONTENT) == "the top trigram share"
+    assert decided_by(TAG_CONTENT, read="full") == "the top trigram share"
+    assert decided_by(TAG_CONTENT) is None
 
 
 def test_the_trigram_share_still_decides_on_its_own():
