@@ -142,11 +142,13 @@ def gpu_archs(run: Callable = subprocess.run) -> str | None:
 
 
 def _gpu_flags(archs: str | None) -> list[str]:
+    # Every backend is named on or off: CMake keeps a cached option the command leaves out, so a rebuild for other
+    # cards in the same build directory would otherwise keep the backend the last build turned on.
     if not archs:
-        return ["-DGGML_CUDA=OFF"]
+        return ["-DGGML_CUDA=OFF", "-DGGML_HIP=OFF"]
     if archs.startswith("gfx"):
-        return ["-DGGML_HIP=ON", f"-DAMDGPU_TARGETS={archs}"]
-    return ["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={archs}"]
+        return ["-DGGML_CUDA=OFF", "-DGGML_HIP=ON", f"-DAMDGPU_TARGETS={archs}"]
+    return ["-DGGML_CUDA=ON", "-DGGML_HIP=OFF", f"-DCMAKE_CUDA_ARCHITECTURES={archs}"]
 
 
 def _gpu_name(archs: str | None) -> str:

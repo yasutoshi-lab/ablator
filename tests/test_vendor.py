@@ -378,4 +378,12 @@ def test_amd_cards_are_read_from_rocminfo_and_built_with_hip(monkeypatch):
     engine = vendor.Engine("llama.cpp", git="https://example.invalid/x", commit="a" * 40, build="llama_cpp")
     conf = next(s.argv for s in vendor.steps(engine, Path("v/llama.cpp"), "gfx1100", 4) if "-S" in s.argv)
     assert "-DGGML_HIP=ON" in conf and "-DAMDGPU_TARGETS=gfx1100" in conf
-    assert not any(a.startswith("-DGGML_CUDA") for a in conf)
+
+
+@pytest.mark.parametrize("archs, on", [("86", "-DGGML_CUDA=ON"), ("gfx1100", "-DGGML_HIP=ON"), (None, None)])
+def test_every_backend_is_named_so_a_rebuild_for_other_cards_drops_the_last_one(archs, on):
+    engine = vendor.Engine("llama.cpp", git="https://example.invalid/x", commit="a" * 40, build="llama_cpp")
+    conf = next(s.argv for s in vendor.steps(engine, Path("v/llama.cpp"), archs, 4) if "-S" in s.argv)
+    for backend in ("CUDA", "HIP"):
+        flags = [a for a in conf if a.startswith(f"-DGGML_{backend}=")]
+        assert flags == [on if on and backend in on else f"-DGGML_{backend}=OFF"]
