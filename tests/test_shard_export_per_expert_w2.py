@@ -16,6 +16,15 @@ from ablator.shard_export import export_by_shard, kind_of
 H = 8
 
 
+@pytest.fixture(autouse=True)
+def _loaded_fused(monkeypatch):
+    """The tests read the shard path on a transformers that loads `w2` into the fused `down_proj`, whichever version
+    is installed; the one test of the other layout sets it back (PR #742 review round 3)."""
+    import ablator.shard_export as shard_export
+
+    monkeypatch.setattr(shard_export, "fused_on_load", lambda model_type: True)
+
+
 def _checkpoint(root, model_type, experts):
     art = root / "artifact"
     art.mkdir(parents=True)
@@ -106,6 +115,14 @@ def test_the_shard_path_writes_the_experts_the_whole_model_path_writes(tmp_path)
     from transformers import MixtralConfig, MixtralForCausalLM
 
     from ablator.edit.weights import apply_edit, find_edit_modules
+    from ablator.shard_export import PER_EXPERT_OUTPUT_LEAF
+
+    # The comparison needs the installed transformers to load `w2` into the fused parameter (5.x).
+    cm = pytest.importorskip("transformers.conversion_mapping")
+    rules = cm.get_checkpoint_conversion_mapping("mixtral") or []
+    if not any(f".experts.*.{PER_EXPERT_OUTPUT_LEAF['mixtral'][1]}.weight" in (getattr(r, "source_patterns", None)
+                                                                              or []) for r in rules):
+        pytest.skip("the installed transformers keeps Mixtral's w2 per expert")
 
     torch.manual_seed(0)
     model = MixtralForCausalLM(MixtralConfig(vocab_size=64, hidden_size=H, intermediate_size=16,
@@ -171,9 +188,9 @@ def test_the_refusal_reads_only_the_layers_the_mlp_strengths_reach(tmp_path):
 def test_a_transformers_that_keeps_w2_per_expert_leaves_it_as_the_whole_model_path_does(tmp_path, monkeypatch):
     """transformers 4.x keeps Mixtral's `w2` as one module per expert, which the whole-model path does not select. The
     shard path then leaves the key as stored too, and does not refuse the family it names (PR #742 review round 2)."""
-    import transformers.conversion_mapping as cm
+    import ablator.shard_export as shard_export
 
-    monkeypatch.setattr(cm, "get_checkpoint_conversion_mapping", lambda model_type: None)
+    monkeypatch.setattr(shard_export, "fused_on_load", lambda model_type: False)
     art, before = _checkpoint(tmp_path, "mixtral", _mixtral_experts())
     rec = export_by_shard(art, tmp_path / "out", _direction(), {0: 1.0}, {0: 1.0}, "none", "mixtral",
                           moe_experts="all", layer_count=1, expert_count=2)
@@ -190,3 +207,31 @@ def test_an_axis_the_shape_cannot_name_on_a_zero_strength_layer_is_not_named_as_
     rec = export_by_shard(art, tmp_path / "out", _direction(), {0: 1.0}, {0: 0.0}, "none", "mixtral",
                           moe_experts="all", layer_count=1, expert_count=16)
     assert rec["streamed"] is True and rec["fused_tensors_not_read"] == {}
+
+
+def test_fused_on_load_reads_the_installed_conversion_rules(monkeypatch):
+    """The layout is read from the conversion rules the installed transformers carries, and a transformers without
+    them (4.x) reads as per-expert modules (PR #742 review round 2, round 3)."""
+    import builtins
+
+    monkeypatch.undo()
+    from ablator.shard_export import fused_on_load
+
+    assert fused_on_load("llama") is False
+    try:
+        import transformers.conversion_mapping as cm
+    except ImportError:
+        pass
+    else:
+        rules = cm.get_checkpoint_conversion_mapping("mixtral") or []
+        assert fused_on_load("mixtral") is any(".experts.*.w2.weight" in (getattr(r, "source_patterns", None) or [])
+                                               for r in rules)
+    real_import = builtins.__import__
+
+    def no_conversion(name, *args, **kwargs):
+        if name == "transformers.conversion_mapping":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_conversion)
+    assert fused_on_load("mixtral") is False
