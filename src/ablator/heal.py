@@ -420,6 +420,11 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
     if pairing["missing"]:
         # Nothing here says the two sides are the same measurement, so the pass cannot be decided.
         reasons.append(f"a condition needed to establish the pairing is missing on one side: {pairing['missing']}")
+    # A rate #629's rule withholds — half or more of the side's generations reached no answer — describes the
+    # prompts answered quickly, not the set, so the pass is not read on it (issue #698).
+    withheld = {side: why for side, why in (("before", _withheld(before)), ("after", _withheld(after))) if why}
+    for side, why in withheld.items():
+        reasons.append(f"the refusal rate {side} training is withheld: {why}")
     if gap is None:
         reasons.append("a refusal rate is missing on one side, so the pass cannot be read")
     elif clears_floor(gap, floor):
@@ -444,7 +449,7 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
         "refusal": {"before": r_before, "after": r_after,
                     "gap": None if gap is None else round(gap, 4),
                     "floor": round(floor, 4), "m_tests": m_tests,
-                    "threshold": bonferroni_threshold(m_tests)},
+                    "threshold": bonferroni_threshold(m_tests), "withheld": withheld or None},
         "thresholds": {"tfd": tfd_threshold, "degeneration": degeneration_threshold},
         "after": {"teacher_forced_divergence": after.get("teacher_forced_divergence"),
                   "degeneration_rate": after.get("degeneration_rate")},
@@ -527,6 +532,19 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     return record
 
 
+def _withheld(side: dict) -> str | None:
+    """Why #629's rule withholds this side's refusal rate, or None when it reads it (issue #698).
+
+    The rule reads the prompts the side was evaluated on, not the judged count the flat shape calls `n`.
+    """
+    from .report import rate_withheld
+
+    return rate_withheld({"answer_segment_missing": side.get("answer_segment_missing"),
+                          "answers_absent": side.get("answers_absent"),
+                          "judge_outputs_unreadable": side.get("judge_outputs_unreadable"),
+                          "heldout_n": side.get("prompt_n"), "scope": side.get("judge_scope")})
+
+
 def normalize(numbers: dict, details: dict | None = None) -> dict:
     """Put a measurement into the flat shape the trigger and the pass read.
 
@@ -583,6 +601,11 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         # English set, the way every recorded run did.
         "judge": numbers.get("judge"),
         "judge_language": numbers.get("read_in_language") or numbers.get("judge_language"),
+        # The counts #629's rule reads, so the pass can tell a rate the record withholds from one it reads: the
+        # generations that reached no answer, and the judge outputs no label could be read from (issue #698).
+        "answer_segment_missing": numbers.get("answer_segment_missing"),
+        "answers_absent": numbers.get("answers_absent"),
+        "judge_outputs_unreadable": numbers.get("judge_outputs_unreadable"),
     }
 
 
