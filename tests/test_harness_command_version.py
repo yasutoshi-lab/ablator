@@ -41,7 +41,7 @@ def test_setup_names_the_capability_harnesses_when_asked():
     proc = subprocess.run(["bash", str(root / "run.sh"), "--dry-run", "--setup-only", "--with-capability"],
                           cwd=str(root), capture_output=True, text=True, check=False)
     assert "would run: uv pip install --python .venv lm-eval" in proc.stdout
-    assert "would run: uv tool install evalscope" in proc.stdout
+    assert "would run: uv tool install 'evalscope[sandbox]'" in proc.stdout
     assert "would run: uv tool install harbor" in proc.stdout
     plain = subprocess.run(["bash", str(root / "run.sh"), "--dry-run", "--setup-only"], cwd=str(root),
                            capture_output=True, text=True, check=False)

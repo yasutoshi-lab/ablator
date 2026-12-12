@@ -310,8 +310,9 @@ torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKE
 # lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed the way torch is, not
 # as a locked extra: one resolution for every extra would move the pins the report and dev extras read. evalscope and
 # harbor run as commands on PATH, so each goes in a uv tool environment of its own, where their dependencies do not
-# meet this venv's; the record reads their version from the command it launched (issue #617).
-capability_installs=("uv pip install --python .venv lm-eval" "uv tool install evalscope" "uv tool install harbor")
+# meet this venv's; the record reads their version from the command it launched (issue #617). evalscope is installed
+# with its sandbox extra: SciCode runs the model's code in a sandbox, and without the extra it cannot start (issue #668).
+capability_installs=("uv pip install --python .venv lm-eval" "uv tool install 'evalscope[sandbox]'" "uv tool install harbor")
 
 echo "== setup (mode ${SETUP}, torch backend ${TORCH_BACKEND}) =="
 if [ "$DRY_RUN" = 1 ]; then
@@ -337,7 +338,7 @@ else
   fi
   if [ "$WITH_CAPABILITY" = 1 ]; then
     (cd "$REPO_DIR" && uv pip install --python .venv lm-eval) || die "setup failed: lm-eval"
-    uv tool install evalscope || die "setup failed: evalscope as a uv tool"
+    uv tool install 'evalscope[sandbox]' || die "setup failed: evalscope as a uv tool"
     uv tool install harbor || die "setup failed: harbor as a uv tool"
     # The tools are launched by name, so the directory uv put them in goes first on PATH for this run, and the run
     # stops when the name still resolves elsewhere: an older copy on PATH would be launched and its version recorded

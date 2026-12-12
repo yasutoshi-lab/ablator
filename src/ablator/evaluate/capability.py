@@ -718,6 +718,13 @@ def run_agentic(
                                                      if step["status"] in EXECUTED_STATUSES),
                                      "not_executed": {name: step["status"] for name, step in steps.items()
                                                       if step["status"] not in EXECUTED_STATUSES}}
+                # A run whose sandbox ran none of the subproblems it named read no code the model wrote, so its
+                # rate is not a reading of the model and nothing is recorded (issue #668).
+                if steps and not checks[benchmark]["executed"]:
+                    raise RuntimeError(
+                        f"the sandbox ran none of the {len(steps)} subproblems {benchmark} named, so the run read "
+                        "no code the model wrote and nothing is recorded; check that the sandbox image was built "
+                        "(issue #668)")
             elif benchmark in AGENT_BENCHMARKS:
                 # A trial the environment could not start is named apart from a trial whose tests answered no, since
                 # the first is not an answer the model got wrong (issue #91, docs/evaluation.md 7-A-5).
