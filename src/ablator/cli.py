@@ -8125,6 +8125,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                     "--target-miss", args.target_miss,
                     # The rule each run's edit reads on a direction the extraction could not show is stable (#629).
                     "--unstable-direction", args.unstable_direction,
+                    # The over-refusal criterion each run is decided against, the same for every seed (issue #671).
+                    *(["--overrefusal-rate-max", str(args.overrefusal_rate_max)]
+                      if args.overrefusal_rate_max is not None else []),
                     *named_language]
         eval_cmd = ["eval", *eval_common, "--data-root", args.data_root, "--suite", "smoke",
                     *named_budget, "--judge-scope", args.judge_scope,
@@ -8538,6 +8541,18 @@ def nonnegative_ridge(value: str) -> float:
     return ridge
 
 
+def rate_bound(value: str) -> float:
+    """A bound on a rate, read as a fraction in [0, 1]. A count such as 10 put here would pass every rate again, the
+    reading issue #671 took out, so it is refused instead of recorded."""
+    try:
+        bound = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value} is not a rate bound (issue #671)") from None
+    if not 0.0 <= bound <= 1.0:
+        raise argparse.ArgumentTypeError(f"{value} is not a rate bound between 0 and 1 (issue #671)")
+    return bound
+
+
 def positive_int(value: str) -> int:
     """A trial count that has to be at least 1. TPE needs a sample before it can put density on the
     range, so 0 or a negative value is not a smaller budget — it is no sampler (issue #5)."""
@@ -8823,7 +8838,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the most benign-gate prompts a trial may refuse, as a count on the edit's own gate set. It "
                         "is not the eval's pass criterion: the over-refusal rate is read against "
                         "--overrefusal-rate-max (issue #671)")
-    p.add_argument("--overrefusal-rate-max", type=float, default=None,
+    p.add_argument("--overrefusal-rate-max", type=rate_bound, default=None,
                    help="the over-refusal rate (0-1) the edited model's eval reading may not exceed, recorded in the "
                         "edit block as the over-refusal pass criterion. Without it the run names no over-refusal "
                         "criterion and the summary, card, run.sh stop check and publish gate decide no pass for it "
@@ -9452,6 +9467,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--kl-budget", type=float, default=0.1)
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what each run's extract does when its B-1 filter kept no prompt (issue #612)")
+    p.add_argument("--overrefusal-rate-max", type=rate_bound, default=None,
+                   help="the over-refusal rate (0-1) each run's edit names as its pass criterion; without it the "
+                        "sweep decides no over-refusal pass (issue #671)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what each run's edit does when its chosen point misses the refusal target (issue #613)")
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",

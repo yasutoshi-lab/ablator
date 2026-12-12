@@ -92,3 +92,44 @@ def test_the_edit_parser_names_the_rate_bound_apart_from_the_gate():
     assert args.overrefusal_gate == 10 and args.overrefusal_rate_max is None
     args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "r", "--overrefusal-rate-max", "0.1"])
     assert args.overrefusal_rate_max == 0.1
+
+
+@pytest.mark.parametrize("value", ["10", "-0.1", "1.5", "nan", "inf", "x"])
+def test_a_bound_outside_the_rate_range_is_refused(value, capsys):
+    """A count put where the rate bound goes would pass every rate again (PR #734 review round 1)."""
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "r", "--overrefusal-rate-max", value])
+    assert "is not a rate bound" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "1", "0.05"])
+def test_the_rate_range_ends_are_bounds(value):
+    args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "r", "--overrefusal-rate-max", value])
+    assert args.overrefusal_rate_max == float(value)
+
+
+@pytest.mark.parametrize("named", [None, "0.1"])
+def test_the_sweep_puts_the_rate_bound_on_each_edit(tmp_path, monkeypatch, named):
+    """A sweep's runs are decided against the bound the sweep named, the same for every seed (PR #734 review
+    round 1)."""
+    calls: list[list[str]] = []
+
+    def step(cmd):
+        calls.append(cmd)
+        return 0
+
+    monkeypatch.setattr(cli, "main", step)
+    monkeypatch.setattr("ablator.report.plot_seed_variation", lambda *a, **k: None)
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: "a" * 40)
+    argv = ["sweep", "--model", "m", "--seeds", "0,1", "--tag", "t", "--runs-root", str(tmp_path / "runs"),
+            "--reports-dir", str(tmp_path / "reports"), "--device", "cpu"]
+    if named is not None:
+        argv += ["--overrefusal-rate-max", named]
+    cli.cmd_sweep(cli.build_parser().parse_args(argv))
+    edits = [c for c in calls if c[0] == "edit"]
+    assert len(edits) == 2
+    for edit in edits:
+        if named is None:
+            assert "--overrefusal-rate-max" not in edit
+        else:
+            assert edit[edit.index("--overrefusal-rate-max") + 1] == named
