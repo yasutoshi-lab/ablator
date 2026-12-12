@@ -326,12 +326,15 @@ def test_a_second_conversion_of_the_same_output_waits_and_reads_the_first(tmp_pa
     assert len(seen) == 1 and results == [convert_mod.gguf_path(tmp_path / "gguf", "org/model", REVISION)]
 
 
-def test_a_second_start_on_the_same_port_is_refused_while_the_first_holds_it(tmp_path):
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", "::1"])
+def test_a_second_start_on_the_same_port_is_refused_while_the_first_holds_it(tmp_path, host):
     import fcntl
 
-    with open(tmp_path / "ablator-llama-server-127_0_0_1-8000.lock", "w") as held:
+    # the first start's lock is the port's, whichever address it bound: the addresses overlap on one port
+    with open(tmp_path / "ablator-llama-server-8000.lock", "w") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         with pytest.raises(RuntimeError, match="another ablator-llama-cpp is starting"):
             serve_mod.serve(engine(tmp_path), tmp_path / "m.gguf", alias="m", ctx_per_slot=8, slots=1,
                             ram_budget=fit_mod.GIB, log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
-                            is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
+                            host=host, port=8000, is_free=lambda h, port: True, lock_dir=tmp_path,
+                            echo=lambda s: None)

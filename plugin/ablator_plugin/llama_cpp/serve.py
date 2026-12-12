@@ -154,11 +154,11 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
           is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print):
     """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again.
 
-    Starts on one port are taken one at a time (a lock per host and port, held until the server answers or the
-    start gives up), so a start cannot read another start's server answering as its own."""
+    Starts on one port are taken one at a time (a lock per port, whatever the address: a wildcard bind and a
+    loopback bind on the same port overlap; held until the server answers or the start gives up), so a start cannot
+    read another start's server answering as its own."""
     lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
-    safe_host = "".join(c if c.isalnum() else "_" for c in host) or "any"
-    with open(lock_dir / f"ablator-llama-server-{safe_host}-{port}.lock", "w") as lock:
+    with open(lock_dir / f"ablator-llama-server-{port}.lock", "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
