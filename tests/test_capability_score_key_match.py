@@ -37,3 +37,21 @@ def test_the_report_prints_why_no_change_is_named(tmp_path):
     (run_dir / "eval" / "capability" / "capability.json").write_text(json.dumps(out), encoding="utf-8")
     text = render_model_card(run_dir)
     assert "delta not read: the sides read their scores on different keys" in text
+
+
+def test_paired_items_decide_nothing_when_the_keys_differ(tmp_path, monkeypatch):
+    """PR #805 review round 1."""
+    from ablator.evaluate import capability
+
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a").mkdir()
+    monkeypatch.setattr(capability, "per_item_scores",
+                        lambda arm, *a, **k: {str(i): float(arm.name == "a" and i % 4 != 0) for i in range(40)})
+    before = {"tasks": ["hellaswag"], "scores": {"hellaswag": {"acc_norm,none": 0.80, "acc,none": 0.0}}}
+    after = {"tasks": ["hellaswag"], "scores": {"hellaswag": {"acc,none": 0.75}}}
+    entry = capability.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a")["deltas"]["hellaswag"]
+    assert entry["delta_pp"] is None and entry["ci_95_pp"] is None and entry["decidable"] is False
+    # The same items on one key decide.
+    before["scores"]["hellaswag"].pop("acc_norm,none")
+    entry = capability.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a")["deltas"]["hellaswag"]
+    assert entry["method"] == "bootstrap_ci" and entry["decidable"] is True

@@ -2305,7 +2305,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # interval, since a run with no pair on that level still read on it (issue #90, issue #12).
         entry["paired_by"] = HARNESS_ITEM_KEY.get(task, "doc_id")
         entry["paired_level"] = PAIR_LEVEL.get(task, "item")
-        if method == "bootstrap_ci" and common:
+        # Sides read on different keys decide nothing, paired or not: the interval would sit beside two scores that
+        # are not one metric's, so the row goes to the reading that names the keys apart and reads no interval
+        # (PR #805 review round 1).
+        if method == "bootstrap_ci" and common and key_b == key_a:
             diffs = [float(items_a[k]) - float(items_b[k]) for k in common]
             ci = bootstrap_ci(diffs, seed, n_resamples)
             entry["n_pairs"] = len(common)
