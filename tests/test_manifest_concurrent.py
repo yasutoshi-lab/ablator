@@ -226,4 +226,24 @@ def test_a_first_write_that_cannot_be_rendered_leaves_no_record(tmp_path):
 
     with pytest.raises(Exception):
         m.write(tmp_path, {"events": [], "bad": object()})
-    assert not (tmp_path / m.MANIFEST_NAME).exists()
+    # The lock of a first write is the dir's, so no record is put at the path before the text is written.
+    assert not list(tmp_path.iterdir())
+
+
+def _first_write_same(run_dir):
+    manifest = m.RunManifest({"events": []})
+    m._now = lambda: "fixed"
+    m.append_event(run_dir, manifest, "eval")
+
+
+def test_two_first_writes_of_the_same_event_keep_both(tmp_path):
+    """A manifest made in this process has read nothing, so its events are its own even when another first write
+    put the same content (PR #748 review round 4)."""
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_first_write_same, args=(tmp_path,)) for _ in range(2)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+        assert p.exitcode == 0
+    assert len(m.load(tmp_path)["events"]) == 2

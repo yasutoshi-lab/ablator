@@ -77,7 +77,9 @@ class RunManifest(dict):
     YAML writes it as the mapping it is.
     """
 
-    _read_as: dict[str, Any] | None = None
+    # A manifest made in this process and not read from a record has read nothing, so everything it holds is its own
+    # (PR #748 review round 4). `load` and `write` put the record they read or wrote here.
+    _read_as: dict[str, Any] = {}  # noqa: RUF012 - read only; replaced per instance, never changed in place
 
 
 yaml.SafeDumper.add_representer(RunManifest, yaml.representer.SafeRepresenter.represent_dict)
@@ -105,8 +107,7 @@ def load(run_dir: Path) -> dict[str, Any]:
 
 @contextlib.contextmanager
 def _locked(target: Path):
-    """Hold the record's lock while it is read back and replaced (issue #682). Yields whether this call created the
-    record file to lock it.
+    """Hold the record's lock while it is read back and replaced (issue #682).
 
     Two commands on one run dir each read the record when they start and write it when they end; without the lock
     and the read-back, the one that ends last writes the record as it read it, and the other's events are gone.
@@ -114,50 +115,53 @@ def _locked(target: Path):
     The lock is taken on the record file itself, so every path to it shares the lock: a run dir that links the
     record, by a symlink or a hard link, locks the same file (PR #748 review rounds 1 and 2). A write replaces the
     file by a rename, so a writer that waited on the file the rename took away opens the record again and locks the
-    one now in place. A record not yet written is created empty to be locked, so two first writes are serialized
-    too (PR #748 review round 3). The file is opened for reading, or for writing when this user may only write it;
-    one that cannot be opened is written as before, without the lock.
+    one now in place. A record not yet written is locked on the dir it is to be written in, so two first writes are
+    serialized without an empty record at the path (PR #748 review rounds 3 and 4); a writer that held the dir lock
+    while the record appeared takes the record's lock instead. The file is opened for reading, or for writing when
+    this user may only write it; one that cannot be opened is written as before, without the lock.
     """
     try:
         import fcntl
     except ImportError:  # pragma: no cover - not a POSIX system
-        yield False
+        yield
         return
     while True:
-        fd, created = None, False
+        fd, on_dir = None, False
         for flags in (os.O_RDONLY, os.O_WRONLY):
             try:
                 fd = os.open(target, flags)
                 break
             except FileNotFoundError:
                 try:
-                    fd, created = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666), True
-                except FileExistsError:
-                    continue
+                    fd, on_dir = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY), True
                 except OSError:
                     pass
                 break
             except OSError:
                 continue
         if fd is None:
-            yield False
+            yield
             return
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
-            held, now = os.fstat(fd), None
-            try:
-                now = os.stat(target)
-            except FileNotFoundError:
-                pass
-            if now is not None and (held.st_dev, held.st_ino) == (now.st_dev, now.st_ino):
-                break
+            if on_dir:
+                if not target.exists():
+                    break
+            else:
+                held, now = os.fstat(fd), None
+                try:
+                    now = os.stat(target)
+                except FileNotFoundError:
+                    pass
+                if now is not None and (held.st_dev, held.st_ino) == (now.st_dev, now.st_ino):
+                    break
         except BaseException:
             os.close(fd)
             raise
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
     try:
-        yield created
+        yield
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -270,27 +274,20 @@ def write(run_dir: Path, manifest: dict[str, Any], *, replace: bool = False) -> 
     if target.is_symlink():
         target = target.resolve()
     # The lock is taken on the record file, so every path to it shares it (PR #748 review rounds 1 and 2).
-    with _locked(target) as created:
+    with _locked(target):
         # What another process wrote since this one read the record is folded in before the text is rendered, so
         # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
         # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
-        try:
-            merged = dict(manifest) if replace else _fold_in_disk(target, manifest)
-            text = yaml.safe_dump(merged, allow_unicode=True, sort_keys=False)
-            _write_text(target, text, existing=not created)
-        except BaseException:
-            # The empty file made to lock a first write is not left as a record (issue #400).
-            if created and target.exists() and target.stat().st_size == 0:
-                target.unlink(missing_ok=True)
-            raise
+        merged = dict(manifest) if replace else _fold_in_disk(target, manifest)
+        _write_text(target, yaml.safe_dump(merged, allow_unicode=True, sort_keys=False))
         _take_merged(manifest, merged)
         _remember(manifest)
 
 
-def _write_text(target: Path, text: str, existing: bool = True) -> None:
+def _write_text(target: Path, text: str) -> None:
     """Put the rendered record where the target is: staged and renamed, or in place when it cannot be (issue #400,
-    PR #439). `existing` is False for a record the lock made empty, which is written as a new record."""
-    existing = existing and target.exists()
+    PR #439)."""
+    existing = target.exists()
     if existing and not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is not writable, so the record is not replaced")
     if existing and not os.access(target.parent, os.W_OK | os.X_OK):
