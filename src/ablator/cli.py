@@ -5408,7 +5408,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_shard = largest_shard_file(args.model, load_revision)
             edited_model, tokenizer_e = load_model_and_tokenizer(
                 args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
-            adapter_read = apply_adapter(edited_model, Path(args.adapter), verified_base=loaded)
+            # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
+            # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
+            adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
             del tokenizer_e
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
