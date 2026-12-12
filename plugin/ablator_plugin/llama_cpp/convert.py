@@ -91,6 +91,8 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         if out.exists():
             have = read_source(out)
             if have == want:
+                if check is not None:
+                    check(out)  # the content read before the lock is still the content (review round 6)
                 echo(f"{out}: already converted")
                 return out
             raise RuntimeError(f"{out} exists but its sidecar names {have}, not {want}; remove it to convert again")

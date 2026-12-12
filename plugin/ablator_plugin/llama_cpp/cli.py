@@ -83,10 +83,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     record = Path(args.record_file) if getattr(args, "record_file", None) else None
     try:
-        if record is not None:
-            # A record left by an earlier launch is not this server's: it is removed before this launch, so a
-            # launch that fails leaves no record a run could read (issue #778, review round 2).
-            record.unlink(missing_ok=True)
+        # A record left by an earlier launch is kept until this launch writes its own: it may name a server that
+        # still runs, and one whose server stopped is refused by `ablator agentic`, which checks the recorded
+        # process is still the one running (review rounds 2 and 6).
         engine = locate(Path(args.vendor_dir))
         gguf = _gguf(args, engine)
         if args.cmd == "convert":

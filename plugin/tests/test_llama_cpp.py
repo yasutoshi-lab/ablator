@@ -425,20 +425,20 @@ def test_a_local_checkpoint_is_converted_and_named_by_its_content(tmp_path):
         convert_mod.convert_local(engine(tmp_path), tmp_path, tmp_path / "gguf", run=run)
 
 
-def test_a_record_from_an_earlier_launch_is_removed_before_this_one(tmp_path, monkeypatch):
+def test_a_failed_launch_keeps_the_record_of_the_server_already_running(tmp_path, monkeypatch):
     from ablator_plugin.llama_cpp import cli as cli_mod
 
-    stale = tmp_path / "record.json"
-    stale.write_text('{"engine": "llama.cpp", "server_args": "-c 8"}')
+    live = tmp_path / "record.json"
+    live.write_text('{"engine": "llama.cpp", "server_args": "-c 8"}')
     monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
 
-    def fails(*a, **kw):
-        raise RuntimeError("llama-server did not come up twice")
+    def taken(*a, **kw):
+        raise RuntimeError("127.0.0.1:8000 is already taken")
 
-    monkeypatch.setattr(cli_mod.serve_mod, "serve", fails)
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", taken)
     assert cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
-                         "--record-file", str(stale)]) == 1
-    assert not stale.exists()
+                         "--record-file", str(live)]) == 1
+    assert live.read_text() == '{"engine": "llama.cpp", "server_args": "-c 8"}'
 
 
 def test_a_checkpoint_written_while_it_was_converted_is_not_named_by_the_digest_read_before(tmp_path):
@@ -474,3 +474,31 @@ def test_the_record_names_the_server_process_by_its_pid_and_start(tmp_path):
     (fake / "stat").write_text("7 (llama server) S " + " ".join(str(i) for i in range(4, 22)) + " 123456 rest\n")
     assert serve_mod.process_start(7, tmp_path / "proc") == 123456
     assert serve_mod.process_start(8, tmp_path / "proc") is None
+
+
+def test_a_cached_conversion_is_not_returned_for_content_that_changed_since_the_digest(tmp_path, monkeypatch):
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+
+    def run(cmd):
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
+    # a save writes the directory between the digest and the lock: the cached file is not returned for it
+    from ablator import artifacts
+
+    real = artifacts.artifact_hashes
+    calls = []
+
+    def hashes_then_a_save(path):
+        calls.append(path)
+        if len(calls) == 2:
+            (art / "model.safetensors").write_text("newer weights")
+        return real(path)
+
+    monkeypatch.setattr(artifacts, "artifact_hashes", hashes_then_a_save)
+    with pytest.raises(RuntimeError, match="changed while it was converted"):
+        convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
