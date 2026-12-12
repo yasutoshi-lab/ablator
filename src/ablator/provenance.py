@@ -21,14 +21,26 @@ BF16 = torch.bfloat16
 
 
 def _memory_bytes(value) -> int:
+    """A capacity in bytes, read the way accelerate reads the `max_memory` it is handed (issue #712).
+
+    A number, or a number in text, is bytes. Any unit accelerate takes (`GiB`, `MiB`, `KiB`, `GB`, `MB`, `KB`, in any
+    case) is read by accelerate itself, so the cap the run records is the cap the load used. A value neither reads is
+    refused with the value named.
+    """
     if isinstance(value, (int, float)):
         return int(value)
     s = str(value).strip()
-    if s.endswith("GiB"):
-        return int(float(s[:-3]) * 2**30)
-    if s.endswith("GB"):
-        return int(float(s[:-2]) * 10**9)
-    return int(float(s))
+    try:
+        return int(float(s))
+    except ValueError:
+        pass
+    from accelerate.utils import convert_file_size_to_int
+
+    try:
+        return int(convert_file_size_to_int(s))
+    except ValueError:
+        raise ValueError(f"ABULATOR_MAX_MEMORY names {value!r}, which is not a capacity: give bytes, or a number "
+                         "with a unit accelerate reads (GiB, MiB, KiB, GB, MB, KB) (issue #712)") from None
 
 
 def real_device(model):
