@@ -131,6 +131,10 @@ def test_the_section_names_the_path_and_an_unmeasured_reading(tmp_path, monkeypa
             return 1
 
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
+    # The reconstruction path reads the direction file the edit ran on, so the run holds one; its content is
+    # the stub above (issue #710).
+    (run / "direction").mkdir(exist_ok=True)
+    (run / "direction" / "direction.safetensors").write_bytes(b"")
     monkeypatch.setattr(backend, "vllm_available", lambda: False)
     monkeypatch.setattr(backend, "backend_record", lambda decision: {"model_backend": decision.get("backend")})
 
@@ -416,6 +420,10 @@ def test_the_record_names_the_path_the_label_producing_engine_read(tmp_path, mon
             return 1
 
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
+    # The reconstruction path reads the direction file the edit ran on, so the run holds one; its content is
+    # the stub above (issue #710).
+    (run / "direction").mkdir(exist_ok=True)
+    (run / "direction" / "direction.safetensors").write_bytes(b"")
 
     assert main(["eval", "--model", "m", "--run-dir", str(run), "--reports-dir", str(reports),
                  "--arm", "gate", "--paired-n", "0", "--device", "cpu", "--asr-judge-model", "judge-a",

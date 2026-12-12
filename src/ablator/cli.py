@@ -5497,6 +5497,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if stale_read:
         print(f"WARNING: {stale_read}; the edited side is read from the artifact as it stands (issue #386)",
               file=sys.stderr)
+    # A call that reads the edited side by reconstruction needs the edit block and the direction the edit ran on.
+    # A run whose edit did not succeed wrote neither, and the reconstruction failed after both models were loaded,
+    # with no eval event (issue #710).
+    if skip != {name for name, _ in active} and not artifacts.exists() and not args.adapter:
+        lacking = [what for what, present in (
+            ("the edit block (no edit succeeded on this run)", bool(manifest.get("edit"))),
+            (f"{run_dir / 'direction' / 'direction.safetensors'}",
+             (run_dir / "direction" / "direction.safetensors").is_file())) if not present]
+        if lacking:
+            reason = ("the edited side is read by reconstruction, since the run holds no artifact and the call names "
+                      f"no adapter, and the run lacks {' and '.join(lacking)} (issue #710)")
+            manifest_mod.append_event(run_dir, manifest, "eval", status="refused", arm=args.arm, reason=reason,
+                                      loaded_by_this_call=False)
+            print(f"REFUSED: {reason}", file=sys.stderr)
+            return 2
     # The base this call reads is pinned before the load, so the record names the commit the weights came from
     # rather than one the reference moved to while the model was being read (issue #70, PR #95 review round 20).
     loaded, load_revision = base_pin

@@ -292,6 +292,10 @@ def test_the_shard_size_is_named_for_the_model_the_call_loaded(monkeypatch, tmp_
     fake_direction = SimpleNamespace(dim=lambda: 1, shape=[0])
     fake_direction.to = lambda device: fake_direction
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: fake_direction)
+    # The reconstruction path reads the direction file the edit ran on, so the run holds one; its content is
+    # the stub above (issue #710).
+    (run / "direction").mkdir(exist_ok=True)
+    (run / "direction" / "direction.safetensors").write_bytes(b"")
     monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out", **path_read: {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr(cli, "real_device", lambda model: "cpu")
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: None)
