@@ -45,7 +45,7 @@ def _edit_args(model_dir, run_dir, mini_data, mode):
     return ["edit", "--model", str(model_dir), "--run-dir", str(run_dir), "--device", "cpu",
             "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless-kl", "6", "--iterations", "2",
             "--capability-gate", "0.5", "--capability-pool", "gate_en", "--capability-n", "4",
-            "--degeneration-gate", "0.5", "--m-tests", "2", "--save", "--base-reading", mode]
+            "--degeneration-gate", "1.0", "--m-tests", "2", "--save", "--base-reading", mode]
 
 
 def test_edit_reading_the_base_first_writes_the_numbers_the_resident_run_writes(

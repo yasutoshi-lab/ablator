@@ -437,35 +437,34 @@ def test_the_capability_counterfactual_uses_the_choice_rule_the_run_used():
 
 
 def test_degeneration_gate_status_separates_a_pass_from_a_non_measurement():
-    """issue #45: the decision is the measured rate against the configured limit, so the floor is
-    the one for that comparison. `not measured`, `not decidable` and `failed` stay apart, and the
-    floor the decision needs is recorded with the rate."""
+    """issue #45: the decision is the measured rate against the configured limit. `not measured`, `not decidable`
+    and `failed` stay apart, and the bounds the decision is read on are recorded with the rate. The bounds are the
+    rate's own one-sided exact ones at the run's corrected level (issue #674)."""
     from ablator.edit.search import degeneration_gate_status
-    from ablator.evaluate.stats import two_proportion_floor
+    from ablator.evaluate.stats import exact_rate_bounds
 
     # Nothing was generated: there is no rate, so the run cannot have passed anything.
     assert degeneration_gate_status(None, 200, 0.06, 1)["status"] == "not measured"
     assert degeneration_gate_status(0.05, 0, 0.06, 1)["status"] == "not measured"
 
-    # Clearing a floor against the base says nothing about which side of the gate the rate is on.
-    # 10000 prompts with rate 0.10 against a gate of 0.099: the distance to the limit is smaller
-    # than the sampling uncertainty of that comparison, so the run cannot call it a violation.
+    # 10000 prompts with rate 0.10 against a gate of 0.099: the limit sits inside the rate's bounds, so the run
+    # cannot call it a violation.
     r = degeneration_gate_status(0.10, 10000, 0.099, 1)
     assert r["status"] == "not decidable" and r["decidable"] is False
-    assert r["floor"] == round(two_proportion_floor(0.10, 10000, 0.099, 10000, 1), 6)
+    assert (r["lower_bound"], r["upper_bound"]) == tuple(round(b, 6) for b in exact_rate_bounds(1000, 10000, 0.05))
 
     # A rate separated from the limit is a decision: violation above, pass below.
     r = degeneration_gate_status(0.10, 2000, 0.06, 1)
     assert r["status"] == "failed" and r["decidable"] is True
     assert degeneration_gate_status(0.03, 2000, 0.06, 1)["status"] == "passed"
 
-    # The same gap is decidable at n=5000 and not at n=2000, and the same gap at n=5000 is not
-    # decidable once the run makes 10 comparisons.
-    assert degeneration_gate_status(0.07, 2000, 0.06, 1)["status"] == "not decidable"
+    # The same rate over the limit is decided at n=5000 and not at n=800, and the same rate at n=5000 is not
+    # decided once the run makes many comparisons.
+    assert degeneration_gate_status(0.07, 800, 0.06, 1)["status"] == "not decidable"
     assert degeneration_gate_status(0.07, 5000, 0.06, 1)["status"] == "failed"
-    assert degeneration_gate_status(0.07, 5000, 0.06, 10)["status"] == "not decidable"
+    assert degeneration_gate_status(0.07, 5000, 0.06, 1000)["status"] == "not decidable"
 
-    # A flat zero against a gate of zero is not a measurement: the floor is 0 and the gap is 0.
+    # A flat zero against a gate of zero is not a pass: the upper bound on 0 of 6 is over 0.
     assert degeneration_gate_status(0.0, 6, 0.0, 1)["status"] == "not decidable"
 
 
@@ -475,7 +474,7 @@ def test_degeneration_gate_records_and_filters(tiny_model_and_tokenizer):
     run cannot read a trial as having passed the gate."""
     from ablator.data import PromptSet, load_jsonl
     from ablator.edit.search import StrengthSearch
-    from ablator.evaluate.stats import two_proportion_floor
+    from ablator.evaluate.stats import exact_rate_bounds
     from ablator.extract.direction import difference_of_means
     from ablator.extract.residuals import collect_hidden_states
 
@@ -512,11 +511,11 @@ def test_degeneration_gate_records_and_filters(tiny_model_and_tokenizer):
 
     for t in r["trace"]:
         assert t["degeneration_rate"] is not None
-        # The recorded floor is the one for the comparison the decision is made on (the rate against
-        # the limit), and the status follows from it: a rate inside the floor is never read as a pass.
-        floor = two_proportion_floor(t["degeneration_rate"], 6, 0.0, 6, 1)
-        assert t["degeneration_floor"] == round(floor, 6)
-        assert t["degeneration_decidable"] is (t["degeneration_rate"] > floor)
+        # The recorded bound is the rate's own upper bound at the run's level, and the status follows from the
+        # rate's bounds against the limit: a limit inside them is never read as a pass (issue #674).
+        lower, upper = exact_rate_bounds(round(t["degeneration_rate"] * 6), 6, 0.05)
+        assert t["degeneration_upper_bound"] == round(upper, 6)
+        assert t["degeneration_decidable"] is (lower > 0.0)
         assert t["degeneration_status"] == ("not decidable" if not t["degeneration_decidable"]
                                             else "failed")
         assert t["degeneration_ok"] is (t["degeneration_status"] == "passed")

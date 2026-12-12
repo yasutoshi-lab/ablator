@@ -181,9 +181,9 @@ def test_a_gap_equal_to_the_floor_reads_the_same_on_every_path(monkeypatch):
     assert out["movement_pp"] == out["floor_pp"] and out["decidable"] is False
     assert "inside the corrected floor" in out["reason"]
 
-    # The search's gate decision against the same boundary.
-    monkeypatch.setattr(search_mod, "two_proportion_floor", lambda r, n, g, n2, m: abs(r - g))
-    gate = search_mod.degeneration_gate_status(0.10, 40, 0.02, 2)
+    # The search's gate is read on the rate's own exact bounds (issue #674): a bound across the gate is not decided.
+    gate = search_mod.degeneration_gate_status(0.025, 40, 0.02, 2)
+    assert gate["lower_bound"] <= 0.02 < gate["upper_bound"]
     assert gate["decidable"] is False and gate["status"] == "not decidable"
 
 

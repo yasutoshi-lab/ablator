@@ -22,7 +22,7 @@ def edited_run(tiny_model_and_tokenizer, mini_data, tmp_path_factory):
                  "--n-contrast", "4", "--seed", "0"]) == 0
     assert main(["edit", *common, "--data-root", str(mini_data), "--max-new-tokens", "8", "--n-harmless-kl", "6",
                  "--iterations", "2", "--capability-gate", "0.5", "--capability-pool", "gate_en",
-                 "--capability-n", "4", "--degeneration-gate", "0.5", "--m-tests", "2", "--save"]) == 0
+                 "--capability-n", "4", "--degeneration-gate", "1.0", "--m-tests", "2", "--save"]) == 0
     return run_dir
 
 

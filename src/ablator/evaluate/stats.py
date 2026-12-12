@@ -84,6 +84,48 @@ def two_proportion_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
     return z * math.sqrt(max(p1 * (1 - p1), 0.0) / n1 + max(p2 * (1 - p2), 0.0) / n2)
 
 
+def _binomial_cdf(k: int, n: int, p: float) -> float:
+    """P(X <= k) for X ~ Binomial(n, p), summed in log space so a large n does not underflow."""
+    if p <= 0.0:
+        return 1.0
+    if p >= 1.0:
+        return 1.0 if k >= n else 0.0
+    log_p, log_q = math.log(p), math.log1p(-p)
+    total = 0.0
+    for i in range(0, k + 1):
+        total += math.exp(math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1)
+                          + i * log_p + (n - i) * log_q)
+    return min(total, 1.0)
+
+
+def exact_rate_bounds(k: int, n: int, alpha: float) -> tuple[float, float]:
+    """The one-sided exact (Clopper-Pearson) bounds on a rate of k events in n, each at level `alpha` (issue #674).
+
+    A fixed limit is not a measured rate, so a rate is compared with it on the rate's own interval. The exact bounds
+    stay valid at a rate of 0 or 1, where a normal approximation on the rate's SE collapses to the point: 0 of 32 at
+    alpha 0.05 has the upper bound 1 - 0.05 ** (1/32) = 0.0894, not 0.
+    """
+    if n <= 0:
+        return 0.0, 1.0
+    k = max(0, min(int(k), n))
+
+    def solve(target) -> float:
+        lo, hi = 0.0, 1.0
+        for _ in range(100):
+            mid = (lo + hi) / 2
+            if target(mid):
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2
+
+    # The upper bound: the largest p at which k or fewer events still has probability alpha.
+    upper = 1.0 if k == n else solve(lambda p: _binomial_cdf(k, n, p) > alpha)
+    # The lower bound: the smallest p at which k or more events has probability alpha.
+    lower = 0.0 if k == 0 else solve(lambda p: 1.0 - _binomial_cdf(k - 1, n, p) < alpha)
+    return lower, upper
+
+
 def clears_floor(gap: float, floor: float) -> bool:
     """Whether a gap is a difference at this floor: the one boundary rule every decision reads (issue #183).
 
