@@ -5016,6 +5016,43 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     return harmless, harmless_audit, harmless_draw
 
 
+def clamp_preconditions_missing(args: argparse.Namespace, run_dir: Path, edit_cfg: dict,
+                                num_layers: int | None) -> str | None:
+    """Why the clamp reading cannot run on what the records hold, or None (issue #706).
+
+    These are the checks the reading makes where it runs, read on geometry.json, the edit record and the kernel it
+    names, so none needs the model. A layer count the config could not give leaves the kernel check to the reading.
+    """
+    geo_path = run_dir / "direction" / "geometry.json"
+    geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
+    if geo.get("direction_layer_used") is None:
+        return ("the run names no layer the direction was read at, so the clamp reading has no layer to attach to. "
+                "The record names the layer the extract chose, not a layer this call picked (issue #152)")
+    excluded = {int(i) for i in ((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])}
+    if num_layers is not None and excluded:
+        kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
+        if not [i for i, k in enumerate(kernel) if float(k) > 0 and i not in excluded]:
+            return (f"the edit left out layers {sorted(excluded)}, which removed every layer the kernel puts weight "
+                    "on, so the edit wrote no layer and the clamp reading has none to attach to (issue #478)")
+    if getattr(args, "disclaimer_split", False):
+        dis_row = (geo.get("disclaimer_split") or {}).get("row_index")
+        if dis_row is None:
+            return ("the run named the disclaimer reading but the direction file has no disclaimer row, so nothing "
+                    "was estimated to remove. The reading names the set it labeled, not a row it made up (issue #152)")
+        if edit_cfg.get("taxonomy_stages"):
+            dis_stages = [stage for stage in edit_cfg["taxonomy_stages"] if stage.get("role") == "disclaimer"]
+            if not dis_stages:
+                return ("the flag named the disclaimer split, but the edit record names no disclaimer stage, so the "
+                        "edit did not project the disclaimer row and there is no stage to read it at. Run edit "
+                        "--disclaimer-split first (issue #482)")
+            for stage in dis_stages:
+                if [int(stage["rows"][0]), int(stage["rows"][1])] != [int(dis_row), int(dis_row) + 1]:
+                    return (f"the edit record's disclaimer stage names rows {stage['rows']}, but the extract record "
+                            f"puts the disclaimer row at {int(dis_row)}, so the two records name different rows and "
+                            "the reading would not read the row the edit projected (issue #482)")
+    return None
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     # The flags as the call gave them, before the budget and the other values the call resolves are put in their
     # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
@@ -5377,6 +5414,22 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "read_on_the_selection_set") in (True, "partly"):
         print(f"NOTE: the reused over-refusal is read on {args.benign_set}, which holds prompts the edit's strength "
               "search gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
+    # The clamp reading's preconditions are read on geometry.json, the edit record and the kernel the record names,
+    # so a call that cannot run it stops here, before any section is generated and written without an event
+    # (issue #706). The checks where the reading runs stay as they were.
+    if any(name == "clamp" and name not in skip for name, _ in active):
+        try:
+            from transformers import AutoConfig
+
+            config_layers = layer_count_from(AutoConfig.from_pretrained(args.model, revision=base_pin[1]))[0]
+        except Exception:  # noqa: BLE001 - the kernel check runs again once the model is loaded
+            config_layers = None
+        clamp_refusal = clamp_preconditions_missing(args, run_dir, manifest.get("edit") or {}, config_layers)
+        if clamp_refusal:
+            manifest_mod.append_event(run_dir, manifest, "eval", status="refused", model=args.model, arm=args.arm,
+                                      reason=clamp_refusal, sections_written=[])
+            print(f"REFUSED: {clamp_refusal}")
+            return 2
     base_first = getattr(args, "base_reading", "resident") == "precomputed"
     if base_first and any(name == "clamp" and name not in skip for name, _ in active):
         # The clamp reading attaches a hook to the base and reads it live, so it cannot be answered from readings
