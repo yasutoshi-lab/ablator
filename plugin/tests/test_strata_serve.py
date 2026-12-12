@@ -149,6 +149,13 @@ def test_serve_makes_its_python_and_tokenizer_once_and_records_the_server_it_sta
                     port=8031, unit=None, run=fake_run(seen), popen=popen, sleep=lambda s: None,
                     is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
     assert len(seen) == 1 and seen[0][1] == "-c"
+    # another build (pin or patches) converts again: the converter is the clone's
+    seen.clear()
+    other = build_mod.StrataBuild(root=made.root, commit=COMMIT, patches="sha256:q", gpu_archs="86")
+    serve_mod.serve(other, gguf, hf, alias="base", ctx=8192, slots=1, ram_budget=None, log=tmp_path / "log",
+                    port=8031, unit=None, run=fake_run(seen), popen=popen, sleep=lambda s: None,
+                    is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert len(seen) == 1 and seen[0][1] == "-c"
     # tokenizer_config.json (read by the conversion for the EOS token) is part of what a conversion is made from
     seen.clear()
     (hf / "tokenizer_config.json").write_text('{"eos_token": "<|im_end|>"}')
@@ -272,7 +279,8 @@ def test_the_venv_and_tokenizer_are_made_under_a_lock_the_build_shares(made, hf,
     monkeypatch.setattr(serve_mod.fcntl, "flock", flock)
     order = []
     monkeypatch.setattr(serve_mod, "runtime", lambda engine, **kw: order.append(("runtime", list(held))) or Path("py"))
-    monkeypatch.setattr(serve_mod, "tokenizer", lambda *a, **kw: order.append(("tokenizer", list(held))) or Path("t"))
+    monkeypatch.setattr(serve_mod, "tokenizer",
+                        lambda *a, **kw: order.append(("tokenizer", list(held))) or (Path("t"), "d"))
     gguf = tmp_path / "m.gguf"
     gguf.write_bytes(b"GGUF")
     serve_mod.serve(made, gguf, hf, alias="b", ctx=8, slots=1, ram_budget=None, log=tmp_path / "log", unit=None,
@@ -287,3 +295,21 @@ def test_more_slots_than_the_engine_keeps_are_refused():
     for n in ("0", "9"):
         with pytest.raises(SystemExit):
             cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--parallel", n])
+
+
+def test_a_tokenizer_written_while_it_was_converted_is_refused(made, hf):
+    py = serve_mod.runtime(made, run=fake_run([]), echo=lambda s: None)
+    inner = fake_run([])
+
+    def run(cmd, **kw):
+        result = inner(cmd, **kw)
+        if cmd[1] == "-c":
+            (hf / "tokenizer.json").write_text('{"model": {"edited": 1}}')
+        return result
+
+    with pytest.raises(RuntimeError, match="changed while it was converted"):
+        serve_mod.tokenizer(made, py, hf, run=run)
+    assert not any((made.root / "tokenizers").iterdir())
+    # unchanged, the conversion and the digest it names are of the same files
+    out, digest = serve_mod.tokenizer(made, py, hf, run=inner)
+    assert digest == serve_mod.tokenizer_digest(hf) and (out / "vocab.json").is_file()

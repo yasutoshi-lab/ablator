@@ -80,14 +80,18 @@ def tokenizer_digest(hf_dir: Path) -> str:
     return h.hexdigest()
 
 
-def tokenizer(engine: build_mod.StrataBuild, py: Path, hf_dir: Path, *, run: Callable = subprocess.run) -> Path:
-    """The checkpoint's tokenizer in Strata's format, converted once per tokenizer.json and chat template."""
+def tokenizer(engine: build_mod.StrataBuild, py: Path, hf_dir: Path, *,
+              run: Callable = subprocess.run) -> tuple[Path, str]:
+    """The checkpoint's tokenizer in Strata's format and the digest of the files it was converted from. A conversion
+    is kept per input files and per build (the converter is the clone's strata_tokenizer.py, which another pin or
+    other patches can change)."""
     digest = tokenizer_digest(hf_dir)
-    base = engine.root / "tokenizers" / digest[:16]
+    key = hashlib.sha256(f"{digest}\0{engine.commit}\0{engine.patches}".encode()).hexdigest()
+    base = engine.root / "tokenizers" / key[:16]
     out = base / "tokenizer"
     done = base / "done"
-    if done.is_file() and done.read_text(encoding="utf-8").strip() == digest:
-        return out
+    if done.is_file() and done.read_text(encoding="utf-8").strip() == key:
+        return out, digest
     shutil.rmtree(base, ignore_errors=True)
     base.mkdir(parents=True)
     tools = terminal(engine) / "tools"
@@ -98,8 +102,12 @@ def tokenizer(engine: build_mod.StrataBuild, py: Path, hf_dir: Path, *, run: Cal
         shutil.rmtree(base, ignore_errors=True)
         raise RuntimeError(f"the tokenizer in {hf_dir} could not be converted to Strata's format")
     shutil.copyfile(Path(hf_dir) / "chat_template.jinja", out / "chat_template.jinja")
-    done.write_text(digest + "\n", encoding="utf-8")
-    return out
+    if tokenizer_digest(hf_dir) != digest:
+        # the files were written while they were converted: the conversion is of no one set of them
+        shutil.rmtree(base, ignore_errors=True)
+        raise RuntimeError(f"the tokenizer in {hf_dir} changed while it was converted; start again")
+    done.write_text(key + "\n", encoding="utf-8")
+    return out, digest
 
 
 @dataclass
@@ -191,12 +199,11 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
     # the server runs in the clone's terminal/ folder, so every path it is handed is absolute
     engine = dataclasses.replace(engine, root=Path(engine.root).resolve())
     gguf, hf_dir, log = Path(gguf).resolve(), Path(hf_dir).resolve(), Path(log).resolve()
-    tok_digest = tokenizer_digest(hf_dir)
     # the venv and the tokenizers are the build's, shared by every port: one start makes them at a time
     with open(engine.root / ".serve-setup.lock", "a+b") as setup_lock:
         fcntl.flock(setup_lock, fcntl.LOCK_EX)
         py = runtime(engine, run=run, echo=echo)
-        tok = tokenizer(engine, py, hf_dir, run=run)
+        tok, tok_digest = tokenizer(engine, py, hf_dir, run=run)
     lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
     # one lock per port, shared with the llama.cpp plugin's server: a start cannot read another's server as its own
     with llama_serve._port_lock(lock_dir / f"ablator-llama-server-{port}.lock") as lock:
