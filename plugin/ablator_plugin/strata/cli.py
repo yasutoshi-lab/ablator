@@ -76,8 +76,19 @@ def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
         raise RuntimeError(f"{gguf} has no sidecar naming the checkpoint it was converted from; name the "
                            "checkpoint's tokenizer folder with --tokenizer-dir")
     if Path(source["repo"]).is_absolute():
-        # a local checkpoint (`ablator-llama-cpp convert --model <dir>`): the sidecar names its folder, not a Hub repo
-        return Path(source["repo"])
+        # a local checkpoint (`ablator-llama-cpp convert --model <dir>`): the sidecar names its folder and the digest of
+        # its content, so the folder's tokenizer is the GGUF's only while the folder still holds that content
+        from ablator.artifacts import artifact_hashes, content_digest
+
+        local = Path(source["repo"])
+        try:
+            now = content_digest(artifact_hashes(local))
+        except OSError:
+            now = None
+        if now != source["revision"]:
+            raise RuntimeError(f"{local} no longer holds the checkpoint {gguf} was converted from; name the "
+                               "checkpoint's tokenizer folder with --tokenizer-dir")
+        return local
     if download is None:
         from huggingface_hub import snapshot_download as download
     return Path(download(source["repo"], revision=source["revision"], allow_patterns=[*TOKENIZER_FILES, *TOKENIZER_OPTIONAL]))

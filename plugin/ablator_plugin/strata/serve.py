@@ -28,6 +28,9 @@ from . import build as build_mod
 GIB = 1 << 30
 # llama.cpp's converter names the pre-tokenizer of the Qwen3.5 / 3.6 family so; Strata's tokenizer splits by it
 PRE = "qwen35"
+# the GGUF's general.architecture: the server reads the model's own sampling defaults by it (it does not infer it from
+# the qwen35 tokenizer), for a request that names none
+ARCH = "qwen35moe"
 TOKENIZER_FILES = ("tokenizer.json", "chat_template.jinja")
 # read by extract_hf when present (the EOS token), so its contents are part of what a conversion is made from
 TOKENIZER_OPTIONAL = ("tokenizer_config.json",)
@@ -128,7 +131,7 @@ def plan(engine: build_mod.StrataBuild, py: Path, gguf: Path, tok: Path, *, alia
     from .cli import capped, engine_env
 
     config = {"exe": str(engine.program()), "args": ["--model", str(gguf), "--max-context", str(ctx)],
-              "tokenizer": str(tok), "model_name": alias, "parallel": slots,
+              "tokenizer": str(tok), "model_name": alias, "parallel": slots, "arch": ARCH,
               "env": {"STRATA_Q36_LOW_RAM": engine_env({})["STRATA_Q36_LOW_RAM"]}}
     workdir.mkdir(parents=True, exist_ok=True)
     cfg_path = workdir / f"strata-{port}.json"

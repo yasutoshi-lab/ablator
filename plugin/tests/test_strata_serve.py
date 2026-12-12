@@ -119,6 +119,7 @@ def test_serve_makes_its_python_and_tokenizer_once_and_records_the_server_it_sta
     cfg = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
     assert cfg["exe"] == str(made.program()) and cfg["args"] == ["--model", str(gguf), "--max-context", "8192"]
     assert cfg["env"] == {"STRATA_Q36_LOW_RAM": "1"} and cfg["model_name"] == "base" and cfg["parallel"] == 2
+    assert cfg["arch"] == "qwen35moe"   # the server reads the model's sampling defaults by it
     rec = plan.record(made, gguf, proc.pid)
     assert rec["engine"] == "strata" and rec["commit"] == COMMIT and rec["patches"] == "sha256:p"
     assert rec["process"] == {"pid": 4321, "start_ticks": 99} and rec["tokenizer"] == serve_mod.tokenizer_digest(hf)
@@ -232,11 +233,21 @@ def test_the_tokenizer_defaults_to_the_checkpoint_the_gguf_was_converted_from(tm
     with pytest.raises(RuntimeError, match="--tokenizer-dir"):
         cli_mod.tokenizer_dir(args, gguf, download=download)
     assert cli_mod.tokenizer_dir(argparse.Namespace(tokenizer_dir="x"), gguf) == Path("x")
-    # a local checkpoint's sidecar names its folder and a content digest: the folder is read, nothing downloaded
+    # a local checkpoint's sidecar names its folder and a content digest: the folder is read, nothing downloaded,
+    # while it still holds that content; a folder edited since is refused
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "tokenizer.json").write_text("{}")
+    digest = content_digest(artifact_hashes(ckpt))
     monkeypatch.setattr("ablator_plugin.llama_cpp.convert.verified_source",
-                        lambda g: {"repo": str(tmp_path / "ckpt"), "revision": "sha256:" + "f" * 64})
+                        lambda g: {"repo": str(ckpt), "revision": digest})
     called.clear()
-    assert cli_mod.tokenizer_dir(args, gguf, download=download) == tmp_path / "ckpt" and called == []
+    assert cli_mod.tokenizer_dir(args, gguf, download=download) == ckpt and called == []
+    (ckpt / "tokenizer.json").write_text('{"edited": 1}')
+    with pytest.raises(RuntimeError, match="no longer holds"):
+        cli_mod.tokenizer_dir(args, gguf, download=download)
 
 
 def test_a_port_the_system_would_pick_is_refused():
