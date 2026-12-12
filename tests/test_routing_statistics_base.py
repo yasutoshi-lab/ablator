@@ -72,16 +72,16 @@ def test_statistics_on_the_same_base_go_through_and_an_old_artifact_is_read_on_i
     with pytest.raises(Loaded):
         _edit(run_dir, "org/B", _stats(tmp_path, model="org/B", resolved_revision="sha-b", expert_count=4))
 
-    refusal, record = cli._routing_statistics_base(
+    refusal, record, _ = cli._routing_statistics_base(
         "--router-scale-record", str(_stats(tmp_path / "old", model="org/B")),
         {"model": "org/B", "resolved_revision": "sha-b"})
     assert refusal is None and "not compared" in record["compared"]
-    refusal, _ = cli._routing_statistics_base(
+    refusal, _, _ = cli._routing_statistics_base(
         "--router-scale-record", str(_stats(tmp_path / "old2", model="org/A")),
         {"model": "org/B", "resolved_revision": "sha-b"})
     assert refusal is not None and "org/A" in refusal
     # A field that is there and empty is a lookup that answered nothing, not an artifact that predates the field.
-    refusal, _ = cli._routing_statistics_base(
+    refusal, _, _ = cli._routing_statistics_base(
         "--router-scale-record", str(_stats(tmp_path / "unresolved", model="org/B", resolved_revision=None)),
         {"model": "org/B", "resolved_revision": "sha-b"})
     assert refusal is not None and "no lookup resolved" in refusal
@@ -135,3 +135,15 @@ def test_routing_reads_the_runs_commit_and_writes_it_into_the_artifact(tmp_path,
     assert loaded_at == ["sha-b"]
     named = json.loads((out / "routing.json").read_text(encoding="utf-8"))["named_by_the_run"]
     assert named["model"] == "org/B" and named["resolved_revision"] == "sha-b"
+
+
+def test_the_scale_applied_is_the_one_read_with_the_base_it_was_checked_on(tmp_path):
+    """The artifact is read once: the scale the edit applies comes with the base it was checked on, so a file
+    replaced during the search is not applied unchecked (PR #746 review round 2)."""
+    stats = _stats(tmp_path, model="org/B", resolved_revision="sha-b", expert_count=4)
+    content = json.loads((stats / "routing.json").read_text())
+    content["scale"] = {"0": {"1": 0.5}}
+    (stats / "routing.json").write_text(json.dumps(content))
+    refusal, _, scale = cli._routing_statistics_base("--router-scale-record", str(stats),
+                                                     {"model": "org/B", "resolved_revision": "sha-b"})
+    assert refusal is None and scale == {"0": {"1": 0.5}}

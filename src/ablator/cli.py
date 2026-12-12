@@ -1083,42 +1083,47 @@ def _pin_to_extract_base(args, manifest, run_dir, event: str, direction_path: Pa
     return base_record, load_revision
 
 
-def _routing_statistics_base(flag: str, path: str, base_record: dict) -> tuple[str | None, dict]:
+def _routing_statistics_base(flag: str, path: str, base_record: dict) -> tuple[str | None, dict, dict | None]:
     """The base a routing artifact was counted on, read against the base this edit writes (issue #680).
 
     The statistics pick the rows and tensors an intervention writes by layer and expert number alone, so counts
     taken on another model, or on another commit of the same name, pick rows of this model that nothing measured.
     An artifact written before the commit was recorded is read on the model name alone, and the record says the
-    commit was not compared. Returns the reason to refuse, or None, and the record.
+    commit was not compared. Returns the reason to refuse, or None, the record, and the scale the artifact holds:
+    the edit applies that scale, read once with the base it was checked on, and does not open the path again (PR
+    #746 review round 2).
     """
     artifact = _routing_artifact(path)
-    named = (json.loads(artifact.read_text(encoding="utf-8")).get("named_by_the_run") or {})
+    content = json.loads(artifact.read_text(encoding="utf-8"))
+    named, scale = (content.get("named_by_the_run") or {}), content.get("scale")
     stats_model, stats_commit = named.get("model"), named.get("resolved_revision")
     model, commit = base_record.get("model"), base_record.get("resolved_revision")
     record = {"flag": flag, "artifact": str(artifact), "model": stats_model, "resolved_revision": stats_commit,
               "expert_count": named.get("expert_count")}
     if stats_model is None:
         return (f"{flag} {path} names no model it was counted on, so the statistics cannot be read as this "
-                f"base's (issue #680)"), record
+                f"base's (issue #680)"), record, scale
     if stats_commit is None and "resolved_revision" in named:
         # The field is there and empty: routing ran after the commit was recorded, and the lookup answered nothing,
         # so the weights it counted on are unverified. That is not an artifact that predates the field (PR #746
         # review round 1).
         return (f"{flag} {path} was counted on {stats_model} at a commit no lookup resolved, so the statistics cannot "
-                f"be shown to be this base's; run routing again where the commit resolves (issue #680)"), record
+                f"be shown to be this base's; run routing again where the commit resolves (issue #680)",
+                record, scale)
     if stats_commit is None:
         same = stats_model == model or (Path(stats_model).exists() and model is not None and Path(model).exists()
                                         and Path(stats_model).resolve() == Path(model).resolve())
         if not same:
-            return (f"{flag} {path} was counted on {stats_model}, and this edit writes {model} (issue #680)"), record
+            return (f"{flag} {path} was counted on {stats_model}, and this edit writes {model} (issue #680)",
+                    record, scale)
         record["compared"] = ("the model name only: the artifact carries no commit, since it was written before the "
                               "commit was recorded, so the commit is not compared (issue #680)")
-        return None, record
+        return None, record, scale
     if not _same_extract_base(stats_model, stats_commit, model, commit):
         return (f"{flag} {path} was counted on {stats_model} at {stats_commit}, and this edit writes {model} at "
-                f"{commit}; run routing again on this base (issue #680)"), record
+                f"{commit}; run routing again on this base (issue #680)"), record, scale
     record["compared"] = "the model and the commit the counts were read on, against this edit's base (issue #680)"
-    return None, record
+    return None, record, scale
 
 
 def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
@@ -2518,11 +2523,13 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The routing statistics an intervention reads are compared with the base this edit writes before any model is
     # loaded; the expert count is compared once the config is read (issue #680).
     statistics_base: dict[str, dict] = {}
+    statistics_scale: dict[str, dict | None] = {}
     for flag, attr in (("--router-scale-record", "router_scale_record"),
                        ("--transplant-scale-record", "transplant_scale_record")):
         if not getattr(args, attr, None):
             continue
-        refusal, statistics_base[attr] = _routing_statistics_base(flag, getattr(args, attr), base_record)
+        refusal, statistics_base[attr], statistics_scale[attr] = _routing_statistics_base(
+            flag, getattr(args, attr), base_record)
         if refusal:
             print(f"REFUSED: {refusal}")
             manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
@@ -3268,7 +3275,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # nothing picked rather than as a pick of no experts (issue #134, review round 1).
     arm_scale = None
     if getattr(args, "router_scale_record", None):
-        arm_scale = json.loads(_routing_artifact(args.router_scale_record).read_text(encoding="utf-8")).get("scale")
+        # The scale checked with its base before the load, not the file read again (PR #746 review round 2).
+        arm_scale = statistics_scale.get("router_scale_record")
     router_record = router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"),
                                                 getattr(args, "router_n", 3),
                                                 getattr(args, "router_strength", 0.0),
@@ -3298,8 +3306,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # run that named nothing wrote nothing, which is not read as an intervention that classified nothing (issue #136).
     transplant_scale = None
     if getattr(args, "transplant_scale_record", None):
-        transplant_scale = json.loads(_routing_artifact(args.transplant_scale_record).read_text(
-            encoding="utf-8")).get("scale")
+        transplant_scale = statistics_scale.get("transplant_scale_record")
     # A basis of two or more rows cannot be scored by the static reading. The refusal is put before the arm and
     # before anything is saved, so the run does not end as a transplant that wrote nothing (issue #501).
     if getattr(args, "transplant_blend", None) not in (None, 0.0):
