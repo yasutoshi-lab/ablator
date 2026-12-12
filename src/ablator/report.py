@@ -118,6 +118,10 @@ def _eval_path(run_dir: Path, key: str) -> Path:
     return run_dir / "eval" / Path(*key.split(".")).with_suffix(".json")
 
 
+# The side the publish gate reads a section on: the nested edited side when the record holds one (issue #696).
+EVALUATED_SIDE = "the evaluated side"
+
+
 def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None) -> tuple[float | None, dict]:
     """One run's read on the key, and the conditions the record names it under (issue #73).
 
@@ -132,8 +136,14 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     # over-refusal record holds it at the top level under `rate`, a newer one under `edited` as `refusal_rate`. A
     # sweep that mixes the two shapes pools the same seeds whichever run is reported (issue #585, review rounds 3
     # and 4).
-    edited_side = arm is None or arm == EDITED_READING_KEY.get(key)
-    side = decided_reading(key, data) if edited_side else data.get(arm)
+    edited_side = arm is None or arm == EDITED_READING_KEY.get(key) or arm == EVALUATED_SIDE
+    if arm == EVALUATED_SIDE:
+        # The publish gate reads the nested edited side whenever a record holds one and the record itself otherwise,
+        # so each seed is read by that rule on its own record, and a sweep mixing the two shapes pools every seed
+        # (PR #768 review round 6).
+        side = data.get("edited") if isinstance(data.get("edited"), dict) else data
+    else:
+        side = decided_reading(key, data) if edited_side else data.get(arm)
     side = side if isinstance(side, dict) else {}
     manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     value = side.get(metric_key)
@@ -148,6 +158,11 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
             value = legacy if isinstance(legacy, int) and not isinstance(legacy, bool) else None
         elif value is None and isinstance(side.get("refusal_rate"), int) and not isinstance(side["refusal_rate"], bool):
             value = side["refusal_rate"]
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or (
+            isinstance(value, float) and not math.isfinite(value)):
+        # Only a number is a seed value: a flag or a text the record put there is not a rate any decision reads
+        # (PR #768 review round 6).
+        value = None
     if value is not None and rate_withheld(side):
         # A rate this run withholds is not a seed value either: it describes the prompts answered quickly, so it
         # would move another run's spread and decision (PR #666 review round 3).

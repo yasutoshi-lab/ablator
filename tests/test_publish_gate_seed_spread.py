@@ -100,3 +100,23 @@ def test_a_refusal_record_with_an_edited_side_pools_that_side(tmp_path):
     manifest = yaml.safe_load((tmp_path / "sweep-seed0" / "manifest.yaml").read_text(encoding="utf-8"))
     section = publish.eval_decision(tmp_path / "sweep-seed0", manifest)["sections"]["refusal"]
     assert section["seed_spread"] and section["seed_spread"].get("status") == "measured", section
+
+
+def test_a_sweep_mixing_the_two_shapes_pools_every_seed_and_no_flag(tmp_path):
+    """PR #768 review round 6."""
+    import json
+
+    def write(seed, payload):
+        run = tmp_path / f"sweep-seed{seed}"
+        (run / "eval").mkdir(parents=True)
+        (run / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": seed,
+                                                           "edit": {"refusal_target": 0.05}}), encoding="utf-8")
+        (run / "eval" / "refusal.json").write_text(json.dumps({"heldout_pool": "p", "prompt_set_id": "abc",
+                                                               **payload}), encoding="utf-8")
+
+    side = {"heldout_n": 1000, "judged_n": 1000}
+    write(0, {"edited": {"refusal_rate": 0.01, **side}})
+    write(1, {"refusal_rate": 0.04, **side})
+    write(2, {"refusal_rate": True, **side})
+    pool = report.seed_pool(tmp_path / "sweep-seed0", "refusal", "refusal_rate", report.EVALUATED_SIDE)
+    assert sorted(pool["values"]) == [0.01, 0.04]

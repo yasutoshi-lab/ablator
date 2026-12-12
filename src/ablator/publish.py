@@ -36,7 +36,7 @@ import yaml
 from . import hub_card
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, rate_withheld, render_model_card, seed_pool
+from .report import CRITERION_BY_SECTION, EVALUATED_SIDE, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, rate_withheld, render_model_card, seed_pool
 
 # docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -283,10 +283,9 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         read_on = side if isinstance(side.get(metric), float) else {**side, metric: float(side[metric])}
         # The pass is read with the spread over the other seeds of the same experiment, as the card, the summary and
         # run.sh read it, so a pass inside that spread is not one the gate lets through (issue #696).
-        # The siblings are read on the side the gate reads here: the nested edited side whenever the record holds
-        # one, whatever section it is (PR #768 review round 5).
-        nested = "edited" if side_named != "the section the run wrote" else None
-        pool = seed_pool(run_dir, name, stored_key, nested)
+        # Each seed is read on the side the gate reads: its nested edited side when its record holds one, whatever
+        # section it is and whichever shape this run's record has (PR #768 review rounds 5 and 6).
+        pool = seed_pool(run_dir, name, stored_key, EVALUATED_SIDE)
         d = decision_fields(read_on, criterion, pool["values"], pool["conditions"])
         if not d:
             # A rate withheld for missing answers is named as such, not as a missing count (PR #666 review round 4).
