@@ -70,3 +70,14 @@ def test_the_head_counts_are_read_under_each_family_s_key(tmp_path):
                  "multi_query_group_num": 2}) == (32, 2)
     assert read({"model_type": "chatglm", "num_attention_heads": 12, "multi_query_attention": False,
                  "multi_query_group_num": 2}) == (12, 12)
+
+
+def test_the_cards_are_read_at_the_fraction_the_engine_shares_over_them():
+    """PR #762 review round 4: a half-held 80 GiB card sets the fraction every card is given, so two free 24 GiB
+    cards hold the split and the large card is not taken."""
+    snap = {"gpus": [{"index": 0, "total_bytes": 80 * G, "free_bytes": 30 * G, "headroom_bytes": 0},
+                     {"index": 1, "total_bytes": 24 * G, "free_bytes": 24 * G, "headroom_bytes": 0},
+                     {"index": 2, "total_bytes": 24 * G, "free_bytes": 24 * G, "headroom_bytes": 0}],
+            "ram_available_bytes": 64 * G}
+    plan = b.split_plan(snap, 30 * G, heads=HEADS_32_8)
+    assert plan["tensor_parallel_size"] == 2 and plan["cards_used"] == [1, 2]

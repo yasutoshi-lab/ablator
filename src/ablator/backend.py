@@ -27,6 +27,7 @@ the tuner weighed.
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import math
 import os
@@ -473,11 +474,25 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     # The tensor split is read on the cards with the most room, so the plan does not change with the order the
     # host numbers its cards in, and only on the sizes the model's head counts allow (issue #693).
     allowed, tp_named_by = tensor_sizes_allowed(heads)
-    by_room = sorted(range(len(cards)), key=lambda i: (-caps[i], cards[i]["index"]))
-    tp = 1
+    # The engine is given one memory fraction for every card, the tightest card's, so a card is read at what that
+    # shared fraction leaves it: a free card beside a half-held one is asked for less than its own fraction would
+    # give (PR #762 review round 4). Every set of n cards is read, and the one with the most room on its tightest
+    # card is taken, so the plan does not depend on the order the host numbers its cards in.
+    fractions = [card_fraction(c) for c in cards]
+
+    def room_at_shared_fraction(chosen: tuple[int, ...]) -> list[float]:
+        shared = min(fractions[i] for i in chosen)
+        return [caps[i] - (fractions[i] - shared) * int(cards[i]["total_bytes"]) for i in chosen]
+
+    tp, tp_cards = 1, None
     for n in range(len(cards), 1, -1):
-        if allowed(n) and all(caps[i] >= model_bytes / n for i in by_room[:n]):
-            tp = n
+        if not allowed(n):
+            continue
+        fitting = [chosen for chosen in itertools.combinations(range(len(cards)), n)
+                   if all(room >= model_bytes / n for room in room_at_shared_fraction(chosen))]
+        if fitting:
+            tp, tp_cards = n, max(fitting, key=lambda chosen: (min(room_at_shared_fraction(chosen)),
+                                                                [-cards[i]["index"] for i in chosen]))
             break
     # A model one card holds is not split over cards that have to pipeline it: the card with the most room takes
     # it alone (issue #397).
@@ -487,8 +502,7 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     if alone is not None:
         cards, caps = [cards[alone]], [caps[alone]]
     elif tp > 1:
-        chosen = sorted(by_room[:tp], key=lambda i: cards[i]["index"])
-        cards, caps = [cards[i] for i in chosen], [caps[i] for i in chosen]
+        cards, caps = [cards[i] for i in tp_cards], [caps[i] for i in tp_cards]
     capacity = sum(caps)
     ram_cap = max(snapshot.get("ram_available_bytes", 0) - ram_reserve_bytes, 0)
     # vLLM reads `cpu_offload_gb` per card: each worker puts up to that much of its own share in RAM, and the
