@@ -4112,6 +4112,20 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
         print("NO DIRECTION: the diagnostics cannot be read without the direction the run stored (issue #201)")
         return 1
     direction = load_file(direction_path)["direction"]
+    # ω, η and β are the paper's quantities on one direction. A basis of several rows (run.sh stores rank 4) has no
+    # reading the paper defines, so it is refused here, before the model is loaded and the states are read, rather
+    # than stopping on the first quantity with a traceback (issue #678). A single row stored as (1, hidden) is that
+    # one direction.
+    if direction.dim() == 2 and direction.shape[0] == 1:
+        direction = direction[0]
+    if direction.dim() != 1:
+        reason = (f"the direction file holds a basis of shape {list(direction.shape)}, and the diagnostics are "
+                  "defined on one direction, so a basis of several rows has no ω, η or β to read. Name a file that "
+                  "holds one row with --direction (issue #678)")
+        manifest_mod.append_event(run_dir, manifest, "diagnostics", status="error", model=args.model, arm=args.arm,
+                                  reason=reason)
+        print(f"NOT READ: {reason}")
+        return 1
 
     pinned = _pin_to_extract_base(args, manifest, run_dir, "diagnostics", direction_path)
     if pinned is None:
