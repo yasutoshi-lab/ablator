@@ -61,3 +61,17 @@ def test_a_replay_is_not_read_as_differing_on_the_flags_the_original_did_not_rea
 
     eval_step = compare(manifest({"sampling_temperature": 0.7}), manifest(None), "judged")["eval"]
     assert eval_step["compared"] and eval_step["different"] == []
+
+
+def test_a_record_from_before_the_change_is_read_with_its_unread_flag_at_the_default():
+    """PR #784 review round 4: an older eval event kept the unread flag as a condition and in its call flags."""
+    from ablator.reproduce import compare
+
+    older = {"events": [{"event": "eval", "status": "ok", "details": {
+        "refusal_rate": 0.1, "sampling_temperature": 0.7,
+        "call_flags": {"sampling_n": 0, "sampling_temperature": 0.7}}}]}
+    replay = {"events": [{"event": "eval", "status": "ok", "details": {
+        "refusal_rate": 0.1, "sampling_temperature": None, "flags_not_read": None,
+        "call_flags": {"sampling_n": 0, "sampling_temperature": None}}}]}
+    eval_step = compare(older, replay, "judged")["eval"]
+    assert eval_step["compared"] and eval_step["different"] == [], eval_step

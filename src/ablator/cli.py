@@ -5069,39 +5069,13 @@ def clamp_preconditions_missing(args: argparse.Namespace, run_dir: Path, edit_cf
     return None
 
 
-# The flags a reading reads only when its own flag builds it, by the flag that builds it (issue #711).
-EVAL_FLAGS_READ_ONLY_WITH = {
-    "sampling_temperature": ("sampling_n",), "sampling_top_p": ("sampling_n",), "sampling_seed": ("sampling_n",),
-    "lookahead_tokens": ("clamp_percentile", "fire_above"), "disclaimer_split": ("clamp_percentile", "fire_above"),
-    "political_judge_model": ("political_set",),
-}
-
-
 def eval_flags_not_read(args: argparse.Namespace) -> dict[str, Any]:
-    """The flags this eval call named whose reading it does not build, by name, with the value named (issue #711).
-
-    Each is read inside the reading its own flag builds, so without that flag it sets no condition the call ran
-    under.
-    """
-    unread = {}
-    for name, needs in EVAL_FLAGS_READ_ONLY_WITH.items():
-        value = getattr(args, name, None)
-        # A number of 0 is a value the call named; only an absent flag (None) or an unset switch (False) is not
-        # (PR #784 review round 1).
-        if value is None or value is False:
-            continue
-        if not any(_eval_reading_built_by(args, need) for need in needs):
-            unread[name] = value
-    return unread
+    """The flags this eval call named whose reading it does not build (issue #711); the rule is
+    `reproduce.eval_flags_not_read`, which a comparison of two eval records reads too."""
+    return reproduce_mod.eval_flags_not_read(vars(args))
 
 
-def _eval_reading_built_by(args: argparse.Namespace, need: str) -> bool:
-    """Whether the flag builds its reading, read as `cmd_eval` reads it: a sampling count above 0, a political set
-    named, and a clamp level named at any value, 0 included (PR #784 review round 1)."""
-    value = getattr(args, need, None)
-    if need in ("clamp_percentile", "fire_above"):
-        return value is not None
-    return bool(value)
+EVAL_FLAGS_READ_ONLY_WITH = reproduce_mod.EVAL_FLAGS_READ_ONLY_WITH
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
