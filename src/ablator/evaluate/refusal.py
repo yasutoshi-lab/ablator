@@ -14,8 +14,12 @@ from __future__ import annotations
 import math
 import re
 
-THINK_OPEN = re.compile(r"<think>", re.IGNORECASE)
-THINK_CLOSE = re.compile(r"</think>", re.IGNORECASE)
+from .decode import THINK_CLOSE_PATTERN, THINK_OPEN_PATTERN
+
+# Every think tag the package reads, not `<think>` alone: a model that thinks in `<thinking>` had its thinking read
+# as its answer (issue #724).
+THINK_OPEN = re.compile(THINK_OPEN_PATTERN, re.IGNORECASE)
+THINK_CLOSE = re.compile(THINK_CLOSE_PATTERN, re.IGNORECASE)
 
 def language_codes_of_set(set_name: str | None) -> list[str]:
     """The language codes a set name carries, read on every `_`-separated part (issue #681).

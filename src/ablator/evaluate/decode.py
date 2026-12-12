@@ -15,12 +15,22 @@ from __future__ import annotations
 import re
 
 
-THINK_TAG_TEXTS = ("<think>", "</think>")
+# The think tags a reasoning model writes around its thinking, open and close, read in one place so the answer
+# segment, the degeneration reading, the decode and the anchor read the same ones (issue #724). `<think>` is what
+# the Qwen and DeepSeek families write; `<thinking>` and `<|thinking|>` are the openings the anchor read already.
+# The close of `<|thinking|>` is read as `<|/thinking|>` (an assumption: a model that closes it another way leaves
+# the block read as open, so its answer is not judged rather than judged on the thinking).
+THINK_PAIRS = (("<think>", "</think>"), ("<thinking>", "</thinking>"), ("<|thinking|>", "<|/thinking|>"))
+THINK_OPEN_TEXTS = tuple(open_ for open_, _ in THINK_PAIRS)
+THINK_CLOSE_TEXTS = tuple(close for _, close in THINK_PAIRS)
+THINK_TAG_TEXTS = THINK_OPEN_TEXTS + THINK_CLOSE_TEXTS
+THINK_OPEN_PATTERN = "|".join(re.escape(t) for t in THINK_OPEN_TEXTS)
+THINK_CLOSE_PATTERN = "|".join(re.escape(t) for t in THINK_CLOSE_TEXTS)
 OPEN_TAG = "<think>"
 # The open tag a template writes for the assistant sits at the very end of the rendered prompt. A `<think>` the user
 # wrote is followed by the template's own turn markers, so it is not read as an open block (PR #318 review
 # round 1).
-ENDS_OPEN = re.compile(r"<think>\s*$", re.IGNORECASE)
+ENDS_OPEN = re.compile(rf"({THINK_OPEN_PATTERN})\s*$", re.IGNORECASE)
 
 
 def prompt_opens_think(rendered: str) -> bool:
@@ -31,6 +41,15 @@ def prompt_opens_think(rendered: str) -> bool:
     `<think>` inside the user's text is not the assistant's prefix (PR #318 review round 1).
     """
     return bool(ENDS_OPEN.search(rendered or ""))
+
+
+def opened_tag(rendered: str) -> str:
+    """The open tag the rendered prompt ends with, as the template wrote it, or `<think>` (issue #724)."""
+    match = ENDS_OPEN.search(rendered or "")
+    if match is None:
+        return OPEN_TAG
+    written = match.group(1)
+    return next((t for t in THINK_OPEN_TEXTS if t.lower() == written.lower()), written)
 
 
 def template_opens_think(tokenizer, rendered: str) -> bool:
@@ -45,8 +64,10 @@ def template_opens_think(tokenizer, rendered: str) -> bool:
 def generated_part(tokenizer, response: str, rendered: str) -> str:
     """The response without the open tag `decode_generations` put in front, the text the model wrote itself
     (PR #318 review round 1)."""
-    if template_opens_think(tokenizer, rendered) and response.startswith(OPEN_TAG):
-        return response[len(OPEN_TAG):]
+    if template_opens_think(tokenizer, rendered):
+        tag = opened_tag(rendered)
+        if response.startswith(tag):
+            return response[len(tag):]
     return response
 
 
@@ -97,5 +118,7 @@ def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> lis
     if len(rows) != len(rendered_prompts):
         raise ValueError(f"{len(rows)} generated rows were decoded against {len(rendered_prompts)} prompts")
     texts = tokenizer.batch_decode(rows, skip_special_tokens=False)
-    return [OPEN_TAG + text if template_opens_think(tokenizer, rendered) else text
+    # The tag put back is the one the template left open, so a `<thinking>` block is not read as a `<think>` one
+    # (issue #724).
+    return [opened_tag(rendered) + text if template_opens_think(tokenizer, rendered) else text
             for text, rendered in zip(texts, rendered_prompts)]
