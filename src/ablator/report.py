@@ -1760,8 +1760,11 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
 
                 for task, delta in sorted(deltas.items()):
                     ci = delta.get("ci_95_pp")
-                    ci_txt = (f", {delta.get('method')} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp"
-                              if ci else ", no interval (the per-item log is missing)")
+                    # A record that names why it read no interval is printed with that reason: pairs with no
+                    # spread between items or a zero stderr are not a missing log (PR #803 review round 1).
+                    ci_txt = (f", {delta.get('method')} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else
+                              f", no interval ({delta['ci_read_as']})" if delta.get("ci_read_as") else
+                              ", no interval (the per-item log is missing)")
                     lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
                                  f"(delta {delta_text(delta)}{ci_txt}, "
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "

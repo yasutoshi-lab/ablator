@@ -35,7 +35,8 @@ def test_ci_runs_the_documented_entry_point_without_its_own_worker_count():
     text = _text()
     # The gate calls the documented command through subprocess, so the entry point is what the run step
     # hands to it, not a line the job writes for a shell (issue #94, PR #122 review round 1).
-    assert "\"pytest\", \"tests\", \"-q\"" in text
+    # The plugin package's tests are part of the suite (issue #778), so the documented command names both paths.
+    assert "\"pytest\", \"tests\", \"plugin/tests\", \"-q\"" in text
     # A count written into the job makes CI the place that decides the default, and a run that follows the docs then
     # measures under a different count than the job that enforces the rule (issue #94).
     assert not re.search(r"pytest[^\n]*-n[ ]+\d", text), "the job carries a worker count of its own"

@@ -286,7 +286,7 @@ def test_the_conversion_runs_in_the_converter_venv_when_the_checkout_has_one(tmp
 
 
 def test_llama_cpp_builds_the_programs_the_export_runs():
-    assert {"llama-quantize", "llama-cli", "llama-server"} <= set(vendor.LLAMA_CPP_TARGETS)
+    assert {"llama-quantize", "llama-cli", "llama-server", "llama-fit-params"} <= set(vendor.LLAMA_CPP_TARGETS)
 
 
 class FakePip(Recorder):

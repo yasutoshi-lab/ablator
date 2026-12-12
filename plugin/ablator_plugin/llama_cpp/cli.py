@@ -1,0 +1,108 @@
+"""`ablator-llama-cpp`: convert to a BF16 GGUF, fit the placement to this host, and serve (issue #778).
+
+    ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <40-char commit>
+    ablator-llama-cpp fit --gguf <file> --ctx 32768 --slots 8
+    ablator-llama-cpp serve --model Qwen/Qwen3.6-35B-A3B --revision <commit> --ctx 32768 --slots 8 --background
+
+The server's record (engine, commit, GGUF, arguments) is printed as one ``server: {...}`` line; its
+``server_args`` is what ``ablator agentic --server-args`` takes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import sys
+from pathlib import Path
+
+from . import convert as convert_mod
+from . import fit as fit_mod
+from . import serve as serve_mod
+from .engine import locate
+
+
+def _ram_budget(args) -> int:
+    if args.ram_gib is not None:
+        return int(args.ram_gib * fit_mod.GIB)
+    return int(fit_mod.ram_ceiling() * fit_mod.DEFAULT_RAM_SHARE)
+
+
+def _gguf(args, engine) -> Path:
+    if args.gguf:
+        return Path(args.gguf)
+    if not (args.model and args.revision):
+        raise ValueError("name the weights by --gguf, or by --model and --revision to convert them first")
+    return convert_mod.convert(engine, args.model, args.revision, Path(args.out_dir))
+
+
+def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
+    p.add_argument("--vendor-dir", default="vendor", help="where `ablator vendor` built llama.cpp")
+    if weights:
+        p.add_argument("--gguf", default=None, help="a GGUF to read (default: convert --model at --revision)")
+        p.add_argument("--model", default=None, help="Hugging Face repository to convert")
+        p.add_argument("--revision", default=None, help="the full 40-character commit of --model")
+        p.add_argument("--out-dir", default="outputs/gguf", help="where converted GGUFs are kept")
+
+
+def _placement(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--ctx", type=int, required=True, help="tokens per stream")
+    p.add_argument("--slots", type=int, default=1, help="streams served at once")
+    p.add_argument("--ram-gib", type=float, default=None,
+                   help=f"RAM the server may take (default: {int(fit_mod.DEFAULT_RAM_SHARE * 100)}%% of this "
+                        "process's RAM ceiling, its cgroup limit when one is set)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="ablator-llama-cpp", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("convert", help="convert a checkpoint to one BF16 GGUF")
+    _common(p)
+    p = sub.add_parser("fit", help="print the placement fitted to this host's card and RAM")
+    _common(p)
+    _placement(p)
+    p = sub.add_parser("serve", help="start llama-server with the fitted placement under the RAM cap")
+    _common(p)
+    _placement(p)
+    p.add_argument("--alias", default=None, help="the model id the server answers to (default: --model)")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--threads", type=int, default=None, help="CPU threads (default: the CPU count)")
+    p.add_argument("--log", default=None, help="server log (default: logs/llama-server-<port>.log)")
+    p.add_argument("--no-ram-cap", action="store_true", help="start without the systemd scope that caps the RAM")
+    p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        engine = locate(Path(args.vendor_dir))
+        gguf = _gguf(args, engine)
+        if args.cmd == "convert":
+            print(gguf)
+            return 0
+        budget = _ram_budget(args)
+        if args.cmd == "fit":
+            placed = fit_mod.fit(engine, gguf, ctx_per_slot=args.ctx, slots=args.slots, ram_budget=budget)
+            print(json.dumps({"args": shlex.join(placed.args()), "host_memory_gib": round(placed.host_bytes / fit_mod.GIB, 2),
+                              "ram_budget_gib": round(budget / fit_mod.GIB, 2)}, sort_keys=True))
+            return 0
+        alias = args.alias or args.model or gguf.stem
+        log = Path(args.log or f"logs/llama-server-{args.port}.log")
+        proc, _ = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
+                                  ram_budget=budget, log=log, threads=args.threads, host=args.host, port=args.port,
+                                  unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"ablator-llama-cpp: {exc}", file=sys.stderr)
+        return 1
+    if args.background:
+        return 0
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        serve_mod.stop(proc)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

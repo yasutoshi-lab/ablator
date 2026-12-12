@@ -1,0 +1,195 @@
+"""`llama-server` on a BF16 GGUF, placed by the fit and capped in RAM (issue #778).
+
+The server is started with the fitted placement and fitting turned off, the weights read into memory rather than
+mapped (`-lm none`: a mapped file under a RAM cap has its CPU-side experts evicted and read again, which halved
+the single-stream speed on ws2-arc), and inside a systemd scope whose MemoryMax is the RAM budget, so a server
+that outgrows it is stopped instead of the host. A server that does not come up is fitted once more with a wider
+margin on the card and started again, once.
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import fit as fit_mod
+from .engine import LlamaCpp
+
+FALLBACK_MARGIN_MIB = 1024
+
+
+@dataclass
+class Plan:
+    argv: list[str]
+    server_args: list[str]
+    fit: fit_mod.Fit
+    ram_budget: int
+
+    def record(self, engine: LlamaCpp, gguf: Path) -> dict:
+        """What a run names the server by (`ablator agentic --server-args` takes ``server_args``)."""
+        return {**engine.describe(), "gguf": str(gguf), "server_args": shlex.join(self.server_args),
+                "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
+                "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+
+
+def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int) -> list[str]:
+    return [*placed.args(), "--fit", "off", "-np", str(slots), "-fa", "on", "-lm", "none", "-t", str(threads),
+            "--alias", alias, "--host", host, "--port", str(port)]
+
+
+def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
+         threads: int | None = None, host: str = "127.0.0.1", port: int = 8000, fit_target_mib: int = 1024,
+         unit: str | None = None, run: Callable = subprocess.run) -> Plan:
+    placed = fit_mod.fit(engine, gguf, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
+                         fit_target_mib=fit_target_mib, run=run)
+    args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
+                       port=port)
+    argv = [str(engine.program("llama-server")), "-m", str(gguf), *args]
+    if unit is not None:
+        if shutil.which("systemd-run") is None:
+            raise RuntimeError("systemd-run is not on PATH, so the RAM cap cannot be set; pass --no-ram-cap to "
+                               "start the server without one")
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
+                "-p", f"MemoryMax={ram_budget}", "-p", "MemorySwapMax=0", *argv]
+    return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget)
+
+
+def probe_url(host: str, port: int) -> str:
+    """Where a client reaches a server bound to ``host``: loopback for a wildcard bind, brackets for IPv6."""
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}/health"
+
+
+# The probe goes straight to the server: a proxy named in the environment is not the way to a local process.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def healthy(host: str, port: int) -> bool:
+    try:
+        with _DIRECT.open(probe_url(host, port), timeout=5) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def port_free(host: str, port: int) -> bool:
+    """Whether ``host:port`` can be bound: a server already listening there, ready or still loading, holds it."""
+    bind = "127.0.0.1" if host in ("", "0.0.0.0") else ("::1" if host == "::" else host)
+    family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a closed connection still in TIME_WAIT is free
+        try:
+            s.bind((bind.strip("[]"), port))
+        except OSError:
+            return False
+    return True
+
+
+def _signal(proc, sig: int, fallback: Callable) -> None:
+    # The server runs in a session of its own (start_new_session), so its process group is its pid: signalling the
+    # group reaches the server whether systemd-run handed its pid over to it or is still the parent.
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, AttributeError, TypeError):
+        fallback()
+
+
+def stop(proc, grace: float = 60) -> None:
+    """Stop the server and wait until it is gone, so the card, the port and the unit name are free again."""
+    if proc.poll() is not None:
+        return
+    _signal(proc, signal.SIGTERM, proc.terminate)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        _signal(proc, signal.SIGKILL, proc.kill)
+        proc.wait()
+
+
+def start(p: Plan, *, host: str, port: int, log: Path, timeout: float = 1800,
+          popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep):
+    """Start the server and wait for it to answer. Returns the process, or None when it did not come up, after
+    stopping it. The server runs in a session of its own, so an interrupt while it loads stops it here."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab") as out:
+        proc = popen(p.argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    try:
+        waited = 0.0
+        while waited < timeout:
+            if proc.poll() is not None:
+                return None
+            # the answer counts only while the process started here is alive: the port was free before it started
+            if is_healthy(host, port) and proc.poll() is None:
+                return proc
+            sleep(5)
+            waited += 5
+    except BaseException:
+        stop(proc)
+        raise
+    stop(proc)
+    return None
+
+
+def _port_lock(path: Path):
+    """The lock file shared by every user starting a server on the port. flock needs only a descriptor, not write
+    access, so a file another user created is opened read-only; a new one is made readable by all."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            fd = os.open(path, os.O_RDONLY)
+    return os.fdopen(fd, "rb")
+
+
+def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
+          log: Path, threads: int | None = None, host: str = "127.0.0.1", port: int = 8000,
+          unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
+          popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
+          is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print):
+    """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again.
+
+    Starts on one port are taken one at a time (a lock per port, whatever the address: a wildcard bind and a
+    loopback bind on the same port overlap; held until the server answers or the start gives up), so a start cannot
+    read another start's server answering as its own."""
+    lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
+    with _port_lock(lock_dir / f"ablator-llama-server-{port}.lock") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"another ablator-llama-cpp is starting a server on {host}:{port}; wait for it or "
+                               "pick another --port") from None
+        if not is_free(host, port):
+            raise RuntimeError(f"{host}:{port} is already taken (a server there, ready or still loading); stop it "
+                               "or pick another --port")
+        margin = 1024
+        for attempt in (1, 2):
+            p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
+                     threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run)
+            echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
+            proc = start(p, host=host, port=port, log=log, popen=popen, is_healthy=is_healthy, sleep=sleep)
+            if proc is not None:
+                echo("server: " + json.dumps(p.record(engine, gguf), sort_keys=True))
+                return proc, p
+            echo(f"llama-server did not come up (see {log})")
+            margin += FALLBACK_MARGIN_MIB
+    raise RuntimeError(f"llama-server did not come up twice, the second time with a {margin - FALLBACK_MARGIN_MIB} "
+                       f"MiB margin on the card; see {log}")
