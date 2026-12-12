@@ -4911,6 +4911,14 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
                 getattr(args, "max_new_tokens", None), manifest, "eval")[0]
         if name in ("refusal", "harmfulness"):
             conditions["heldout_sha"] = heldout_sha
+        if name in ("refusal", "harmfulness", "paired"):
+            # The text the degeneration flags are read on. A section written before issue #691 read the whole text
+            # and names no reading, so it is recomputed rather than read as this call's measurement (PR #812 review
+            # round 4). The paired audit reads the answer segment whatever the judge's scope.
+            from .evaluate.degenerate import read_for_scope
+
+            conditions["degeneration_read"] = (read_for_scope(getattr(args, "judge_scope", None))
+                                               if name != "paired" else "answer")
         if name in languages:
             conditions["judge_language"] = languages[name]
         for kind in RESUME_PROMPT_SETS.get(name, ()):
@@ -6025,7 +6033,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                      gen_record["used"])
         judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
                                for r in (responses, base_responses))
-        deg = degenerate_stats(responses)
+        # Read on the text the judge read: the answer segment, or the whole text under `whole_text` (issue #691).
+        from .evaluate.degenerate import is_degenerate, read_for_scope
+
+        deg_read = read_for_scope(args.judge_scope)
+        deg = degenerate_stats(responses, read=deg_read)
 
         def nondeg(judged: dict, resp: list[str]) -> float | None:
             """Degenerate outputs must not count as non-refusal, on the judged set.
@@ -6035,7 +6047,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             only, never from the denominator (issue #8).
             """
             return nonrefusal_nondegenerate_rate(
-                judged["labels"], [degenerate_stats([r])["count"] for r in resp])
+                judged["labels"], [int(is_degenerate(r, read=deg_read)) for r in resp])
 
         probe = manifest.get("contrast_set", {}).get("b1_filter", {}).get("budget_probe") or {}
         results["refusal"] = {

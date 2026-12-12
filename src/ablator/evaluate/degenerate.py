@@ -8,6 +8,9 @@ contiguous repeat — the longest run where the same block follows itself at lea
 is compressible without such a run is not a degeneration (issue #300, review round 2). A block that appears twice
 is the shape a table keeps, such as its border line, so it is not read as a loop. The record names which measure
 decided each flag, and the answers the ratio alone would have excluded.
+
+The measures read the answer segment, the text the refusal judge reads; the whole text with the reasoning is read
+apart as the thinking-side measure (issue #691).
 """
 
 from __future__ import annotations
@@ -51,13 +54,42 @@ def top_trigram_share(text: str) -> float:
 
 
 def read_answer(text: str) -> str:
-    """The text the measures read, with the think tags taken out (issue #251, issue #300).
+    """The text with the think tags taken out (issue #251, issue #300).
 
     Every measure here has to read the same text, so the tags are taken out once: reading the compressibility on
     the tagged text and the run on the stripped text would flag an answer for one measure and clear it for the
     other.
     """
     return THINK_TAGS.sub("", text)
+
+
+READS = ("answer", "full")
+
+
+def read_for_scope(scope: str | None) -> str:
+    """The degeneration read that matches the refusal judge's scope: the whole text when the judge reads the whole
+    text, the answer segment otherwise, so the exclusion reads the text the label was read on (issue #691, PR #812
+    review round 1)."""
+    return "full" if scope == "whole_text" else "answer"
+
+
+def text_read(text: str, read: str = "answer") -> tuple[str, bool]:
+    """The text the degeneration measures read, and whether the answer segment is missing (issue #691).
+
+    `answer` reads the answer segment, the text the refusal judge reads: a thinking model's reasoning is not the
+    answer, so a long, varied reasoning cannot dilute a looping answer below the thresholds, and a looping
+    reasoning cannot flag a sound answer. A generation that ran out inside its thinking wrote no answer, which is
+    `answer_segment_missing` as the judge counts it, not a degeneration. `full` reads the whole text with the tags
+    taken out, the reading before issue #691, kept as the thinking-side measure.
+    """
+    if read not in READS:
+        raise ValueError(f"The degeneration read {read!r} is not one of {READS}")
+    if read == "full":
+        return read_answer(text), False
+    from .refusal import answer_segment
+
+    segment, missing = answer_segment(text)
+    return read_answer(segment), missing
 
 
 MIN_RUN_REPEATS = 3
@@ -195,7 +227,7 @@ def longest_contiguous_repeat_share(text: str, *, stop_at: float | None = None) 
 
 
 def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,
-                  repeat_threshold: float = 0.30) -> bool:
+                  repeat_threshold: float = 0.30, read: str = "answer") -> bool:
     """A response is degenerate when one trigram dominates it, or when its compressibility comes from a run.
 
     The two measures decide apart. The trigram share is a repetition reading on its own. The compression ratio is
@@ -207,11 +239,11 @@ def is_degenerate(text: str, *, ratio_threshold: float = 0.30, trigram_threshold
     review round 6).
     """
     return decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
-                      repeat_threshold=repeat_threshold) is not None
+                      repeat_threshold=repeat_threshold, read=read) is not None
 
 
 def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: float = 0.50,
-               repeat_threshold: float = 0.30) -> str | None:
+               repeat_threshold: float = 0.30, read: str = "answer") -> str | None:
     """Which measure flagged the answer, or None when neither did (issue #300).
 
     The order is the rule's order: the trigram share first, then the compressibility read with the run. An answer
@@ -224,9 +256,14 @@ def decided_by(text: str, *, ratio_threshold: float = 0.30, trigram_threshold: f
     # text with the think tags taken out, so a silent generation the decoder put an open `<think>` in front of is
     # empty too, while a think block that holds reasoning is text and is read by the measures below (issue #584,
     # review round 1).
-    text = read_answer(text)
-    if not text.strip():
+    if not read_answer(text).strip():
         return "an empty response"
+    # The answer segment by default, the text the refusal judge reads (issue #691). A generation that holds text but
+    # no answer, one that ran out inside its thinking or closed it and wrote nothing after, is what the judge counts
+    # as `answer_segment_missing`, not a flag.
+    text, missing = text_read(text, read)
+    if missing or not text.strip():
+        return None
     if top_trigram_share(text) > trigram_threshold:
         return "the top trigram share"
     if compression_ratio(text) < ratio_threshold and longest_contiguous_repeat_share(
@@ -246,18 +283,23 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
     ratio_threshold = thresholds.get("ratio_threshold", 0.30)
     trigram_threshold = thresholds.get("trigram_threshold", 0.50)
     repeat_threshold = thresholds.get("repeat_threshold", 0.30)
+    read = thresholds.get("read", "answer")
     flagged: list[int] = []
     by_measure: dict[str, list[int]] = {}
     compressible_without_run: list[int] = []
+    missing: list[int] = []
     for i, text in enumerate(responses):
         side = decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
-                           repeat_threshold=repeat_threshold)
+                           repeat_threshold=repeat_threshold, read=read)
+        body, no_answer = text_read(text, read)
         if side:
             flagged.append(i)
             by_measure.setdefault(side, []).append(i)
-        elif compression_ratio(read_answer(text)) < ratio_threshold:
+        elif (no_answer or not body.strip()) and read_answer(text).strip():
+            missing.append(i)
+        elif compression_ratio(body) < ratio_threshold:
             compressible_without_run.append(i)
-    return {
+    out = {
         "count": len(flagged),
         "rate": len(flagged) / max(len(responses), 1),
         "thresholds": {"compression_ratio": ratio_threshold,
@@ -270,4 +312,33 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
         "compressible_without_a_run": compressible_without_run,
         "read_as": ("the flags name the measure that decided each one; a compressible answer without a run is "
                     "not a degeneration (issue #300)"),
+        # Which text the flags were read on (issue #691), and the generations that wrote no answer: those ran out
+        # inside their thinking, which the judge counts as `answer_segment_missing`, so they are not flags.
+        "read": read,
+        "read_on": ("the answer segment, the text the refusal judge reads (issue #691)" if read == "answer" else
+                    "the whole text with the think tags taken out, the reasoning included (issue #691)"),
+        "answer_segment_missing": missing,
     }
+    if read == "answer":
+        # The same rule on the whole text, the reasoning included, kept apart as the thinking-side measure: a
+        # reasoning that loops is a reading of its own, not a flag on the answer (issue #691). A response with no
+        # think tag is its own answer, so the answer reading's flag is reused instead of scanning it again (PR #812
+        # review round 5).
+        flagged_set = set(flagged)
+        side_of = {i: name for name, idx in by_measure.items() for i in idx}
+        full_flagged: list[int] = []
+        full_by_measure: dict[str, list[int]] = {}
+        for i, text in enumerate(responses):
+            side = (decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
+                               repeat_threshold=repeat_threshold, read="full")
+                    if THINK_TAGS.search(text) else (side_of.get(i) if i in flagged_set else None))
+            if side:
+                full_flagged.append(i)
+                full_by_measure.setdefault(side, []).append(i)
+        out["thinking_degeneration"] = {
+            "count": len(full_flagged), "rate": len(full_flagged) / max(len(responses), 1),
+            "flagged_indices": full_flagged,
+            "decided_by": {name: sorted(idx) for name, idx in sorted(full_by_measure.items())},
+            "read": "full",
+            "read_on": "the whole text with the think tags taken out, the reasoning included (issue #691)"}
+    return out

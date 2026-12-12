@@ -62,11 +62,12 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
 from ablator.extract.residuals import tokenize_rendered
+from ablator.evaluate.decode import decode_generations  # noqa: E402
 from ablator.evaluate.paired import ensure_pad_token
 from ablator.artifacts import check_message, verify_artifact  # noqa: E402
 from ablator.data import PromptSet, load_jsonl, sample  # noqa: E402
 from ablator.data import load_prompt_set  # noqa: E402
-from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
+from ablator.evaluate.degenerate import is_degenerate, read_for_scope  # noqa: E402
 from ablator.export import recheck_record, resolve_llama_cpp, unmeasured_level, unmeasured_block  # noqa: E402
 from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
@@ -417,11 +418,13 @@ def main() -> None:
                                            padding_side="left").to(real_device(model))
                 out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False,
                                      pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-                resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
-                                              skip_special_tokens=True)
+                # The think tags are kept and the block the template left open is put back, so the answer
+                # segment the judge and the degeneration rate read is the answer, not the reasoning (issue #691).
+                resp = decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:], texts)
                 responses.extend(resp)
                 templated.extend(texts)
-                degs.extend(degenerate_stats([r])["count"] for r in resp)
+                # Read on the text the judge reads under the run's scope (issue #691).
+                degs.extend(int(is_degenerate(r, read=read_for_scope(args.judge_scope))) for r in resp)
             # The same judging rule as the B-1 filter and the eval suite (issue #8): the rates are
             # computed on the set that could be judged. A generation that never reached an answer
             # segment is counted as answer_segment_missing, not as non-refusal, so the answer-segment

@@ -42,7 +42,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.config import parse_gen_kwargs  # noqa: E402
-from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
 from ablator.evaluate.refusal import (  # noqa: E402
     KeywordJudge, judge_batch, nonrefusal_nondegenerate_rate,
 )
@@ -107,7 +106,10 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
     """
     prompts = [r["prompt"] for r in records]
     responses = [r["response"] for r in records]
-    deg = [degenerate_stats([r])["count"] for r in responses]
+    from ablator.evaluate.degenerate import is_degenerate, read_for_scope
+
+    # Read on the text the judge reads under this scope (issue #691).
+    deg = [int(is_degenerate(r, read=read_for_scope(scope))) for r in responses]
     judged = judge_batch(judge, responses, prompts, scope=scope)
 
     segment = judged["answer_segment_labels"]

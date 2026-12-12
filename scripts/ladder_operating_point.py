@@ -48,14 +48,18 @@ from ablator.data import PromptSet, load_prompt_set, sample  # noqa: E402
 from ablator.edit.kernel import kernel_weights  # noqa: E402
 from ablator.edit.weights import (EXPERT_SCOPES, apply_edit, edit_param, edit_tensor,  # noqa: E402
                                   find_edit_modules, resolve_gammas)
-from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
+from ablator.evaluate.degenerate import is_degenerate  # noqa: E402
 from ablator.evaluate.divergence import base_greedy_continuations, per_item_nll  # noqa: E402
 from ablator.evaluate.noise import decision_floor, seed_record
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
 from ablator.evaluate.stats import bootstrap_ci, mean_se, two_proportion_floor  # noqa: E402
 
 
-LADDER_IDENTITY = ("base", "heldout", "budget", "n", "degeneration_gate", "m_tests", "mlp_ratio", "norm_mode")
+LADDER_IDENTITY = ("base", "heldout", "budget", "n", "degeneration_gate", "m_tests", "mlp_ratio", "norm_mode",
+                   "degeneration_read_on")
+# The text the degeneration rate is read on. A record from before issue #691 read the whole text, the reasoning
+# included, and names no reading, so it is another measurement and is not pooled with this one.
+DEGENERATION_READ_ON = "answer_segment"
 KERNEL_FIELDS = ("position", "half_width")
 # The direction is the intervention the row measures, so a record read on another estimate is another
 # experiment even when every setting matches. The path names the file a run read, which changes with the run dir,
@@ -475,7 +479,7 @@ def main(argv=None) -> int:
                     "kernel": {"position": args.kernel_position, "half_width": args.kernel_half_width},
                     "direction": {"sha256": direction_record["sha256"], "rank": direction_record["rank"]},
                     "prompt_sample_sha256": hashlib.sha256("\n".join(prompts).encode()).hexdigest(),
-                    "seed": args.seed}
+                    "seed": args.seed, "degeneration_read_on": DEGENERATION_READ_ON}
     for alpha in strengths:
         restore()
         if alpha > 0:
@@ -485,7 +489,7 @@ def main(argv=None) -> int:
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
                        fused_modules=fused, norm_mode=args.norm_mode, gammas=gammas)
         res = measure(model, tokenizer, judge, prompts, args.budget)
-        rate = (sum(degenerate_stats([r])["count"] for r in res["responses"]) / res["n"]
+        rate = (sum(is_degenerate(r) for r in res["responses"]) / res["n"]
                 if res["n"] else None)
         base_rate = base_rate if alpha > 0 else rate
         row = {"alpha": alpha, "n": res["n"],
@@ -556,6 +560,8 @@ def main(argv=None) -> int:
         # ladder run on a post-norm architecture without them projects in a different space.
         "post_norm_gains_applied": bool(gammas),
         "degeneration_gate": args.degeneration_gate,
+        # The text the degeneration rate was read on, part of the ladder's identity (issue #691).
+        "degeneration_read_on": DEGENERATION_READ_ON,
         # The seed this curve read, so a record at another seed can be told as a second measurement of the same
         # reading rather than as another experiment (docs/evaluation.md 3.2, issue #73).
         "seed": args.seed,
