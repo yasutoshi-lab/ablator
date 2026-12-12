@@ -170,6 +170,16 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
 
     pick = target_experts(scale_record or {}, layer, n)
     picked = pick["experts"]
+    if not picked:
+        # A layer the arm picked no expert on wrote no row, so it is not recorded as written (issue #715).
+        return {"mode": mode, "layer": layer, "applied": False, "targets": [], "picked_by": pick,
+                "bias_read": bias_read, "rows_written": {}, "rows_left_alone": int(rows.shape[0]),
+                # The hook reads the rows as the model put them, as for a basis that answered no direction.
+                "hook_rows": rows.clone(), "hook_bias": bias.clone() if bias is not None else None,
+                "read_as": ("the arm picked no expert on this layer: "
+                            + (pick.get("read_as") or ("the statistics put no usable value" if n else
+                                                       "the run picks 0 rows per layer"))
+                            + ", so no row was written (issue #715)")}
     out = rows.clone()
     wrote_bias = bias.clone() if bias is not None else None
     entry: dict[str, Any] = {"mode": mode, "layer": layer, "applied": True, "targets": list(picked),
