@@ -118,7 +118,8 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
                      method: str, tensors: dict[int, torch.Tensor],
                      safety_count: int | None = None, layer: int | None = None,
                      layer_named_by: str | None = None, rows: dict[int, torch.Tensor] | None = None,
-                     direction_source: str | None = None, rows_named_by: str | None = None) -> dict:
+                     direction_source: str | None = None, rows_named_by: str | None = None,
+                     input_gain: torch.Tensor | None = None, input_gain_read_from: str | None = None) -> dict:
     """Which experts are safety and which are capability, and the reading that decided it (issue #133, #136).
 
     `routing_statistics` reads the two sides the run named: the experts the harmful side put more weight on are
@@ -127,7 +128,9 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
 
     `static_projection` scores the router row the name puts for each expert against the direction. The arm's own
     tensors are not read against it: the direction has the residual axis's length, so a matrix of another length
-    answers no score.
+    answers no score. The router reads the residual through a norm, so a row answers the direction as
+    `row . (gain * r)`: with the gain `input_gain` the scores are read that way, and without it the record says the
+    gain was not read and why (issue #714, the reading the router's reflect takes since issue #394).
 
     The number of experts the arm takes is the run's variable. When the run names one, the record names which side
     decided the count: the divisor the tool puts, or the flag the run put. A run that named no count is read as the
@@ -154,6 +157,21 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
         else:
             count, decided = int(expert_count) // SAFETY_DIVISOR, f"read as {int(expert_count)} // {SAFETY_DIVISOR}"
         length = int(direction.numel())
+        read_direction = direction.detach().reshape(-1).to(torch.float32)
+        gain_applied = input_gain is not None and int(input_gain.numel()) == length
+        if gain_applied:
+            read_direction = read_direction * input_gain.detach().reshape(-1).to(device=read_direction.device,
+                                                                                 dtype=torch.float32)
+        gain_record = ({"read_from": input_gain_read_from, "applied": True,
+                        "read_as": "each row is scored against the direction times the gain of the norm the router "
+                                   "reads through, the component the router reads (issue #714)"}
+                       if gain_applied else
+                       {"read_from": None, "applied": False,
+                        "read_as": (input_gain_read_from if input_gain is None and input_gain_read_from else
+                                    "no gain of the norm the router reads through was read"
+                                    + (f" at the direction's length {length}" if input_gain is not None else "")
+                                    + ", so each row is scored against the direction in the residual space "
+                                      "(issue #714)")})
         scored, unscored = {}, []
         for expert, row in sorted(rows.items()):
             if int(row.numel()) != length:
@@ -161,13 +179,17 @@ def classify_experts(scale_record: dict, expert_count: int | None, direction: to
                 # against it, and the intervention names it as not scored instead of padding or truncating.
                 unscored.append(int(expert))
                 continue
-            scored[int(expert)] = float(row.detach().reshape(-1) @ direction.to(device=row.device, dtype=row.dtype).reshape(-1))
+            # Scored in float32, the precision the router's reflect reads the gain at (issue #714).
+            scored[int(expert)] = float(row.detach().reshape(-1).to(torch.float32)
+                                        @ read_direction.to(device=row.device))
         safety = sorted(scored, key=lambda e: (-scored[e], e))[:count]
         capability = [e for e in sorted(scored) if e not in safety]
         return {"method": method, "safety": [int(e) for e in safety], "capability": [int(e) for e in capability],
                 "not_scored": unscored,
                 "scored_on": ((rows_named_by or "the router row the name puts for each expert") +
-                              ", read against the direction"),
+                              (", read against the direction times the router's input gain" if gain_applied else
+                               ", read against the direction")),
+                "input_gain": gain_record,
                 # A direction that read nothing answers no score, so every row ties at 0 and the set the count takes
                 # is decided by the order the intervention read the experts, not by the direction. The record names that as
                 # the side that decided it (issue #136, review round 5).
@@ -415,6 +437,8 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
     router_rows: dict[int | None, dict[int, dict]] = {}
     not_read: list[dict] = []
     rows_by: dict[str, str] = {}
+    # The gain of the norm each layer's router reads through, and where it was read, for the static reading (#714).
+    router_gain: dict = {}
 
     for name, param in model.named_parameters():
         if classify_expert(name) != "routed":
@@ -505,6 +529,11 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         if axis is None:
             continue
         moved = torch.moveaxis(weight, axis, 0)
+        if classification == "static_projection" and layer not in router_gain:
+            # The gain of the norm the router reads through, the one its reflect reads (issue #714).
+            from .router import router_input_gain
+
+            router_gain[layer] = router_input_gain(model, mod_name, module, int(moved.shape[-1]))
         for expert in range(int(moved.shape[0])):
             router_rows.setdefault(layer, {})[int(expert)] = {"row": moved[int(expert)],
                                                               "named_by": note["named_by"]}
@@ -525,7 +554,9 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
                                 {int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)},
                                 safety_count=safety_count, layer=layer, layer_named_by=holder["layer_named_by"],
                                 rows={int(e): rows_for_layer[int(e)]["row"] for e in sorted(rows_for_layer)},
-                                direction_source=direction_source, rows_named_by=rows_by.get(layer))
+                                direction_source=direction_source, rows_named_by=rows_by.get(layer),
+                                input_gain=(router_gain.get(layer) or (None, None))[0],
+                                input_gain_read_from=(router_gain.get(layer) or (None, None))[1])
         mean, mean_named = mean_of({int(e): tensors[int(e)]["tensor"] for e in sorted(tensors)}, read["capability"])
         entry = {"layer": layer, "layer_named_by": holder["layer_named_by"],
                  "read_on": sorted(tensors),
