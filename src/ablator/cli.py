@@ -7577,21 +7577,40 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     )
 
     run_dir = Path(args.run_dir)
+    # The record ties the run to the model the provenance step named, so a run dir with no manifest has nothing to tie
+    # it to; the step to run first is named instead of a traceback (issue #669).
+    if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
+        print(f"{run_dir} has no {manifest_mod.MANIFEST_NAME}; record the model first with `ablator provenance "
+              f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
+        return 1
     manifest = manifest_mod.load(run_dir)
     config_root = Path(args.config_root or "configs")
+    # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
+    # defaults, which keep every benchmark off, and the stop would name a file the run never read (issue #669).
+    # The refusal is raised inside the block the other refused calls are recorded in, after the retention guard, so
+    # it is recorded with the side and settings the call named, and a cited run is not touched (issue #669 review
+    # rounds 1 to 3).
+    root_conflict = None
+    if not (config_root / "eval" / "default.yaml").is_file():
+        root_conflict = (f"--config-root {config_root} holds no eval/default.yaml; name the configs dir itself, the "
+                         "one that holds eval/default.yaml (issue #669)")
+    # The readers below are not handed a root whose eval/default.yaml is not a file: a dir of that name would fail
+    # them before the refusal is recorded. They read the defaults instead, and the run stops on the refusal (issue
+    # #669 review rounds 4 and 5).
+    read_root = config_root if root_conflict is None else config_root / "eval" / "default.yaml" / "not-read"
     asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
     # Only the benchmarks a toggle names are gated by it, so a run that asks for another evalscope benchmark is
     # not refused for a block it never had (issues #92 and #90). The block is found through the benchmark name the
     # run asked for, not through the block's own name, so an explicit `--tasks` reads the same toggle the config
     # names (issue #90, issue #92).
-    blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in asked if benchmark in BLOCK_FOR}
+    blocks = {benchmark: capability_block(read_root, benchmark) for benchmark in asked if benchmark in BLOCK_FOR}
     tasks = asked
     if not tasks and args.runner in ("evalscope", "harbor"):
         # The default is the set of benchmarks this runner reads. A toggle for a benchmark another harness reads is
         # not handed to this run, since the run cannot score a benchmark its launcher has no path for (issue #91,
         # issues #92 and #90).
         benchmarks = [block["benchmark"] for block in CAPABILITY_BLOCKS.values() if block["harness"] == args.runner]
-        blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in benchmarks}
+        blocks = {benchmark: capability_block(read_root, benchmark) for benchmark in benchmarks}
         tasks = [benchmark for benchmark in blocks if blocks[benchmark].get("enabled")]
     served = args.server_model or args.model
     # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
@@ -7662,7 +7681,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             pos = at + len(item)
         return out, True
 
-    default_gen = generation(config_root)["gen_kwargs"]
+    default_gen = generation(read_root)["gen_kwargs"]
     from_block = {benchmark: (blocks.get(benchmark) or {}).get("gen_kwargs") for benchmark in tasks}
     effective = {benchmark: for_harness(named or default_gen) for benchmark, named in from_block.items()}
     # Configs are compared on the settings they name, not on how they spell them: `a=1 b=2` and `b=2,a=1` are one
@@ -7721,6 +7740,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
     try:
+        if root_conflict:
+            raise RuntimeError(root_conflict)
         if gen_conflict:
             # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
             # round 1).
@@ -9547,7 +9568,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "the run's artifacts. The hub card compares the two sides of a runner; evalscope and "
                         "harbor only, since they read their scores into the record (issue #547)")
     p.add_argument("--config-root", default="configs",
-                   help="where configs/eval/default.yaml is. The `capability.long_context` block decides whether "
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: configs). A dir "
+                        "that holds no eval/default.yaml is refused (issue #669). The `capability.long_context` "
+                        "block decides whether "
                         "AA-LCR is read at all, and names the judge and the context length the run reads under "
                         "(issue #92)")
     p.add_argument("--judge", default=None,
