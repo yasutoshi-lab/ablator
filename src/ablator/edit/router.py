@@ -219,13 +219,13 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         put_back = None
         singular = 0
         if input_gain is not None:
-            from .weights import GAIN_FLOOR
-
             gain = input_gain.to(device=raw.device, dtype=torch.float32).reshape(-1)
             # The router never reads an input coordinate whose gain is zero, so the row's entry there moves no
             # logit and is left as it is: dividing by a floored gain would write a huge number there, which a half-
             # precision router holds as infinity and turns into NaN logits (PR #810 review round 1).
-            observed = gain.abs() >= GAIN_FLOOR
+            # Only a gain of exactly zero hides the coordinate; a small nonzero gain is still divided by, and the
+            # storage check below stops a row that comes out past what the router holds (PR #810 review round 4).
+            observed = gain != 0
             singular = int((~observed).sum())
             put_back = torch.where(observed, 1.0 / torch.where(observed, gain, torch.ones_like(gain)),
                                    torch.zeros_like(gain))
@@ -264,7 +264,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             entry["hook_bias"] = wrote_bias
             return entry
         basis = torch.stack(basis_rows)
-        if gain is not None and singular and bool((basis[:, ~observed].abs() > 1e-6).any()):
+        # A factor of 1 writes the row as it is, so it needs no reading of the residual and is not refused (PR #810
+        # review round 4).
+        if gain is not None and singular and reflect_factor(strength)[0] != 1.0 \
+                and bool((basis[:, ~observed].abs() > 1e-6).any()):
             # The router reads nothing on a coordinate its gain zeroes, so the residual's component on a direction
             # that reaches one cannot be read from what the router sees, and no row puts the residual-space
             # projection the arm names (PR #810 review round 3).

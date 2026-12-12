@@ -128,3 +128,16 @@ def test_a_layer_the_arm_refuses_leaves_no_earlier_layer_written():
         apply_router_arm(model, "reflect", 2, 1.0, direction=torch.tensor([1.0, 1.0]) / 2 ** 0.5,
                          scale_record=record)
     assert torch.equal(model.layers[0].router.proj.weight.detach(), before)
+
+
+def test_a_factor_of_one_or_a_small_nonzero_gain_is_not_refused():
+    """PR #810 review round 4."""
+    rows = torch.tensor([[1.0, 1.0], [1.0, -1.0]])
+    r = torch.tensor([1.0, 1.0]) / 2 ** 0.5
+    same = edit_router(rows, None, "reflect", 2, 0.0, direction=r, layer=0, scale_record=_scale_record(2),
+                       input_gain=torch.tensor([0.0, 1.0]), input_gain_read_from="the test")
+    assert torch.equal(same["hook_rows"], rows)
+    tiny = edit_router(rows, None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2),
+                       input_gain=torch.full((2,), 1e-13), input_gain_read_from="the test")
+    plain = edit_router(rows, None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2))
+    assert torch.allclose(tiny["hook_rows"], plain["hook_rows"], atol=1e-5)
