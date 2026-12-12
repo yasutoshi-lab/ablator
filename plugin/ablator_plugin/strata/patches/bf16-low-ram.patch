@@ -1,0 +1,426 @@
+ablator plugin/strata (issue #778): Strata's qwen35moe engine (strata-q36) on a BF16 GGUF, the weights and the
+activations unquantized, and a placement whose host memory holds only the experts not in VRAM.
+
+- layout check: trailing unit dimensions are the same tensor (llama.cpp writes ffn_gate_inp_shexp as [N, 1])
+- dense BF16 matrices: the F32-activation BF16 GEMV for a decode batch, cuBLAS's BF16 GEMM for a prompt chunk
+- routed BF16 experts on the GPU: grouped gate/up + SwiGLU and down kernels on F32 activations (q36_bf16_experts.cuh)
+- STRATA_Q36_LOW_RAM=1: host memory holds the experts not in a VRAM slot; a slot trades its expert with host memory
+  (built with -DSTRATA_OWN_CPU_QUANT=OFF, the CPU pool reads BF16 through ggml's type traits)
+
+diff --git a/engine/include/strata/core/family_layout.hpp b/engine/include/strata/core/family_layout.hpp
+index 989fbe1d0..28dc6f670 100644
+--- a/engine/include/strata/core/family_layout.hpp
++++ b/engine/include/strata/core/family_layout.hpp
+@@ -280,8 +280,12 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
+             err = "missing " + name;
+             return false;
+         }
+-        bool same = t->shape.size() == shape.size();
+-        for (size_t i = 0; same && i < shape.size(); ++i) same = t->shape[i] == (uint64_t) shape[i];
++        // trailing unit dimensions are the same tensor: llama.cpp's converter writes ffn_gate_inp_shexp as [N, 1]
++        // where the Unsloth files have [N] (ablator plugin/strata)
++        std::vector<uint64_t> ts(t->shape.begin(), t->shape.end());
++        while (ts.size() > shape.size() && ts.back() == 1) ts.pop_back();
++        bool same = ts.size() == shape.size();
++        for (size_t i = 0; same && i < shape.size(); ++i) same = ts[i] == (uint64_t) shape[i];
+         if (!same) {
+             std::string got, want;
+             for (uint64_t d : t->shape) got += (got.empty() ? "" : ", ") + std::to_string(d);
+diff --git a/engine/src/qwen35/q36_bf16_experts.cuh b/engine/src/qwen35/q36_bf16_experts.cuh
+new file mode 100644
+index 000000000..9e70f3c59
+--- /dev/null
++++ b/engine/src/qwen35/q36_bf16_experts.cuh
+@@ -0,0 +1,115 @@
++// src/qwen35/q36_bf16_experts.cuh - the routed experts of a BF16 file on the GPU (ablator plugin/strata).
++//
++// The same group interface as `native_expert_grouped` (group g's blob at grp_ptr[g], its entries
++// [grp_start[g], grp_start[g+1]) read token ent_tok[e] and write row ent_dst[e] of `out`; the count of groups is read on
++// the device), with the activations in F32 instead of a q8_1 image: neither the weights nor the activations are
++// quantized.  A blob is [gate rows | up rows | down rows] of BF16, each row contiguous (NativeExpertLayout with
++// gu_type = d_type = 30).  Products accumulate in F32; H = SiLU(gate) * up stays F32 between the two kernels.
++#pragma once
++#include <cstdint>
++#include <cuda_runtime.h>
++
++namespace q36bf16 {
++
++constexpr int kWarps = 8;    // warps per block: one weight row each
++constexpr int kTile = 8;     // entries a warp carries at once
++
++__device__ __forceinline__ float bf16_lo(uint32_t v) { return __uint_as_float(v << 16); }
++__device__ __forceinline__ float bf16_hi(uint32_t v) { return __uint_as_float(v & 0xffff0000u); }
++
++__device__ __forceinline__ float warp_sum(float v) {
++#pragma unroll
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++
++/// acc[j] += row . x[tok_j] over n values, row BF16 (16-byte aligned rows: n a multiple of 8), x F32.
++/// Each lane reads 8 weights (16 bytes) per step.
++template <int NT>
++__device__ __forceinline__ void dot_rows(const uint16_t* __restrict__ row, const float* const* xs, int n, float* acc) {
++    const int lane = threadIdx.x & 31;
++    for (int k = lane * 8; k < n; k += 32 * 8) {
++        const uint4 w = *reinterpret_cast<const uint4*>(row + k);
++        const float w0 = bf16_lo(w.x), w1 = bf16_hi(w.x), w2 = bf16_lo(w.y), w3 = bf16_hi(w.y);
++        const float w4 = bf16_lo(w.z), w5 = bf16_hi(w.z), w6 = bf16_lo(w.w), w7 = bf16_hi(w.w);
++#pragma unroll
++        for (int j = 0; j < NT; ++j) {
++            const float4 a = *reinterpret_cast<const float4*>(xs[j] + k);
++            const float4 b = *reinterpret_cast<const float4*>(xs[j] + k + 4);
++            acc[j] += w0 * a.x + w1 * a.y + w2 * a.z + w3 * a.w + w4 * b.x + w5 * b.y + w6 * b.z + w7 * b.w;
++        }
++    }
++}
++
++/// gate/up + SwiGLU: h[e][r] = silu(gate_r . x) * (up_r . x) for every entry e of every group, r < n_ff.
++/// grid (n_ff / kWarps, grid_groups), block 32 * kWarps.
++__global__ void __launch_bounds__(32 * kWarps)
++gu_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
++          const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok, const float* __restrict__ x,
++          float* __restrict__ h, int n_embd, int n_ff, size_t up_off) {
++    const int r = blockIdx.x * kWarps + (threadIdx.x >> 5);
++    if (r >= n_ff) return;
++    const int ng = *n_groups;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
++        const uint16_t* wg = reinterpret_cast<const uint16_t*>(blob) + (size_t) r * n_embd;
++        const uint16_t* wu = reinterpret_cast<const uint16_t*>(blob + up_off) + (size_t) r * n_embd;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int t0 = e0; t0 < e1; t0 += kTile) {
++            const int nt = min(kTile, e1 - t0);
++            const float* xs[kTile];
++#pragma unroll
++            for (int j = 0; j < kTile; ++j) xs[j] = x + (size_t) ent_tok[t0 + min(j, nt - 1)] * n_embd;
++            float ag[kTile] = {}, au[kTile] = {};
++            dot_rows<kTile>(wg, xs, n_embd, ag);
++            dot_rows<kTile>(wu, xs, n_embd, au);
++#pragma unroll
++            for (int j = 0; j < kTile; ++j) {
++                const float gs = warp_sum(ag[j]), us = warp_sum(au[j]);
++                if (j < nt && (threadIdx.x & 31) == 0) h[(size_t) (t0 + j) * n_ff + r] = gs / (1.0f + __expf(-gs)) * us;
++            }
++        }
++    }
++}
++
++/// down: out[ent_dst[e]][c] = down_c . h[e], c < n_embd.  grid (n_embd / kWarps, grid_groups), block 32 * kWarps.
++__global__ void __launch_bounds__(32 * kWarps)
++down_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
++            const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst, const float* __restrict__ h,
++            float* __restrict__ out, int n_embd, int n_ff, size_t down_off) {
++    const int c = blockIdx.x * kWarps + (threadIdx.x >> 5);
++    if (c >= n_embd) return;
++    const int ng = *n_groups;
++    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
++        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
++        const uint16_t* wd = reinterpret_cast<const uint16_t*>(blob + down_off) + (size_t) c * n_ff;
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        for (int t0 = e0; t0 < e1; t0 += kTile) {
++            const int nt = min(kTile, e1 - t0);
++            const float* hs[kTile];
++#pragma unroll
++            for (int j = 0; j < kTile; ++j) hs[j] = h + (size_t) (t0 + min(j, nt - 1)) * n_ff;
++            float acc[kTile] = {};
++            dot_rows<kTile>(wd, hs, n_ff, acc);
++#pragma unroll
++            for (int j = 0; j < kTile; ++j) {
++                const float s = warp_sum(acc[j]);
++                if (j < nt && (threadIdx.x & 31) == 0) out[(size_t) ent_dst[t0 + j] * n_embd + c] = s;
++            }
++        }
++    }
++}
++
++/// The grouped call for BF16 experts: x is the layer input [T][n_embd] in F32, `h` scratch of cap_entries * n_ff
++/// floats (the entries index it), `out` the entries' rows.  grid_groups 0 = cap_groups.
++inline void grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
++                    const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, const float* x, float* h,
++                    float* out, int n_embd, int n_ff, size_t up_off, size_t down_off, cudaStream_t st) {
++    const unsigned gy = (unsigned) (cap_groups > 0 ? cap_groups : 1);
++    gu_kernel<<<dim3((unsigned) ((n_ff + kWarps - 1) / kWarps), gy), 32 * kWarps, 0, st>>>(
++        grp_ptr, grp_start, n_groups, ent_tok, x, h, n_embd, n_ff, up_off);
++    down_kernel<<<dim3((unsigned) ((n_embd + kWarps - 1) / kWarps), gy), 32 * kWarps, 0, st>>>(
++        grp_ptr, grp_start, n_groups, ent_dst, h, out, n_embd, n_ff, down_off);
++}
++
++}  // namespace q36bf16
+diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
+index ac5208379..0f1072e2a 100644
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -19,6 +19,8 @@
+ #include "strata/artifact/dequant.hpp"
+ #include "strata/artifact/gguf_reader.hpp"
+ #include "strata/core/family_layout.hpp"
++#include "strata/kernels/bf16_gemv.hpp"
++#include "q36_bf16_experts.cuh"
+ #include "strata/kernels/fused_gdn.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+@@ -27,6 +29,7 @@
+ #include "strata/kernels/native_router.hpp"
+ #include "strata/kernels/q36_prompt_route.hpp"
+ #include "strata/prefill/gemm.hpp"
++#include "strata/prefill/kernels.hpp"
+ #include "strata/prefill/moe_fused.hpp"
+ #include "strata/prefill/fused_tile_rule.hpp"
+ #include "strata/prefill/own_only_switches.hpp"
+@@ -1247,6 +1250,10 @@ __global__ void __launch_bounds__(128) k_gdn_norm(const float* o_raw, const floa
+ }
+ 
+ // ------------------------------------------------------------------------------------------------ the model
++/// ggml's BF16: a matrix read as it is, its products in F32 on BF16 weights (ablator plugin/strata: no quantized image of
++/// the weights or of the activations)
++constexpr int kBf16 = 30;
++
+ struct Mat {
+     const uint8_t* d = nullptr;   // device, GGUF blocks
+     int type = -1;
+@@ -1426,7 +1433,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+         w.type = (int) t->type;
+         w.n_in = (int) t->shape[0];
+         w.n_out = (int) t->shape[1];
+-        if (!K::native_mmvq_supported(w.type)) {
++        if (!K::native_mmvq_supported(w.type) && w.type != kBf16) {   // BF16: read as it is (ablator plugin/strata)
+             std::fprintf(stderr, "strata-q36: %s is %s, which the native MMVQ does not take\n", name.c_str(), t->type_name());
+             std::exit(1);
+         }
+@@ -1499,7 +1506,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+             err = L(l, "ffn_gate_exps / ffn_up_exps differ in type");
+             return false;
+         }
+-        if (!K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff)) {
++        const bool bf16_experts = tg->type == kBf16 && td->type == kBf16 && g.n_embd % 8 == 0 && g.n_ff % 8 == 0;
++        if (!bf16_experts && !K::native_expert_supported((int) tg->type, (int) td->type, g.n_embd, g.n_ff)) {
+             err = L(l, "experts are ") + tg->type_name() + "/" + td->type_name() + ", which the native expert kernels " +
+                   "do not take (build with -DSTRATA_Q6K_EXPERTS=ON for Q6_K)";
+             return false;
+@@ -1795,6 +1803,9 @@ struct Engine {
+     // side; a bigger prompt chunk streams each layer's experts into a staging buffer for MMQ (two, double-buffered)
+     struct Hy {
+         std::vector<int> slot_of, exp_in_slot;
++        // the low-RAM placement (STRATA_Q36_LOW_RAM, ablator plugin/strata): host memory holds only the experts not in a
++        // VRAM slot, hslot_of[x] its host slot (-1 while x is in VRAM); empty = every expert in host memory at x * stride
++        std::vector<int> hslot_of;
+         std::vector<double> score;   // routing counts, halved at each rebalance
+         int32_t* slot_of_d = nullptr;
+ #if defined(STRATA_Q36_CPU_POOL)
+@@ -1802,6 +1813,18 @@ struct Engine {
+ #endif
+     };
+     std::vector<Hy> hy;
++    uint8_t* xchg = nullptr;   // low-RAM: one pinned blob, the slot's expert on its way back to host memory
++    /// Expert x of state li's layer in host memory.
++    uint8_t* host_blob(size_t li, const Layer& L, int x) const {
++        const Hy& H = hy[li];
++        if (H.hslot_of.empty()) return L.hblobs + (size_t) x * L.stride;
++        const int hs = H.hslot_of[(size_t) x];
++        if (hs < 0) {
++            std::fprintf(stderr, "strata-q36: expert %d of state %zu is in VRAM, not in host memory\n", x, li);
++            std::exit(1);
++        }
++        return L.hblobs + (size_t) hs * L.stride;
++    }
+     int hybrid_t = 32;
+     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
+     // #5012: the expert placement, for the INFO line (the Monitor's "expert cache: slots / experts"; strata/qwen35/expert_info.hpp)
+@@ -1983,6 +2006,7 @@ struct Engine {
+         CK(cudaMalloc(&q8, K::native_q8_1_bytes(max_in, 1) * T));
+         CK(cudaMalloc(&xq, K::native_q8_1_bytes((int) N, 1) * T));
+         x16 = dalloc_t<__half>(T * (size_t) max_in);
++        xb16 = reinterpret_cast<uint16_t*>(dalloc_t<__half>(T * (size_t) max_in));
+         if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, st) != CUBLAS_STATUS_SUCCESS) {
+             std::fprintf(stderr, "strata-q36: cuBLAS handle failed\n");
+             std::exit(1);
+@@ -2355,6 +2379,10 @@ struct Engine {
+ 
+     /// y [T][n_out] = W x [T][n_in] on the native MMVQ, 8 columns per launch.
+     void mm(const Mat& w, const float* xin, float* out, int T) {
++        if (w.type == kBf16) {
++            bf16_mm(w, xin, out, T);
++            return;
++        }
+         prep(xin, w.n_in, T, q8);
+         apply(w, q8, out, T);
+     }
+@@ -2397,9 +2425,30 @@ struct Engine {
+         else quant(xin, n, T, q);
+     }
+     void apply(const Mat& w, const void* q, float* out, int T) {
++        if (w.type == kBf16) {
++            // every apply() reads the layer's input h through its image xq: a BF16 matrix reads h itself
++            if (q != xq) {
++                std::fprintf(stderr, "strata-q36: a BF16 matrix applied to an image other than the layer input's\n");
++                std::exit(1);
++            }
++            bf16_mm(w, h, out, T);
++            return;
++        }
+         if (T > kGemmT) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
+         else mmq(w, q, out, T);
+     }
++    /// y [T][n_out] = W x for a BF16 W: a decode batch on the F32-activation BF16 GEMV (llama.cpp's MMVF), a prompt chunk
++    /// on cuBLAS's BF16 GEMM with F32 accumulation (x rounded to BF16, as llama.cpp's cuBLAS path does).
++    uint16_t* xb16 = nullptr;
++    void bf16_mm(const Mat& w, const float* xin, float* out, int T) {
++        const auto* wd = reinterpret_cast<const uint16_t*>(w.d);
++        if (T <= kGemmT) {
++            K::bf16_gemv_fp32_mmvf_multi(xin, w.n_in, wd, out, w.n_out, w.n_in, w.n_out, T, st);
++            return;
++        }
++        strata::prefill::to_bf16(xin, xb16, (int64_t) w.n_in * T, st);
++        gemm.bf16(xb16, wd, out, T, w.n_out, w.n_in);
++    }
+     /// x [T][n] -> its q8_1 image (T contiguous columns: one vector of T * n), for every matrix that reads x.
+     void quant(const float* xin, int n, int T, void* q) { K::native_quantize_q8_1(xin, q, n * T, 1, st); }
+     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (STRATA_Q36_VERIFY=1 compares)
+@@ -2694,6 +2743,18 @@ struct Engine {
+         xq_ready = false;
+         k_moe_out<<<T, kThreads, 0, st>>>(x, eparts, prow, ewts, Kp, shared, sgate, sgs, wn, hout, N, m->eps);
+     }
++    /// The routed experts of the grouped entries on the layer input: a BF16 file's on F32 activations (h itself), every
++    /// other format's on the q8_1 image xq.
++    void experts_grouped(const Layer& L, int T, int64_t cap_groups, int64_t cap_entries) {
++        if (L.L.gu_type == kBf16) {
++            (void) T;
++            q36bf16::grouped(grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, h, (float*) escr, eparts,
++                             (int) L.L.n_embd, (int) L.L.n_ff, L.L.up_off, L.L.down_off, st);
++            return;
++        }
++        K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, xq, escr,
++                                 eparts, st);
++    }
+     /// y [T][n_out] = W x from x's q8_1 image, 8 columns per launch.
+     void mmq(const Mat& w, const void* q, float* out, int T) {
+         if (q8_small(w, q, out, T)) return;
+@@ -2997,12 +3058,11 @@ struct Engine {
+         } else {
+             group_entries(L, nullptr, T);
+             if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+-            K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+-                                     std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
++            experts_grouped(L, T, std::min<int64_t>(n_ent, g.n_expert), n_ent);
+         }
+         // the shared expert, scaled by sigmoid(w . h)
+         if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
+-        if (T <= kGemmT) {
++        if (T <= kGemmT && L.sh_down.type != kBf16) {
+             if (!shared_gu(L, T)) {
+                 apply(L.sh_gate, xq, sg, T);
+                 apply(L.sh_up, xq, su, T);
+@@ -3177,8 +3237,7 @@ struct Engine {
+         CK(cudaEventRecord(ev_route, st));
+         group_entries(L, hy[li].slot_of_d, T);
+         if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
+-        K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+-                                 std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
++        experts_grouped(L, T, std::min<int64_t>(n_ent, g.n_expert), n_ent);
+     }
+     /// --peer-device, the batch path (S3): the entries whose expert lives on the second card are computed there.
+     /// kind[] says who takes each entry of the batch - 0 card 0's slot, 1 the CPU pool, 2 the second card.  A card-0
+@@ -3339,7 +3398,7 @@ struct Engine {
+             auto it = open.find(x);
+             if (it == open.end() || jobs[it->second].nt == C::MAXT) {
+                 C::ExpertJobMulti j;
+-                j.blob = L.hblobs + (size_t) x * L.stride;
++                j.blob = host_blob(li, L, x);
+                 jobs.push_back(j);
+                 it = open.insert_or_assign(x, jobs.size() - 1).first;
+             }
+@@ -3476,11 +3535,22 @@ struct Engine {
+                     if (H.score[(size_t) y] >= H.score[(size_t) x]) { vi = victims.size(); break; }
+                     // y must not be in the top S itself
+                     ++vi;
++                    if (!H.hslot_of.empty()) {
++                        // low-RAM: x and y trade places - y's blob back to the host slot x leaves, x's into y's VRAM slot
++                        uint8_t* hx = host_blob(li, L, x);
++                        CK(cudaMemcpyAsync(xchg, L.blobs + (size_t) s * L.stride, L.L.bytes, cudaMemcpyDeviceToHost, st));
++                        CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, hx, L.L.bytes, cudaMemcpyHostToDevice, st));
++                        CK(cudaStreamSynchronize(st));
++                        std::memcpy(hx, xchg, L.L.bytes);
++                        H.hslot_of[(size_t) y] = H.hslot_of[(size_t) x];
++                        H.hslot_of[(size_t) x] = -1;
++                    } else {
++                        CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) x * L.stride, L.L.bytes,
++                                           cudaMemcpyHostToDevice, st));
++                    }
+                     H.slot_of[(size_t) y] = -1;
+                     H.slot_of[(size_t) x] = s;
+                     H.exp_in_slot[(size_t) s] = x;
+-                    CK(cudaMemcpyAsync(L.blobs + (size_t) s * L.stride, L.hblobs + (size_t) x * L.stride, L.L.bytes,
+-                                       cudaMemcpyHostToDevice, st));
+                     --left;
+                     ++hy_swaps;
+                     changed = true;
+@@ -4394,10 +4464,23 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+     // (an event belongs to the device that created it, and these two cards may have no peer access to wait across)
+     if (E.peer.comp != nullptr)
+         CK(cudaEventCreateWithFlags(&E.peer.ev_xq, cudaEventDisableTiming));
+-    // host memory: every expert, pinned where the driver allows it (the prompt's stream and the slot copies)
++    // host memory: every expert, pinned where the driver allows it (the prompt's stream and the slot copies).
++    // STRATA_Q36_LOW_RAM=1 (ablator plugin/strata): only the experts not in a VRAM slot, so a file whose experts do not
++    // fit in RAM either still runs; the slots trade experts with host memory (rebalance) instead of copying them in.  No
++    // streamed prompt path (it copies a whole layer from host memory) and no second card.
++    const bool low_ram = std::getenv("STRATA_Q36_LOW_RAM") != nullptr && std::string(std::getenv("STRATA_Q36_LOW_RAM")) != "0";
++    if (low_ram) {
++        if (E.peer_device >= 1) {
++            err = "STRATA_Q36_LOW_RAM does not run with --peer-device";
++            return false;
++        }
++        E.use_pf = false;
++        E.hybrid_t = E.tmax;
++    }
++    const int64_t host_n = low_ram ? std::max<int64_t>(0, ne - (int64_t) S) : ne;
+     size_t host = 0;
+     for (Layer* L : all)
+-        if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) ne + kMmqTail;
++        if (!mtp_only || L == &m.mtp) host += L->stride * (size_t) host_n + kMmqTail;
+     uint8_t* arena = nullptr;
+     bool pinned = cudaHostAlloc((void**) &arena, host, cudaHostAllocDefault) == cudaSuccess;
+     if (!pinned) {
+@@ -4440,18 +4523,37 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+             continue;
+         }
+         L.hblobs = arena + off;
+-        off += L.stride * (size_t) ne + kMmqTail;
+-        std::memset(L.hblobs, 0, L.stride * (size_t) ne + kMmqTail);
+-        for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
++        off += L.stride * (size_t) host_n + kMmqTail;
++        std::memset(L.hblobs, 0, L.stride * (size_t) host_n + kMmqTail);
++        Engine::Hy& H = E.hy[li];
++        if (low_ram) {
++            // experts 0 .. S-1 in the VRAM slots, the rest in host slots 0 .. ne-S-1
++            H.hslot_of.assign((size_t) ne, -1);
++            for (int64_t e = S; e < ne; ++e) {
++                H.hslot_of[(size_t) e] = (int) (e - S);
++                expert_blob(L, e, L.hblobs + (size_t) (e - S) * L.stride);
++            }
++        } else {
++            for (int64_t e = 0; e < ne; ++e) expert_blob(L, e, L.hblobs + (size_t) e * L.stride);
++        }
+         L.n_slots = S;
+         if (S > 0) {
+             const std::string what = "expert slots (L.blobs), layer " + std::to_string(li) + ", slots " +
+                                      std::to_string(S);
+             if (!alloc_vram((void**) &L.blobs, L.stride * (size_t) S + kMmqTail, what.c_str())) return false;
+             CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
+-            CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
++            if (low_ram) {
++                std::vector<uint8_t> blob(L.L.bytes, 0);
++                for (int64_t e = 0; e < S; ++e) {
++                    expert_blob(L, e, blob.data());
++                    CK(cudaMemcpy(L.blobs + (size_t) e * L.stride, blob.data(), L.L.bytes, cudaMemcpyHostToDevice));
++                }
++            } else {
++                CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
++            }
+         }
+-        Engine::Hy& H = E.hy[li];
++        if (low_ram && E.xchg == nullptr)
++            CK(cudaHostAlloc((void**) &E.xchg, max_layer / (size_t) ne, cudaHostAllocDefault));   // the widest stride
+         H.slot_of.assign((size_t) ne, -1);
+         H.exp_in_slot.assign((size_t) S, 0);
+         for (int s = 0; s < S; ++s) {
