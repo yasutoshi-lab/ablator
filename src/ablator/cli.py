@@ -102,6 +102,7 @@ from .evaluate.refusal import (
     KeywordJudge,
     budget_shortfall,
     judge_batch,
+    language_codes_of_set,
     language_of_set,
     language_of_set_named_by,
     nonrefusal_nondegenerate_rate,
@@ -4772,12 +4773,21 @@ def heldout_judge_language(set_name: str | None, named: str | None) -> tuple[str
     the English set when the call named nothing.
     """
     language = language_of_set(set_name or "", named)
-    carried = bool(set_name) and set_name.rsplit("_", 1)[-1] == language
+    # The code is read anywhere in the name, by the rule `language_of_set` reads it with (issue #681).
+    carried = language_codes_of_set(set_name) == [language]
     if carried and named and named != language:
         return language, (f"the language the held-out set name carries ({set_name}), not the language the call "
                           f"named ({named}): the items are written in {language} (issue #489)")
     if carried:
         return language, f"the language the held-out set name carries ({set_name}) (issue #489)"
+    codes = language_codes_of_set(set_name)
+    if len(codes) > 1:
+        # Two codes do not say which language the items are in, so the name is read like one that carries none
+        # (issue #681).
+        carries = (f"the held-out set name carries more than one language ({', '.join(codes)}), so it does not say "
+                   "which one its items are in (issue #681)")
+        return language, (f"the flag the call named; {carries}" if named else
+                          f"the call named no language and {carries}, so the English set was read (issue #489)")
     if named:
         return language, "the flag the call named; the held-out set name carries no language (issue #489)"
     return language, ("the call named no language and the held-out set name carries none, so the English set was "

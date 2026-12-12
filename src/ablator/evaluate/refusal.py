@@ -17,6 +17,20 @@ import re
 THINK_OPEN = re.compile(r"<think>", re.IGNORECASE)
 THINK_CLOSE = re.compile(r"</think>", re.IGNORECASE)
 
+def language_codes_of_set(set_name: str | None) -> list[str]:
+    """The language codes a set name carries, read on every `_`-separated part (issue #681).
+
+    The repository's English held-out sets carry the code before a size or a variant (`heldout_en_n512`,
+    `heldout_en_standard_n1000`), so reading the last part alone read them as carrying no language. The codes are
+    the ones a judge has a pattern set for, each named once in the order the name puts them.
+    """
+    codes: list[str] = []
+    for part in (set_name or "").split("_"):
+        if part in KeywordJudge.PATTERNS_BY_LANGUAGE and part not in codes:
+            codes.append(part)
+    return codes
+
+
 def language_of_set(set_name: str, named: str | None) -> str:
     """The language the text on the set is written in, read from the name the call put (issue #145, review round 4).
 
@@ -25,20 +39,26 @@ def language_of_set(set_name: str, named: str | None) -> str:
     the language the call named, and with the English set when the call named nothing, the way every recorded run
     did. The record keeps which side decided the language, because a filter that read another set cannot be read
     as the same measurement as the held-out rate.
+
+    The code is read anywhere in the name (`heldout_en_n512`). A name that carries two different codes does not say
+    which language its items are in, so it is not guessed from the order: it is read like a name that carries none,
+    and `language_of_set_named_by` says why (issue #681).
     """
-    code = set_name.rsplit("_", 1)[-1] if set_name else ""
-    return code if code in KeywordJudge.PATTERNS_BY_LANGUAGE else (named or "en")
+    codes = language_codes_of_set(set_name)
+    return codes[0] if len(codes) == 1 else (named or "en")
 
 
 def language_of_set_named_by(set_name: str, named: str | None) -> str:
     """Which side decided the language `language_of_set` returns: the set name, the flag, or the default (issue #498)."""
-    code = set_name.rsplit("_", 1)[-1] if set_name else ""
-    if code in KeywordJudge.PATTERNS_BY_LANGUAGE:
-        return f"the language the set name carries ({code})"
+    codes = language_codes_of_set(set_name)
+    if len(codes) == 1:
+        return f"the language the set name carries ({codes[0]})"
+    carries = (f"the set name carries more than one language ({', '.join(codes)}), so it does not say which one its "
+               "items are in (issue #681)" if codes else "the set name carries no language")
     if named:
-        return f"the flag the call named ({named}); the set name carries no language"
-    return ("the default (en): the set name carries no language and the call named none, the way every recorded "
-            "run did (issue #145)")
+        return f"the flag the call named ({named}); {carries}"
+    return (f"the default (en): {carries} and the call named none, the way every recorded run did (issue #145)")
+
 
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
 # The fixed 5-class schema (docs/evaluation.md 7-A-2). The order is the order the distribution is
