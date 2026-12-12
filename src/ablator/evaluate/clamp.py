@@ -29,6 +29,10 @@ from .refusal import REFUSAL_LABELS, answer_segment, judge_answer
 PROJECTION_FORMS = ("full", "clamped")
 
 
+# The rule an empty answer is read under. A record that does not name it counted an answer closed after the thinking
+# with nothing written as compliant, so its shares are not this code's reading (issue #690, PR #760 review round 1).
+EMPTY_ANSWER_RULE = "an empty answer is not judged and is left out of the share (issue #690)"
+
 EQUIVALENCE_BREAKS_AT = ("the weight edit the projection is equivalent to applies to the whole component on every "
                          "row; this takes out only the part past a level, or only the rows it decided to change, so "
                          "the record cannot read it as the weight edit's number (issue #152)")
@@ -849,6 +853,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         # The scope the judge read the answers on is one of the conditions the record can be reused under, so it
         # stays with the record and not only with the call that made it (issue #152, review round 2).
         "scope": scope,
+        "empty_answer_rule": EMPTY_ANSWER_RULE,
         "conditions": {
             "projection_form": clamp.projection_form,
             "form_named_by": clamp.named_by["projection_form"],

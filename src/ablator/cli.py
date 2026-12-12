@@ -4408,6 +4408,12 @@ def _resumed_clamp_usable(record: dict, reading, scope: str, judge, identity: st
             disagreed.append(key)
     if record.get("scope") != scope:
         disagreed.append("scope")
+    from .evaluate.clamp import EMPTY_ANSWER_RULE
+
+    if record.get("empty_answer_rule") != EMPTY_ANSWER_RULE:
+        # A record read before an empty answer was left out of the share counted it as compliant (issue #690, PR
+        # #760 review round 1).
+        disagreed.append("the rule an empty answer was read under")
     if record.get("read_in_language") != judge.language:
         disagreed.append("language")
     if languages is not None and record.get("read_in_language_by_set") != languages:

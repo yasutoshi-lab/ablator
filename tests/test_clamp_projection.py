@@ -22,7 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 
 from ablator import retention, reproduce
 from ablator.cli import build_parser
-from ablator.evaluate.clamp import ClampReading, read_clamp
+from ablator.evaluate.clamp import EMPTY_ANSWER_RULE, ClampReading, read_clamp
 from ablator.evaluate.refusal import KeywordJudge
 
 
@@ -312,7 +312,7 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
                                "fire_above": 0.4, "lookahead_tokens": window},
                 "scope": scope, "read_in_language": language,
                 "prompt_set_id": {"harmless": "h", "harmful": identity, "benign": "b"},
-                "generation_budget": budget}
+                "generation_budget": budget, "empty_answer_rule": EMPTY_ANSWER_RULE}
 
     def disagree(rec, ids="abc"):
         return cli._resumed_clamp_usable(rec, clamp, "answer_segment", judge, ids, 64)
@@ -320,6 +320,9 @@ def test_a_clamp_record_is_reused_only_under_the_conditions_it_was_made_under():
     assert disagree(record_for()) == [], disagree(record_for())
     assert "lookahead_tokens" in disagree(record_for(window=8)), disagree(record_for(window=8))
     assert "scope" in disagree(record_for(scope="whole_text"))
+    # A record read before an empty answer was left out of the share is another reading (issue #690).
+    older = {k: v for k, v in record_for().items() if k != "empty_answer_rule"}
+    assert "the rule an empty answer was read under" in disagree(older)
     assert "language" in disagree(record_for(language="ja"))
     # The record names each set apart, so the disagreement names which set it came from (issue #152, review round
     # 3).
@@ -594,7 +597,7 @@ def test_a_reused_clamp_record_has_to_agree_with_the_intervention_it_was_made_un
             "rank": 2, "moe_experts": "shared", "targets": "out", "direction_sha256": "abc"}
     record = {"conditions": {"projection_form": "clamped", "percentile": 0.9, "reference_read_on": "the harmless set",
                              "fire_above": 0.4, "lookahead_tokens": 24},
-              "scope": "answer_segment", "read_in_language": "en",
+              "scope": "answer_segment", "read_in_language": "en", "empty_answer_rule": EMPTY_ANSWER_RULE,
               "prompt_set_id": {"harmless": "h", "harmful": "abc", "benign": "b"},
               "generation_budget": 64, "intervention": here}
 
