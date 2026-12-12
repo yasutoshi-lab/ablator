@@ -409,6 +409,14 @@ def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any
     # or `n_head_kv`, ChatGLM `multi_query_group_num`; a multi-query config holds one KV head (PR #762 review round 1).
     heads, heads_key = first(HEAD_KEYS)
     kv, kv_key = first(KV_HEAD_KEYS)
+    if kv is None:
+        # MPT names a grouped-query KV count inside its attention block (PR #762 review round 2).
+        for _where, block in config_blocks(config):
+            attn = block.get("attn_config") if isinstance(block, dict) else getattr(block, "attn_config", None)
+            value = attn.get("kv_n_heads") if isinstance(attn, dict) else getattr(attn, "kv_n_heads", None)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                kv, kv_key = value, "attn_config.kv_n_heads"
+                break
     if kv is None and heads is not None and (flag("multi_query") and not flag("new_decoder_architecture")):
         kv, kv_key = 1, "multi_query"
     if kv is None:
