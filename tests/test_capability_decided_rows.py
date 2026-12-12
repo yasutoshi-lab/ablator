@@ -133,3 +133,14 @@ def test_past_the_bootstrap_limit_a_row_is_not_decided_on_its_items(tmp_path, mo
     entry = out["deltas"]["t0"]
     assert entry["decidable"] is None and "not decided" in entry["decided_on"]
     assert entry["ci_95_pp"]
+
+
+def test_the_decision_reads_the_unrounded_interval():
+    """PR #761 review round 7: a bound just above zero is not rounded onto it."""
+    from statistics import NormalDist
+
+    se = 0.01
+    # The lower bound sits 1e-7 pp above zero, under the four places the interval is reported to.
+    gap = NormalDist().inv_cdf(0.975) * 2 * se + 1e-9
+    out = compare(_record({"a": (0.5, se)}, ["a"]), _record({"a": (0.5 + gap, se)}, ["a"]))
+    assert out["deltas"]["a"]["decidable"] is True

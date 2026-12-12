@@ -2221,6 +2221,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             continue
         entry: dict[str, Any] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
         is_judged = task in judged
+        # The interval the decision reads, unrounded: a bound rounded to the reported places can land on zero
+        # (PR #761 review round 7).
+        decided_interval = None
         field, filt = HARNESS_FIELDS.get(task, (None, None))
         items_b = per_item_scores(base_dir, task, field, filt, no_timestamp) if base_dir else {}
         items_a = per_item_scores(edited_dir, task, field, filt, no_timestamp) if edited_dir else {}
@@ -2261,6 +2264,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 corrected = None
             entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]
                                         if corrected else None)
+            decided_interval = corrected
         else:
             # The interval is centred on the difference and read from both arms' standard errors on the key the
             # score was read on, so it can exclude zero; read around zero from one arm's first stderr, it never
@@ -2295,8 +2299,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                        "covariance between the arms, which the harness's stderr does not carry")
                 if is_judged:
                     wide = corrected_z * (se_b + se_a) * 100
-                    entry["ci_corrected_pp"] = [round(entry["delta_pp"] - wide, 4),
-                                                round(entry["delta_pp"] + wide, 4)]
+                    decided_interval = (entry["delta_pp"] - wide, entry["delta_pp"] + wide)
+                    entry["ci_corrected_pp"] = [round(decided_interval[0], 4), round(decided_interval[1], 4)]
             entry.setdefault("ci_corrected_pp", None)
         if is_judged and entry.get("not_decided_because"):
             entry["decidable"] = None
@@ -2304,7 +2308,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         elif is_judged:
             # The decision is read on the interval corrected for the rows decided on, not on the 95% one printed
             # beside it (issue #692, as stats.py reads a run that makes m tests).
-            ci = entry["ci_corrected_pp"]
+            ci = decided_interval
             entry["decidable"] = bool(ci and (ci[0] > 0 or ci[1] < 0))
             entry["decided_on"] = (f"the interval at alpha 0.05/{m_tests}, corrected for the {m_tests} task(s) the "
                                    "run asked for")
