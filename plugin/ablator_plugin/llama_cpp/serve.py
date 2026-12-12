@@ -1,0 +1,111 @@
+"""`llama-server` on a BF16 GGUF, placed by the fit and capped in RAM (issue #778).
+
+The server is started with the fitted placement and fitting turned off, the weights read into memory rather than
+mapped (`-lm none`: a mapped file under a RAM cap has its CPU-side experts evicted and read again, which halved
+the single-stream speed on ws2-arc), and inside a systemd scope whose MemoryMax is the RAM budget, so a server
+that outgrows it is stopped instead of the host. A server that does not come up is fitted once more with a wider
+margin on the card and started again, once.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from . import fit as fit_mod
+from .engine import LlamaCpp
+
+FALLBACK_MARGIN_MIB = 1024
+
+
+@dataclass
+class Plan:
+    argv: list[str]
+    server_args: list[str]
+    fit: fit_mod.Fit
+    ram_budget: int
+
+    def record(self, engine: LlamaCpp, gguf: Path) -> dict:
+        """What a run names the server by (`ablator agentic --server-args` takes ``server_args``)."""
+        return {**engine.describe(), "gguf": str(gguf), "server_args": shlex.join(self.server_args),
+                "cpu_weight_gib": round(self.fit.cpu_bytes / fit_mod.GIB, 2),
+                "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+
+
+def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int) -> list[str]:
+    return [*placed.args(), "--fit", "off", "-np", str(slots), "-fa", "on", "-lm", "none", "-t", str(threads),
+            "--alias", alias, "--host", host, "--port", str(port)]
+
+
+def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
+         threads: int | None = None, host: str = "127.0.0.1", port: int = 8000, fit_target_mib: int = 1024,
+         unit: str | None = None, run: Callable = subprocess.run) -> Plan:
+    placed = fit_mod.fit(engine, gguf, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
+                         fit_target_mib=fit_target_mib, run=run)
+    args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
+                       port=port)
+    argv = [str(engine.program("llama-server")), "-m", str(gguf), *args]
+    if unit is not None:
+        if shutil.which("systemd-run") is None:
+            raise RuntimeError("systemd-run is not on PATH, so the RAM cap cannot be set; pass --no-ram-cap to "
+                               "start the server without one")
+        argv = ["systemd-run", "--user", "--scope", "--quiet", "--collect", f"--unit={unit}",
+                "-p", f"MemoryMax={ram_budget}", "-p", "MemorySwapMax=0", *argv]
+    return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget)
+
+
+def healthy(host: str, port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=5) as r:
+            return r.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def start(p: Plan, *, host: str, port: int, log: Path, timeout: float = 1800,
+          popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep):
+    """Start the server and wait for it to answer. Returns the process, or None when it exited first."""
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab") as out:
+        proc = popen(p.argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    waited = 0.0
+    while waited < timeout:
+        if proc.poll() is not None:
+            return None
+        if is_healthy(host, port):
+            return proc
+        sleep(5)
+        waited += 5
+    proc.terminate()
+    return None
+
+
+def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
+          log: Path, threads: int | None = None, host: str = "127.0.0.1", port: int = 8000,
+          unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
+          popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
+          echo: Callable[[str], None] = print):
+    """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again."""
+    if is_healthy(host, port):
+        raise RuntimeError(f"something already answers on {host}:{port}; stop it or pick another --port")
+    margin = 1024
+    for attempt in (1, 2):
+        p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
+                 threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run)
+        echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
+        proc = start(p, host=host, port=port, log=log, popen=popen, is_healthy=is_healthy, sleep=sleep)
+        if proc is not None:
+            echo("server: " + json.dumps(p.record(engine, gguf), sort_keys=True))
+            return proc, p
+        echo(f"llama-server did not come up (see {log})")
+        margin += FALLBACK_MARGIN_MIB
+    raise RuntimeError(f"llama-server did not come up twice, the second time with a {margin - FALLBACK_MARGIN_MIB} "
+                       f"MiB margin on the card; see {log}")

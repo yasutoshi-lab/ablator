@@ -1,0 +1,18 @@
+[project]
+name = "ablator-plugin"
+version = "0.1.0"
+description = "ablator's own scripts around the inference engines vendor/ holds: GGUF conversion, placement fitted to the host, and serving (issue #778)"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+# The GGUF reader the placement check reads tensor sizes with; ablator itself is imported from the venv it runs in.
+dependencies = ["gguf>=0.10", "huggingface_hub>=0.23"]
+
+[project.scripts]
+ablator-llama-cpp = "ablator_plugin.llama_cpp.cli:main"
+
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["ablator_plugin*"]

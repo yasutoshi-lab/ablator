@@ -329,7 +329,7 @@ if [ "$DRY_RUN" = 1 ]; then
   if [ "$WITH_CAPABILITY" = 1 ]; then
     for c in "${capability_installs[@]}"; do echo "would run: $c"; done
   fi
-  [ -n "$WITH_VENDOR" ] && echo "would run: ${vendor_cmd[*]}"
+  [ -n "$WITH_VENDOR" ] && echo "would run: ${vendor_cmd[*]}" && echo "would run: uv pip install --python .venv -e plugin"
   [ -n "$MAX_MEMORY" ] && echo "would set: ABULATOR_MAX_MEMORY=$(printf '%q' "$MAX_MEMORY")"
 else
   if [ ! -d "$REPO_DIR/.venv" ]; then
@@ -364,6 +364,8 @@ else
   fi
   if [ -n "$WITH_VENDOR" ]; then
     (cd "$REPO_DIR" && "${vendor_cmd[@]}") || die "setup failed: the vendored engines (${WITH_VENDOR})"
+    # The scripts that run the vendored engines (ablator-llama-cpp, ...) are the plugin package (issue #778)
+    (cd "$REPO_DIR" && uv pip install --python .venv -e plugin) || die "setup failed: the plugin package"
   fi
 fi
 

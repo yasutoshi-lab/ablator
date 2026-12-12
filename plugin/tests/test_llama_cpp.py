@@ -1,0 +1,210 @@
+"""The llama.cpp plugin: BF16 conversion, the fitted placement and its RAM check, and serving (issue #778).
+
+llama.cpp's programs, the Hub, the card and the server are stood in for here; the GGUFs are small files the test
+writes, so nothing reads the network, a card, or the host's RAM.
+"""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import gguf as gguf_py
+import numpy as np
+import pytest
+from ablator_plugin.llama_cpp import convert as convert_mod
+from ablator_plugin.llama_cpp import fit as fit_mod
+from ablator_plugin.llama_cpp import serve as serve_mod
+from ablator_plugin.llama_cpp.engine import LlamaCpp, locate
+
+COMMIT = "a" * 40
+REVISION = "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
+# What llama-fit-params printed on ws2-arc (A6000 48 GB) for Qwen3.6-35B-A3B BF16 at 8 x 32768, shortened.
+FIT_OUT = ('-c 262144 -ngl 42 -ot "blk\\.24\\.ffn_(gate|up|gate_up|down).*=CPU,'
+           'blk\\.25\\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU"\n')
+
+
+def engine(tmp_path) -> LlamaCpp:
+    return LlamaCpp(root=tmp_path / "llama.cpp", commit=COMMIT, gpu_archs="86")
+
+
+def small_gguf(path: Path, n_layer=3, expert_bytes=4096, other_bytes=1024) -> Path:
+    w = gguf_py.GGUFWriter(str(path), "qwen35moe")
+    w.add_block_count(n_layer)
+    for i in range(n_layer):
+        for part in ("up", "down", "gate"):
+            w.add_tensor(f"blk.{i}.ffn_{part}_exps.weight", np.zeros(expert_bytes // 4, dtype=np.float32))
+        w.add_tensor(f"blk.{i}.attn_qkv.weight", np.zeros(other_bytes // 4, dtype=np.float32))
+    w.add_tensor("token_embd.weight", np.zeros(other_bytes // 4, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return path
+
+
+def fit_run(stdout=FIT_OUT, returncode=0, seen=None):
+    def run(cmd, **kw):
+        if seen is not None:
+            seen.append(cmd)
+        return subprocess.CompletedProcess(cmd, returncode, stdout, "fit stderr")
+    return run
+
+
+def test_the_printed_fit_is_read_into_its_arguments():
+    placed = fit_mod.parse_fit("llama_fit_params: noise\n" + FIT_OUT)
+    assert placed.ctx == 262144 and placed.n_gpu_layers == 42
+    assert placed.overrides == ["blk\\.24\\.ffn_(gate|up|gate_up|down).*=CPU",
+                                "blk\\.25\\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU"]
+    assert placed.args()[:4] == ["-c", "262144", "-ngl", "42"]
+    with pytest.raises(RuntimeError, match="no fitted arguments"):
+        fit_mod.parse_fit("nothing\n")
+    with pytest.raises(RuntimeError, match="does not know"):
+        fit_mod.parse_fit("-c 10 -ngl 2 --mystery 1\n")
+
+
+def test_the_weights_left_on_the_cpu_are_counted_from_the_gguf(tmp_path):
+    g = small_gguf(tmp_path / "m.gguf")
+    one_layer_experts = 3 * 4096
+    placed = fit_mod.Fit(ctx=8, n_gpu_layers=99, overrides=["blk\\.2\\.ffn_(up|down|gate)_exps=CPU"])
+    assert fit_mod.cpu_bytes(g, placed) == one_layer_experts
+    # the layers below the ones the card holds stay on the CPU whole
+    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=2)) == one_layer_experts + 1024
+    # an override to another buffer is not the CPU
+    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=99, overrides=["blk\\.2\\..*=CUDA0"])) == 0
+
+
+def test_a_fit_is_asked_for_the_whole_context_and_checked_against_the_ram(tmp_path):
+    g = small_gguf(tmp_path / "m.gguf")
+    seen = []
+    out = "-c 24 -ngl 99 -ot \"blk\\.2\\.ffn_(up|down|gate)_exps=CPU\"\n"
+    placed = fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+                         run=fit_run(out, seen=seen))
+    cmd = seen[0]
+    assert cmd[cmd.index("-c") + 1] == "24" and cmd[cmd.index("-np") + 1] == "3"
+    assert cmd[cmd.index("-fitc") + 1] == "24"
+    assert placed.cpu_bytes == 3 * 4096
+    with pytest.raises(RuntimeError, match="over the 1.0 GiB"):
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=fit_mod.GIB, run=fit_run(out))
+    with pytest.raises(RuntimeError, match="shrank the context to 16"):
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+                    run=fit_run("-c 16 -ngl 99\n"))
+    with pytest.raises(RuntimeError, match="could not fit"):
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+                    run=fit_run("", returncode=1))
+
+
+def test_the_server_runs_the_fitted_placement_unmapped_and_under_the_ram_cap(tmp_path, monkeypatch):
+    g = small_gguf(tmp_path / "m.gguf")
+    monkeypatch.setattr(serve_mod.shutil, "which", lambda name: "/usr/bin/systemd-run")
+    p = serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+                       threads=4, unit="u", run=fit_run("-c 24 -ngl 99\n"))
+    assert p.argv[:6] == ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=u"]
+    assert f"MemoryMax={10 * fit_mod.GIB}" in p.argv and "MemorySwapMax=0" in p.argv
+    args = p.server_args
+    for flag, value in (("--fit", "off"), ("-lm", "none"), ("-np", "3"), ("-c", "24"), ("-ngl", "99"),
+                        ("--alias", "m"), ("-t", "4")):
+        assert args[args.index(flag) + 1] == value
+    assert p.record(engine(tmp_path), g)["commit"] == COMMIT
+    monkeypatch.setattr(serve_mod.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="no-ram-cap"):
+        serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+                       unit="u", run=fit_run("-c 24 -ngl 99\n"))
+
+
+class Proc:
+    def __init__(self, exits):
+        self.exits = exits
+
+    def poll(self):
+        return 1 if self.exits else None
+
+    def terminate(self):
+        pass
+
+
+def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once(tmp_path):
+    g = small_gguf(tmp_path / "m.gguf")
+    seen, starts = [], []
+
+    def popen(argv, **kw):
+        starts.append(argv)
+        return Proc(exits=len(starts) == 1)
+
+    serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3,
+                    ram_budget=10 * fit_mod.GIB, log=tmp_path / "s.log", unit=None,
+                    run=fit_run("-c 24 -ngl 99\n", seen=seen), popen=popen,
+                    is_healthy=lambda h, port: len(starts) == 2, sleep=lambda s: None, echo=lambda s: None)
+    assert len(starts) == 2
+    margins = [c[c.index("-fitt") + 1] for c in seen]
+    assert margins == ["1024", "2048"]
+
+    starts.clear()
+    with pytest.raises(RuntimeError, match="did not come up twice"):
+        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+                        log=tmp_path / "s.log", unit=None, run=fit_run("-c 24 -ngl 99\n"),
+                        popen=lambda argv, **kw: (starts.append(argv), Proc(exits=True))[1],
+                        is_healthy=lambda h, port: False, sleep=lambda s: None, echo=lambda s: None)
+
+
+def test_a_port_something_already_answers_on_is_refused(tmp_path):
+    g = small_gguf(tmp_path / "m.gguf")
+    with pytest.raises(RuntimeError, match="already answers"):
+        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=fit_mod.GIB,
+                        log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
+                        is_healthy=lambda h, port: True, echo=lambda s: None)
+
+
+def convert_run(seen):
+    def run(cmd):
+        seen.append(cmd)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    return run
+
+
+def test_a_checkpoint_is_converted_once_to_bf16_and_named_by_its_revision(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    out = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                              echo=lambda s: None)
+    assert out == tmp_path / "gguf" / "org--model" / f"{REVISION}-BF16.gguf"
+    assert seen[0][0] == str(e.python) and seen[0][seen[0].index("--outtype") + 1] == "bf16"
+    side = json.loads(convert_mod.sidecar(out).read_text())
+    assert side == {"repo": "org/model", "revision": REVISION, "outtype": "bf16", "converter": e.describe()}
+    assert not list(out.parent.glob("*.partial"))
+
+    seen.clear()
+    assert convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                               echo=lambda s: None) == out
+    assert seen == []
+
+    other = LlamaCpp(root=e.root, commit="b" * 40, gpu_archs="86")
+    with pytest.raises(RuntimeError, match="remove it to convert again"):
+        convert_mod.convert(other, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                            echo=lambda s: None)
+
+
+def test_a_failed_conversion_leaves_nothing_under_the_final_name(tmp_path):
+    def run(cmd):
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("half")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    with pytest.raises(RuntimeError, match="exited 1"):
+        convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=run,
+                            snapshot=lambda repo_id, revision: "snap", echo=lambda s: None)
+    assert list((tmp_path / "gguf").rglob("*")) == [tmp_path / "gguf" / "org--model"]
+
+
+@pytest.mark.parametrize("revision", ["main", "345d467b", "v1.0"])
+def test_a_revision_that_is_not_a_full_commit_is_refused(tmp_path, revision):
+    with pytest.raises(ValueError, match="full 40-character"):
+        convert_mod.convert(engine(tmp_path), "org/model", revision, tmp_path, run=None, snapshot=None)
+
+
+def test_a_vendor_dir_without_the_finished_build_is_refused(tmp_path):
+    (tmp_path / "manifest.yaml").write_text(json.dumps(
+        {"engines": {"llama.cpp": {"git": "https://example.invalid/x", "commit": COMMIT, "build": "llama_cpp"}}}))
+    with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
+        locate(tmp_path)

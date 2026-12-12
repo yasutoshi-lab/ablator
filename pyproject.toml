@@ -24,7 +24,7 @@ report = ["matplotlib>=3.8"]
 # issue #14). The decision and the record are ablator's, the loop is not.
 train = ["peft>=0.11"]
 # The suite runs in parallel so it stays inside the 10-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128).
-dev = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.4"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.4", "ablator-plugin"]
 # Which tokenizer path a judge reads depends on the repository: a `tokenizer.json` is read by the fast backend, and
 # a `tokenizer.model` needs `tiktoken` or `sentencepiece`. A host with neither reads no tokenizer, so the record
 # names the check as failed instead of naming a rate (issue #159).
@@ -36,6 +36,11 @@ ablator = "ablator.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# ablator's own scripts around the vendored engines live in plugin/ as a package of their own (issue #778). The dev
+# extra installs it from there, so its tests run with the suite.
+[tool.uv.sources]
+ablator-plugin = { path = "plugin", editable = true }
+
 [tool.pytest.ini_options]
 # The suite runs in parallel so it stays inside the 10-minute rule (docs/evaluation.md 7-C-1, issues #94 and
 # #128). The default is read from here, so every documented entry point runs parallel without carrying `-n 4` in
@@ -43,7 +48,7 @@ where = ["src"]
 # minute (issue #94); under the 10-minute rule 4 workers are enough, and the CI runners have 4 cores, so 8 workers
 # only fought over them and held twice the memory (issue #374).
 addopts = "-n 4"
-# A bare `pytest` at the repo root collects the suite CI runs (`pytest tests`) and nothing else: a checkout that keeps
-# other repositories in untracked directories would otherwise collect their tests, and their `tests` package could
-# shadow this one (issue #602).
-testpaths = ["tests"]
+# A bare `pytest` at the repo root collects the suite CI runs (`pytest tests plugin/tests`) and nothing else: a
+# checkout that keeps other repositories in untracked directories would otherwise collect their tests, and their
+# `tests` package could shadow this one (issue #602).
+testpaths = ["tests", "plugin/tests"]
