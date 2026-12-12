@@ -563,7 +563,9 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     assert main(["edit", *edit_common, "--arm", "gate", "--refusal-target", "0.10",
                  "--kl-budget", "0.3", "--capability-gate", "0.02",
                  "--capability-pool", "gate_en", "--capability-n", "4",
-                 "--degeneration-gate", "0.0", "--m-tests", "2"]) == 0
+                 # A gate no rate can exceed, so the arm is saved and the gate it ran under is read back (a gate no
+                 # trial can pass is refused before the search, issue #674).
+                 "--degeneration-gate", "1.0", "--m-tests", "2"]) == 0
     assert main(["edit", *edit_common, "--arm", "ungated", "--refusal-target", "0.20",
                  "--kl-budget", "0.4"]) == 0
 
@@ -594,16 +596,12 @@ def test_two_edit_calls_keep_their_own_gates(tiny_model_and_tokenizer, mini_data
     assert edit_record(manifest, "ungated")["capability_gate"] is None
     # The degeneration gate and the rate its trials were compared to are the arm's own (issue #45):
     # read without them, an arm whose trials were never decidable looks like an arm that passed.
-    assert gated["degeneration_gate"] == 0.0 and gated["m_tests"] == 2
+    assert gated["degeneration_gate"] == 1.0 and gated["m_tests"] == 2
     assert gated["degeneration_reference_rate"] is not None
     assert any(t.get("degeneration_status") is not None for t in gated["search_trace"])
-    # The applied arm is the fallback choice, not a choice that satisfied the gate: on this dev set
-    # no trial was decidable, so the record has to say which one it is (issue #45).
-    assert gated["no_feasible_trial"] is True
-    # With the gate at 0.0 a pass is unreachable, so every trial here is a measured violation or a
-    # rate that was never decidable.
-    assert all(t.get("degeneration_status") in ("not decidable", "failed")
-               for t in gated["search_trace"])
+    # Every rate is at or under a gate of 1.0, so every trial the arm read passed it on its upper bound
+    # (issue #674). A run whose trials all failed the gates is not saved; tests/test_degeneration_gate_exact.py.
+    assert all(t.get("degeneration_status") == "passed" for t in gated["search_trace"])
     assert edit_record(manifest, "ungated")["degeneration_gate"] is None
 
     card = render_model_card(run_dir, arm="gate")

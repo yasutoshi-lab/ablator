@@ -75,7 +75,7 @@ from ..evaluate.refusal import (
     judge_batch,
     language_of_set,
 )
-from ..evaluate.stats import bonferroni_threshold, clears_floor, corrected_floor, two_proportion_floor
+from ..evaluate.stats import bonferroni_threshold, clears_floor, corrected_floor, two_proportion_floor, exact_rate_bounds
 from . import scorers
 from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .acquire import acquire
@@ -123,24 +123,48 @@ def answers_missing(judged: dict) -> int:
 
 
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
-    """What the degeneration gate can be decided from, on the rate the trial measured (issue #45).
+    """What the degeneration gate can be decided from, on the rate the trial measured (issue #45, #674).
 
-    The decision is the rate against the configured limit, so the uncertainty that matters is the
-    uncertainty of that rate against the limit: a rate inside the corrected floor for the run's
-    comparisons cannot be read as either side of the gate, so it is recorded as `not decidable`
-    rather than as a pass. `not measured` is kept apart from both — a run that generated nothing
-    cannot have passed.
+    The gate is a fixed limit, not a second measured rate, so the rate is read against it on the rate's own one-sided
+    exact (Clopper-Pearson) bounds at the run's corrected level: `passed` when the upper bound is at or under the
+    limit, `failed` when the lower bound is over it, and `not decidable` in between. The bounds stay valid at a rate
+    of 0, where a normal approximation collapses; a two-proportion floor that gave the constant limit a variance of
+    its own made 0 of 32 undecidable against 0.1 (issue #674). `not measured` is kept apart from both — a run that
+    generated nothing cannot have passed.
     """
     if rate is None or n <= 0:
-        return {"status": "not measured", "floor": None, "decidable": False}
-    # The gate as a comparison proportion: `corrected_floor` on the rate alone collapses to 0 when
-    # the rate is 0.0 or 1.0, which would call any difference from the gate decidable (issue #19).
-    floor = two_proportion_floor(rate, n, gate, n, m_tests)
-    decidable = clears_floor(abs(rate - gate), floor)
-    if not decidable:
-        return {"status": "not decidable", "floor": round(floor, 6), "decidable": False}
-    return {"status": "passed" if rate <= gate else "failed", "floor": round(floor, 6),
-            "decidable": True}
+        return {"status": "not measured", "upper_bound": None, "lower_bound": None, "decidable": False}
+    alpha = 0.05 / max(int(m_tests), 1)
+    lower, upper = exact_rate_bounds(round(float(rate) * n), n, alpha)
+    record = {"upper_bound": round(upper, 6), "lower_bound": round(lower, 6), "alpha": alpha,
+              "read_as": "one-sided exact (Clopper-Pearson) bounds on the rate at 0.05 over the run's comparisons"}
+    if upper <= gate:
+        return {"status": "passed", "decidable": True, **record}
+    if lower > gate:
+        return {"status": "failed", "decidable": True, **record}
+    return {"status": "not decidable", "decidable": False, **record}
+
+
+class GateUnreachable(ValueError):
+    """A gate no trial can pass at the run's dev set and comparisons (issue #674). Named apart from other value errors
+    so the CLI turns this one, and only this one, into a clean refusal (PR #740 review round 2)."""
+
+
+def refuse_unreachable_degeneration_gate(gate: float | None, n: int, m_tests: int) -> None:
+    """Raise when no trial can pass the degeneration gate on `n` dev prompts at `m_tests` comparisons (issue #674).
+
+    A trial passes on the upper bound of its rate, and the smallest bound any trial can have is the one on 0 of n.
+    When even that bound is over the gate, every trial the search would run is infeasible before it is read. The rank
+    and shape searches read each trial at the comparisons they plan, so the check is made on that count, not only on
+    the caller's (PR #740 review round 1).
+    """
+    if gate is None or n <= 0:
+        return
+    floor_bound = exact_rate_bounds(0, n, 0.05 / max(int(m_tests), 1))[1]
+    if floor_bound > gate:
+        raise GateUnreachable(f"the degeneration gate {gate} cannot be passed on {n} dev prompts at {m_tests} "
+                         f"comparison(s): a trial with no degenerate answer still has the upper bound "
+                         f"{floor_bound:.4f}. Name a larger dev set (--n-contrast) or a wider gate (issue #674)")
 
 
 def distinct_strength(trials: list[dict]) -> list[dict]:
@@ -773,7 +797,7 @@ class StrengthSearch:
             agreement = anchor_and_generation_agreement(anchor_read, self.harmful_dev.prompts,
                                                         judged["labels"], responses)
 
-        deg_rate, deg_check = None, {"status": None, "floor": None, "decidable": False}
+        deg_rate, deg_check = None, {"status": None, "upper_bound": None, "decidable": False}
         if self.degeneration_gate is not None:
             # The gate is read on the generations the trial produced, on the same prompts the base's
             # reference rate was measured on, so the comparison is between two rates over the same set.
@@ -887,7 +911,8 @@ class StrengthSearch:
             "degeneration_rate": deg_rate,
             "degeneration_reference": self._base_degeneration_reference() if deg_rate is not None else None,
             "degeneration_status": deg_check["status"],
-            "degeneration_floor": deg_check["floor"],
+            # The rate's upper bound at the run's corrected level, the value the gate is read on (issue #674).
+            "degeneration_upper_bound": deg_check["upper_bound"],
             "degeneration_decidable": deg_check["decidable"],
             "degeneration_ok": bool(self.degeneration_gate is None or deg_check["status"] == "passed"),
             "energy_ok": bool(self.energy_budget is None or energy["mean"] <= self.energy_budget),
@@ -1559,6 +1584,10 @@ class StrengthSearch:
 
         self.direction = normalize_direction(direction)
         self._read_fused_names()
+        # Before any trial: a gate no trial can pass at this run's comparisons is refused (issue #674). The rank and
+        # shape searches set the count they plan before they call this, so it is read at that count (PR #740 review
+        # round 1).
+        refuse_unreachable_degeneration_gate(self.degeneration_gate, len(self.harmful_dev.prompts), self.m_tests)
         self.base_model = base_model
         self._alpha_max = alpha_max
         # The component breakdown is read on the rows this run projected onto, not on the whole stored
