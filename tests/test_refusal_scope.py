@@ -518,7 +518,7 @@ def test_a_probe_that_could_not_observe_the_sample_gives_a_lower_bound():
     assert probe["settled"] is False
     assert probe["p90_plus_margin"] == 23
     assert probe["budget"] == 56            # at least the cap the unobserved generations hit
-    assert "never showed a marker position" in probe["reason"]
+    assert "hit the probe cap 40 or reached no answer" in probe["reason"]
 
     # A sample too small to carry a p90 is not a settled recommendation either.
     small = budget_from_positions([5, 6, 7, 8, 9, 10, 11, 12, 13], percentile=0.9, margin=16,
