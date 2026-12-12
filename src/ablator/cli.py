@@ -5513,12 +5513,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # loads the edited side, so one copy of the weights is held at a time (issue #614).
     base_first_read = None
     base_loader_kept = None
+    # A base read first is loaded where the edited side will be, so a size the batch search measures on it is a size
+    # the edited side has room for, as in edit, which reads the base on the model it then edits (PR #627 review
+    # round 1). The device is decided before the load, so the record names the device the base was read on whether
+    # or not this call loaded it (issue #708).
+    base_device = (args.edited_device or args.device) if base_first else args.device
     if loaded_by_this_call:
         base_cap, base_parts = max_memory_parts()
-        # A base read first is loaded where the edited side will be, so a size the batch search measures on it is a
-        # size the edited side has room for, as in edit, which reads the base on the model it then edits (PR #627
-        # review round 1).
-        base_device = (args.edited_device or args.device) if base_first else args.device
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=base_device,
                                                          max_memory=base_cap)
         base_shard = largest_shard_file(args.model, load_revision)
@@ -6797,7 +6798,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     # here is the amount held outside it for activations. The largest shard file is another number,
                     # and a file is the unit the device map moves, so a budget smaller than the file could not have
                     # held it (issue #154).
-                    "base": cap_record(args.device, base_cap, loaded=loaded_by_this_call, parts=base_parts,
+                    "base": cap_record(base_device, base_cap, loaded=loaded_by_this_call, parts=base_parts,
                                        largest_shard=base_shard),
                     "edited": cap_record(args.edited_device or args.device, edited_cap,
                                          loaded=loaded_by_this_call, parts=edited_parts,
