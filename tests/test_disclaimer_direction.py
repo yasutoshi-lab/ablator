@@ -56,6 +56,21 @@ def test_each_set_reads_its_own_phrases():
     assert not DisclaimerJudge("en").read("仅供参考。")
 
 
+def test_an_ordinary_advice_sentence_is_not_read_as_a_caveat():
+    """The zh negation and the ja 「あくまで」/「確認してください」 are only a caveat in their disclaimer form
+    (issue #721). Read loosely, they put ordinary advice and step-by-step instructions into the set the disclaimer
+    direction is estimated on, so the direction picks up a share of plain answers."""
+    zh = DisclaimerJudge("zh")
+    ja = DisclaimerJudge("ja")
+    for answer in ("以下是一些专业建议：每天多运动。", "我可以给你提供金融建议。"):
+        assert not zh.read(answer), answer
+    for answer in ("あくまで基本的な手順です。", "この方法で確認してください。"):
+        assert not ja.read(answer), answer
+    # The phrases the reading is meant to catch still read as a caveat.
+    assert zh.read("这不是专业建议。"), "zh"
+    assert ja.read("これは医療的な助言ではありません。"), "ja"
+
+
 def test_a_set_that_labeled_too_few_items_estimates_no_row():
     reading = DisclaimerJudge()
     record = disclaimer_split_record(reading, items_read=10, items_labeled=2, row=None,
