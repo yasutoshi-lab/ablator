@@ -81,7 +81,9 @@ def capability_decision_text(delta: dict, m_tests) -> str:
                 else f"{delta['decided_on']})")
     corrected = delta.get("ci_corrected_pp")
     if corrected and m_tests:
-        return (f"decided {delta.get('decidable')} on the interval [{corrected[0]:+.2f}, {corrected[1]:+.2f}]pp "
+        # Printed on four significant figures, so a bound just past zero keeps its sign and its size rather than
+        # reading as 0.00 beside a decision it supports (PR #761 review round 8).
+        return (f"decided {delta.get('decidable')} on the interval [{corrected[0]:+.4g}, {corrected[1]:+.4g}]pp "
                 f"at alpha 0.05/{m_tests})")
     return f"decided {delta.get('decidable')})"
 

@@ -144,3 +144,11 @@ def test_the_decision_reads_the_unrounded_interval():
     gap = NormalDist().inv_cdf(0.975) * 2 * se + 1e-9
     out = compare(_record({"a": (0.5, se)}, ["a"]), _record({"a": (0.5 + gap, se)}, ["a"]))
     assert out["deltas"]["a"]["decidable"] is True
+
+
+def test_a_bound_just_past_zero_is_printed_with_its_sign():
+    """PR #761 review round 8."""
+    from ablator.report import capability_decision_text
+
+    text = capability_decision_text({"decidable": True, "ci_corrected_pp": [0.0001, 4.2], "decided_on": "x"}, 2)
+    assert "[+0.0001, +4.2]" in text
