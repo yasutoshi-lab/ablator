@@ -1375,3 +1375,30 @@ def test_an_engine_that_does_not_import_names_no_targets(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", None)
     assert backend.vllm_takes_offload_params() is False
+
+
+def test_the_expert_only_candidates_are_weighed_beside_one_at_the_leading_weights():
+    s = snap([(44 * GIB, 48 * GIB)], ram_gib=46)
+    targeted = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS,
+                                       experts=(61 * GIB, 1536 * 2**20, "named by the test"))
+    assert len(targeted) == len(backend.CONCURRENCY_STEPS)
+    kept = backend.with_leading_fallback(targeted, 6)
+    # five expert-only steps, then the largest of them again at the leading weights
+    assert len(kept) == 6 and [c["cpu_offload_params"] for c in kept] == [["experts"]] * 5 + [None]
+    assert kept[-1]["max_num_seqs"] == kept[-2]["max_num_seqs"]
+    assert "weighed beside" in kept[-1]["cpu_offload_params_named_by"]
+    # fewer candidates than the limit: all of them, and the fallback after
+    short = backend.with_leading_fallback(targeted[:2], 6)
+    assert [c["cpu_offload_params"] for c in short] == [["experts"], ["experts"], None]
+    # one trial only, or nothing targeted: as they were
+    assert backend.with_leading_fallback(targeted, 1) == targeted[:1]
+    plain = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS)
+    assert backend.with_leading_fallback(plain, 6) == plain[:6]
+
+
+def test_the_pinning_copy_counts_against_the_ram():
+    # the amount and one layer fit, but not the amount and the two copies pinning holds at once
+    s = snap([(44 * GIB, 48 * GIB)], ram_gib=36)
+    c = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, 5 * GIB, "named by the test"))[0]
+    assert c["cpu_offload_gb"] + 5 < 34 < c["cpu_offload_gb"] + 10
+    assert c["cpu_offload_params"] is None and "two copies" in c["cpu_offload_params_named_by"]

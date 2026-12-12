@@ -797,12 +797,15 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     elif offload > expert_size // world:
         targets, targets_why = None, (f"the leading weights up to the amount: a card's share of the experts "
                                       f"({expert_size // world} bytes, {expert_from}) is less than it offloads")
-    elif offload + (expert_layer or 0) // world > ram_per_card:
+    elif offload + 2 * ((expert_layer or 0) // world) > ram_per_card:
         # vLLM offloads a fused parameter whole once it starts it, so the RAM taken can pass the amount by a layer's
-        # experts; the leading weights are finer parameters and stay within what the RAM gives (review round 2).
+        # experts, and it pins a parameter by copying it to the host and then to pinned memory, so the two copies
+        # are held at once while it loads: the RAM has to hold the amount and twice one layer's experts (review
+        # rounds 2 and 3). The leading weights are finer parameters and stay within what the RAM gives.
         targets, targets_why = None, (f"the leading weights up to the amount: a card's offload ({offload} bytes) "
-                                      f"and one layer's experts ({(expert_layer or 0) // world} bytes), which vLLM "
-                                      f"offloads whole, pass the RAM a card is given ({ram_per_card} bytes)")
+                                      f"and two copies of one layer's experts ({(expert_layer or 0) // world} bytes "
+                                      f"each), which vLLM offloads whole and pins through a host copy, pass the "
+                                      f"RAM a card is given ({ram_per_card} bytes)")
     else:
         targets, targets_why = [EXPERT_SEGMENT], (f"only the experts: a card's share of them ({expert_size // world} "
                                                   f"bytes, {expert_from}) holds the amount it offloads (issue #778)")
@@ -1533,6 +1536,28 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
     return record
 
 
+def with_leading_fallback(candidates: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """The first `limit` candidates, the last of them weighed at the leading-weight offload when the others offload
+    only the experts (issue #778, review round 3).
+
+    The targets are a name segment, and an architecture whose engine names its experts otherwise (`text_experts`,
+    `vision_experts`) matches none of them, so every expert-only trial would fail where the leading weights load.
+    The tuner adopts the fastest measured, so a fallback that loads is adopted only when it is faster or the
+    expert-only trials failed. It is the largest concurrency weighed, so a fallback adopted is not the slowest step.
+    """
+    kept = candidates[:max(limit, 0)]
+    if not any(c.get("cpu_offload_params") for c in kept):
+        return kept
+    head = candidates if len(candidates) < limit else candidates[:limit - 1]
+    if not head:
+        return kept  # one trial only: no room beside it
+    fallback = {**head[-1], "cpu_offload_params": None,
+                "cpu_offload_params_named_by": ("the leading weights up to the amount, weighed beside the "
+                                                "expert-only candidates: an engine that names its experts "
+                                                "otherwise offloads none of them under that segment")}
+    return head + [fallback]
+
+
 def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:
     """Run each candidate and keep the fastest measured (issue #125, PR #127 review round 1).
 
@@ -1598,7 +1623,8 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         size_from = size_from or "no size named by the caller"
     experts = expert_bytes(model, revision) if vllm_takes_offload_params() else None
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
-                                 heads=head_counts(model, revision), experts=experts)[:max(trials_limit, 0)]
+                                 heads=head_counts(model, revision), experts=experts)
+    candidates = with_leading_fallback(candidates, trials_limit)
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
                   f"planned on it" if logical_card is not None and not planned["gpus"] and snap.get("gpus") else
