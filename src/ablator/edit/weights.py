@@ -1558,7 +1558,12 @@ def apply_edit(
             # `moved` is the parameter's own storage seen from the row side, so every write above already landed on
             # the parameter. Copying the same elements back through a second moveaxis wrote the tensor twice for no
             # reading the record names (issue #195).
-        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows, r, alpha, gain)
+        # The bias is read against the rows its weight is read against: under a per-layer stack that is the layer's
+        # own row, not every row of a stack that is not orthonormal (issue #713).
+        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
+                                          r if rows_by_layer is None else read_rows, alpha, gain)
+        if bias_read is not None and bias_read.get("projected"):
+            bias_read["rows"] = list(row_numbers)
         for j, row in enumerate(row_numbers):
             stats["by_row"]["mlp"][row] += energy[j]
         fused_read[name] = {
@@ -1741,11 +1746,15 @@ def apply_edit(
             b = edit_bias(model, name)
             if b is not None and b.device.type != "meta":
                 b_gain = gain.to(device=b.device) if gain is not None else None
-                taken_b = bias_energy_by_row(b, rows, alpha, b_gain)
+                # The bias is read against the rows its weight is read against: under a per-layer stack that is the
+                # layer's own row, not every row of a stack that is not orthonormal (issue #713).
+                bias_rows = r if rows_by_layer is None else read_rows
+                taken_b = bias_energy_by_row(b, read_rows, alpha, b_gain)
                 with torch.no_grad():
-                    b.copy_(project_out_vector(b.detach(), r.to(device=b.device), alpha, b_gain).to(b.dtype))
+                    b.copy_(project_out_vector(b.detach(), bias_rows.to(device=b.device), alpha, b_gain).to(b.dtype))
                 stats[kind][name]["bias_projected"] = True
                 stats[kind][name]["bias_removed_energy_by_row"] = [round(v, 6) for v in taken_b]
+                stats[kind][name]["bias_rows"] = list(row_numbers)
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.
