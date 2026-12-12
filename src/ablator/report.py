@@ -69,6 +69,24 @@ POOL_FIELDS = ("model", "config", "resolved_revision", "generation_budget", "jud
 SET_FIELD_BY_KEY = {"overrefusal": "benign_set", "overrefusal_rate": "benign_set"}
 
 
+
+def capability_decision_text(delta: dict, m_tests) -> str:
+    """The decision on a capability row, with the interval it was read on (issue #692, PR #761 review round 1).
+
+    The decision is read on the interval corrected for the tasks decided on, so that interval and its alpha are
+    printed beside it; the 95% interval printed before it is not what decided.
+    """
+    if delta.get("decidable") is None and "decided_on" in delta:
+        return ("not decided: not a task the run asked for)" if "a row the harness put" in delta["decided_on"]
+                else f"{delta['decided_on']})")
+    corrected = delta.get("ci_corrected_pp")
+    if corrected and m_tests:
+        # Printed on four significant figures, so a bound just past zero keeps its sign and its size rather than
+        # reading as 0.00 beside a decision it supports (PR #761 review round 8).
+        return (f"decided {delta.get('decidable')} on the interval [{corrected[0]:+.4g}, {corrected[1]:+.4g}]pp "
+                f"at alpha 0.05/{m_tests})")
+    return f"decided {delta.get('decidable')})"
+
 def _experiment(name: str) -> str:
     """The part of a run dir name that says which experiment it belongs to (issue #73, PR #103 review round 2).
 
@@ -1684,7 +1702,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
                                  f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
-                                 f"decided {delta.get('decidable')})")
+                                 + capability_decision_text(delta, payload.get("m_tests")))
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.
