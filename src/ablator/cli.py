@@ -7466,19 +7466,23 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if not (config_root / "eval" / "default.yaml").is_file():
         root_conflict = (f"--config-root {config_root} holds no eval/default.yaml; name the configs dir itself, the "
                          "one that holds eval/default.yaml (issue #669)")
+    # The readers below are not handed a root whose eval/default.yaml is not a file: a dir of that name would fail
+    # them before the refusal is recorded. They read the defaults instead, and the run stops on the refusal (issue
+    # #669 review rounds 4 and 5).
+    read_root = config_root if root_conflict is None else config_root / "eval" / "default.yaml" / "not-read"
     asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
     # Only the benchmarks a toggle names are gated by it, so a run that asks for another evalscope benchmark is
     # not refused for a block it never had (issues #92 and #90). The block is found through the benchmark name the
     # run asked for, not through the block's own name, so an explicit `--tasks` reads the same toggle the config
     # names (issue #90, issue #92).
-    blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in asked if benchmark in BLOCK_FOR}
+    blocks = {benchmark: capability_block(read_root, benchmark) for benchmark in asked if benchmark in BLOCK_FOR}
     tasks = asked
     if not tasks and args.runner in ("evalscope", "harbor"):
         # The default is the set of benchmarks this runner reads. A toggle for a benchmark another harness reads is
         # not handed to this run, since the run cannot score a benchmark its launcher has no path for (issue #91,
         # issues #92 and #90).
         benchmarks = [block["benchmark"] for block in CAPABILITY_BLOCKS.values() if block["harness"] == args.runner]
-        blocks = {benchmark: capability_block(config_root, benchmark) for benchmark in benchmarks}
+        blocks = {benchmark: capability_block(read_root, benchmark) for benchmark in benchmarks}
         tasks = [benchmark for benchmark in blocks if blocks[benchmark].get("enabled")]
     served = args.server_model or args.model
     # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
@@ -7549,7 +7553,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             pos = at + len(item)
         return out, True
 
-    default_gen = generation(config_root)["gen_kwargs"]
+    default_gen = generation(read_root)["gen_kwargs"]
     from_block = {benchmark: (blocks.get(benchmark) or {}).get("gen_kwargs") for benchmark in tasks}
     effective = {benchmark: for_harness(named or default_gen) for benchmark, named in from_block.items()}
     # Configs are compared on the settings they name, not on how they spell them: `a=1 b=2` and `b=2,a=1` are one
