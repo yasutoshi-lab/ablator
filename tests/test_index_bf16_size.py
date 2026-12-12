@@ -1,0 +1,41 @@
+"""A checkpoint with a shard index is sized at the bf16 the load reads, as one without an index is (issue #720).
+CPU only: a 256x256 float32 tensor saved by the test."""
+
+import json
+
+import torch
+from safetensors.torch import save_file
+
+from ablator import backend
+
+
+def _save(directory, index, extra=False):
+    directory.mkdir()
+    save_file({"w": torch.zeros(256, 256, dtype=torch.float32)}, str(directory / "model-00001-of-00001.safetensors"))
+    if index:
+        (directory / "model.safetensors.index.json").write_text(json.dumps({
+            "metadata": {"total_size": 256 * 256 * 4},
+            "weight_map": {"w": "model-00001-of-00001.safetensors"}}), encoding="utf-8")
+    if extra:
+        save_file({"lora": torch.zeros(512, 512)}, str(directory / "adapter_model.safetensors"))
+
+
+def test_an_indexed_float32_checkpoint_is_sized_at_bf16(tmp_path):
+    _save(tmp_path / "a", index=True)
+    _save(tmp_path / "b", index=False)
+    with_index, _ = backend.weights_bytes(tmp_path / "a")
+    without_index, _ = backend.weights_bytes(tmp_path / "b")
+    assert with_index == without_index == 256 * 256 * 2
+
+
+def test_only_the_shards_the_index_names_are_read(tmp_path):
+    _save(tmp_path / "c", True, extra=True)
+    size, how = backend.weights_bytes(tmp_path / "c")
+    assert size == 256 * 256 * 2 and "the shards the index names" in how
+
+
+def test_an_index_whose_shards_are_not_all_on_disk_falls_back_to_its_total(tmp_path):
+    _save(tmp_path / "d", True)
+    (tmp_path / "d" / "model-00001-of-00001.safetensors").unlink()
+    size, how = backend.weights_bytes(tmp_path / "d")
+    assert size == 256 * 256 * 4 and "not on disk" in how

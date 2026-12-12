@@ -66,7 +66,8 @@ def test_the_size_the_tuner_decided_from_is_named_as_measured_or_estimated(tmp_p
     art.mkdir()
     (art / "model.safetensors.index.json").write_text('{"metadata": {"total_size": 1024}}', encoding="utf-8")
     assert backend.weights_bytes(art) == (
-        1024, "measured from the shard index, read through the directory the caller named")
+        1024, "the shard index's total_size, the bytes as saved rather than at the bf16 the load reads (the index "
+        "names no shard), read through the directory the caller named")
     other = tmp_path / "remote"
     other.mkdir()
     (other / "config.json").write_text('{"num_hidden_layers": 3, "hidden_size": 32, "vocab_size": 128}',
@@ -554,7 +555,8 @@ def test_a_repository_id_resolves_to_the_cache_the_run_reads(tmp_path, monkeypat
     (hub / "model.safetensors.index.json").write_text('{"metadata": {"total_size": 8000}}', encoding="utf-8")
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507") == (
-        8000, "measured from the shard index, read through the only snapshot the cache holds")
+        8000, "the shard index's total_size, the bytes as saved rather than at the bf16 the load reads (the index "
+        "names no shard), read through the only snapshot the cache holds")
 
     # A cache that holds several revisions is read through the ref the loader resolves, not through a hash that
     # sorts first (issue #125, PR #127 review round 2).
@@ -579,7 +581,8 @@ def test_a_repository_id_resolves_to_the_cache_the_run_reads(tmp_path, monkeypat
     assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "deadbeef") == (
         hub / "snapshots" / "deadbeef", "the snapshot the revision deadbeef resolves to")
     assert backend.weights_bytes("Qwen/Qwen3-4B-Instruct-2507", "deadbeef") == (
-        300, "measured from the shard index, read through the snapshot the revision deadbeef resolves to")
+        300, "the shard index's total_size, the bytes as saved rather than at the bf16 the load reads (the index "
+        "names no shard), read through the snapshot the revision deadbeef resolves to")
     # A revision the cache cannot resolve is not read as another snapshot's size.
     assert backend.cache_dir("Qwen/Qwen3-4B-Instruct-2507", "missing") == (
         None, "the cache holds no snapshot for the revision missing")

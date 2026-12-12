@@ -173,17 +173,31 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
     index = path / "model.safetensors.index.json"
     if path.is_dir() and index.is_file():
         try:
-            meta = (json_loads(index) or {}).get("metadata") or {}
-            size = meta.get("total_size")
-            if size:
-                return int(size), f"measured from the shard index, read through {resolved_from}"
+            named = json_loads(index) or {}
         except (ValueError, OSError):
-            pass
-    if path.is_dir() and index.is_file():
-        shards = [f for f in path.glob("*.safetensors")]
-        if shards:
+            named = {}
+        # The shards the index names, and only those: an adapter or a file from an older save beside them is not
+        # the model the load reads (issue #720).
+        weight_map = named.get("weight_map") if isinstance(named.get("weight_map"), dict) else {}
+        shards = sorted({path / str(name) for name in weight_map.values()})
+        have_all = bool(shards) and all(f.is_file() for f in shards)
+        # The load reads the weights at bf16 whatever dtype they were saved in, so the size is read from the tensor
+        # shapes, as for a directory with no index; the index's `total_size` is the bytes as saved, twice the load
+        # for a float32 checkpoint (issue #720).
+        size = _bf16_bytes(shards) if have_all else None
+        if size is not None:
+            return size, (f"measured from the tensor shapes the headers of the shards the index names, at bf16's 2 "
+                          f"bytes, read through {resolved_from}")
+        total = (named.get("metadata") or {}).get("total_size") if isinstance(named.get("metadata"), dict) else None
+        if total:
+            why = ("the index names no shard" if not shards else
+                   "some shards the index names are not on disk" if not have_all else
+                   "the shard headers could not be read")
+            return int(total), (f"the shard index's total_size, the bytes as saved rather than at the bf16 the load "
+                                f"reads ({why}), read through {resolved_from}")
+        if have_all:
             return sum(f.stat().st_size for f in shards), (
-                f"measured from the files on disk, read through {resolved_from}")
+                f"measured from the files the index names on disk, as saved, read through {resolved_from}")
     if path.is_dir():
         # A directory with no index (a small model, or an artifact saved as one file) still holds the weights on
         # disk, so they are read there instead of estimated from the config's shape (issue #410). Only the names
