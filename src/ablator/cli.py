@@ -7464,8 +7464,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                  "holds eval/default.yaml (issue #669)")
         # The refusal is an attempt on a recorded run, so it is recorded as one: an earlier evaluation does not read
         # as the latest (issue #669 review round 1).
+        # The side is named as the record of any other call names it, so a failed retry on a side supersedes that
+        # side's earlier result where the card reads the latest call (issue #669 review round 2).
         manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=error, runner=args.runner,
-                                  config_root=str(config_root))
+                                  side=getattr(args, "side", None), model=args.model, config_root=str(config_root))
         print(error, file=sys.stderr)
         return 1
     asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]

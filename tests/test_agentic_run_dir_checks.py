@@ -31,14 +31,17 @@ def test_a_run_dir_with_no_manifest_names_the_provenance_step(tmp_path, no_harne
     assert "ablator provenance" in capsys.readouterr().err
 
 
-def test_a_config_root_one_level_too_high_is_refused(tmp_path, no_harness, capsys):
+@pytest.mark.parametrize("side", [None, "base"])
+def test_a_config_root_one_level_too_high_is_refused(tmp_path, no_harness, capsys, side):
     """The parent of the configs dir, as the old help text read (issue #669)."""
     _root(tmp_path)
     run_dir = tmp_path / "run"
     init_manifest(run_dir, model="m", config="agentic")
     code = main(["agentic", "--model", "m", "--run-dir", str(run_dir), "--runner", "evalscope",
-                 "--config-root", str(tmp_path)])
+                 "--config-root", str(tmp_path)] + (["--side", side] if side else []))
     assert code == 1 and no_harness == []
     assert "holds no eval/default.yaml" in capsys.readouterr().err
     event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
     assert event["status"] == "error" and "eval/default.yaml" in event["details"]["error"]
+    # A failed retry on a side supersedes that side's earlier result (issue #669 review round 2).
+    assert event["details"]["side"] == side
