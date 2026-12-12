@@ -99,3 +99,8 @@ def test_a_card_is_read_at_what_its_own_fraction_lets_the_engine_use():
             "ram_available_bytes": 64 * G}
     plan = b.split_plan(snap, int(14.4 * G), heads=HEADS_32_8)
     assert plan["tensor_parallel_size"] == 1
+    # The pipeline split it falls back to offloads what the cards cannot hold at that fraction (PR #762 review
+    # round 7).
+    fraction = b.card_fraction(snap["gpus"][0])
+    room = fraction * 8 * G - 0.4 * G
+    assert plan["pipeline_parallel_size"] == 2 and plan["offload_per_card_bytes"] >= 7.2 * G - room - 0.01 * G

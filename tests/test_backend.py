@@ -51,8 +51,11 @@ def test_offload_is_only_the_part_no_card_can_hold():
     # shortfall goes to RAM (issue #125).
     s = snap([(11 * GIB, 12 * GIB)], ram_gib=46)
     candidates = backend.vllm_candidates(s, 40 * GIB, 256, heads=HEADS)
-    shortfall = 40 * GIB - (11 * GIB - 12 * GIB // 20)
-    assert candidates[0]["cpu_offload_gb"] == round(shortfall / GIB, 2)
+    # The card holds what the fraction the engine is given leaves it after the headroom, never more than it has free
+    # after the headroom (issue #693, PR #762 review round 7).
+    room = min(11 * GIB - 12 * GIB // 20, backend.card_fraction(s["gpus"][0]) * 12 * GIB - 12 * GIB // 20)
+    shortfall = 40 * GIB - room
+    assert abs(candidates[0]["cpu_offload_gb"] - shortfall / GIB) <= 0.01
     # The cap is not the request: RAM the kernel cannot give is not a number a candidate was decided on.
     tight = snap([(11 * GIB, 12 * GIB)], ram_gib=2)
     assert backend.vllm_candidates(tight, 40 * GIB, 256, heads=HEADS)[0]["cpu_offload_gb"] == 0.0
@@ -1246,7 +1249,9 @@ def test_the_offload_is_named_per_card_and_the_ram_cap_reads_every_card():
     # With RAM to spare, each card is asked for its own shortfall of the equal share, not the summed one.
     roomy = snap([(16 * GIB, 24 * GIB), (16 * GIB, 24 * GIB)], ram_gib=200)
     per_card = backend.vllm_candidates(roomy, 60 * GIB, 256, steps=(1,))[0]["cpu_offload_gb"]
-    share_short = 30 - (16 - 24 / 20)
+    # Each card holds what the shared fraction leaves it after the headroom (issue #693, PR #762 review round 7).
+    room = min(16 - 24 / 20, backend.card_fraction(roomy["gpus"][0]) * 24 - 24 / 20)
+    share_short = 30 - room
     assert abs(per_card - share_short) < 0.02 and not backend.split_plan(roomy, 60 * GIB)["offload_capped_by_ram"]
 
 

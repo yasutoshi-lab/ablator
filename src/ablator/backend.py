@@ -513,13 +513,17 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
             break
     # A model one card holds is not split over cards that have to pipeline it: the card with the most room takes
     # it alone (issue #397).
-    alone = (max(range(len(cards)), key=lambda i: caps[i])
-             if tp == 1 and cards and max(caps) >= model_bytes else None)
+    # A card alone is read at its own fraction, the one the engine is then given (PR #762 review round 7).
+    alone_room = [room_at(i, fractions[i]) for i in range(len(cards))]
+    alone = (max(range(len(cards)), key=lambda i: alone_room[i])
+             if tp == 1 and cards and max(alone_room) >= model_bytes else None)
     pp = len(cards) if tp == 1 and alone is None and len(cards) > 1 else 1
-    if alone is not None:
-        cards, caps = [cards[alone]], [caps[alone]]
-    elif tp > 1:
-        cards, caps = [cards[i] for i in tp_cards], [caps[i] for i in tp_cards]
+    given = [alone] if alone is not None else list(tp_cards) if tp > 1 else list(range(len(cards)))
+    # The room each card the engine is given holds is read at the fraction shared over them, so the offload below is
+    # what those cards cannot hold at that fraction, on the pipeline split and on one card too (PR #762 review round
+    # 7).
+    shared = min((fractions[i] for i in given), default=0.0)
+    cards, caps = [cards[i] for i in given], [max(room_at(i, shared), 0) for i in given]
     capacity = sum(caps)
     ram_cap = max(snapshot.get("ram_available_bytes", 0) - ram_reserve_bytes, 0)
     # vLLM reads `cpu_offload_gb` per card: each worker puts up to that much of its own share in RAM, and the
