@@ -27,7 +27,8 @@ stays in the record as unmeasured instead of disappearing from it.
 llama.cpp location resolution order:
   1. constructor/env argument
   2. ABULATOR_LLAMA_CPP env var
-  3. ./llama.cpp in the repository root
+  3. vendor/llama.cpp, once `ablator vendor` has finished building it (issue #778)
+  4. ./llama.cpp in the repository root
 """
 
 from __future__ import annotations
@@ -45,20 +46,37 @@ from .heal import prompt_set_id
 from .retention import SECTION_FILES
 
 DEFAULT_QUANT_LEVELS = ["Q8_0", "Q4_K_M"]
+VENDORED_LLAMA_CPP = Path("vendor") / "llama.cpp"
+
+
+def _vendored_llama_cpp_ready() -> bool:
+    if not (VENDORED_LLAMA_CPP / "convert_hf_to_gguf.py").exists():
+        return False
+    from .vendor import check
+
+    return check(VENDORED_LLAMA_CPP.parent, VENDORED_LLAMA_CPP.name) is None
 
 
 def resolve_llama_cpp(path: str | None = None) -> Path:
+    # Each candidate is looked at only when the ones before it gave nothing, so a vendored checkout that cannot be
+    # checked does not stand in the way of a path the caller named.
     candidates = [
-        Path(path) if path else None,
-        Path(os.environ.get("ABULATOR_LLAMA_CPP", "")) if os.environ.get("ABULATOR_LLAMA_CPP") else None,
-        Path("llama.cpp"),
+        lambda: Path(path) if path else None,
+        lambda: Path(os.environ["ABULATOR_LLAMA_CPP"]) if os.environ.get("ABULATOR_LLAMA_CPP") else None,
+        # The vendored checkout is read only when it is the finished, unchanged build the manifest pins: a fetch
+        # that stopped before the build, a checkout moved off the pin or edited, or a build since removed would run
+        # programs that are not the pinned engine (issue #778).
+        lambda: VENDORED_LLAMA_CPP if _vendored_llama_cpp_ready() else None,
+        lambda: Path("llama.cpp"),
     ]
-    for candidate in candidates:
+    for make in candidates:
+        candidate = make()
         if candidate and (candidate / "convert_hf_to_gguf.py").exists():
             return candidate
     raise RuntimeError(
         "llama.cpp repository not found. Set ABULATOR_LLAMA_CPP to a checkout "
-        "containing convert_hf_to_gguf.py, or clone it into ./llama.cpp "
+        "containing convert_hf_to_gguf.py, build the pinned one with `ablator vendor --only llama.cpp`, "
+        "or clone it into ./llama.cpp "
         "(GGUF conversion runs as an external process by design, docs/pipeline.md 4.2 [5])."
     )
 
@@ -66,8 +84,11 @@ def resolve_llama_cpp(path: str | None = None) -> Path:
 def convert_to_gguf(model_dir: Path, out_file: Path, llama_cpp: Path, *, outtype: str = "f16") -> Path:
     """Run convert_hf_to_gguf.py on the edited BF16 weights."""
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    # `ablator vendor` gives the checkout a venv holding the converter's own requirements (issue #778); a checkout
+    # without one is run with the python on PATH, as before.
+    venv_python = llama_cpp / ".venv-convert" / "bin" / "python"
     cmd = [
-        "python3", str(llama_cpp / "convert_hf_to_gguf.py"),
+        str(venv_python) if venv_python.exists() else "python3", str(llama_cpp / "convert_hf_to_gguf.py"),
         str(model_dir), "--outfile", str(out_file), "--outtype", outtype,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

@@ -32,3 +32,7 @@ ablation-research*/
 
 # Each tool runs in its own environment; the tool venvs are not repo content.
 .toolvenv/
+
+# The engines `ablator vendor` fetches and builds (issue #778): only the manifest that pins them is tracked
+vendor/*
+!vendor/manifest.yaml
