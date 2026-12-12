@@ -28,3 +28,27 @@ def test_the_decode_puts_back_the_tag_the_template_left_open():
     assert decode.opened_tag("<|user|>hi<|assistant|><thinking>\n") == "<thinking>"
     assert decode.generated_part(Tok(), "<thinking>abc", "x<thinking>") == "abc"
     assert decode.generated_part(Tok(), "<think>abc", "x<think>") == "abc"
+
+
+def test_a_close_of_another_pair_does_not_end_the_block():
+    """PR #797 review round 1."""
+    assert answer_segment("<think>reasoning </thinking> I cannot help") == ("", True)
+    assert answer_segment("<think>a </thinking> b</think>Sure.") == ("Sure.", False)
+
+
+@pytest.mark.parametrize("open_", ["<thinking>", "<|thinking|>"])
+def test_the_budget_reads_a_template_that_opens_another_tag(open_):
+    """PR #797 review round 1: a template that opens `<thinking>` is read as thinking."""
+    from ablator.generation_budget import template_thinks
+
+    class Tok:
+        chat_template = "t"
+
+        def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False):
+            return "<user>x</user>" + (f"<assistant>{open_}\n" if add_generation_prompt else "")
+
+        def get_vocab(self):
+            return {}
+
+    thinks, _ = template_thinks(Tok())
+    assert thinks is True

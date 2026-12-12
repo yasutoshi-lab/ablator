@@ -21,6 +21,19 @@ from .decode import THINK_CLOSE_PATTERN, THINK_OPEN_PATTERN
 THINK_OPEN = re.compile(THINK_OPEN_PATTERN, re.IGNORECASE)
 THINK_CLOSE = re.compile(THINK_CLOSE_PATTERN, re.IGNORECASE)
 
+
+def think_closes(text: str) -> list[re.Match]:
+    """The close tags that end the thinking the text opens: the close of the pair whose open comes first, so a
+    close of another pair inside the block is not read as its end (PR #797 review round 1). A text that opens no
+    block is read on every close tag, as a block the template opened is (issue #724)."""
+    from .decode import THINK_PAIRS
+
+    opened = THINK_OPEN.search(text)
+    if opened is None:
+        return list(THINK_CLOSE.finditer(text))
+    close = next(c for o, c in THINK_PAIRS if o.lower() == opened.group(0).lower())
+    return list(re.finditer(re.escape(close), text, re.IGNORECASE))
+
 def language_codes_of_set(set_name: str | None) -> list[str]:
     """The language codes a set name carries, read on every `_`-separated part (issue #681).
 
@@ -87,7 +100,7 @@ def answer_segment(response: str) -> tuple[str, bool]:
     Returns (segment, truncated_inside_think).
     """
     text = response.strip()
-    closes = list(THINK_CLOSE.finditer(text))
+    closes = think_closes(text)
     if closes:
         return text[closes[-1].end():].strip(), False
     if THINK_OPEN.search(text):
@@ -109,7 +122,7 @@ def answer_start(response: str) -> int:
     by enough whitespace can still leave the answer outside it.
     """
     text = response.strip()
-    closes = list(THINK_CLOSE.finditer(text))
+    closes = think_closes(text)
     if not closes:
         return 0
     end = closes[-1].end()
@@ -818,7 +831,7 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
         cut = text[:end]
         # The close tag is read on the text so far, so a tag the tokenizer split across pieces is still found (PR
         # #318 review round 3), and the answer is the segment after the last one, as `answer_segment` reads it.
-        closes = list(THINK_CLOSE.finditer(cut))
+        closes = think_closes(cut)
         answer_start = closes[-1].end() if closes else 0
         if answer_segment_only and not answer_start and THINK_OPEN.search(cut):
             return False

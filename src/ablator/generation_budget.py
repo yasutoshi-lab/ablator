@@ -28,7 +28,7 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
     model to open the block itself, the way Qwen3 does. A `<think>` the template reads only on earlier assistant
     turns is not read as thinking (review round 1).
     """
-    from .evaluate.decode import OPEN_TAG
+    from .evaluate.decode import THINK_PAIRS
 
     template = getattr(tokenizer, "chat_template", None)
     if not template:
@@ -62,13 +62,15 @@ def template_thinks(tokenizer) -> tuple[bool, str]:
     # The tags are read without regard to case, the way the decoder reads them (review round 3).
     added = with_prompt.removeprefix(without).lower()
     template = template.lower() if isinstance(template, str) else template
-    close_tag = OPEN_TAG.replace("<", "</", 1)
-    last_open, last_close = added.rfind(OPEN_TAG), added.rfind(close_tag)
-    if last_open >= 0 and last_close < last_open:
+    # Every think tag pair the decode reads, so a template that opens `<thinking>` is read as thinking too (PR #797
+    # review round 1).
+    reads = [(added.rfind(open_.lower()), added.rfind(close.lower())) for open_, close in THINK_PAIRS]
+    if any(last_open >= 0 and last_close < last_open for last_open, last_close in reads):
         return True, "the generation prompt leaves a think block open"
-    if last_close >= 0:
+    if any(last_close >= 0 for _, last_close in reads):
         return False, "the generation prompt puts a closed think block, so the model answers without thinking"
-    if isinstance(template, str) and "enable_thinking" in template and OPEN_TAG in template:
+    if isinstance(template, str) and "enable_thinking" in template and any(
+            open_.lower() in template for open_, _ in THINK_PAIRS):
         return True, "the template takes enable_thinking and leaves the model to open the think block itself"
     # A model can open the block itself with no hint in the template (DeepSeek-R1 style), which the template's text
     # cannot tell apart from a model that does not think. A tokenizer that holds the tag as a token of its own is read
@@ -116,13 +118,14 @@ def probe_cap(requested: int, budget: int, model, tokenizer, prompts: list[str])
 
 def holds_think_token(tokenizer) -> bool:
     """Whether the tokenizer holds the think tag as one token of its own."""
-    from .evaluate.decode import OPEN_TAG
+    from .evaluate.decode import THINK_OPEN_TEXTS
 
     try:
         vocab = tokenizer.get_vocab()
     except Exception:  # noqa: BLE001 -- a tokenizer with no vocabulary to read is read as holding no tag
         return False
-    return any(isinstance(token, str) and token.lower() == OPEN_TAG for token in vocab)
+    opens = {t.lower() for t in THINK_OPEN_TEXTS}
+    return any(isinstance(token, str) and token.lower() in opens for token in vocab)
 
 
 def extract_budget(named: int | None, tokenizer) -> tuple[int, str]:
