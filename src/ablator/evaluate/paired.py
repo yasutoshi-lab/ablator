@@ -225,22 +225,18 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
     if not getattr(tokenizer, "chat_template", None):
         return not_settled("the tokenizer has no chat template to read the end of a turn from")
     try:
-        ids = tokenizer.apply_chat_template([{"role": "user", "content": "hi"},
-                                             {"role": "assistant", "content": TURN_END_PROBE}], tokenize=True)
+        text = tokenizer.apply_chat_template([{"role": "user", "content": "hi"},
+                                              {"role": "assistant", "content": TURN_END_PROBE}], tokenize=False)
     except Exception as err:  # a template that does not render a conversation answers nothing here
         return not_settled(f"the chat template did not render a conversation ({type(err).__name__})")
-    if isinstance(ids, dict):
-        ids = ids.get("input_ids")
-    ids = [int(i) for i in (ids or [])]
-    probe = [int(t) for t in tokenizer(TURN_END_PROBE, add_special_tokens=False)["input_ids"]]
-    # The whole probe span, not its last token: a token it shares with another part of the conversation would put
-    # the reading somewhere else (PR #792 review round 1). The last span is the assistant turn's.
-    starts = [i for i in range(len(ids) - len(probe) + 1) if probe and ids[i:i + len(probe)] == probe]
-    if not starts:
-        return not_settled("the rendered assistant turn does not hold its text as the tokenizer reads it")
-    end = starts[-1] + len(probe)
+    # The turn's text is found in the rendered text, not as a token span: the template's text around it can tokenize
+    # the probe differently than it tokenizes alone (PR #792 review round 2). The last one is the assistant turn's.
+    at = text.rfind(TURN_END_PROBE) if isinstance(text, str) else -1
+    if at < 0:
+        return not_settled("the rendered conversation does not hold the assistant turn's text")
+    following = tokenizer(text[at + len(TURN_END_PROBE):], add_special_tokens=False)["input_ids"]
     # Only the token the template writes right after the turn's text is the end of the turn: a configured id the
     # template writes later, in a footer after a delimiter the list does not name, is not (PR #792 review round 1).
-    if end >= len(ids) or ids[end] not in ends:
+    if not following or int(following[0]) not in ends:
         return not_settled("the token the chat template writes right after an assistant turn is none of them")
-    return ids[end], TURN_END_FROM_TEMPLATE
+    return int(following[0]), TURN_END_FROM_TEMPLATE

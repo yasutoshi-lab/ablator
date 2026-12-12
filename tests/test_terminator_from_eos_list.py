@@ -4,25 +4,31 @@ whose ids the test writes: 1 is the document EOS, 106 the end of a turn."""
 
 from types import SimpleNamespace
 
-from ablator.evaluate.paired import (TURN_END_FROM_TEMPLATE, TURN_END_NOT_SETTLED, TURN_END_PROBE,
+from ablator.evaluate.paired import (TURN_END_FROM_TEMPLATE, TURN_END_NOT_SETTLED,
                                      response_terminator)
 
 
+SPECIAL = {"<eos>": 1, "<eot>": 106, "<sep>": 107}
+
+
 class Tok:
+    """Reads whitespace-separated words; the special words are the ids the test names."""
     eos_token_id = 1
 
-    def __init__(self, template="t", turn_end=106, footer=()):
+    def __init__(self, template="t", turn_end="<eot>", footer=""):
         self.chat_template = template
         self.turn_end = turn_end
-        self.footer = list(footer)
+        self.footer = footer
 
     def __call__(self, text, add_special_tokens=False):
-        return {"input_ids": [50 + i for i, _ in enumerate(text.split())]}
+        return {"input_ids": [SPECIAL.get(w, 50 + len(w)) for w in text.split()]}
+
+    def render(self, probe):
+        return f"<bos> user hi <eot> model {probe}" + (f" {self.turn_end}" if self.turn_end else "") + \
+            " nl" + (f" {self.footer}" if self.footer else "")
 
     def apply_chat_template(self, messages, tokenize=True):
-        ids = [2, 10, 11, 106, 12]
-        ids += self(TURN_END_PROBE)["input_ids"]
-        return ids + ([self.turn_end] if self.turn_end is not None else []) + [13] + self.footer
+        return self.render(messages[-1]["content"])
 
 
 def _model(eos):
@@ -69,26 +75,25 @@ def test_heal_does_not_train_on_an_end_the_template_does_not_settle(tmp_path, mo
 
 def test_an_end_written_after_another_delimiter_is_not_read_as_the_turn_end():
     """PR #792 review round 1: a configured id in a footer after a delimiter the list does not name."""
-    value, source = response_terminator(Tok(turn_end=107, footer=[1]), _model([1, 106]))
+    value, source = response_terminator(Tok(turn_end="<sep>", footer="<eos>"), _model([1, 106]))
     assert value is None and source.startswith(TURN_END_NOT_SETTLED)
 
 
-def test_the_probe_is_found_as_a_whole_span():
-    """PR #792 review round 1: a token the probe shares with the user turn is not where the reading starts."""
-    class Shared(Tok):
-        def apply_chat_template(self, messages, tokenize=True):
-            probe = self(TURN_END_PROBE)["input_ids"]
-            return [2, probe[-1], 106, 12] + probe + [106, 13]
+def test_the_turn_is_found_in_the_rendered_text():
+    """PR #792 review rounds 1 and 2: the end the user turn carries is not read, and the probe is found as text, so a
+    template that glues text to it is still read."""
+    class Glued(Tok):
+        def render(self, probe):
+            return f"<bos> user hi <eot> model:{probe} <eot> nl"
 
-    assert response_terminator(Shared(), _model([1, 106])) == (106, TURN_END_FROM_TEMPLATE)
+    assert response_terminator(Glued(), _model([1, 106])) == (106, TURN_END_FROM_TEMPLATE)
 
-    class Unmatched(Tok):
-        def apply_chat_template(self, messages, tokenize=True):
-            probe = self(TURN_END_PROBE)["input_ids"]
-            return [2, probe[-1], 106, 12, 99, 106, 13]
+    class Dropped(Tok):
+        def render(self, probe):
+            return "<bos> user hi <eot> model <eot> nl"
 
-    value, source = response_terminator(Unmatched(), _model([1, 106]))
-    assert value is None and "does not hold its text" in source
+    value, source = response_terminator(Dropped(), _model([1, 106]))
+    assert value is None and "does not hold the assistant turn's text" in source
 
 
 def test_the_training_function_refuses_an_unsettled_end(monkeypatch):
