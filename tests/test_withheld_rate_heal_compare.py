@@ -53,3 +53,10 @@ def test_an_earlier_plot_is_taken_away_when_no_point_is_read(tmp_path):
     plot.write_bytes(b"old")
     row = {"tool": "t", "first_token_kl": 0.1, **refusal_row(AFTER)}
     assert plot_cross_tradeoff([row], plot) is None and not plot.exists()
+
+
+def test_a_flat_side_with_only_n_is_read_against_it():
+    """PR #770 review round 2."""
+    flat = {"n": 100, "refusal_rate": 0.0, "answer_segment_missing": 80, "answers_absent": 80,
+            "judge_scope": "answer_segment"}
+    assert heal._withheld(flat)

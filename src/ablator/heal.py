@@ -542,7 +542,10 @@ def _withheld(side: dict) -> str | None:
     return rate_withheld({"answer_segment_missing": side.get("answer_segment_missing"),
                           "answers_absent": side.get("answers_absent"),
                           "judge_outputs_unreadable": side.get("judge_outputs_unreadable"),
-                          "heldout_n": side.get("withheld_total", side.get("prompt_n")),
+                          # A side already in the flat shape is read on the count `heal_pass` pairs it on: its
+                          # prompts, or its `n` when it names none (PR #770 review round 2).
+                          "heldout_n": next((side[key] for key in ("withheld_total", "prompt_n", "n")
+                                             if side.get(key) is not None), None),
                           "scope": side.get("judge_scope")})
 
 
