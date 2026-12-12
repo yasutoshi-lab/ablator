@@ -520,3 +520,18 @@ def test_a_converted_file_written_after_its_conversion_is_not_returned(tmp_path)
     with pytest.raises(RuntimeError, match="written after its conversion"):
         convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen),
                             snapshot=snap, echo=lambda s: None)
+
+
+def test_a_sidecar_from_before_the_file_was_named_is_kept_and_names_it_now(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    out = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                              echo=lambda s: None)
+    legacy = {k: v for k, v in json.loads(convert_mod.sidecar(out).read_text()).items() if k != "file"}
+    convert_mod.sidecar(out).write_text(json.dumps(legacy))
+    seen.clear()
+    assert convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                               echo=lambda s: None) == out
+    assert seen == []  # not converted again
+    assert convert_mod.verified_source(out)["file"] == convert_mod.fingerprint(out)

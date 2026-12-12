@@ -109,7 +109,12 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         if out.exists():
             have = read_source(out)
             if have is not None and {k: v for k, v in have.items() if k != "file"} == want:
-                if have.get("file") != fingerprint(out):
+                if "file" not in have:
+                    # A sidecar from before the file was named in it: the file is named now, as it is, so the
+                    # conversion is kept and a later write to it is caught (review round 13).
+                    _name_file(out, want)
+                    echo(f"{out}: its sidecar now names the file")
+                elif have.get("file") != fingerprint(out):
                     raise RuntimeError(f"{out} was written after its conversion; remove it to convert again")
                 if check is not None:
                     check(out)  # the content read before the lock is still the content (review round 6)
@@ -137,8 +142,12 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         partial.rename(out)
         # The sidecar then names the file it describes, so a file written or replaced after it is not read as the
         # conversion (review round 12).
-        named = sidecar(out).with_name(sidecar(out).name + ".partial")
-        named.write_text(json.dumps({**want, "file": fingerprint(out)}, indent=2, sort_keys=True) + "\n",
-                         encoding="utf-8")
-        named.rename(sidecar(out))
+        _name_file(out, want)
         return out
+
+
+def _name_file(out: Path, want: dict) -> None:
+    named = sidecar(out).with_name(sidecar(out).name + ".partial")
+    named.write_text(json.dumps({**want, "file": fingerprint(out)}, indent=2, sort_keys=True) + "\n",
+                     encoding="utf-8")
+    named.rename(sidecar(out))
