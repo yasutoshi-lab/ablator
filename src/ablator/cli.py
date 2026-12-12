@@ -7954,6 +7954,18 @@ def _flag(args: list[str], name: str) -> str | None:
     return None
 
 
+def this_hosts_addresses() -> set[str]:
+    """The names and addresses this machine answers to, as the resolver reads them."""
+    import socket
+
+    names = {socket.gethostname(), socket.getfqdn()}
+    try:
+        names |= set(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    return names
+
+
 def read_server_record(path: str, server_args: str = "", endpoint: str | None = None) -> dict:
     """The server a launcher started, as the record it wrote names it (`ablator-llama-cpp serve --record-file`,
     issue #778): the engine, its commit and the cards it was built for, the weights it read and the checkpoint
@@ -7984,8 +7996,11 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
             at = url.port or (443 if url.scheme == "https" else 80)
         except ValueError:
             at = None
-        same_host = host is None or host in ("0.0.0.0", "::") or (
-            {host, url.hostname} <= {"127.0.0.1", "localhost", "::1"}) or host == url.hostname
+        loopback = {"127.0.0.1", "localhost", "::1"}
+        # A wildcard bind answers on this machine's own addresses only, so the endpoint has to name this machine;
+        # a launcher that named no host bound the loopback (review round 3).
+        same_host = (url.hostname in loopback or url.hostname in this_hosts_addresses() if host in (None, "0.0.0.0", "::")
+                     else {host, url.hostname} <= loopback or host == url.hostname)
         if port is None or str(at) != port or not same_host:
             raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
                              "reads; name the endpoint that server answers on")

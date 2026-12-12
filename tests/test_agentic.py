@@ -158,6 +158,13 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
                  "-c 8 -ngl 42 --alias fixture --host 0.0.0.0 --port 8000"]) == 0
     # a record of a server on another port than the endpoint the harness reads is refused
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://127.0.0.1:8001/v1"]) == 1
+    # a wildcard bind answers on this machine only: another machine's endpoint on the same port is refused, and
+    # this machine's own address is read
+    import ablator.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "this_hosts_addresses", lambda: {"gpu-host", "192.0.2.5"})
+    assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.7:8000/v1"]) == 1
+    assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.5:8000/v1"]) == 0
     assert main([*base, "--server-record", str(rec), "--server-args", "-c 16"]) == 1
     rec.write_text("{}")
     assert main([*base, "--server-record", str(rec)]) == 1

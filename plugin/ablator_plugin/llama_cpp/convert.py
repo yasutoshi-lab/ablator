@@ -64,7 +64,11 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
     if not (directory / "config.json").is_file():
         raise ValueError(f"{directory} holds no config.json, so it is not a checkpoint to convert")
     digest = content_digest(artifact_hashes(directory))
-    key = f"local--{directory.name}"
+    # The path is part of the key: two directories with one name and one content are two checkpoints, each named
+    # by its own path in its sidecar (review round 3).
+    import hashlib
+
+    key = f"local--{directory.name}-{hashlib.sha256(str(directory).encode()).hexdigest()[:12]}"
     out = Path(out_dir) / key / f"{digest.split(':', 1)[1][:16]}-BF16.gguf"
     return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo)
 

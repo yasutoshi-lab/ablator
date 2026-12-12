@@ -414,6 +414,13 @@ def test_a_local_checkpoint_is_converted_and_named_by_its_content(tmp_path):
     assert convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None) == out
     (art / "model.safetensors").write_text("other weights")
     assert convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None) != out
+    # another directory of the same name and content is another file, named by its own path
+    twin = tmp_path / "run2" / "artifacts"
+    twin.mkdir(parents=True)
+    for f in art.iterdir():
+        (twin / f.name).write_bytes(f.read_bytes())
+    other = convert_mod.convert_local(engine(tmp_path), twin, tmp_path / "gguf", run=run, echo=lambda s: None)
+    assert other.parent != out.parent and convert_mod.read_source(other)["repo"] == str(twin.resolve())
     with pytest.raises(ValueError, match="no config.json"):
         convert_mod.convert_local(engine(tmp_path), tmp_path, tmp_path / "gguf", run=run)
 
