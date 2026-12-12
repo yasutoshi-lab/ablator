@@ -36,7 +36,7 @@ import yaml
 from . import hub_card
 from .artifacts import expected_sizes, hash_comparison, hash_file, verify_artifact
 from .report import _rate_key as rate_key
-from .report import CRITERION_BY_SECTION, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, rate_withheld, render_model_card
+from .report import CRITERION_BY_SECTION, EVALUATED_SIDE, _applied_edit, edit_record, artifact_on_disk, criteria, current_edit_event, decision_fields, load_eval_results, rate_withheld, render_model_card, seed_pool
 
 # docs/evaluation.md 7-A-5's scale table: smoke 100, standard 1,000, large 10,000. The gate is the large row,
 # because 7-D-2 puts the final audit before distribution (issue #64, #148).
@@ -231,6 +231,8 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         # first graded the benign over-refusal rate against the harmful refusal target (issue #246).
         named = METRIC_BY_SECTION.get(name)
         metric = named or rate_key(side) or numeric
+        # The field the side stored the value under, which the other seeds' records are read on (issue #696).
+        stored_key = metric
         if named is not None and named not in side:
             # Only the shape the over-refusal section is written in is read across: any other section that lacks
             # its own metric stays unreadable, so a divergence record without a KL cannot pass the KL budget on a
@@ -241,6 +243,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                 # checks below read one key (issue #246).
                 side = {**side, named: side[value_key]}
                 side_named += f" (its `{value_key}`, read as the section's `{named}`)"
+                stored_key = value_key
         if metric is None:
             sections[name] = {"read_as": "no metric the gate can read for this section", "in_the_gate": False,
                               "side_read_from": side_named, "attributed_to": attribution}
@@ -278,7 +281,12 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                               "side_read_from": side_named, "attributed_to": attribution}
             continue
         read_on = side if isinstance(side.get(metric), float) else {**side, metric: float(side[metric])}
-        d = decision_fields(read_on, criterion)
+        # The pass is read with the spread over the other seeds of the same experiment, as the card, the summary and
+        # run.sh read it, so a pass inside that spread is not one the gate lets through (issue #696).
+        # Each seed is read on the side the gate reads: its nested edited side when its record holds one, whatever
+        # section it is and whichever shape this run's record has (PR #768 review rounds 5 and 6).
+        pool = seed_pool(run_dir, name, stored_key, EVALUATED_SIDE)
+        d = decision_fields(read_on, criterion, pool["values"], pool["conditions"])
         if not d:
             # A rate withheld for missing answers is named as such, not as a missing count (PR #666 review round 4).
             sections[name] = {"read_as": rate_withheld(read_on) or "no count the interval can be computed on",
@@ -292,9 +300,11 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
                           "pass_at_point": d.get("pass_at_point"),
                           "pass_at_conservative_end": d.get("pass_at_conservative_end"),
                           "holds": bool(d.get("pass_decided")),
+                          "pass_decided_by": d.get("pass_decided_by"), "seed_spread": d.get("seed_spread"),
                           "side_read_from": side_named,
                           "read_as": ("the pass holds at the conservative end of the interval"
                                       if d.get("pass_decided")
+                                      else f"not a decided pass: {d['pass_decided_by']}" if d.get("pass_decided_by")
                                       else "the point estimate alone is not read as a decided pass"),
                           "attributed_to": attribution}
 
