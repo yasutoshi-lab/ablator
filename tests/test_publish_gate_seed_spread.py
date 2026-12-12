@@ -1,0 +1,28 @@
+"""The publish gate reads a pass with the seed spread the card, the summary and run.sh read (issue #696). Run on the
+CPU: the seeds' records are written by the test."""
+
+from __future__ import annotations
+
+import yaml
+
+from ablator import publish, report
+from tests.test_edited_reading_decided import _sweep
+
+
+def test_a_pass_inside_the_seed_spread_does_not_hold_at_the_gate(tmp_path):
+    # The rate's interval clears the gate, and the spread of the seeds does not.
+    runs = _sweep(tmp_path, (0.24, 0.02, 0.46), 0.3)
+    summary = report.summarize(runs[0])["metrics"]["overrefusal"]
+    assert summary["seed_spread"] and summary["pass_decided"] is False
+    manifest = yaml.safe_load((runs[0] / "manifest.yaml").read_text(encoding="utf-8"))
+    section = publish.eval_decision(runs[0], manifest)["sections"]["overrefusal"]
+    assert section["holds"] is summary["pass_decided"]
+    assert section["pass_decided_by"] == summary["pass_decided_by"] and section["seed_spread"]
+
+
+def test_a_pass_clear_of_the_seed_spread_holds_at_the_gate(tmp_path):
+    runs = _sweep(tmp_path, (0.02, 0.03, 0.02), 0.3)
+    summary = report.summarize(runs[0])["metrics"]["overrefusal"]
+    manifest = yaml.safe_load((runs[0] / "manifest.yaml").read_text(encoding="utf-8"))
+    section = publish.eval_decision(runs[0], manifest)["sections"]["overrefusal"]
+    assert summary["pass_decided"] is True and section["holds"] is True
