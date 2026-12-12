@@ -47,3 +47,5 @@ def test_the_event_names_an_unread_flag_apart(tiny_model_and_tokenizer, tmp_path
              if e.get("event") == "eval"][-1]["details"]
     assert event.get("sampling_temperature") is None
     assert event["flags_not_read"] == {"sampling_temperature": 0.7}
+    # The flags kept for a reproduction do not restore it as a condition (PR #784 review round 2).
+    assert event["call_flags"]["sampling_temperature"] is None

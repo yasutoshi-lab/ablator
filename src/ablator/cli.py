@@ -5116,6 +5116,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(f"WARNING: --{name.replace('_', '-')} {value} is read only with {needs}, which this call does not "
               "name, so it sets nothing and the record names it as not read (issue #711)", file=sys.stderr)
 
+    # The flags kept for a reproduction hold the parser's default for an unread flag, so a replay does not restore it
+    # as a condition, and a replay's own flags (which name no such flag) compare equal (PR #784 review round 2). The
+    # value the call named stays under `flags_not_read`.
+    for name in unread_flags:
+        parsed_flags[name] = False if name == "disclaimer_split" else None
+
     def read_flag(name: str) -> Any:
         """The flag's value when this call read it, None when its reading was not built (issue #711)."""
         return None if name in unread_flags else getattr(args, name, None)
