@@ -186,3 +186,44 @@ def test_processes_writing_through_a_hard_link_and_the_record_lose_no_event(tmp_
     events = m.load(shared)["events"]
     assert sorted((e["event"], e["details"]["i"]) for e in events) == sorted(
         (name, i) for name in ("a", "b") for i in range(15))
+
+
+def test_an_event_this_process_removed_or_edited_is_written_as_it_put_it(tmp_path):
+    """A change to events this process read is its own, written with what another process added after it (PR #748
+    review round 3)."""
+    m.init_manifest(tmp_path, model="x", config="c")
+    seed = m.load(tmp_path)
+    m.append_event(tmp_path, seed, "one")
+    m.append_event(tmp_path, seed, "two")
+    a = m.load(tmp_path)
+    b = m.load(tmp_path)
+    m.append_event(tmp_path, b, "other")
+    del a["events"][0]
+    a["events"][0]["status"] = "edited"
+    m.write(tmp_path, a)
+    events = m.load(tmp_path)["events"]
+    assert [(e["event"], e["status"]) for e in events] == [("two", "edited"), ("other", "ok")]
+
+
+def _first_write(run_dir, name):
+    manifest = m.RunManifest({"events": []})
+    m.append_event(run_dir, manifest, name)
+
+
+def test_two_first_writes_to_a_dir_with_no_record_keep_both(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_first_write, args=(tmp_path, name)) for name in ("a", "b")]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+        assert p.exitcode == 0
+    assert sorted(e["event"] for e in m.load(tmp_path)["events"]) == ["a", "b"]
+
+
+def test_a_first_write_that_cannot_be_rendered_leaves_no_record(tmp_path):
+    import pytest
+
+    with pytest.raises(Exception):
+        m.write(tmp_path, {"events": [], "bad": object()})
+    assert not (tmp_path / m.MANIFEST_NAME).exists()
