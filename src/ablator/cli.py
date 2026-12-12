@@ -5086,11 +5086,22 @@ def eval_flags_not_read(args: argparse.Namespace) -> dict[str, Any]:
     unread = {}
     for name, needs in EVAL_FLAGS_READ_ONLY_WITH.items():
         value = getattr(args, name, None)
-        if value in (None, False):
+        # A number of 0 is a value the call named; only an absent flag (None) or an unset switch (False) is not
+        # (PR #784 review round 1).
+        if value is None or value is False:
             continue
-        if not any(getattr(args, need, None) for need in needs):
+        if not any(_eval_reading_built_by(args, need) for need in needs):
             unread[name] = value
     return unread
+
+
+def _eval_reading_built_by(args: argparse.Namespace, need: str) -> bool:
+    """Whether the flag builds its reading, read as `cmd_eval` reads it: a sampling count above 0, a political set
+    named, and a clamp level named at any value, 0 included (PR #784 review round 1)."""
+    value = getattr(args, need, None)
+    if need in ("clamp_percentile", "fire_above"):
+        return value is not None
+    return bool(value)
 
 
 def cmd_eval(args: argparse.Namespace) -> int:

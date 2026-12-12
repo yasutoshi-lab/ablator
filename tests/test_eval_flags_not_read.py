@@ -22,6 +22,10 @@ def _args(**named):
     ({"fire_above": 1.0, "lookahead_tokens": 8}, {}),
     ({"political_judge_model": "j"}, {"political_judge_model": "j"}),
     ({"political_set": "s", "political_judge_model": "j"}, {}),
+    # A 0 is a value the call named, and a clamp level of 0 builds the clamp (PR #784 review round 1).
+    ({"sampling_seed": 0}, {"sampling_seed": 0}),
+    ({"fire_above": 0.0, "lookahead_tokens": 8}, {}),
+    ({"clamp_percentile": 0.0, "disclaimer_split": True}, {}),
 ])
 def test_the_flags_a_call_does_not_read_are_named(named, unread):
     assert cli.eval_flags_not_read(_args(**named)) == unread
