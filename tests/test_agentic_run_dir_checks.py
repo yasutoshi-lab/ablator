@@ -45,3 +45,19 @@ def test_a_config_root_one_level_too_high_is_refused(tmp_path, no_harness, capsy
     assert event["status"] == "error" and "eval/default.yaml" in event["details"]["error"]
     # A failed retry on a side supersedes that side's earlier result (issue #669 review round 2).
     assert event["details"]["side"] == side
+
+
+def test_a_cited_run_is_refused_by_its_guard_before_the_config_root_is_recorded(tmp_path, no_harness, monkeypatch):
+    """The retention guard reads first, so a failed retry on a cited run does not stand as its latest call (issue
+    #669 review round 3)."""
+    from ablator import cli
+
+    _root(tmp_path)
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="m", config="agentic")
+    monkeypatch.setattr(cli, "_retention_guard", lambda *a, **k: "the run is cited")
+    code = main(["agentic", "--model", "m", "--run-dir", str(run_dir), "--runner", "evalscope", "--side", "base",
+                 "--config-root", str(tmp_path)])
+    assert code != 0 and no_harness == []
+    events = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8")).get("events") or []
+    assert not any("eval/default.yaml" in str((e.get("details") or {}).get("error")) for e in events)

@@ -7459,17 +7459,13 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     config_root = Path(args.config_root or "configs")
     # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
     # defaults, which keep every benchmark off, and the stop would name a file the run never read (issue #669).
+    # The refusal is raised inside the block the other refused calls are recorded in, after the retention guard, so
+    # it is recorded with the side and settings the call named, and a cited run is not touched (issue #669 review
+    # rounds 1 to 3).
+    root_conflict = None
     if not (config_root / "eval" / "default.yaml").is_file():
-        error = (f"--config-root {config_root} holds no eval/default.yaml; name the configs dir itself, the one that "
-                 "holds eval/default.yaml (issue #669)")
-        # The refusal is an attempt on a recorded run, so it is recorded as one: an earlier evaluation does not read
-        # as the latest (issue #669 review round 1).
-        # The side is named as the record of any other call names it, so a failed retry on a side supersedes that
-        # side's earlier result where the card reads the latest call (issue #669 review round 2).
-        manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=error, runner=args.runner,
-                                  side=getattr(args, "side", None), model=args.model, config_root=str(config_root))
-        print(error, file=sys.stderr)
-        return 1
+        root_conflict = (f"--config-root {config_root} holds no eval/default.yaml; name the configs dir itself, the "
+                         "one that holds eval/default.yaml (issue #669)")
     asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
     # Only the benchmarks a toggle names are gated by it, so a run that asks for another evalscope benchmark is
     # not refused for a block it never had (issues #92 and #90). The block is found through the benchmark name the
@@ -7612,6 +7608,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         return _refuse(args, run_dir, manifest, "agentic", guard)
 
     try:
+        if root_conflict:
+            raise RuntimeError(root_conflict)
         if gen_conflict:
             # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
             # round 1).
