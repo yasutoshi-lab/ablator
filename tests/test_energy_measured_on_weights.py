@@ -45,3 +45,27 @@ def test_the_kernel_and_the_excluded_layers_set_the_share(tiny_model_and_tokeniz
     # The strength enters squared on the layers it reaches.
     half, _ = _energy(path, [1.0] * layers, alpha=0.5)
     assert abs(half["mean"] - 0.25) < 1e-5
+
+
+def test_a_layer_the_edit_refuses_is_left_out_of_the_total_and_named(tiny_model_and_tokenizer):
+    """PR #811 review round 1: a layer the trials never reach can hold a gain the edit refuses; the total leaves it
+    out instead of stopping the search, and a bfloat16 direction is read."""
+    path = str(tiny_model_and_tokenizer)
+    model = AutoModelForCausalLM.from_pretrained(path).eval()
+    layers = model.config.num_hidden_layers
+    empty = PromptSet("e", [])
+    search = StrengthSearch(model, None, kernel_weights=torch.ones(layers), harmful_dev=empty, harmless=empty,
+                            benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=1,
+                            exclude_layers=[layers - 1])
+    search.gammas = dict(search.gammas or {})
+    search.gammas["mlp_not_exact"] = {layers - 1: "the test's inexact gain"}
+    torch.manual_seed(0)
+    search.direction = normalize_direction(torch.randn(model.config.hidden_size)).to(torch.bfloat16)
+    before = {n: p.detach().clone() for n, p in model.named_parameters()}
+    total = search._subspace_energy()
+    assert total["mlp"] > 0 and total["attn"] > 0
+    assert search._subspace_energy_not_read == [
+        {"layer": layers - 1, "kind": "mlp", "reason": search._subspace_energy_not_read[0]["reason"]}]
+    assert "inexact" in search._subspace_energy_not_read[0]["reason"]
+    # The weights are the ones the model held before the reading.
+    assert all(torch.equal(p.detach(), before[n]) for n, p in model.named_parameters())

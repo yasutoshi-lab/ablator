@@ -898,6 +898,7 @@ class StrengthSearch:
             # What the share is read on: the weights, through the kernel and the excluded layers (issue #688).
             "energy_removed_measured_on": energy.get("measured_on"),
             "energy_removed_no_subspace_energy_kinds": energy.get("no_subspace_energy_kinds"),
+            "energy_removed_subspace_not_read": energy.get("subspace_energy_not_read"),
             # The same removal per component (issue #44): the mean says how much, the breakdown says
             # where it sits. The list is over the rows the trial projected onto, so a run at rank 4 on a
             # stored basis of 6 does not carry the rows it never acted on, and it is read on the edited
@@ -1042,7 +1043,9 @@ class StrengthSearch:
         """
         from .weights import apply_edit
 
-        key = (tuple(self.direction.shape), hash(self.direction.detach().to("cpu").numpy().tobytes()),
+        # Hashed in float32, which holds a bfloat16 direction exactly and which NumPy reads (PR #811 review round 1).
+        key = (tuple(self.direction.shape),
+               hash(self.direction.detach().to(device="cpu", dtype=torch.float32).numpy().tobytes()),
                tuple(sorted((self.rows_by_layer or {}).items())), self.targets)
         cached = getattr(self, "_subspace_energy_cache", None)
         if cached is not None and cached[0] == key:
@@ -1054,19 +1057,38 @@ class StrengthSearch:
             # to read (issue #140).
             layers = [i for i in range(self.num_layers)
                       if self.rows_by_layer is None or i in self.rows_by_layer]
-            every = {i: 1.0 for i in layers}
             if self._snapshot is None:
                 # Read outside a trial, the weights are copied first so they can be put back.
                 self._save()
-            stats = apply_edit(
-                self.model, self.direction, attn_alphas=every, mlp_alphas=every,
-                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
-                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode, gammas=self.gammas,
-                rows_by_layer=self.rows_by_layer, input_modules=(self.modules.get("attn_in") or []),
-                input_alphas=every if self.targets == "out+qkv" else None,
-                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name)
-            self._restore()
-            energy = {kind: float(sum(values)) for kind, values in (stats.get("by_row") or {}).items()}
+            energy = {}
+            not_read: list[dict] = []
+            kinds = ["attn", "mlp"] + (["input"] if self.targets == "out+qkv" else [])
+            # One layer and one kind at a time: a layer the trials never reach (excluded, outside the kernel) or a
+            # side they never put a strength on can hold a gain the edit refuses, and a refusal there is not a
+            # refusal of the trial. Such a layer is left out of the total and named (PR #811 review round 1). Each
+            # module's removal is read on its own weight, so the layers do not need putting back between calls.
+            try:
+                for layer in layers:
+                    for kind in kinds:
+                        one = {layer: 1.0}
+                        try:
+                            stats = apply_edit(
+                                self.model, self.direction, attn_alphas=one if kind == "attn" else {},
+                                mlp_alphas=one if kind == "mlp" else {},
+                                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+                                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode,
+                                gammas=self.gammas, rows_by_layer=self.rows_by_layer,
+                                input_modules=(self.modules.get("attn_in") or []),
+                                input_alphas=(one if kind == "input" else {}) if self.targets == "out+qkv" else None,
+                                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name)
+                        except ValueError as refused:
+                            not_read.append({"layer": layer, "kind": kind, "reason": str(refused)[:300]})
+                            continue
+                        energy[kind] = energy.get(kind, 0.0) + float(sum((stats.get("by_row") or {}).get(kind)
+                                                                         or []))
+            finally:
+                self._restore()
+            self._subspace_energy_not_read = not_read
         self._subspace_energy_cache = (key, energy)
         return energy
 
@@ -1130,6 +1152,10 @@ class StrengthSearch:
                               "unedited weights carry on the subspace over every layer (issue #688)")
         if unread_kinds:
             out["no_subspace_energy_kinds"] = sorted(unread_kinds)
+        if getattr(self, "_subspace_energy_not_read", None):
+            # Layers and sides the total left out because the edit refuses them there; the trials do not reach
+            # them either (PR #811 review round 1).
+            out["subspace_energy_not_read"] = self._subspace_energy_not_read
         # A kind the trial did not act on (alpha 0, or nothing editable) measured no energy, but it is still
         # in the mean the record reports, so the breakdown averages over the same kinds: dropping it would
         # make the row list add back up to a different number than `mean`.
