@@ -66,3 +66,7 @@ def test_the_head_counts_are_read_under_each_family_s_key(tmp_path):
     assert read({"model_type": "falcon", "num_attention_heads": 71, "multi_query": True}) == (71, 1)
     assert read({"model_type": "mpt", "n_heads": 32}) == (32, 32)
     assert read({"model_type": "mpt", "n_heads": 24, "attn_config": {"kv_n_heads": 8}}) == (24, 8)
+    assert read({"model_type": "chatglm", "num_attention_heads": 32, "multi_query_attention": True,
+                 "multi_query_group_num": 2}) == (32, 2)
+    assert read({"model_type": "chatglm", "num_attention_heads": 12, "multi_query_attention": False,
+                 "multi_query_group_num": 2}) == (12, 12)

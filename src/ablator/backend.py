@@ -380,7 +380,7 @@ def card_capacity(card: dict) -> int:
 
 # The keys a config names its attention and KV head counts under, in the order they are read (issue #693).
 HEAD_KEYS = ("num_attention_heads", "n_head", "n_heads", "num_heads")
-KV_HEAD_KEYS = ("num_key_value_heads", "num_kv_heads", "n_head_kv", "multi_query_group_num")
+KV_HEAD_KEYS = ("num_key_value_heads", "num_kv_heads", "n_head_kv")
 
 
 def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any]:
@@ -406,7 +406,7 @@ def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any
                    for _where, block in config_blocks(config))
 
     # Each family names the counts under its own key: GPT-2 and BLOOM `n_head`, MPT `n_heads`, Falcon `num_kv_heads`
-    # or `n_head_kv`, ChatGLM `multi_query_group_num`; a multi-query config holds one KV head (PR #762 review round 1).
+    # or `n_head_kv`; a multi-query config holds one KV head (PR #762 review round 1).
     heads, heads_key = first(HEAD_KEYS)
     kv, kv_key = first(KV_HEAD_KEYS)
     if kv is None:
@@ -417,6 +417,11 @@ def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 kv, kv_key = value, "attn_config.kv_n_heads"
                 break
+    if kv is None and flag("multi_query_attention"):
+        # ChatGLM's group count is the KV count only when its multi-query flag is on (PR #762 review round 3).
+        groups, _ = first(("multi_query_group_num",))
+        if groups is not None:
+            kv, kv_key = groups, "multi_query_group_num"
     if kv is None and heads is not None and (flag("multi_query") and not flag("new_decoder_architecture")):
         kv, kv_key = 1, "multi_query"
     if kv is None:
