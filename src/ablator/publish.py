@@ -362,6 +362,12 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
         return {"read_as": "the run named no large tier",
                 "suites_named": sorted({str((event.get("details") or {}).get("suite")) for event in events}),
                 "tier_the_rule_asks_for": "large", "passed": False, "could_not_read": False}
+    # The tier is the one the event that wrote the harmfulness section named, because the count and the agreement
+    # are read from the record that event wrote: a large call that an earlier eval made does not name the tier of a
+    # section a later call rewrote (issue #728).
+    producer = section_producer(events, "harmfulness")
+    producer_suite = (producer.get("details") or {}).get("suite") if producer else None
+    tier_holds = producer_suite == "large"
     record = load_eval_results(run_dir).get("harmfulness") or {}
     agreement = record.get("agreement") or {}
     measured = agreement.get("n")
@@ -399,14 +405,23 @@ def large_audit(run_dir: Path, manifest: dict, arm: str | None = None,
     # a pass against a floor the call asked for (issue #303, review round 1).
     standard_holds = (standard["decision"] is True if agreement_floor is not None
                       else standard["decision"] is None)
-    passed = bool(count_holds and standard_holds and attribution.get("matched"))
+    passed = bool(tier_holds and count_holds and standard_holds and attribution.get("matched"))
     could_not_read = (measured is None
+                      or producer is None
                       or (agreement_floor is not None and kappa is None)
                       or not attribution.get("matched"))
-    event = named[-1]
-    return {"read_as": ("the cross-check was measured on the count the tier asks for" if count_holds
+    return {"read_as": ("no event can be read as the one that wrote the harmfulness section, so the tier it was "
+                        "measured at is not known" if producer is None else
+                        "the harmfulness section was written by an eval that named another tier than large; the "
+                        "large call is not the one the count was read from (issue #728)" if not tier_holds else
+                        "the cross-check was measured on the count the tier asks for" if count_holds
                         else "the tier the run named is not the sample it measured on"),
-            "tier_named_by_the_event": "large", "event_time": event.get("time"),
+            "tier_named_by_the_event": producer_suite,
+            "event_time": producer.get("time") if producer else None,
+            # The last call that named the large tier, beside the call that wrote the section, when the two are not
+            # one call (issue #728).
+            "large_event_time": named[-1].get("time"),
+            "large_event_is_the_producer": producer is named[-1] if producer is not None else False,
             "count_read_from": ("the eval record the run wrote" if agreement
                                 else "the record named no count the gate can read"),
             "measured_on": measured, "tier_asks_for": LARGE_MIN,
