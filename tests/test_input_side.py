@@ -448,6 +448,8 @@ def test_the_energy_record_names_the_input_side_it_reached():
                           benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=1,
                           targets="out+qkv")
     both._rank_in_use = 1
+    # The rows handed in are read against a total of 1 per kind (issue #688).
+    both._subspace_energy = lambda: {"attn": 1.0, "mlp": 1.0, "input": 1.0}
     energy = both._trial_energy(0.0, 0.0, row, 1.0)
     assert energy["input"] == 1.0, "the input side was left out of the removal the budget reads"
     # The mean is read over the sides the kernel reaches, so a side that acted on nothing is still in it.
@@ -460,6 +462,7 @@ def test_the_energy_record_names_the_input_side_it_reached():
                               benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=4, batch_size=1,
                               targets="out")
     out_only._rank_in_use = 1
+    out_only._subspace_energy = lambda: {"attn": 1.0, "mlp": 1.0}
     plain = out_only._trial_energy(0.0, 0.0, {"attn": [0.0], "mlp": [0.0]})
     assert "input" not in plain, "a side the run never named is read as measured at zero"
     assert abs(plain["mean"] - 0.0) < 1e-9
@@ -494,9 +497,14 @@ def test_the_input_side_is_listed_in_the_row_breakdown_only_when_the_run_has_one
     assert "input" in stats["by_row"], "the side the run reached is not named in the row list"
     if reached:
         assert any(stats["by_row"]["input"])
+    # The share is read against what the same side's weights carry at a strength of 1 on the same layer (issue
+    # #688): 0.25 at 0.5 when the side carries energy there, none when it carries none.
+    both._subspace_energy = lambda: {"input": float(sum(stats["by_row"]["input"])) / 0.25}
     energy = both._trial_energy(0.0, 0.0, stats["by_row"], 0.5)
-    assert energy["input"] == 0.25
-    if not reached:
+    if reached:
+        assert abs(energy["input"] - 0.25) < 1e-9
+    else:
+        assert energy["input"] == 0.0
         assert "input" in (energy.get("by_component_unmeasurable_kinds") or [])
 
     out_only = StrengthSearch(model, None, kernel_weights=torch.ones(layers), harmful_dev=empty, harmless=empty,
@@ -507,6 +515,7 @@ def test_the_input_side_is_listed_in_the_row_breakdown_only_when_the_run_has_one
                            rows_by_layer={0: 0}, input_modules=[], input_alphas={}, norm_mode="none",
                            gammas={k: {} for k in out_only.modules})
     assert "input" not in stats_out["by_row"]
+    out_only._subspace_energy = lambda: {"attn": 1.0, "mlp": 1.0}
     assert "input" not in out_only._trial_energy(0.0, 0.0, stats_out["by_row"])
 
 

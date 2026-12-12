@@ -42,9 +42,13 @@ class Stub(nn.Module):
 
 def _search(model):
     empty = PromptSet("e", [])
-    return StrengthSearch(model, None, kernel_weights=torch.ones(1), harmful_dev=empty, harmless=empty,
-                          benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=1,
-                          moe_experts="all")
+    search = StrengthSearch(model, None, kernel_weights=torch.ones(1), harmful_dev=empty, harmless=empty,
+                            benign=empty, kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=1,
+                            moe_experts="all")
+    # The removal is read as a share of the subspace energy the weights carry (issue #688); the rows these tests
+    # hand in are read against a total of 1 per kind.
+    search._subspace_energy = lambda: {"attn": 1.0, "mlp": 1.0}
+    return search
 
 
 def test_an_undecided_fused_parameter_counts_no_mlp_removal():

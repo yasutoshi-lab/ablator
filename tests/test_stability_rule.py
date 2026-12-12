@@ -490,9 +490,8 @@ def test_the_cap_covers_the_refusal_rows_and_the_deflection_row_has_no_share(
     by1 = stages[1]["energy_removed_by_component"]
     assert by1 is not None and len(by1) == 1
     # The stage projected onto one row, so its whole removal sits on that row: the breakdown adds back up
-    # to the mean the trial recorded (alpha^2 over the kinds the kernel reaches).
-    mean_at_stage1 = (stages[1]["alpha_attn"] ** 2 + stages[1]["alpha_mlp"] ** 2) / 2
-    assert abs(sum(by1) - mean_at_stage1) < 1e-5
+    # to the share of the subspace energy the stage's trial took from the weights (issue #688).
+    assert abs(sum(by1) - stages[1]["energy_removed"]) < 1e-5
     assert "weights" in stages[1]["energy_removed_by_component_measured_on"]
     # The deflection stage keeps the row's number in the stored basis, so its removal is not read as inside
     # the first K rows the rule decided on.
@@ -1088,6 +1087,9 @@ def test_a_row_total_below_the_reporting_precision_still_carries_the_breakdown(t
                             harmful_dev=harmful, harmless=harmless, benign=benign,
                             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
     search._rank_in_use = 1
+    # The weights were already edited above, so the share is read against the energy the edit took at a strength
+    # of 1 on every layer, the subspace energy the unedited weights carried (issue #688).
+    search._subspace_energy = lambda: {"attn": 1.0, "mlp": float(sum(totals))}
     energy = search._trial_energy(0.0, 1.0, stats["by_row"])
     assert energy["mean"] > 0.0
     # The row that carried the energy keeps its share, so the breakdown is not an empty list of zeros.
@@ -1132,12 +1134,15 @@ def test_a_kind_that_measured_no_projected_energy_is_not_presented_as_a_zero_att
                             harmful_dev=harmful, harmless=harmless, benign=benign,
                             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
     search._rank_in_use = 2
+    # The weights were edited above, so the totals are the energies that edit took at a strength of 1 on every
+    # layer: none on the attention side, whose weights carry no energy on the subspace (issue #688).
+    search._subspace_energy = lambda: {"attn": 0.0, "mlp": float(sum(stats["by_row"]["mlp"]))}
     energy = search._trial_energy(1.0, 1.0, stats["by_row"])
     assert energy["mean"] > 0.0
     assert energy["by_component_unmeasurable_kinds"] == ["attn"]
-    assert "cannot be attributed to a row" in energy["by_component_note"]
-    # The row list covers only what the weights measured, so it does not add up to the removal here.
-    assert abs(sum(energy["by_component"]) - energy["mean"]) > 1e-6
+    assert "carry no energy on the subspace" in energy["by_component_note"]
+    # Read on the weights, the attention side took nothing, so the row list adds up to the removal (issue #688).
+    assert abs(sum(energy["by_component"]) - energy["mean"]) < 1e-6
 
 
 def test_the_record_names_the_part_the_breakdown_cannot_place(tiny_model_and_tokenizer, tmp_path):
@@ -1169,15 +1174,15 @@ def test_the_record_names_the_part_the_breakdown_cannot_place(tiny_model_and_tok
 
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text())["edit"]
     assert edit["energy_at_choice_by_component_unmeasurable_kinds"] == ["attn"]
-    assert "cannot be attributed to a row" in edit["energy_at_choice_by_component_note"]
-    # The breakdown covers only the kind that measured something, so it is not the whole removal here.
-    assert abs(sum(edit["energy_at_choice_by_component"]) - edit["energy_at_choice"]) > 1e-6
+    assert "carry no energy on the subspace" in edit["energy_at_choice_by_component_note"]
+    # Read on the weights, the zeroed attention took nothing, so the breakdown is the whole removal (issue #688).
+    assert abs(sum(edit["energy_at_choice_by_component"]) - edit["energy_at_choice"]) < 1e-5
     # The trial record carries the same fields, so a card rendered for one arm does not lose them.
     chosen = edit["rank_trials"][0]["chosen"]
     assert chosen["energy_removed_by_component_unmeasurable_kinds"] == ["attn"]
     assert chosen["energy_removed_by_component_note"] == edit["energy_at_choice_by_component_note"]
     card = render_model_card(run_dir)
-    assert "cannot be attributed to a row" in card
+    assert "carry no energy on the subspace" in card
 
 
 def test_the_two_stage_record_names_its_stage_without_a_stability_record(tiny_model_and_tokenizer, tmp_path):
@@ -1245,6 +1250,8 @@ def test_the_component_breakdown_averages_before_it_rounds(tiny_model_and_tokeni
                             harmful_dev=harmful, harmless=harmless, benign=benign,
                             kl_budget=1.0, overrefusal_gate=20, max_new_tokens=8, batch_size=4)
     search._rank_in_use = 2
+    # Totals that put the shares at 1e-6 per kind, the value alpha = 1e-3 took before issue #688.
+    search._subspace_energy = lambda: {"attn": 10.0 / 1e-6, "mlp": 100.0 / 1e-6}
 
     # Row energies that put contributions of 6e-7 and 4.9e-7 on row 0: rounding 4.9e-7 to the reporting
     # precision erases it, so averaging the rounded parts would report 0.0 for that row.

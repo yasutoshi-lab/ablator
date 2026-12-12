@@ -703,6 +703,9 @@ class StrengthSearch:
             self._snapshot_takes = getattr(self, "_snapshot_takes", 0) + 1
             if self._run_number:
                 self._snapshot_taken_by_run = self._run_number
+        # The subspace energy the weights carry before any edit, read once per direction on the weights the snapshot
+        # holds, so the trial's removal is read as a share of it (issue #688).
+        self._subspace_energy()
         stats = apply_edit(
             self.model, self.direction,
             attn_alphas={i: float(self.kernel[i] * alpha_attn) for i in range(self.num_layers)
@@ -892,6 +895,10 @@ class StrengthSearch:
             # what turns "alpha 1.0" into "the objective was saturated", not a choice.
             "energy_removed_attn": energy["attn"], "energy_removed_mlp": energy["mlp"],
             "energy_removed": energy["mean"], "energy_kept": 1.0 - energy["mean"],
+            # What the share is read on: the weights, through the kernel and the excluded layers (issue #688).
+            "energy_removed_measured_on": energy.get("measured_on"),
+            "energy_removed_no_subspace_energy_kinds": energy.get("no_subspace_energy_kinds"),
+            "energy_removed_subspace_not_read": energy.get("subspace_energy_not_read"),
             # The same removal per component (issue #44): the mean says how much, the breakdown says
             # where it sits. The list is over the rows the trial projected onto, so a run at rank 4 on a
             # stored basis of 6 does not carry the rows it never acted on, and it is read on the edited
@@ -1024,15 +1031,78 @@ class StrengthSearch:
             self.judges_by_set[key] = KeywordJudge(language=language_of_set(source, self.judge_language))
         return self.judges_by_set[key]
 
+    def _subspace_energy(self) -> dict[str, float]:
+        """The energy the unedited weights carry on the edit subspace, per kind, summed over every layer the rows
+        can be read on (issue #688).
+
+        It is what the edit would take at a strength of 1 on every layer, read through `apply_edit` itself so the
+        reading is the same formula the trial's removal is read on (the gain, the side, the fused experts and the
+        norm rule included). The edit is written and the snapshot put back at once, so the trial edits from the
+        weights it always did. The kernel and the excluded layers are not applied here: they are what the trial's
+        share of this energy reads.
+        """
+        from .weights import apply_edit
+
+        # Hashed in float32, which holds a bfloat16 direction exactly and which NumPy reads (PR #811 review round 1).
+        key = (tuple(self.direction.shape),
+               hash(self.direction.detach().to(device="cpu", dtype=torch.float32).numpy().tobytes()),
+               tuple(sorted((self.rows_by_layer or {}).items())), self.targets)
+        cached = getattr(self, "_subspace_energy_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        if self.kernel.sum() <= 0:
+            energy: dict[str, float] = {}
+        else:
+            # A per-layer acquisition names a row only for the layers it read; a layer with no row has no subspace
+            # to read (issue #140).
+            layers = [i for i in range(self.num_layers)
+                      if self.rows_by_layer is None or i in self.rows_by_layer]
+            if self._snapshot is None:
+                # Read outside a trial, the weights are copied first so they can be put back.
+                self._save()
+            energy = {}
+            not_read: list[dict] = []
+            kinds = ["attn", "mlp"] + (["input"] if self.targets == "out+qkv" else [])
+            # One layer and one kind at a time: a layer the trials never reach (excluded, outside the kernel) or a
+            # side they never put a strength on can hold a gain the edit refuses, and a refusal there is not a
+            # refusal of the trial. Such a layer is left out of the total and named (PR #811 review round 1). Each
+            # module's removal is read on its own weight, so the layers do not need putting back between calls.
+            try:
+                for layer in layers:
+                    for kind in kinds:
+                        one = {layer: 1.0}
+                        try:
+                            stats = apply_edit(
+                                self.model, self.direction, attn_alphas=one if kind == "attn" else {},
+                                mlp_alphas=one if kind == "mlp" else {},
+                                attn_modules=self.modules["attn"], mlp_modules=self.modules["mlp"],
+                                fused_modules=self.modules.get("fused"), norm_mode=self.norm_mode,
+                                gammas=self.gammas, rows_by_layer=self.rows_by_layer,
+                                input_modules=(self.modules.get("attn_in") or []),
+                                input_alphas=(one if kind == "input" else {}) if self.targets == "out+qkv" else None,
+                                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name)
+                        except ValueError as refused:
+                            not_read.append({"layer": layer, "kind": kind, "reason": str(refused)[:300]})
+                            continue
+                        energy[kind] = energy.get(kind, 0.0) + float(sum((stats.get("by_row") or {}).get(kind)
+                                                                         or []))
+            finally:
+                self._restore()
+            self._subspace_energy_not_read = not_read
+        self._subspace_energy_cache = (key, energy)
+        return energy
+
     def _trial_energy(self, alpha_attn: float, alpha_mlp: float, by_row: dict[str, list[float]],
                       alpha_in: float | None = None) -> dict:
         """The fraction of the edit subspace's energy this trial removes.
 
-        The edit subtracts `alpha * (component along the direction)` at each reachable layer, so
-        the energy it takes is alpha^2 of that component's energy: alpha = 0.5 removes a quarter,
-        alpha = 1.0 removes all of it. Reported per kind (attention, MLP, and the input side when the
-        run reaches it) and as the mean over the kinds the kernel reaches, which is what
-        `energy_budget` constrains (issue #10, #144).
+        Read on the weights (issue #688): the energy the trial's projection took from each kind, summed over the
+        modules and rows `apply_edit` measured, divided by the energy the unedited weights of that kind carry on
+        the subspace over every layer (`_subspace_energy`). The strength each layer took is `kernel[i] * alpha` and
+        an excluded layer takes none, so a narrow window removes a smaller share than a wide one at the same alpha,
+        and alpha = 1 removes all of it only when the kernel is 1 on every layer. Reported per kind (attention,
+        MLP, and the input side when the run reaches it) and as the mean over the kinds the kernel reaches, which
+        is what `energy_budget` constrains (issue #10, #144).
 
         With the component shares recorded, the same number is broken down per component
         (`by_component`, issue #44): a run at rank 4 whose decided core is 2 cannot be read as
@@ -1044,6 +1114,7 @@ class StrengthSearch:
         from ..extract.stability import shares_for_rank
 
         kinds = {}
+        unread_kinds: list[str] = []
         if self.kernel.sum() > 0:
             # The input side removes the same fraction of the component's energy at the same strength, so a run
             # that reaches it cannot read as taking nothing when the budget was set on the output sides alone
@@ -1060,7 +1131,15 @@ class StrengthSearch:
                 # row list reports, or a run whose only mlp-side target is fused would measure no energy for a
                 # removal the weights did take (issue #132).
                 if names or (kind == "mlp" and self._fused_names):
-                    kinds[kind] = float(alpha) ** 2
+                    total = (self._subspace_energy() or {}).get(kind, 0.0)
+                    taken = float(sum((by_row or {}).get(kind) or []))
+                    if total > 0.0:
+                        kinds[kind] = taken / total
+                    else:
+                        # The weights carry no energy on the subspace for this kind, so no share of it was taken.
+                        kinds[kind] = 0.0
+                        if float(alpha) != 0.0:
+                            unread_kinds.append(kind)
 
         mean = sum(kinds.values()) / len(kinds) if kinds else 0.0
         out = {"attn": kinds.get("attn", 0.0), "mlp": kinds.get("mlp", 0.0)}
@@ -1069,6 +1148,14 @@ class StrengthSearch:
         if self.targets == "out+qkv":
             out["input"] = kinds.get("input", 0.0)
         out["mean"] = mean
+        out["measured_on"] = ("the energy the trial's projection took from the weights, as a share of the energy the "
+                              "unedited weights carry on the subspace over every layer (issue #688)")
+        if unread_kinds:
+            out["no_subspace_energy_kinds"] = sorted(unread_kinds)
+        if getattr(self, "_subspace_energy_not_read", None):
+            # Layers and sides the total left out because the edit refuses them there; the trials do not reach
+            # them either (PR #811 review round 1).
+            out["subspace_energy_not_read"] = self._subspace_energy_not_read
         # A kind the trial did not act on (alpha 0, or nothing editable) measured no energy, but it is still
         # in the mean the record reports, so the breakdown averages over the same kinds: dropping it would
         # make the row list add back up to a different number than `mean`.
@@ -1096,14 +1183,15 @@ class StrengthSearch:
             # attribution and the record says which parts it cannot place (issue #44).
             # Only a kind the trial acted on can have a part that cannot be placed: a kind with no strength
             # removed nothing, so there is nothing for the breakdown to attribute.
-            unmeasurable = sorted(kind for kind, energy in measured.items()
-                                  if kinds[kind] > 0.0 and not any(energy))
+            # Read on the weights, a kind whose weights carry no energy on the subspace took none, so the row list
+            # adds up to the mean; the kind the trial put a strength on is still named, so a zero there is not
+            # read as a kind the trial did not reach (issue #688).
+            unmeasurable = sorted(kind for kind in unread_kinds if kind in measured)
             if unmeasurable:
                 out["by_component_unmeasurable_kinds"] = unmeasurable
-                out["by_component_note"] = (f"the parts of the removal carried by {', '.join(unmeasurable)} "
-                                            "cannot be attributed to a row: those weights measured no "
-                                            "projected energy on any basis row, so the row list does not add "
-                                            "up to the total the trial removed")
+                out["by_component_note"] = (f"the weights of {', '.join(unmeasurable)} carry no energy on the "
+                                            "subspace, so the trial took no share there and the row list places "
+                                            "nothing on it (issue #688)")
             # The run may have been given a slice of the stored basis, so the row numbers the split is read
             # on are the stored ones, not the positions inside the slice (issue #44).
             out["rows_by_number"] = [self.row_offset + j for j in range(self._rank_in_use)]
