@@ -4,6 +4,7 @@ No server, card or network runs here: the steps the plugin runs are recorded by 
 process that writes the ready file Strata's server writes once its model is loaded.
 """
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -123,6 +124,17 @@ def test_serve_makes_its_python_and_tokenizer_once_and_records_the_server_it_sta
     assert rec["server_args"] == "--alias base --host 127.0.0.1 --port 8031 --ctx 8192 --parallel 2"
     assert rec["source"] is None   # a GGUF with no sidecar names no checkpoint
 
+    # the server runs in the clone's terminal/ folder: what it is handed is absolute, whatever the caller named
+    rel = build_mod.StrataBuild(root=Path(os.path.relpath(made.root)), commit=COMMIT, patches="sha256:p", gpu_archs="86")
+    seen.clear()
+    _, p2 = serve_mod.serve(rel, Path(os.path.relpath(gguf)), Path(os.path.relpath(hf)), alias="base", ctx=8192,
+                            slots=1, ram_budget=None, log=Path(os.path.relpath(tmp_path / "log")), port=8031, unit=None,
+                            run=fake_run(seen), popen=popen, sleep=lambda s: None, is_free=lambda h, p: True,
+                            lock_dir=tmp_path, echo=lambda s: None)
+    argv = started[-1].argv
+    assert all(Path(x).is_absolute() for x in (argv[0], argv[1], argv[argv.index("--config") + 1],
+                                               argv[argv.index("--ready-file") + 1], p2.config["exe"],
+                                               p2.config["tokenizer"], p2.config["args"][1], started[-1].kw["cwd"]))
     # a second start reads the venv and the tokenizer it made; a changed tokenizer is converted again
     seen.clear()
     serve_mod.serve(made, gguf, hf, alias="base", ctx=8192, slots=1, ram_budget=None, log=tmp_path / "log",

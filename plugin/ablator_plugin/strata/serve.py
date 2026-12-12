@@ -8,6 +8,7 @@ does, with the low-RAM placement on (STRATA_Q36_LOW_RAM).
 """
 from __future__ import annotations
 
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -175,6 +176,9 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
     """Make the Python environment and the tokenizer, then start the server and wait for it."""
     from ..llama_cpp.convert import verified_source
 
+    # the server runs in the clone's terminal/ folder, so every path it is handed is absolute
+    engine = dataclasses.replace(engine, root=Path(engine.root).resolve())
+    gguf, hf_dir, log = Path(gguf).resolve(), Path(hf_dir).resolve(), Path(log).resolve()
     py = runtime(engine, run=run, echo=echo)
     tok_digest = tokenizer_digest(hf_dir)
     tok = tokenizer(engine, py, hf_dir, run=run)
