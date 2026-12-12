@@ -157,9 +157,25 @@ def apply_mixing_policy(pairs: list[dict], mixing: dict, *, limit: float | None,
     run counted and trained as it decided, so the record says that instead of reading the count as a gate the run
     never set.
     """
-    if mixing["share"] is None:
+    if mixing["share"] is None and not mixing.get("pairs"):
         return list(pairs), {"policy": "nothing counted", "reason": "the training set put no pair", "kept": 0,
                              "removed": 0}
+    if mixing["share"] is None:
+        # The set put pairs, but the rule judged none of their teacher answers: none carried one, or none reached
+        # an answer segment. A limit the run named cannot be read on a rate nothing measured, so the run stops as
+        # it does past the limit; without a limit it trains the set as it decided, and the record says the count
+        # read nothing (issue #697).
+        reason = ("no pair carried a teacher answer" if mixing.get("answer_segment_missing") is None
+                  else "no teacher answer reached an answer segment the rule could label")
+        if limit is not None:
+            return list(pairs), {"policy": "stopped: the mixing rate could not be judged", "reason": reason,
+                                  "kept": 0, "removed": 0, "limit": limit,
+                                  "read_as": "a limit is not read as held on a rate nothing measured, so nothing "
+                                             "trained (issue #697)"}
+        return list(pairs), {"policy": "nothing judged; the run trained the set as it decided", "reason": reason,
+                             "kept": len(pairs), "removed": 0,
+                             "read_as": "the run named no limit, and the count judged no teacher answer "
+                                        "(issue #697)"}
     if limit is None:
         if exclude:
             return list(pairs), {"policy": "the run named the exclusion but no limit, so the choice had nothing "
