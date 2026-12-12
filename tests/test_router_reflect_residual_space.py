@@ -159,3 +159,13 @@ def test_a_small_component_on_a_zero_gain_coordinate_still_stops_the_arm():
         edit_router(torch.randn(2, 2), None, "reflect", 2, 1.0, direction=torch.tensor([1e-7, 1.0]), layer=0,
                     scale_record=_scale_record(2), input_gain=torch.tensor([0.0, 1.0]),
                     input_gain_read_from="the test")
+
+
+def test_a_row_that_needs_no_change_is_not_refused_on_a_zero_gain():
+    """PR #810 review round 8: a picked row whose response on `gain * r` is 0 already has the factor's response, and
+    an expert out of range is skipped."""
+    rows = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+    arm = edit_router(rows, None, "reflect", 1, 1.0, direction=torch.tensor([1.0, 1.0]) / 2 ** 0.5, layer=0,
+                      scale_record={"per_layer": {0: {"scale": [1.0, 0.0], "excluded": []}}},
+                      input_gain=torch.tensor([0.0, 1.0]), input_gain_read_from="the test")
+    assert torch.equal(arm["hook_rows"], rows)
