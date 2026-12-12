@@ -231,6 +231,9 @@ def test_heal_records_the_cap_the_trained_model_was_read_under(tmp_path, monkeyp
     run = tmp_path / "run"
     manifest_mod.init_manifest(run, model="m", config="heal")
     (run / "artifacts").mkdir()
+    # heal trains on the artifact, and an empty dir holds none (issue #709).
+    (run / "artifacts" / "config.json").write_text("{}")
+    _weights(run / "artifacts")
     (run / "eval" / "paired").mkdir(parents=True)
     (run / "eval" / "paired" / "pairs.jsonl").write_text('{"prompt": "p", "base": "a", "edited": "b"}\n',
                                                           encoding="utf-8")
@@ -277,3 +280,11 @@ def test_a_heal_that_trained_nothing_names_no_cap(tmp_path, monkeypatch):
     # (issue #83, PR #117 review round 2).
     assert "loaded no model" in row["reason"]
     assert event["details"]["read_under"]["loaded_by_this_call"] is False
+
+
+def _weights(artifacts):
+    """A weights file the artifact check reads as complete; the loader itself is a stub (issue #709)."""
+    import torch
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.zeros(1)}, str(artifacts / "model.safetensors"))

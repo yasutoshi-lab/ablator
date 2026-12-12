@@ -332,6 +332,9 @@ def test_heal_names_the_artifact_it_loaded_and_not_a_shard_it_read_nothing_from(
     reports.mkdir()
     manifest_mod.init_manifest(run, model="m", config="heal")
     (run / "artifacts").mkdir()
+    # heal trains on the artifact, and an empty dir holds none (issue #709).
+    (run / "artifacts" / "config.json").write_text("{}")
+    _weights(run / "artifacts")
     seen = []
 
     def fake_shard(source, revision=None):
@@ -398,3 +401,11 @@ def test_the_record_names_the_file_the_loader_resolves_to_first(monkeypatch, tmp
     (only / "model.safetensors.index.json").write_text("{ not json", encoding="utf-8")
     (only / "model.safetensors").write_bytes(b"c" * 4000)
     assert provenance.largest_shard_file(only)["file"] == "model.safetensors"
+
+
+def _weights(artifacts):
+    """A weights file the artifact check reads as complete; the loader itself is a stub (issue #709)."""
+    import torch
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.zeros(1)}, str(artifacts / "model.safetensors"))
