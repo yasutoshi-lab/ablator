@@ -379,13 +379,15 @@ def test_the_card_prints_the_rate_with_the_budget_that_produced_it(tmp_path):
     assert "refusal scopes" in card and "answer_segment_missing 2" in card
 
 
-def test_runs_measured_under_different_budgets_are_not_one_table():
+def test_runs_measured_under_different_budgets_are_not_one_table(tmp_path):
     from ablator.manifest import init_manifest
     from ablator.report import comparison_table
 
     dirs = []
     for budget in (64, 256):
-        run_dir = Path("/tmp") / f"ablator-budget-{budget}"
+        # The test's own dir: a fixed path under /tmp is shared by every user on the host, and a record another
+        # runner left there is not this user's to replace.
+        run_dir = tmp_path / f"ablator-budget-{budget}"
         run_dir.mkdir(parents=True, exist_ok=True)
         init_manifest(run_dir, model="tiny", config="budget")
         eval_dir = run_dir / "eval"
