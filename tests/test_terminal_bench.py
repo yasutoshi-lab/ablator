@@ -147,6 +147,7 @@ def test_the_command_names_the_dataset_the_agent_the_environment_and_the_trials_
     assert calls[0] == ["harbor", "run", "-d", DATASET, "--jobs-dir", str(run_dir / "agentic"),
                         "--agent", AGENT, "--env", "docker", "--base-url", "http://127.0.0.1:8000/v1",
                         "--model", "edited", "--skip-model-parsing-and-provider-mapping",
+                        "--api-format", "openai_chat_completions",
                         "-k", "5", "--n-concurrent", "8", "--agent-kwarg", "reasoning_effort=high"]
 
     event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
@@ -546,6 +547,8 @@ def test_a_model_string_that_names_no_provider_is_passed_unchanged(tmp_path, mon
     # The server's model id names no provider, so the string is handed to the harness unchanged instead of being
     # mapped to a provider the run never used (issue #91).
     assert "--skip-model-parsing-and-provider-mapping" in calls[0]
+    # The unchanged name reaches the agent's client only with an API format (issue #755).
+    assert calls[0][calls[0].index("--api-format") + 1] == "openai_chat_completions"
     assert calls[0][calls[0].index("--model") + 1] == "qwen3.5-4b"
 
 
