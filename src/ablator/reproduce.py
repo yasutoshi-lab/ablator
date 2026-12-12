@@ -351,7 +351,11 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     # call spelled it, which a reproduction from another directory or over an eval that read an artifact would read
     # as another adapter (issue #683, issue #684).
     if (isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS
-            and (step, field) != ("eval", "adapter")):
+            and (step, field) != ("eval", "adapter")
+            # A budget the eval's call did not name was resolved from the run, and the event put the one it read as
+            # `generation_budget`; that one is put back, as before the flags were put, so the replay does not resolve
+            # it again from another record (PR #756 review round 2).
+            and not (step == "eval" and field == "max_new_tokens" and flags[field] is None)):
         return flags[field], f"the flags the {step} event recorded", "input"
     if (step == "eval" and details and not isinstance(flags, dict) and field in EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS
             and (field not in details or field == "base_reading")):

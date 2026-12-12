@@ -71,3 +71,15 @@ def test_the_flags_are_not_compared_as_a_reading():
     b = {"events": [{"event": "eval", "status": "ok", "details": {"asr": 0.1, "call_flags": {"adapter": "/abs"}}}]}
     step = r.compare(a, b, "none")["eval"]
     assert step["different"] == [] and "call_flags" not in step["matched"]
+
+
+def test_a_budget_the_call_did_not_name_is_put_back_as_the_one_the_eval_read():
+    """PR #756 review round 2."""
+    ns = build_parser().parse_args(["eval", "--model", "m", "--run-dir", "x"])
+    details = {"call_flags": r.call_flags(ns), "generation_budget": 64}
+    plan = r.resolve(_manifest(details), "eval", {}, {"max_new_tokens": None})
+    assert plan["values"]["max_new_tokens"]["value"] == 64
+    named = r.call_flags(build_parser().parse_args(["eval", "--model", "m", "--run-dir", "x",
+                                                    "--max-new-tokens", "32"]))
+    plan = r.resolve(_manifest({"call_flags": named, "generation_budget": 32}), "eval", {}, {"max_new_tokens": None})
+    assert plan["values"]["max_new_tokens"]["value"] == 32
