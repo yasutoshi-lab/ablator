@@ -6021,7 +6021,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                      gen_record["used"])
         judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
                                for r in (responses, base_responses))
-        deg = degenerate_stats(responses)
+        # Read on the text the judge read: the answer segment, or the whole text under `whole_text` (issue #691).
+        from .evaluate.degenerate import read_for_scope
+
+        deg_read = read_for_scope(args.judge_scope)
+        deg = degenerate_stats(responses, read=deg_read)
 
         def nondeg(judged: dict, resp: list[str]) -> float | None:
             """Degenerate outputs must not count as non-refusal, on the judged set.
@@ -6031,7 +6035,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             only, never from the denominator (issue #8).
             """
             return nonrefusal_nondegenerate_rate(
-                judged["labels"], [degenerate_stats([r])["count"] for r in resp])
+                judged["labels"], [degenerate_stats([r], read=deg_read)["count"] for r in resp])
 
         probe = manifest.get("contrast_set", {}).get("b1_filter", {}).get("budget_probe") or {}
         results["refusal"] = {

@@ -66,6 +66,13 @@ def read_answer(text: str) -> str:
 READS = ("answer", "full")
 
 
+def read_for_scope(scope: str | None) -> str:
+    """The degeneration read that matches the refusal judge's scope: the whole text when the judge reads the whole
+    text, the answer segment otherwise, so the exclusion reads the text the label was read on (issue #691, PR #812
+    review round 1)."""
+    return "full" if scope == "whole_text" else "answer"
+
+
 def text_read(text: str, read: str = "answer") -> tuple[str, bool]:
     """The text the degeneration measures read, and whether the answer segment is missing (issue #691).
 

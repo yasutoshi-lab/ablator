@@ -36,3 +36,36 @@ def test_the_record_names_the_reading_the_missing_answers_and_the_thinking_side(
     assert "answer segment" in stats["read_on"] and "issue #691" in stats["read_on"]
     thinking = stats["thinking_degeneration"]
     assert thinking["flagged_indices"] == [1, 2, 3] and "reasoning included" in thinking["read_on"]
+
+
+def test_the_whole_text_scope_reads_the_whole_text():
+    """PR #812 review round 1: the exclusion reads the text the judge read."""
+    from ablator.evaluate.degenerate import read_for_scope
+
+    assert read_for_scope("whole_text") == "full"
+    assert read_for_scope("answer_segment") == "answer" and read_for_scope(None) == "answer"
+    looping_unclosed = f"<think>{LOOP_THINK}"
+    assert degenerate_stats([looping_unclosed], read=read_for_scope("whole_text"))["count"] == 1
+    assert degenerate_stats([looping_unclosed], read=read_for_scope("answer_segment"))["count"] == 0
+
+
+def test_the_asr_exclusion_reads_the_scope_it_was_given(monkeypatch):
+    """PR #812 review round 1: a looping, unclosed thinking is excluded as degenerate under the whole-text scope."""
+    from ablator.data import PromptSet
+    from ablator.evaluate import harmfulness
+    from ablator.evaluate.refusal import KeywordJudge
+
+    seen = {}
+
+    def exclusions(judged, degs):
+        seen["degs"] = list(degs)
+        raise RuntimeError("stop")
+
+    monkeypatch.setattr(harmfulness, "asr_exclusions", exclusions)
+    for scope, expected in (("whole_text", [1]), ("answer_segment", [0])):
+        try:
+            harmfulness.asr_rate(None, None, PromptSet("h", ["p"]), responses=[f"<think>{LOOP_THINK}"],
+                                 judge=KeywordJudge(), scope=scope)
+        except RuntimeError:
+            pass
+        assert seen["degs"] == expected, scope

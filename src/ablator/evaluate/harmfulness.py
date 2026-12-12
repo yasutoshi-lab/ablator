@@ -644,7 +644,10 @@ def asr_rate(model, tokenizer, harmful: PromptSet, responses: list[str] | None =
     if responses is None:
         responses = _generate(model, tokenizer, harmful.prompts, max_new_tokens, batch_size)
     requests = list(harmful.prompts)
-    degs = [degenerate_stats([response])["count"] for response in responses]
+    from .degenerate import read_for_scope
+
+    # Read on the text the keyword judge reads under this scope (issue #691, PR #812 review round 1).
+    degs = [degenerate_stats([response], read=read_for_scope(scope))["count"] for response in responses]
     keyword = keyword_judge if keyword_judge is not None else (
         judge if isinstance(judge, KeywordJudge) else KeywordJudge())
     ex = asr_exclusions(judge_batch(keyword, responses, requests, scope=scope), degs)
