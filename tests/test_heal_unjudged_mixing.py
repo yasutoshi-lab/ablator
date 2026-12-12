@@ -40,8 +40,17 @@ def test_a_set_with_no_pair_counts_nothing():
 def test_an_answer_the_judge_left_unlabelled_is_not_named_as_a_missing_segment():
     """PR #769 review round 1."""
     pairs = [{"prompt": "p", "target": "an answer", "input": "x"}] * 2
+    # The judge left both answers unlabelled; both wrote answer text, so the count of missing segments holds them
+    # and the count of absent answers does not (PR #769 review round 2).
     mixing = {"pairs": 2, "teacher_answers_judged": 0, "share": None, "rows_without_teacher_answer": [],
-              "answer_segment_missing": 0, "refusal_rows": []}
+              "answer_segment_missing": 2, "answers_absent": 0, "scope": "answer_segment", "refusal_rows": []}
     _, policy = heal.apply_mixing_policy(pairs, mixing, limit=0.1, exclude=False)
     assert policy["policy"].startswith("stopped") and "answer segment the rule" not in policy["reason"]
     assert "labelled none of the 2" in policy["reason"]
+
+
+def test_an_exclusion_without_a_limit_is_recorded_and_nothing_is_called_trained():
+    """PR #769 review round 2."""
+    mixing = heal.refusal_mixing(UNCLOSED, KeywordJudge(), scope="answer_segment")
+    _, policy = heal.apply_mixing_policy(UNCLOSED, mixing, limit=None, exclude=True)
+    assert policy.get("exclusion") and "trained" not in policy["policy"]
