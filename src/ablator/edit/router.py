@@ -150,9 +150,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     """Apply the router arm to one layer's rows and record what the arm wrote (issue #134).
 
     The router reads the residual through a norm that multiplies it by a gain, so the logit's response to the
-    residual's component on r is `row . (gain * r)`, not `row . r`. `reflect` reads the row against `gain * r`
-    when the caller hands the gain, so the factor lands on the component the router reads; without one the
-    rows are read against r and the record names that the input gain was not read (issue #394).
+    residual's component on r is `row . (gain * r)`, not `row . r` (issue #394). `reflect` is an operation in the
+    residual space: when the caller hands the gain, the row takes the oblique projection the input side's weights
+    take, so the factor lands on the residual's component on r and a residual orthogonal to r moves no logit
+    (issue #685). Without one the rows are read against r and the record names that the input gain was not read.
 
     `mode` is the arm the run named; `none` writes nothing and names the arm as not applied, which is not a row
     read as scaled by 1 or as projected with a strength of 0. The numbers the arm wrote are kept on the record so
@@ -208,14 +209,22 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # counted once for each row. The basis is orthogonalized before the factor is applied, and the record says
         # which side decided the shape it read (issue #134, review round 10).
         raw = r if r.dim() == 2 else r.unsqueeze(0)
+        # The reflection is an operation in the residual space, the space the direction was read in, as the input
+        # side's projection is (issue #685). The basis is orthogonalized there, before any gain, and with a gain the
+        # row takes the oblique form `row - (1 - f) sum_k (row . (g * q_k)) (q_k / g)`: the factor lands on the
+        # residual's component on r, which the router reads as `row . (g * r)` (issue #394), and a residual
+        # orthogonal to r moves no logit. Read in the router's input space instead, the projection onto `g * r`
+        # moved the logit of a residual orthogonal to r whenever the gain was not uniform.
+        gain = None
         if input_gain is not None:
-            # The span the router reads is the gain times each basis row; it is orthogonalized after the gain is
-            # put on, so the factor lands on `row . (gain * r)` (issue #394).
-            raw = raw * input_gain.to(device=raw.device, dtype=torch.float32).reshape(1, -1)
+            from .weights import safe_gain
+
+            gain = input_gain.to(device=raw.device, dtype=torch.float32).reshape(-1)
         entry["input_gain"] = ({"read_from": input_gain_read_from, "applied": True,
-                                "read_as": "the rows are read against the direction times the gain of the norm the "
-                                           "router reads through, so the factor lands on the component the router "
-                                           "reads"}
+                                "read_as": "the rows take the residual-space projection through the gain of the "
+                                           "norm the router reads through: the factor lands on the residual's "
+                                           "component on the direction, and a residual orthogonal to it moves no "
+                                           "logit (issue #685)"}
                                if input_gain is not None else
                                {"read_from": None, "applied": False,
                                 "read_as": input_gain_read_from or (
@@ -248,7 +257,13 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                 entry.setdefault("out_of_range", []).append(j)
                 continue
             row = out[j].detach().to(torch.float32)
-            inside = sum(float(b @ row) * b for b in basis)
+            if gain is None:
+                inside = sum(float(b @ row) * b for b in basis)
+            else:
+                # The part of the row the residual's component on the span answers, put back through the gain
+                # (issue #685): `(row . (g * q)) (q / g)`, the router row's form of `W diag(g) R^T R diag(1/g)`.
+                divisor = safe_gain(gain)
+                inside = sum(float((gain * b) @ row) * (b / divisor) for b in basis)
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
