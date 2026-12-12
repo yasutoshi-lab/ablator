@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from test_publish_gate import (
+from tests.test_publish_gate import (
     FakeApi,
     handed,
     hub_for,

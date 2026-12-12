@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 from ablator import manifest as manifest_mod
-from test_kl_budget_decision import REPO, read_eval_decision_script
+from tests.test_kl_budget_decision import REPO, read_eval_decision_script
 
 
 def _run(tmp_path, edit, sections):

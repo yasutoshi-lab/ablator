@@ -31,7 +31,7 @@ def _repeat(tmp_path, monkeypatch, first_snapshot, second_snapshot) -> dict:
     import importlib
     import json
 
-    from test_scicode import _ran, _row, _run_record
+    from tests.test_scicode import _ran, _row, _run_record
 
     nr = importlib.import_module("null_repeat")
     rows = [_row(0, {"main_problem": 1.0, "1.1": 1.0}, {"1.1": _ran("1.1")})]
