@@ -116,11 +116,15 @@ def test_the_bench_runs_the_low_ram_placement_under_the_ram_cap(tmp_path, monkey
         seen.append((cmd, kw.get("env", {})))
         return subprocess.CompletedProcess(cmd, 0)
 
-    assert cli_mod.main(["bench", "--gguf", "m.gguf", "--tg", "32", "--pp", "0", "--ram-gib", "40"], run=run) == 0
+    # the engine reads a prompt before decoding, so a prompt-free bench is refused rather than run with one
+    with pytest.raises(SystemExit):
+        cli_mod.main(["bench", "--gguf", "m.gguf", "--pp", "0"], run=run)
+    assert seen == []
+    assert cli_mod.main(["bench", "--gguf", "m.gguf", "--tg", "32", "--pp", "1", "--ram-gib", "40"], run=run) == 0
     cmd, env = seen[0]
     assert cmd[:2] == ["systemd-run", "--user"] and f"-pMemoryMax={40 * cli_mod.GIB}" in cmd
     assert "-pMemorySwapMax=0" in cmd
-    assert cmd[cmd.index("--bench-tg") + 1] == "32" and "--bench-pp" not in cmd
+    assert cmd[cmd.index("--bench-tg") + 1] == "32" and cmd[cmd.index("--bench-pp") + 1] == "1"
     # the bench decodes without MTP drafts, so it names no draft count
     assert "--mtp" not in cmd
     assert env["STRATA_Q36_LOW_RAM"] == "1"

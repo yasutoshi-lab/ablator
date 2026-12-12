@@ -39,8 +39,8 @@ def bench_argv(engine: build_mod.StrataBuild, gguf: Path, *, ctx: int, pp: int, 
                cpu_threads: int | None) -> list[str]:
     # The engine's --bench-pp / --bench-tg decode one token a step (no MTP drafts), so no draft count is passed.
     argv = [str(engine.program()), "--model", str(gguf), "--max-context", str(ctx)]
-    if pp:
-        argv += ["--bench-pp", str(pp)]
+    # the engine reads a prompt of at least one token before it decodes, so the prompt is always named
+    argv += ["--bench-pp", str(pp)]
     if tg:
         argv += ["--bench-tg", str(tg)]
     if cpu_threads:
@@ -51,6 +51,13 @@ def bench_argv(engine: build_mod.StrataBuild, gguf: Path, *, ctx: int, pp: int, 
 def engine_env(base: dict | None = None) -> dict:
     """The environment the engine runs in: the low-RAM placement on."""
     return {**(os.environ if base is None else base), "STRATA_Q36_LOW_RAM": "1"}
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,7 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--out", default=DEFAULT_OUT)
     r.add_argument("--gguf", required=True)
     r.add_argument("--ctx", type=int, default=4096)
-    r.add_argument("--pp", type=int, default=512, help="prompt tokens to read (0: none)")
+    r.add_argument("--pp", type=_positive, default=512,
+                   help="prompt tokens read before decoding (at least 1: the engine always reads a prompt first)")
     r.add_argument("--tg", type=int, default=64, help="tokens to decode (0: none)")
     r.add_argument("--cpu-threads", type=int, default=None)
     cap = r.add_mutually_exclusive_group()
