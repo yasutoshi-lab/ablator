@@ -225,7 +225,8 @@ def test_a_failed_conversion_leaves_nothing_under_the_final_name(tmp_path):
     with pytest.raises(RuntimeError, match="exited 1"):
         convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=run,
                             snapshot=lambda repo_id, revision: "snap", echo=lambda s: None)
-    assert list((tmp_path / "gguf").rglob("*")) == [tmp_path / "gguf" / "org--model"]
+    left = sorted(p.name for p in (tmp_path / "gguf").rglob("*") if p.is_file())
+    assert left == [f"{REVISION}-BF16.gguf.lock"]
 
 
 @pytest.mark.parametrize("revision", ["main", "345d467b", "v1.0"])
@@ -292,3 +293,33 @@ def test_the_ram_ceiling_reads_the_cgroup_v1_memory_controller(tmp_path):
     proc = tmp_path / "cgroup"
     proc.write_text("12:cpu,cpuacct:/docker/abc\n9:memory:/docker/abc\n1:name=systemd:/docker/abc\n")
     assert fit_mod.ram_ceiling(root, proc) == 5 * fit_mod.GIB
+
+
+def test_a_second_conversion_of_the_same_output_waits_and_reads_the_first(tmp_path):
+    import threading
+
+    started, release, seen = threading.Event(), threading.Event(), []
+
+    def slow(cmd):
+        seen.append(cmd)
+        started.set()
+        release.wait(5)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    snap = lambda repo_id, revision: "snap"
+    kw = {"snapshot": snap, "echo": lambda s: None}
+    first = threading.Thread(target=convert_mod.convert,
+                             args=(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf"), kwargs={"run": slow, **kw})
+    first.start()
+    assert started.wait(5)
+    results = []
+    second = threading.Thread(target=lambda: results.append(convert_mod.convert(
+        engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=slow, **kw)))
+    second.start()
+    second.join(0.5)
+    assert second.is_alive()  # held on the lock while the first converts
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert len(seen) == 1 and results == [convert_mod.gguf_path(tmp_path / "gguf", "org/model", REVISION)]
