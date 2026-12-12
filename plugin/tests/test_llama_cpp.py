@@ -338,3 +338,18 @@ def test_a_second_start_on_the_same_port_is_refused_while_the_first_holds_it(tmp
                             ram_budget=fit_mod.GIB, log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
                             host=host, port=8000, is_free=lambda h, port: True, lock_dir=tmp_path,
                             echo=lambda s: None)
+
+
+def test_a_port_lock_another_user_left_read_only_can_still_be_taken(tmp_path):
+    import fcntl
+    import os
+
+    path = tmp_path / "ablator-llama-server-8000.lock"
+    path.write_text("")
+    os.chmod(path, 0o444)  # what a file another user created looks like to this one: no write access
+    with serve_mod._port_lock(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fresh = tmp_path / "ablator-llama-server-8001.lock"
+    with serve_mod._port_lock(fresh):
+        pass
+    assert fresh.stat().st_mode & 0o004

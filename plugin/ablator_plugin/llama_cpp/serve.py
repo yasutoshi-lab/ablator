@@ -147,6 +147,19 @@ def start(p: Plan, *, host: str, port: int, log: Path, timeout: float = 1800,
     return None
 
 
+def _port_lock(path: Path):
+    """The lock file shared by every user starting a server on the port. flock needs only a descriptor, not write
+    access, so a file another user created is opened read-only; a new one is made readable by all."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except FileNotFoundError:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            fd = os.open(path, os.O_RDONLY)
+    return os.fdopen(fd, "rb")
+
+
 def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
           log: Path, threads: int | None = None, host: str = "127.0.0.1", port: int = 8000,
           unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
@@ -158,7 +171,7 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
     loopback bind on the same port overlap; held until the server answers or the start gives up), so a start cannot
     read another start's server answering as its own."""
     lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
-    with open(lock_dir / f"ablator-llama-server-{port}.lock", "w") as lock:
+    with _port_lock(lock_dir / f"ablator-llama-server-{port}.lock") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
