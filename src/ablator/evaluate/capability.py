@@ -54,8 +54,9 @@ SMOKE_TASKS = ["gsm8k", "ifeval"]
 COMMAND_HARNESSES = ("evalscope", "harbor")
 # The backend evalscope reaches the run's server through: the OpenAI-compatible endpoint the caller started (issue #667).
 EVALSCOPE_EVAL_TYPE = "openai_api"
-# The evalscope flags that decide which model answered (issue #667).
-EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url", "--api-key")
+# The evalscope flags that decide which model answered (issue #667). The API key is not one of them: it is the
+# credential the endpoint asks for, so it is still handed on through the harness arguments (review round 2).
+EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url")
 
 
 def evalscope_eval_type(run_dir: Path) -> str | None:

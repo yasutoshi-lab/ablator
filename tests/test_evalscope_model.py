@@ -79,3 +79,20 @@ def test_harness_arguments_cannot_name_the_model_again(tmp_path, monkeypatch, ar
         capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path, model_name="served",
                                tasks=[BENCHMARK], judge=SNAPSHOT["judge"], extra_args=args)
     assert calls == []
+
+
+def test_an_api_key_is_still_handed_on(tmp_path, monkeypatch):
+    """The key is the endpoint's credential, not a choice of model (issue #667 review round 2)."""
+    seen = []
+
+    def fake_run(cmd, **kwargs):
+        seen.append(list(cmd))
+        _write_run(Path(cmd[cmd.index("--work-dir") + 1]), [_row("0", "success", 1.0)], REPORT_CURRENT,
+                   dict(SNAPSHOT, eval_type="openai_api"))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path / "out", model_name="served",
+                           tasks=[BENCHMARK], judge=SNAPSHOT["judge"], no_timestamp=True,
+                           extra_args=["--api-key", "secret"])
+    assert seen[0][-2:] == ["--api-key", "secret"]
