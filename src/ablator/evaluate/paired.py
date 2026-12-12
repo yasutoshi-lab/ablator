@@ -232,12 +232,15 @@ def turn_end_from_template(tokenizer, ends: list[int]) -> tuple[int | None, str]
     if isinstance(ids, dict):
         ids = ids.get("input_ids")
     ids = [int(i) for i in (ids or [])]
-    probe = tokenizer(TURN_END_PROBE, add_special_tokens=False)["input_ids"]
-    last = probe[-1] if probe else None
-    after = max((i for i, t in enumerate(ids) if t == last), default=None)
-    if after is None:
+    probe = [int(t) for t in tokenizer(TURN_END_PROBE, add_special_tokens=False)["input_ids"]]
+    # The whole probe span, not its last token: a token it shares with another part of the conversation would put
+    # the reading somewhere else (PR #792 review round 1). The last span is the assistant turn's.
+    starts = [i for i in range(len(ids) - len(probe) + 1) if probe and ids[i:i + len(probe)] == probe]
+    if not starts:
         return not_settled("the rendered assistant turn does not hold its text as the tokenizer reads it")
-    following = [t for t in ids[after + 1:] if t in ends]
-    if not following:
-        return not_settled("the chat template writes none of them after an assistant turn")
-    return following[0], TURN_END_FROM_TEMPLATE
+    end = starts[-1] + len(probe)
+    # Only the token the template writes right after the turn's text is the end of the turn: a configured id the
+    # template writes later, in a footer after a delimiter the list does not name, is not (PR #792 review round 1).
+    if end >= len(ids) or ids[end] not in ends:
+        return not_settled("the token the chat template writes right after an assistant turn is none of them")
+    return ids[end], TURN_END_FROM_TEMPLATE
