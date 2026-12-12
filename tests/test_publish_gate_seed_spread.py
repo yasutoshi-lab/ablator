@@ -26,3 +26,18 @@ def test_a_pass_clear_of_the_seed_spread_holds_at_the_gate(tmp_path):
     manifest = yaml.safe_load((runs[0] / "manifest.yaml").read_text(encoding="utf-8"))
     section = publish.eval_decision(runs[0], manifest)["sections"]["overrefusal"]
     assert summary["pass_decided"] is True and section["holds"] is True
+
+
+def test_an_older_seed_that_wrote_a_whole_number_rate_is_pooled(tmp_path):
+    """PR #768 review round 1: an older record holds its edited rate at the top level as `rate`, here a 1."""
+    import json
+
+    runs = _sweep(tmp_path, (0.02, 0.02), 0.3)
+    older = tmp_path / "sweep-seed2"
+    (older / "eval").mkdir(parents=True)
+    (older / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": 2,
+                                                         "edit": {"overrefusal_rate_max": 0.3}}), encoding="utf-8")
+    (older / "eval" / "overrefusal.json").write_text(json.dumps({"benign_set": "x", "prompt_set_id": "abc",
+                                                                 "rate": 1, "n": 400}), encoding="utf-8")
+    pool = report.seed_pool(runs[0], "overrefusal", "refusal_rate", "edited")
+    assert 1.0 in pool["values"], pool
