@@ -169,7 +169,7 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://127.0.0.1:8001/v1"]) == 1
     # a wildcard bind answers on this machine only: another machine's endpoint on the same port is refused, and
     # this machine's own address is read
-    monkeypatch.setattr(cli_mod, "this_hosts_addresses", lambda: {"gpu-host", "192.0.2.5"})
+    monkeypatch.setattr(cli_mod, "is_local_address", lambda name: name in {"gpu-host", "192.0.2.5"})
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.7:8000/v1"]) == 1
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.5:8000/v1"]) == 0
     # an IPv4 wildcard does not answer on the IPv6 loopback, where another server can listen on the same port
@@ -211,3 +211,11 @@ def test_a_record_whose_flags_the_shell_cannot_split_is_refused(tmp_path):
     rec.write_text(json.dumps({"engine": "llama.cpp", "server_args": "-c '8"}))
     assert main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl",
                  "--server-record", str(rec)]) == 1
+
+
+def test_a_local_address_is_one_this_machine_can_bind():
+    from ablator.cli import is_local_address
+
+    assert is_local_address("127.0.0.1")
+    # TEST-NET-1 (RFC 5737) is assigned to no machine, so no interface here holds it
+    assert not is_local_address("192.0.2.123")

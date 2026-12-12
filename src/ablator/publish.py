@@ -929,7 +929,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
         elif served_engine(e_details) and (not served_checkpoint(e_details)
                                            or Path(served_checkpoint(e_details)).resolve() != artifacts):
             read_as[runner] = "the edited side's server read weights converted from another checkpoint"
-        elif served_engine(e_details) and served_revision(e_details) != saved_digest(manifest):
+        elif served_engine(e_details) and (saved_digest(manifest) is None
+                                           or served_revision(e_details) != saved_digest(manifest)):
             # The file was converted from the artifacts directory as it was then; a save after it wrote other
             # weights there, so the digest of the content the save recorded names the file (issue #778).
             read_as[runner] = "the edited side's server read a conversion of other content than the save recorded"

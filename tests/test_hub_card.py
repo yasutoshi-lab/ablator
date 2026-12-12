@@ -845,7 +845,15 @@ def test_a_launched_server_is_read_by_the_checkpoint_its_record_names(tmp_path):
         events[-2]["details"]["server"] = {"model_id": "test/fixture-base", "engine": engine(base_repo),
                                            "args": ["-m", "/g/base.gguf", "--alias", "test/fixture-base", "-c", "8"]}
         edited_engine = engine(artifacts if edited_repo is None else edited_repo)
-        edited_engine["source"]["revision"] = digest or publish.saved_digest({"events": events})
+        for event in events:
+            if event.get("event") == "save":
+                event["details"].setdefault("hashes", {"model.safetensors": "1" * 64})
+        edited_engine["source"]["revision"] = (None if digest is False else
+                                               digest or publish.saved_digest({"events": events}))
+        if digest is False:
+            for event in events:
+                if event.get("event") == "save":
+                    event["details"].pop("hashes", None)
         events[-1]["details"]["server"] = {"model_id": artifacts, "engine": edited_engine,
                                            "args": ["-m", "/g/edited.gguf", "--alias", artifacts, "-c", "8"]}
         result, _, _ = run(root, events=events)
@@ -856,6 +864,9 @@ def test_a_launched_server_is_read_by_the_checkpoint_its_record_names(tmp_path):
         "the base side's server read weights converted from another checkpoint"
     assert case("edited_reads_the_base", "test/fixture-base", "test/fixture-base") == \
         "the edited side's server read weights converted from another checkpoint"
+    # a conversion that names no content, against a save that recorded none, is not tied to the save
+    assert case("no_digest_either_side", "test/fixture-base", None, digest=False) == \
+        "the edited side's server read a conversion of other content than the save recorded"
     # a conversion of the artifacts as they were before the save that wrote them now
     assert case("converted_before_the_save", "test/fixture-base", None, digest="sha256:" + "0" * 64) == \
         "the edited side's server read a conversion of other content than the save recorded"

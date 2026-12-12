@@ -7980,16 +7980,23 @@ def live_server_props(endpoint: str, timeout: float = 5) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def this_hosts_addresses() -> set[str]:
-    """The names and addresses this machine answers to, as the resolver reads them."""
+def is_local_address(name: str) -> bool:
+    """Whether ``name`` names an address of this machine: one a socket can bind, which only an address one of its
+    interfaces holds can be (review round 9)."""
     import socket
 
-    names = {socket.gethostname(), socket.getfqdn()}
     try:
-        names |= set(socket.gethostbyname_ex(socket.gethostname())[2])
+        infos = socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP)
     except OSError:
-        pass
-    return names
+        return False
+    for family, _, _, _, address in infos:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.bind((address[0], 0))
+            return True
+        except OSError:
+            continue
+    return False
 
 
 def read_server_record(path: str, server_args: str = "", endpoint: str | None = None) -> dict:
@@ -8027,7 +8034,7 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         # one the endpoint has to name: 127.0.0.1 and ::1 are two listeners, and `localhost` can reach either, so
         # it names neither (review round 8). llama-server binds 127.0.0.1 when no host is named.
         named = url.hostname or ""
-        local = named in ("127.0.0.1", "::1") or named in this_hosts_addresses()
+        local = named in ("127.0.0.1", "::1") or is_local_address(named)
         if host == "0.0.0.0":
             same_host = local and ":" not in named
         elif host == "::":
