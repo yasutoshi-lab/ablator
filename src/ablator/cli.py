@@ -7800,6 +7800,10 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         benchmarks = [block["benchmark"] for block in CAPABILITY_BLOCKS.values() if block["harness"] == args.runner]
         blocks = {benchmark: capability_block(read_root, benchmark) for benchmark in benchmarks}
         tasks = [benchmark for benchmark in blocks if blocks[benchmark].get("enabled")]
+        # The settings below are read from the blocks of the tasks the run submits only: a judge, a sandbox, an agent
+        # or a context cap written in a block left off would be handed to the harness and recorded as the run's
+        # scoring path for a benchmark it did not measure (issue #707).
+        blocks = {benchmark: block for benchmark, block in blocks.items() if benchmark in tasks}
     served = args.server_model or args.model
     # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
     # record would lose the server's sampling settings that made the number.
