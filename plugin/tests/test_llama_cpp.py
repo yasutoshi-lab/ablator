@@ -135,7 +135,7 @@ def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once
                     ram_budget=40 * fit_mod.GIB, log=tmp_path / "s.log", unit=None,
                     run=fit_run("-c 24 -ngl 99\n", seen=seen), popen=popen,
                     is_healthy=lambda h, port: len(starts) == 2, sleep=lambda s: None,
-                    is_free=lambda h, port: True, echo=lambda s: None)
+                    is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
     assert len(starts) == 2
     margins = [c[c.index("-fitt") + 1] for c in seen if "-fitt" in c]
     assert margins == ["1024", "2048"]
@@ -146,7 +146,7 @@ def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once
                         log=tmp_path / "s.log", unit=None, run=fit_run("-c 24 -ngl 99\n"),
                         popen=lambda argv, **kw: (starts.append(argv), Proc(exits=True))[1],
                         is_healthy=lambda h, port: False, sleep=lambda s: None,
-                        is_free=lambda h, port: True, echo=lambda s: None)
+                        is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
 
 
 def test_a_port_already_taken_is_refused_even_before_its_server_answers(tmp_path):
@@ -154,7 +154,8 @@ def test_a_port_already_taken_is_refused_even_before_its_server_answers(tmp_path
     with pytest.raises(RuntimeError, match="already taken"):
         serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=fit_mod.GIB,
                         log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
-                        is_healthy=lambda h, port: False, is_free=lambda h, port: False, echo=lambda s: None)
+                        is_healthy=lambda h, port: False, is_free=lambda h, port: False, lock_dir=tmp_path,
+                        echo=lambda s: None)
     with socket.socket() as listening:
         listening.bind(("127.0.0.1", 0))
         listening.listen()
@@ -323,3 +324,14 @@ def test_a_second_conversion_of_the_same_output_waits_and_reads_the_first(tmp_pa
     first.join(5)
     second.join(5)
     assert len(seen) == 1 and results == [convert_mod.gguf_path(tmp_path / "gguf", "org/model", REVISION)]
+
+
+def test_a_second_start_on_the_same_port_is_refused_while_the_first_holds_it(tmp_path):
+    import fcntl
+
+    with open(tmp_path / "ablator-llama-server-127_0_0_1-8000.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="another ablator-llama-cpp is starting"):
+            serve_mod.serve(engine(tmp_path), tmp_path / "m.gguf", alias="m", ctx_per_slot=8, slots=1,
+                            ram_budget=fit_mod.GIB, log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
+                            is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)

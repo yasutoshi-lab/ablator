@@ -8,6 +8,7 @@ margin on the card and started again, once.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shlex
@@ -15,6 +16,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -149,21 +151,32 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
           log: Path, threads: int | None = None, host: str = "127.0.0.1", port: int = 8000,
           unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
           popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
-          is_free: Callable = port_free, echo: Callable[[str], None] = print):
-    """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again."""
-    if not is_free(host, port):
-        raise RuntimeError(f"{host}:{port} is already taken (a server there, ready or still loading); stop it or "
-                           "pick another --port")
-    margin = 1024
-    for attempt in (1, 2):
-        p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
-                 threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run)
-        echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
-        proc = start(p, host=host, port=port, log=log, popen=popen, is_healthy=is_healthy, sleep=sleep)
-        if proc is not None:
-            echo("server: " + json.dumps(p.record(engine, gguf), sort_keys=True))
-            return proc, p
-        echo(f"llama-server did not come up (see {log})")
-        margin += FALLBACK_MARGIN_MIB
+          is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print):
+    """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again.
+
+    Starts on one port are taken one at a time (a lock per host and port, held until the server answers or the
+    start gives up), so a start cannot read another start's server answering as its own."""
+    lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
+    safe_host = "".join(c if c.isalnum() else "_" for c in host) or "any"
+    with open(lock_dir / f"ablator-llama-server-{safe_host}-{port}.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError(f"another ablator-llama-cpp is starting a server on {host}:{port}; wait for it or "
+                               "pick another --port") from None
+        if not is_free(host, port):
+            raise RuntimeError(f"{host}:{port} is already taken (a server there, ready or still loading); stop it "
+                               "or pick another --port")
+        margin = 1024
+        for attempt in (1, 2):
+            p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
+                     threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run)
+            echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
+            proc = start(p, host=host, port=port, log=log, popen=popen, is_healthy=is_healthy, sleep=sleep)
+            if proc is not None:
+                echo("server: " + json.dumps(p.record(engine, gguf), sort_keys=True))
+                return proc, p
+            echo(f"llama-server did not come up (see {log})")
+            margin += FALLBACK_MARGIN_MIB
     raise RuntimeError(f"llama-server did not come up twice, the second time with a {margin - FALLBACK_MARGIN_MIB} "
                        f"MiB margin on the card; see {log}")
