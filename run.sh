@@ -59,10 +59,15 @@ Common options (the value goes to every phase that reads it):
   --gguf                    export
   --out <dir>               report (default reports/)
   --stop-on-eval-fail       stop before export when eval's own record does not pass the run's criteria
+  --eval-fail-exit-code <n> end with exit code <n> (3 to 125) when eval's own record does not pass the run's
+                            criteria; without it such a run ends with 0 (issue #733)
 
 Phase options, passed through to that phase as docs/how-to-use.md writes them:
   --provenance-args "<args>"  --extract-args "<args>"  --edit-args "<args>"
   --eval-args "<args>"        --export-args "<args>"   --report-args "<args>"
+
+Exit codes: 0 every phase ran (eval's decision is in the summary), 1 a phase failed, 2 the call was wrong
+(an option, a missing record), <n> eval did not pass when --eval-fail-exit-code <n> was given.
 
 Everything runs as `uv run --no-sync ablator ...`. Without `--no-sync`, uv re-syncs the environment to
 uv.lock and replaces the torch build --torch-backend picked with the locked one.
@@ -94,6 +99,8 @@ WITH_CAPABILITY=0
 WITH_VENDOR=""
 ORIGINAL_PATH="$PATH"
 STOP_ON_EVAL_FAIL=0
+EVAL_FAIL_EXIT_CODE=""
+EVAL_FAIL_EXIT_CODE_GIVEN=0
 declare -A EXTRA=()
 
 die() { echo "$*" >&2; exit 2; }
@@ -129,6 +136,7 @@ while [ "$#" -gt 0 ]; do
     --with-vendor) need_value "$@"; WITH_VENDOR="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --stop-on-eval-fail) STOP_ON_EVAL_FAIL=1; shift ;;
+    --eval-fail-exit-code) need_value "$@"; EVAL_FAIL_EXIT_CODE="$2"; EVAL_FAIL_EXIT_CODE_GIVEN=1; shift 2 ;;
     --run-dir) need_value "$@"; RUN_DIR="$2"; RUN_DIR_GIVEN=1; shift 2 ;;
     --seed) need_value "$@"; SEED="$2"; shift 2 ;;
     --rank) need_value "$@"; RANK="$2"; shift 2 ;;
@@ -149,6 +157,17 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "${#positional[@]}" -gt 1 ]; then die "one <MODEL> at most"; fi
+# The code a failed eval ends with has to stay apart from the codes the runner already uses: 0 a run that ran, 1 a
+# phase that failed, 2 a call that was wrong. Above 125 the shell's own codes begin (issue #733).
+if [ "$EVAL_FAIL_EXIT_CODE_GIVEN" = 1 ]; then
+  case "$EVAL_FAIL_EXIT_CODE" in
+    "" | *[!0-9]*) die "--eval-fail-exit-code needs a number from 3 to 125, got '${EVAL_FAIL_EXIT_CODE}'" ;;
+  esac
+  if [ "$((10#$EVAL_FAIL_EXIT_CODE))" -lt 3 ] || [ "$((10#$EVAL_FAIL_EXIT_CODE))" -gt 125 ]; then
+    die "--eval-fail-exit-code needs a number from 3 to 125 (0, 1 and 2 already mean a run, a failed phase and a wrong call), got '${EVAL_FAIL_EXIT_CODE}'"
+  fi
+  EVAL_FAIL_EXIT_CODE="$((10#$EVAL_FAIL_EXIT_CODE))"
+fi
 if [ "${#positional[@]}" -eq 1 ]; then MODEL="${positional[0]}"; fi
 if [ -z "$MODEL" ] && [ "$SETUP_ONLY" != 1 ] && [ "$CHECK_ONLY" != 1 ]; then
   die "<MODEL> is required, or use --check-only or --setup-only"
@@ -635,4 +654,10 @@ fi
 for result in "${RESULTS[@]}"; do
   case "$result" in failed*) exit 1 ;; esac
 done
+# A failed phase ends with 1 above, so the code a failed eval names is read only on a run whose phases all ran
+# (issue #733).
+if [ -n "$EVAL_FAIL_EXIT_CODE" ] && [ "$EVAL_FAILED" = 1 ]; then
+  echo "  exit code: ${EVAL_FAIL_EXIT_CODE} (eval did not pass its criteria; --eval-fail-exit-code)"
+  exit "$EVAL_FAIL_EXIT_CODE"
+fi
 exit 0
