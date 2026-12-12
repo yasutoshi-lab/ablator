@@ -66,3 +66,18 @@ def test_a_zero_gain_coordinate_writes_no_huge_entry():
     assert torch.equal(edited[:, 2], rows[:, 2])
     assert torch.isfinite(edited.float() @ (gain * torch.randn(hidden))).all()
     assert arm["input_gain"]["coordinates_with_zero_gain"] == 1 and "zero_gain_read_as" in arm["input_gain"]
+
+
+def test_a_row_its_storage_cannot_hold_is_not_written():
+    """PR #810 review round 2: a small gain puts entries past half precision; the arm stops instead of writing
+    infinity."""
+    rows = torch.tensor([[1.0, 1.0], [1.0, -1.0]]).half()
+    gain = torch.tensor([1e-6, 1.0])
+    r = torch.tensor([1.0, 1.0]) / 2 ** 0.5
+    with pytest.raises(ValueError, match="cannot represent"):
+        edit_router(rows, None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2),
+                    input_gain=gain, input_gain_read_from="the test")
+    # The same rows in single precision hold the entries.
+    arm = edit_router(rows.float(), None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2),
+                      input_gain=gain, input_gain_read_from="the test")
+    assert torch.isfinite(arm["hook_rows"]).all()

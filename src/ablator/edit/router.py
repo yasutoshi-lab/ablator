@@ -282,7 +282,17 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
-            out[j] = row - inside + factor * inside
+            written = row - inside + factor * inside
+            # The row is stored in the router's own dtype. Put back through a small gain, an entry can be past what
+            # that dtype holds (65504 in half precision), and the router would read an infinite weight: the arm stops
+            # instead of writing it (PR #810 review round 2).
+            if not bool(torch.isfinite(written.to(rows.dtype)).all()):
+                raise ValueError(
+                    f"reflect on layer {layer}, expert {j}: the row put back through the router's input gain holds "
+                    f"an entry {rows.dtype} cannot represent (largest {float(written.abs().max()):.3g}), so the row "
+                    "is not written. The gain has entries small enough that the residual-space projection needs "
+                    "weights this storage cannot hold (issue #685)")
+            out[j] = written
 
     entry["factor"] = factor
     # The rows are stored in the dtype the module carries. The hook reads the numbers as lists, so it has to put
