@@ -8373,6 +8373,18 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses
         # the number the flag named, and names that no trial produced it (issue #124).
         train_batch = int(args.batch_size) if str(args.batch_size).isdigit() else 8
+        # The labels end on the token the model ends a turn with. A config that names several ends the template does
+        # not settle is not read as the document EOS: the adapter would learn to stop where the model does not end
+        # a turn (issue #719).
+        from .evaluate.paired import TURN_END_NOT_SETTLED, response_terminator
+
+        terminator, terminator_source = response_terminator(tokenizer, edited)
+        if terminator is None and terminator_source.startswith(TURN_END_NOT_SETTLED):
+            reason = f"{terminator_source}; heal labels each target with the end of a turn (issue #719)"
+            print(f"REFUSED: {reason}", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+                                      error=reason, mixing=mixing, policy=policy, trained=False)
+            return 1
         trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
                                       batch_size=train_batch, seed=args.seed,
                                       out_dir=run_dir / "heal" / "adapter")

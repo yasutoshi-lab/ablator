@@ -24,7 +24,7 @@ from typing import Any
 from .provenance import real_device
 from .evaluate.decode import generated_part
 from .evaluate.degenerate import is_degenerate
-from .evaluate.paired import PairedResult, response_terminator
+from .evaluate.paired import TURN_END_NOT_SETTLED, PairedResult, response_terminator
 from .evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
 
 TFD_THRESHOLD = 2.0
@@ -524,6 +524,11 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     torch.manual_seed(seed)
     rng = _random.Random(seed)
     terminator, terminator_source = response_terminator(tokenizer, model)
+    # A list of ends the template does not settle is not read as the document EOS, whoever calls this (issue #719,
+    # PR #792 review round 1).
+    if terminator is None and terminator_source.startswith(TURN_END_NOT_SETTLED):
+        raise ValueError(f"{terminator_source}; the labels end on the end of a turn, so nothing is trained "
+                         "(issue #719)")
     adapter = peft.LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj", "v_proj"],
                               bias="none", task_type="CAUSAL_LM")
     model = peft.get_peft_model(model, adapter)
