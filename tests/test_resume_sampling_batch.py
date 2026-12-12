@@ -34,7 +34,18 @@ def test_a_record_drawn_at_another_size_is_reused_and_named(tiny_model_and_token
     assert "sampling" in event["resumed_sections"]
     named = event["resumed_sampling_batch"]
     assert named["record"] == 7 and isinstance(named["this_call"], int) and named["this_call"] != 7
-    assert "a known difference" in named["read_as"]
+    # Two held-out items fit in one batch at either size, so the batches and the draws are the same (PR #800 review
+    # round 4); a record drawn in batches of one is drawn in other batches.
+    resolved = named["this_call"]
+    if resolved >= 2:
+        assert "each holds all the items in one batch" in named["read_as"]
+    # A size that splits the two items into batches of one, on either side, is drawn in other batches.
+    other = 2 if resolved == 1 else 1
+    _record_batch(run_dir, other)
+    (run_dir / "eval" / "refusal.json").unlink()
+    assert cli.main(["eval", *common, "--batch-size", "auto", "--resume"]) == 0
+    named = _last_eval(run_dir)["resumed_sampling_batch"]
+    assert named["record"] == other and named["this_call"] == resolved and "a known difference" in named["read_as"]
 
 
 def test_a_size_named_as_a_number_that_differs_is_not_reused(tiny_model_and_tokenizer, mini_data, tmp_path):

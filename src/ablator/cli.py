@@ -6907,8 +6907,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         "ones it would make is not known (issue #727)" if this_size is None else
                         "the same size, so the draws are the ones this call would make" if kept_size ==
                         this_size else
-                        "a known difference: the batch size differs, so the draws are not the ones this call would "
-                        "make from the same seed; they are draws from the same distribution (issue #727)")}
+                        # Both sizes hold every item in one batch, so the batches are the same and so are the draws
+                        # (PR #800 review round 4).
+                        "the sizes differ, but each holds all the items in one batch, so the batches and the draws "
+                        "are the ones this call would make" if isinstance(sampling_kept.get("n_items"), int)
+                        and isinstance(kept_size, int) and sampling_kept["n_items"] <= min(kept_size, this_size) else
+                        "a known difference: the batch size differs and so do the batches the items were drawn in, "
+                        "so the draws are not the ones this call would make from the same seed; they are draws from "
+                        "the same distribution (issue #727)")}
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
