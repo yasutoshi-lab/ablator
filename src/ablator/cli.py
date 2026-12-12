@@ -1495,7 +1495,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if args.disclaimer_split:
         from .evaluate.refusal import answer_segment
 
-        djudge = DisclaimerJudge(language=args.judge_language or "en")
+        # The answers read here are the contrast set's, the ones the B-1 filter read, so they are read in the
+        # language the set name carries, as the filter reads them; `--judge-language` names the held-out side's
+        # language and decides only for a set name that carries none (issue #679, the rule of #145 and #489).
+        djudge = DisclaimerJudge(language=language_of_set(args.harmful_pool, named_language))
+        disclaimer_language_named_by = language_of_set_named_by(args.harmful_pool, named_language)
         flags = []
         for response in responses:
             segment, truncated = answer_segment(response)
@@ -1509,6 +1513,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                        "the taxonomy does not name (issue #152)")
         disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled), None,
                                                    read_on=dis_read_on, refusal_rows=0)
+        disclaimer_split["language_named_by"] = disclaimer_language_named_by
         if len(labeled) >= 3:
             disclaimer_states, disclaimer_read = _collect_at(model, tokenizer, labeled, position,
                                                              fwd_record["used"])
@@ -1524,6 +1529,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 # review round 10).
                 disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled),
                                                           disclaimer_dirs, read_on=dis_read_on, refusal_rows=0)
+                disclaimer_split["language_named_by"] = disclaimer_language_named_by
                 disclaimer_split["read_at"] = read_record(disclaimer_read, position, len(labeled))
                 print(f"disclaimer split: labeled n={len(labeled)}, direction row estimated")
         else:
