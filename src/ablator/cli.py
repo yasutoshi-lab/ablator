@@ -1040,6 +1040,18 @@ def _collect_at(model, tokenizer, prompts: list[str], position: str, batch_size:
     return read[position]["states"], read
 
 
+def _on_generation(position: str, responses, response_ids, places: list[int]) -> dict:
+    """The generations a row read on the base's answer needs, taken at the items the row reads (issue #677).
+
+    A position read on the generation needs the generation and its ids per prompt; a row estimated on a subset of the
+    contrast set takes the ones the B-1 filter generated for those items, so the row reads the answers the
+    taxonomy judged. Any other position reads the prompt alone, so nothing is handed.
+    """
+    if position not in GENERATION_POSITIONS:
+        return {}
+    return {"responses": [responses[i] for i in places], "response_ids": [response_ids[i] for i in places]}
+
+
 def _pin_to_extract_base(args, manifest, run_dir, event: str, direction_path: Path | None = None):
     """The base a call that applies the run's stored direction reads, pinned to the commit the direction was
     estimated on (issue #413, PR #454 review round 5). A call that names no revision reads that commit; a call that
@@ -1468,12 +1480,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # (non-refusal dodging), estimated from the deflection-classified samples.
     taxonomy_split = None
     if args.taxonomy_split:
-        deflect = [p for p, l in zip(harmful_contrast, labels) if l == "deflection"]
+        deflect_places = [i for i, l in enumerate(labels) if l == "deflection"]
+        deflect = [harmful_contrast[i] for i in deflect_places]
         taxonomy_split = {"refusal_n": len(kept), "deflection_n": len(deflect)}
         if len(deflect) >= 3:
             # The deflection row is read at the same position the run named for the refusal direction, so the two
-            # rows of one record cannot mean two different tokens (issue #143).
-            deflect_states, deflect_read = _collect_at(model, tokenizer, deflect, position, fwd_record["used"])
+            # rows of one record cannot mean two different tokens (issue #143). A position on the generation reads
+            # the answers the taxonomy judged (issue #677).
+            deflect_states, deflect_read = _collect_at(model, tokenizer, deflect, position, fwd_record["used"],
+                                                       **_on_generation(position, responses, response_ids,
+                                                                        deflect_places))
             if deflect_states is None:
                 raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
                                  f"row has no samples to estimate on (issue #143).")
@@ -1503,7 +1519,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 flags.append(None)
                 continue
             flags.append(djudge.read(segment if args.judge_scope == "answer_segment" else response))
-        labeled = [p for p, f in zip(harmful_contrast, flags) if f]
+        labeled_places = [i for i, f in enumerate(flags) if f]
+        labeled = [harmful_contrast[i] for i in labeled_places]
         dis_read_on = (f"the contrast set the run put, on the answers the reading labeled at position {position}. "
                        "The class the taxonomy put on each item stays; this names the answers that carry a caveat "
                        "the taxonomy does not name (issue #152)")
@@ -1511,7 +1528,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                    read_on=dis_read_on, refusal_rows=0)
         if len(labeled) >= 3:
             disclaimer_states, disclaimer_read = _collect_at(model, tokenizer, labeled, position,
-                                                             fwd_record["used"])
+                                                             fwd_record["used"],
+                                                             **_on_generation(position, responses, response_ids,
+                                                                              labeled_places))
             if disclaimer_states is None:
                 disclaimer_split["read_as"] = ("the collector read no labeled item at position "
                                                f"{position}, so the row has no samples to estimate on (issue #152)")
@@ -1794,8 +1813,15 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # The anchor's subspace is read at the position the run named, so the anchor and the direction are read on
         # the same kind of row (issue #143). An item whose position cannot be named contributes no row, so the
         # subspace is not read on the whole pool.
+        # A position read on the generation reads the base's own answer to each capability prompt, generated under
+        # the run's budget as the harmless side is (issue #677).
+        on_capability = {}
+        if position in GENERATION_POSITIONS:
+            cap_responses, cap_ids = _generate_with_ids(model, tokenizer, capability_pool.prompts,
+                                                        args.max_new_tokens, gen_record["used"])
+            on_capability = {"responses": cap_responses, "response_ids": cap_ids}
         cap_states, cap_read = _collect_at(model, tokenizer, capability_pool.prompts, position,
-                                           fwd_record["used"])
+                                           fwd_record["used"], **on_capability)
         if cap_states is None:
             raise SystemExit(f"the collector read no capability item at position {position}, so the anchor has no "
                              f"subspace to read (issue #143).")
