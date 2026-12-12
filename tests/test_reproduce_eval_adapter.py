@@ -56,8 +56,12 @@ def test_an_eval_that_read_an_adapter_is_not_replayed_where_an_artifact_would_be
     original = tmp_path / "original"
     manifest = manifest_mod.init_manifest(original, model="test-model", config="test-config", seed=7,
                                           environment={"torch": "test-named"})
+    # An eval event that puts the flags its call parsed, so the step is not stopped for want of them (issue #684).
+    from ablator.cli import build_parser
+    flags = r.call_flags(build_parser().parse_args(["eval", "--model", "test-model", "--run-dir", "x",
+                                                    "--adapter", "/runs/x/adapter"]))
     manifest_mod.append_event(original, manifest, "eval", weights_source="adapter", adapter=READING,
-                              adapter_path="/runs/x/adapter")
+                              adapter_path="/runs/x/adapter", call_flags=flags)
     monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
     second = tmp_path / "second"
     ran: list[str] = []

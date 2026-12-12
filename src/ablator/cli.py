@@ -4920,6 +4920,9 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
+    # The flags as the call gave them, before the budget and the other values the call resolves are put in their
+    # place: a budget the call did not name is not put back as one it named (PR #756 review round 1).
+    parsed_flags = reproduce_mod.call_flags(args)
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     # The held-out rate is judged under the budget the run's extract judged its filter under, unless the call names
@@ -6554,6 +6557,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        # The flags the call parsed, under their own names, as extract and edit put theirs: the sets, the backend
+        # and the paired audit's counts are put nowhere else, so a reproduction read the parser's defaults for them
+        # (issue #684).
+        call_flags=parsed_flags,
         # The size each kind was read on, and the reading that decided it (issue #124). The field is a condition:
         # a batch size moves padding and the kernel the run selects, so a size the flag named and a size the search
         # measured are not one measurement read twice.

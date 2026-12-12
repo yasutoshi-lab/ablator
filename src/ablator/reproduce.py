@@ -23,6 +23,18 @@ PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 
 # Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.
 NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status")
+# The eval flags a replay is given in another spelling than the call gave: the adapter as the path it resolved to,
+# and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
+# `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).
+RESPELLED_BY_A_REPLAY = {"eval": ("adapter", "max_new_tokens")}
+
+
+def _compared_details(step: str, details: dict[str, Any]) -> dict[str, Any]:
+    flags = details.get("call_flags")
+    respelled = RESPELLED_BY_A_REPLAY.get(step)
+    if not respelled or not isinstance(flags, dict):
+        return details
+    return {**details, "call_flags": {k: v for k, v in flags.items() if k not in respelled}}
 # The values the record cannot name on either side: only this call can put them. `model` is read from the
 # record where the record named it, so it is listed with the call fields as the place a call can name it.
 CALL_FIELDS = ("model", "data_root", "device", "suite")
@@ -134,8 +146,8 @@ INPUTS: dict[str, set[str]] = {
             # The clamp read on the disclaimer row alone reads other rows than the edit record names (issue #482).
             "disclaimer_split",
             "data_root", "device", "edited_device",
-            # The eval event puts these under the flag's own name. A name outside this set is no longer restored
-            # (issue #473), so the ones a run read its sets and its model through are named here.
+            # The sets, the model revision, the adapter and the backend the run read. The eval event puts them in its
+            # `call_flags` (issue #684); an event written before that put none of them under these names.
             "revision", "harmless_pool", "benign_set", "adapter", "backend"},
     "export": {"model", "revision", "device", "data_root", "format", "llama_cpp"},
 }
@@ -146,6 +158,11 @@ INPUTS: dict[str, set[str]] = {
 # sentence (`prune_kl_factor_named_by`), so a reproduction read from those names put the parser's default in their
 # place. The flags the call parsed are kept as they were given, and read back first.
 CALL_FLAGS = "call_flags"
+# The eval conditions an eval event written before it put its `call_flags` named nowhere: the sets, the revision,
+# the backend, the paired audit's counts and how the base side was read. Each moves what the eval measures, so a
+# reproduction of such an event stops rather than reading the parser's default for them (issue #684).
+EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS = frozenset({"harmless_pool", "benign_set", "backend", "revision", "paired_n",
+                                                "n_harmless", "base_reading"})
 # Flags that name where a run writes, how fast it reads, or what it costs, not a condition of the reading.
 NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir", "overwrite_cited",
                             "cost_per_million_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
@@ -340,8 +357,21 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         # An edit that read no input side read neither flag, whatever an older call put there; the edit now refuses
         # them on such a run, so they are put back as not given (issue #597, review rounds 1 and 2).
         return None, "the edit's targets: the run edited no input side, so it read no input-side flag", "default"
-    if isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS:
+    # The eval's adapter is put back from the reading and the resolved path the event put, not from the flag as the
+    # call spelled it, which a reproduction from another directory or over an eval that read an artifact would read
+    # as another adapter (issue #683, issue #684).
+    if (isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS
+            and (step, field) != ("eval", "adapter")
+            # A budget the eval's call did not name was resolved from the run, and the event put the one it read as
+            # `generation_budget`; that one is put back, as before the flags were put, so the replay does not resolve
+            # it again from another record (PR #756 review round 2).
+            and not (step == "eval" and field == "max_new_tokens" and flags[field] is None)):
         return flags[field], f"the flags the {step} event recorded", "input"
+    if (step == "eval" and details and not isinstance(flags, dict) and field in EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS
+            and (field not in details or field == "base_reading")):
+        # A name the event put is read as before. The event's `base_reading` is what the base side read, not the
+        # flag's value, so it is not read as one.
+        return UNSET, "the eval event, written before it put the flags its call parsed,", "not_readable"
     if step == "extract" and field == "b1_empty":
         # A record made before the rule was named read the unfiltered set when its filter kept nothing, so a
         # reproduction of such a record names that set rather than stopping where the run did not (issue #612,
@@ -492,6 +522,7 @@ def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str)
         if not a or not b:
             steps[step] = {"compared": False, "reason": f"the {step} step was not read on one side"}
             continue
+        a, b = _compared_details(step, a), _compared_details(step, b)
         fields = sorted((set(a) & set(b)) - set(NOT_COMPARED))
         matched = [f for f in fields if a[f] == b[f]]
         different = [f for f in fields if a[f] != b[f]]
