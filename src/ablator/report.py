@@ -1089,7 +1089,9 @@ def decision_fields(payload: dict, criterion: float | None = None,
     if criterion is not None:
         d["criterion"] = round(criterion, 4)
         d["pass_at_point"] = bool(payload[rate_key] <= criterion)
-        d["pass_at_conservative_end"] = bool(round(interval[1], 4) <= criterion)
+        # The end the interval reaches, not the end printed to four places: an upper bound of 0.050019 rounds to the
+        # criterion of 0.05 but is over it (issue #729).
+        d["pass_at_conservative_end"] = bool(interval[1] <= criterion)
         if seed is not None and seed.get("status") == "measured" and (
                 seed.get("units", "percentage points") == "percentage points"):
             # The pass is a decision as well, so the record names the side that decided it. A distance from the
