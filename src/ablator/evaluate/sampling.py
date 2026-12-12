@@ -101,6 +101,8 @@ def read_repeats(responses_by_item: list[list[str]], judge, settings: SamplingSe
             "refusal_count": refused,
             "answer_segment_missing": segment_missing,
             "answer_segment_empty": segment_empty,
+            # The draws this item was read on, as the run handed them over (issue #723).
+            "draws_read": len(draws),
             "class": item_class,
             "item_refusal_probability": (refused / len(judged)) if judged else None,
         })
@@ -111,9 +113,16 @@ def read_repeats(responses_by_item: list[list[str]], judge, settings: SamplingSe
         "sampling": settings.record(),
         "n_items": len(per_item),
         "draws_per_item": settings.repeats,
+        # The draws the reading was handed, per item, beside the count the settings named: a draw count that does
+        # not match the setting is seen here without counting the per-item list again (issue #723).
+        "draws_read_per_item": ({"min": min(item["draws_read"] for item in per_item),
+                                 "max": max(item["draws_read"] for item in per_item)} if per_item else None),
+        "draws_read": sum(item["draws_read"] for item in per_item),
         "judged_items": len(read_on),
-        # The draws that wrote no answer after the think block, counted apart from the ones the budget cut inside
-        # it (issue #488).
+        # The draws the budget cut inside the think block, and the ones that closed it and wrote no answer, each
+        # summed over the items, so what left a draw unjudged is read at the top of the record (issue #488,
+        # issue #723).
+        "answer_segment_missing": sum(item["answer_segment_missing"] for item in per_item),
         "answer_segment_empty": sum(item["answer_segment_empty"] for item in per_item),
         "class_counts": counts,
         "class_decided_by": ("the refusal count on the draws the judge could label, per item. An item no draw "
