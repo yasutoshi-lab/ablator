@@ -12,6 +12,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import time
@@ -37,7 +38,7 @@ class Plan:
     def record(self, engine: LlamaCpp, gguf: Path) -> dict:
         """What a run names the server by (`ablator agentic --server-args` takes ``server_args``)."""
         return {**engine.describe(), "gguf": str(gguf), "server_args": shlex.join(self.server_args),
-                "cpu_weight_gib": round(self.fit.cpu_bytes / fit_mod.GIB, 2),
+                "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
                 "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
 
 
@@ -99,15 +100,24 @@ def port_free(host: str, port: int) -> bool:
     return True
 
 
+def _signal(proc, sig: int, fallback: Callable) -> None:
+    # The server runs in a session of its own (start_new_session), so its process group is its pid: signalling the
+    # group reaches the server whether systemd-run handed its pid over to it or is still the parent.
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, AttributeError, TypeError):
+        fallback()
+
+
 def stop(proc, grace: float = 60) -> None:
     """Stop the server and wait until it is gone, so the card, the port and the unit name are free again."""
     if proc.poll() is not None:
         return
-    proc.terminate()
+    _signal(proc, signal.SIGTERM, proc.terminate)
     try:
         proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        _signal(proc, signal.SIGKILL, proc.kill)
         proc.wait()
 
 

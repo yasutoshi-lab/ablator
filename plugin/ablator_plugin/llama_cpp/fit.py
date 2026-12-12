@@ -3,7 +3,9 @@
 llama.cpp's own fitting (`llama-fit-params`) decides how much of the model the card holds: it measures the model,
 the context and the compute buffers against the card's free memory and names the layers and the expert tensors
 that go to the CPU. ablator runs it with the context the run asks for, refuses a fit that shrank that context, and
-checks what the fit leaves on the CPU against the RAM the server may take, since the fit reads the card only.
+checks the host memory the placement needs against the RAM the server may take, since the fit reads the card only.
+That host memory is llama.cpp's own estimate for the fitted placement (`llama-fit-params --fit-print`): the weights,
+the context and the compute buffers it keeps on the host, so it grows with the context the run asks for.
 
 The fitted arguments are passed to the server as they are, with fitting turned off, so the server runs the
 placement the record names rather than one it fitted again at start.
@@ -21,10 +23,10 @@ from pathlib import Path
 from .engine import LlamaCpp
 
 GIB = 2**30
-# Host memory the server takes beyond the weights it keeps on the CPU: the host-side compute buffers and the
-# process itself. Measured on Qwen3.6-35B-A3B BF16 with 16 layers of experts on the CPU (8 slots of 32768 tokens):
-# the server ran under a 48 GiB cap with 24 GiB of expert weights on the CPU.
+# Host memory the server takes beyond llama.cpp's estimate of its buffers: the process itself. On Qwen3.6-35B-A3B
+# BF16 at 8 slots of 32768 tokens the estimate was 25.0 GiB, and the server ran under a 48 GiB cap.
 HOST_OVERHEAD_BYTES = 4 * GIB
+MIB = 2**20
 # The share of the RAM ceiling the server is given when no cap is named, so the OS and other work keep the rest.
 DEFAULT_RAM_SHARE = 0.8
 
@@ -35,7 +37,7 @@ class Fit:
     n_gpu_layers: int
     overrides: list[str] = field(default_factory=list)
     tensor_split: str | None = None
-    cpu_bytes: int = 0
+    host_bytes: int = 0
 
     def args(self) -> list[str]:
         out = ["-c", str(self.ctx), "-ngl", str(self.n_gpu_layers)]
@@ -69,31 +71,6 @@ def parse_fit(stdout: str) -> Fit:
             raise RuntimeError(f"llama-fit-params printed {flag}, which this reader does not know")
         i += 2
     return fit
-
-
-def cpu_bytes(gguf: Path, fit: Fit) -> int:
-    """The bytes of weights the fit leaves in host memory. Counted on the CPU: the tensors an override sends there,
-    the layers below the ones the card holds, the token embedding (llama.cpp keeps the input layer on the CPU), and
-    the other tensors outside the layers (the output layer) unless the card holds every layer and the output too.
-    Tensors the model does not use are counted as well, so the figure errs high."""
-    import gguf as gguf_py
-
-    reader = gguf_py.GGUFReader(str(gguf))
-    arch = reader.fields["general.architecture"].contents()
-    n_layer = int(reader.fields[f"{arch}.block_count"].contents())
-    on_cpu = [re.compile(o.rsplit("=", 1)[0]) for o in fit.overrides if o.rsplit("=", 1)[-1].upper() == "CPU"]
-    first_gpu_layer = max(0, n_layer - fit.n_gpu_layers)
-    output_on_gpu = fit.n_gpu_layers > n_layer
-    total = 0
-    for t in reader.tensors:
-        m = re.match(r"blk\.(\d+)\.", t.name)
-        if m is not None:
-            here = int(m.group(1)) < first_gpu_layer
-        else:
-            here = t.name.startswith("token_embd") or not output_on_gpu
-        if here or any(p.search(t.name) for p in on_cpu):
-            total += int(t.n_bytes)
-    return total
 
 
 def ram_ceiling(cgroup_root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")) -> int:
@@ -131,11 +108,36 @@ def fit(engine: LlamaCpp, gguf: Path, *, ctx_per_slot: int, slots: int, ram_budg
     if placed.ctx < ctx:
         raise RuntimeError(f"the fit shrank the context to {placed.ctx} tokens, below the {ctx} the run asks for "
                            f"({slots} x {ctx_per_slot}); ask for fewer slots or a shorter context")
-    placed.cpu_bytes = cpu_bytes(gguf, placed)
-    need = placed.cpu_bytes + HOST_OVERHEAD_BYTES
+    placed.host_bytes = host_bytes(engine, gguf, placed, slots=slots, extra=extra, run=run)
+    need = placed.host_bytes + HOST_OVERHEAD_BYTES
     if need > ram_budget:
-        raise RuntimeError(f"the fit leaves {placed.cpu_bytes / GIB:.1f} GiB of weights on the CPU; with "
-                           f"{HOST_OVERHEAD_BYTES / GIB:.0f} GiB for the server that is {need / GIB:.1f} GiB, over "
-                           f"the {ram_budget / GIB:.1f} GiB the server may take. A card with more free memory, or "
-                           "a host with more RAM, is needed for this model at this context")
+        raise RuntimeError(f"llama.cpp estimates {placed.host_bytes / GIB:.1f} GiB of host memory for this placement "
+                           f"(weights, context and compute buffers left on the host); with "
+                           f"{HOST_OVERHEAD_BYTES / GIB:.0f} GiB for the process that is {need / GIB:.1f} GiB, over "
+                           f"the {ram_budget / GIB:.1f} GiB the server may take. A card with more free memory, a "
+                           "host with more RAM, or a shorter context is needed")
     return placed
+
+
+def parse_print(stdout: str) -> dict[str, int]:
+    """The memory `llama-fit-params --fit-print` estimates, per device: ``<device> <model> <context> <compute>``
+    in MiB, summed per device and returned in bytes."""
+    out = {}
+    for line in stdout.splitlines():
+        m = re.fullmatch(r"\s*(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*", line)
+        if m:
+            out[m.group(1)] = sum(int(m.group(i)) for i in (2, 3, 4)) * MIB
+    if "Host" not in out:
+        raise RuntimeError(f"llama-fit-params --fit-print named no host memory: {stdout[-500:]!r}")
+    return out
+
+
+def host_bytes(engine: LlamaCpp, gguf: Path, placed: Fit, *, slots: int, extra: list[str] | None = None,
+               run: Callable = subprocess.run) -> int:
+    """llama.cpp's estimate of the host memory ``placed`` takes: weights, context and compute buffers."""
+    cmd = [str(engine.program("llama-fit-params")), "-m", str(gguf), "-np", str(slots), "-fa", "on",
+           *placed.args(), "-fitp", "on", *(extra or [])]
+    res = run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"llama-fit-params --fit-print failed (exit {res.returncode}): {res.stderr[-800:]}")
+    return parse_print(res.stdout)["Host"]

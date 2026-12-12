@@ -84,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         budget = _ram_budget(args)
         if args.cmd == "fit":
             placed = fit_mod.fit(engine, gguf, ctx_per_slot=args.ctx, slots=args.slots, ram_budget=budget)
-            print(json.dumps({"args": shlex.join(placed.args()), "cpu_weight_gib": round(placed.cpu_bytes / fit_mod.GIB, 2),
+            print(json.dumps({"args": shlex.join(placed.args()), "host_memory_gib": round(placed.host_bytes / fit_mod.GIB, 2),
                               "ram_budget_gib": round(budget / fit_mod.GIB, 2)}, sort_keys=True))
             return 0
         alias = args.alias or args.model or gguf.stem

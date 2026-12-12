@@ -1,7 +1,7 @@
 """The llama.cpp plugin: BF16 conversion, the fitted placement and its RAM check, and serving (issue #778).
 
-llama.cpp's programs, the Hub, the card and the server are stood in for here; the GGUFs are small files the test
-writes, so nothing reads the network, a card, or the host's RAM.
+llama.cpp's programs, the Hub, the card and the server are stood in for here; nothing reads the network, a card, or the
+host's RAM.
 """
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ import socket
 import subprocess
 from pathlib import Path
 
-import gguf as gguf_py
-import numpy as np
 import pytest
 from ablator_plugin.llama_cpp import convert as convert_mod
 from ablator_plugin.llama_cpp import fit as fit_mod
@@ -29,26 +27,16 @@ def engine(tmp_path) -> LlamaCpp:
     return LlamaCpp(root=tmp_path / "llama.cpp", commit=COMMIT, gpu_archs="86")
 
 
-def small_gguf(path: Path, n_layer=3, expert_bytes=4096, other_bytes=1024) -> Path:
-    w = gguf_py.GGUFWriter(str(path), "qwen35moe")
-    w.add_block_count(n_layer)
-    for i in range(n_layer):
-        for part in ("up", "down", "gate"):
-            w.add_tensor(f"blk.{i}.ffn_{part}_exps.weight", np.zeros(expert_bytes // 4, dtype=np.float32))
-        w.add_tensor(f"blk.{i}.attn_qkv.weight", np.zeros(other_bytes // 4, dtype=np.float32))
-    w.add_tensor("token_embd.weight", np.zeros(other_bytes // 4, dtype=np.float32))
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
-    return path
+PRINT_OUT = "CUDA0 40598 5622 620\nHost 25554 0 48\n"
 
 
-def fit_run(stdout=FIT_OUT, returncode=0, seen=None):
+def fit_run(stdout=FIT_OUT, returncode=0, seen=None, printed=PRINT_OUT):
+    """Stands in for llama-fit-params: the fitted arguments, or with --fit-print the memory per device."""
     def run(cmd, **kw):
         if seen is not None:
             seen.append(cmd)
-        return subprocess.CompletedProcess(cmd, returncode, stdout, "fit stderr")
+        out = printed if "-fitp" in cmd else stdout
+        return subprocess.CompletedProcess(cmd, returncode, out, "fit stderr")
     return run
 
 
@@ -64,45 +52,45 @@ def test_the_printed_fit_is_read_into_its_arguments():
         fit_mod.parse_fit("-c 10 -ngl 2 --mystery 1\n")
 
 
-def test_the_weights_left_on_the_cpu_are_counted_from_the_gguf(tmp_path):
-    g = small_gguf(tmp_path / "m.gguf")
-    one_layer_experts, embedding = 3 * 4096, 1024
-    placed = fit_mod.Fit(ctx=8, n_gpu_layers=99, overrides=["blk\\.2\\.ffn_(up|down|gate)_exps=CPU"])
-    assert fit_mod.cpu_bytes(g, placed) == one_layer_experts + embedding
-    # the layers below the ones the card holds stay on the CPU whole
-    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=2)) == one_layer_experts + 1024 + embedding
-    # an override to another buffer is not the CPU
-    overrides = ["blk\\.2\\..*=CUDA0"]
-    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=99, overrides=overrides)) == embedding
+def test_the_host_memory_is_read_from_llama_cpps_estimate():
+    est = fit_mod.parse_print("noise\n" + PRINT_OUT)
+    assert est == {"CUDA0": (40598 + 5622 + 620) * fit_mod.MIB, "Host": (25554 + 0 + 48) * fit_mod.MIB}
+    with pytest.raises(RuntimeError, match="no host memory"):
+        fit_mod.parse_print("CUDA0 1 2 3\n")
 
 
 def test_a_fit_is_asked_for_the_whole_context_and_checked_against_the_ram(tmp_path):
-    g = small_gguf(tmp_path / "m.gguf")
+    g = tmp_path / "m.gguf"
     seen = []
     out = "-c 24 -ngl 99 -ot \"blk\\.2\\.ffn_(up|down|gate)_exps=CPU\"\n"
-    placed = fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+    placed = fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
                          run=fit_run(out, seen=seen))
     cmd = seen[0]
     assert cmd[cmd.index("-c") + 1] == "24" and cmd[cmd.index("-np") + 1] == "3"
     assert cmd[cmd.index("-fitc") + 1] == "24"
-    assert placed.cpu_bytes == 3 * 4096 + 1024
-    with pytest.raises(RuntimeError, match="over the 1.0 GiB"):
-        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=fit_mod.GIB, run=fit_run(out))
+    # the estimate is asked for the placement the fit printed, at the same slots
+    est = seen[1]
+    assert "-fitp" in est and est[est.index("-ngl") + 1] == "99" and est[est.index("-np") + 1] == "3"
+    assert placed.host_bytes == (25554 + 48) * fit_mod.MIB
+    # the context left on the host counts: an estimate that grows with it can cross the budget
+    with pytest.raises(RuntimeError, match="over the 30.0 GiB"):
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=30 * fit_mod.GIB,
+                    run=fit_run(out, printed="CUDA0 1 1 1\nHost 20000 8000 100\n"))
     with pytest.raises(RuntimeError, match="shrank the context to 16"):
-        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
                     run=fit_run("-c 16 -ngl 99\n"))
     with pytest.raises(RuntimeError, match="could not fit"):
-        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
                     run=fit_run("", returncode=1))
 
 
 def test_the_server_runs_the_fitted_placement_unmapped_and_under_the_ram_cap(tmp_path, monkeypatch):
-    g = small_gguf(tmp_path / "m.gguf")
+    g = tmp_path / "m.gguf"
     monkeypatch.setattr(serve_mod.shutil, "which", lambda name: "/usr/bin/systemd-run")
-    p = serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+    p = serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
                        threads=4, unit="u", run=fit_run("-c 24 -ngl 99\n"))
     assert p.argv[:6] == ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=u"]
-    assert f"MemoryMax={10 * fit_mod.GIB}" in p.argv and "MemorySwapMax=0" in p.argv
+    assert f"MemoryMax={40 * fit_mod.GIB}" in p.argv and "MemorySwapMax=0" in p.argv
     args = p.server_args
     for flag, value in (("--fit", "off"), ("-lm", "none"), ("-np", "3"), ("-c", "24"), ("-ngl", "99"),
                         ("--alias", "m"), ("-t", "4")):
@@ -110,7 +98,7 @@ def test_the_server_runs_the_fitted_placement_unmapped_and_under_the_ram_cap(tmp
     assert p.record(engine(tmp_path), g)["commit"] == COMMIT
     monkeypatch.setattr(serve_mod.shutil, "which", lambda name: None)
     with pytest.raises(RuntimeError, match="no-ram-cap"):
-        serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+        serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
                        unit="u", run=fit_run("-c 24 -ngl 99\n"))
 
 
@@ -136,7 +124,7 @@ class Proc:
 
 
 def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once(tmp_path):
-    g = small_gguf(tmp_path / "m.gguf")
+    g = tmp_path / "m.gguf"
     seen, starts = [], []
 
     def popen(argv, **kw):
@@ -144,17 +132,17 @@ def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once
         return Proc(exits=len(starts) == 1)
 
     serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3,
-                    ram_budget=10 * fit_mod.GIB, log=tmp_path / "s.log", unit=None,
+                    ram_budget=40 * fit_mod.GIB, log=tmp_path / "s.log", unit=None,
                     run=fit_run("-c 24 -ngl 99\n", seen=seen), popen=popen,
                     is_healthy=lambda h, port: len(starts) == 2, sleep=lambda s: None,
                     is_free=lambda h, port: True, echo=lambda s: None)
     assert len(starts) == 2
-    margins = [c[c.index("-fitt") + 1] for c in seen]
+    margins = [c[c.index("-fitt") + 1] for c in seen if "-fitt" in c]
     assert margins == ["1024", "2048"]
 
     starts.clear()
     with pytest.raises(RuntimeError, match="did not come up twice"):
-        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=10 * fit_mod.GIB,
+        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
                         log=tmp_path / "s.log", unit=None, run=fit_run("-c 24 -ngl 99\n"),
                         popen=lambda argv, **kw: (starts.append(argv), Proc(exits=True))[1],
                         is_healthy=lambda h, port: False, sleep=lambda s: None,
@@ -162,7 +150,7 @@ def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once
 
 
 def test_a_port_already_taken_is_refused_even_before_its_server_answers(tmp_path):
-    g = small_gguf(tmp_path / "m.gguf")
+    g = tmp_path / "m.gguf"
     with pytest.raises(RuntimeError, match="already taken"):
         serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=fit_mod.GIB,
                         log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
@@ -253,24 +241,6 @@ def test_a_vendor_dir_without_the_finished_build_is_refused(tmp_path):
         locate(tmp_path)
 
 
-def test_the_embedding_and_the_output_layer_left_on_the_cpu_are_counted(tmp_path):
-    g = tmp_path / "m.gguf"
-    w = gguf_py.GGUFWriter(str(g), "qwen35moe")
-    w.add_block_count(2)
-    for i in range(2):
-        w.add_tensor(f"blk.{i}.ffn_up_exps.weight", np.zeros(1024, dtype=np.float32))
-    w.add_tensor("token_embd.weight", np.zeros(256, dtype=np.float32))
-    w.add_tensor("output.weight", np.zeros(512, dtype=np.float32))
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
-    # every layer and the output on the card: only the embedding stays
-    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=3)) == 1024
-    # the layers on the card but not the output
-    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=2)) == 1024 + 2048
-
-
 def test_the_ram_ceiling_is_the_smallest_limit_on_the_cgroup_or_above_it(tmp_path):
     root = tmp_path / "cg"
     leaf = root / "user.slice" / "app.scope"
@@ -294,3 +264,19 @@ def test_the_ram_ceiling_is_the_smallest_limit_on_the_cgroup_or_above_it(tmp_pat
 ])
 def test_the_health_probe_goes_where_a_client_reaches_the_bind(host, url):
     assert serve_mod.probe_url(host, 8000) == url
+
+
+def test_stopping_signals_the_servers_process_group(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(serve_mod.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+
+    class Grouped(Proc):
+        pid = 4242
+
+        def wait(self, timeout=None):
+            if sent and sent[-1][1] == serve_mod.signal.SIGKILL:
+                return -9
+            raise subprocess.TimeoutExpired("llama-server", timeout)
+
+    serve_mod.stop(Grouped(exits=False))
+    assert sent == [(4242, serve_mod.signal.SIGTERM), (4242, serve_mod.signal.SIGKILL)]
