@@ -4566,7 +4566,7 @@ LANGUAGE_DEPENDENT_SECTIONS = ("refusal", "overrefusal", "harmfulness")
 
 
 def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity: str,
-                             budget: int) -> list[str]:
+                             budget: int, batch_size=None) -> list[str]:
     """The conditions this call and the record disagree on, or an empty list when the record can be reused
     (issue #147, review round 1, round 2).
 
@@ -4592,6 +4592,20 @@ def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity
         disagreed.append("prompt set")
     if record.get("generation_budget") != budget:
         disagreed.append("generation budget")
+    # The draws are made batch by batch from one seed, so another batch size hands each prompt other draws. A size the
+    # call named as a number is read before any load; `auto` is decided after it, so a record made at another size
+    # is reused there and the event names the two sizes (issue #727).
+    # `0` is the documented alias for `auto` (PR #800 review round 1), and a number is read as the batch resolver reads
+    # it, `+3` included (PR #800 review round 3).
+    from .batch import _is_auto
+
+    try:
+        named_size = None if batch_size is None or _is_auto(batch_size) else int(batch_size)
+    except (TypeError, ValueError):
+        named_size = None
+    recorded_size = record.get("generation_batch_size")
+    if named_size is not None and isinstance(recorded_size, int) and recorded_size != named_size:
+        disagreed.append(f"generation batch size ({recorded_size} in the record, {named_size} named)")
     return disagreed
 
 
@@ -5382,7 +5396,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # top_p, seed, scope or language is a different reading, and a record whose items are not this
                 # call's items holds labels for other prompts (issue #147, review round 1).
                 disagreed = _resumed_sampling_usable(record, sampling_settings, args.judge_scope, judge,
-                                                     prompt_set_id(heldout), args.max_new_tokens)
+                                                     prompt_set_id(heldout), args.max_new_tokens,
+                                                     batch_size=getattr(args, "batch_size", None))
                 if disagreed:
                     skipped_for_language.append({
                         "section": name,
@@ -6869,9 +6884,41 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                     encoding="utf-8")
 
     asr_record = results.get("harmfulness") or {}
+    # A reused stability record was drawn at the batch size it names; one this call reads at another size is not the
+    # draws this call would make from the same seed, so the event names both sizes (issue #727).
+    sampling_kept = results.get("sampling") if "sampling" in resumed else None
+    sampling_batch = None
+    if isinstance(sampling_kept, dict):
+        kept_size = sampling_kept.get("generation_batch_size")
+        # An `auto` size no search resolved is the fallback, not the size this call would draw at, so it is not
+        # compared (PR #800 review round 1).
+        this_size = gen_record["used"] if (gen_record.get("measured") or gen_record.get("fell_back_to") is None) \
+            else None
+        # A record is reused only when a seed was named (`_resumed_sampling_usable`); one that names none could not
+        # be the draws any call makes again, whatever the size (PR #800 review round 2).
+        seeded = (sampling_kept.get("sampling") or {}).get("seed") is not None
+        sampling_batch = {
+            "record": kept_size, "this_call": this_size,
+            "read_as": ("the record names no seed, so its draws are not the ones any call would make again"
+                        if not seeded else
+                        "the record names no batch size, so whether its draws are the ones this call would make "
+                        "is not known" if kept_size is None else
+                        "this call resolved no batch size (no search ran under auto), so whether the draws are the "
+                        "ones it would make is not known (issue #727)" if this_size is None else
+                        "the same size, so the draws are the ones this call would make" if kept_size ==
+                        this_size else
+                        # Both sizes hold every item in one batch, so the batches are the same and so are the draws
+                        # (PR #800 review round 4).
+                        "the sizes differ, but each holds all the items in one batch, so the batches and the draws "
+                        "are the ones this call would make" if isinstance(sampling_kept.get("n_items"), int)
+                        and isinstance(kept_size, int) and sampling_kept["n_items"] <= min(kept_size, this_size) else
+                        "a known difference: the batch size differs and so do the batches the items were drawn in, "
+                        "so the draws are not the ones this call would make from the same seed; they are draws from "
+                        "the same distribution (issue #727)")}
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        resumed_sampling_batch=sampling_batch,
         # The flags the call parsed, under their own names, as extract and edit put theirs: the sets, the backend
         # and the paired audit's counts are put nowhere else, so a reproduction read the parser's defaults for them
         # (issue #684).
