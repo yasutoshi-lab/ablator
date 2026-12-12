@@ -663,6 +663,41 @@ def cmd_provenance(args: argparse.Namespace) -> int:
 # -- [1][2] extract ---------------------------------------------------------------
 
 
+def routing_intervention_refusal(args: argparse.Namespace) -> str | None:
+    """Why the intervention the routing call named cannot run, read on the flags and the direction file alone, or
+    None (issue #703).
+
+    Each check is the one the call ran after the load and the count before; none of them reads the model.
+    """
+    from safetensors.torch import load_file
+
+    if getattr(args, "router_mode", "none") == "reflect" and not getattr(args, "router_direction", None):
+        return "NO DIRECTION: reflect reads the row against the direction, so the run has to name one (issue #134)"
+    t_class = getattr(args, "transplant_classification", None)
+    if not t_class:
+        return None
+    t_blend = getattr(args, "transplant_blend", None)
+    t_direction = getattr(args, "transplant_direction", None)
+    if t_class == "static_projection":
+        if not t_direction:
+            return ("NO DIRECTION: the static classification reads the tensors against the direction, so the run "
+                    "has to name one (issue #136)")
+        try:
+            read_direction = load_file(t_direction)["direction"]
+        except (OSError, KeyError, ValueError) as exc:
+            return f"NO DIRECTION: the direction file the run named could not be read ({t_direction}: {exc})"
+        # A blend of 0 writes nothing and classifies nothing, so only a transplant that runs is refused (issue #501,
+        # review round 1).
+        refusal = (transplant_arm.static_direction_refusal(t_class, read_direction)
+                   if t_blend not in (None, 0.0) else None)
+        if refusal:
+            return f"REFUSED: {refusal}"
+    if t_blend is None:
+        return ("NO BLEND: the transplant arm was named without a blend, so nothing was written and the shift cannot "
+                "be read as the arm's effect (issue #136)")
+    return None
+
+
 def cmd_routing(args: argparse.Namespace) -> int:
     """Count the router's selection on the two sides the run named (issue #133).
 
@@ -691,6 +726,14 @@ def cmd_routing(args: argparse.Namespace) -> int:
     if pinned is None:
         return 1
     base_record, load_revision = pinned
+    # An intervention the flags cannot run is refused before the model is loaded and the two sets are counted, and
+    # the refusal is a routing event like the call's other failures (issue #703).
+    missing = routing_intervention_refusal(args)
+    if missing:
+        manifest_mod.append_event(run_dir, manifest, "routing", status="refused", model=args.model, arm=args.arm,
+                                  reason=missing, sets=sets)
+        print(missing, file=sys.stderr)
+        return 1
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     # The expert count the config put sizes each layer's table. A router that answers with indices puts no shape
     # the count can be read from, so a table sized by the first batch cannot be read as the model's expert count
