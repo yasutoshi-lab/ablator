@@ -96,3 +96,54 @@ def test_two_processes_writing_at_once_lose_no_event(tmp_path):
     assert sorted((e["event"], e["details"]["i"]) for e in events) == sorted(
         (name, i) for name in ("a", "b") for i in range(20))
     assert not [p.name for p in tmp_path.iterdir() if p.name != m.MANIFEST_NAME]
+
+
+def test_the_same_event_from_two_readers_in_the_same_second_is_kept_twice(tmp_path, monkeypatch):
+    """Each writer's events are read against its own reading, so another command's event with the same content is not
+    taken for this one (PR #748 review round 1)."""
+    m.init_manifest(tmp_path, model="x", config="c")
+    monkeypatch.setattr(m, "_now", lambda: "fixed")
+    a = m.load(tmp_path)
+    b = m.load(tmp_path)
+    m.append_event(tmp_path, a, "eval", status="ok")
+    m.append_event(tmp_path, b, "eval", status="ok")
+    assert len(m.load(tmp_path)["events"]) == 2
+
+
+def test_two_run_dirs_that_link_one_record_share_its_lock_and_its_events(tmp_path):
+    shared = tmp_path / "shared"
+    m.init_manifest(shared, model="x", config="c")
+    for name in ("one", "two"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / m.MANIFEST_NAME).symlink_to(shared / m.MANIFEST_NAME)
+    a = m.load(tmp_path / "one")
+    b = m.load(tmp_path / "two")
+    m.append_event(tmp_path / "one", a, "eval")
+    m.append_event(tmp_path / "two", b, "capability")
+    assert [e["event"] for e in m.load(shared)["events"]] == ["eval", "capability"]
+
+
+def test_a_record_this_user_may_write_but_not_read_is_still_written(tmp_path):
+    import os
+    import stat
+
+    m.init_manifest(tmp_path, model="x", config="c")
+    manifest = m.load(tmp_path)
+    target = tmp_path / m.MANIFEST_NAME
+    os.chmod(target, stat.S_IWUSR)
+    try:
+        if os.access(target, os.R_OK):
+            import pytest
+
+            pytest.skip("this user reads the file whatever its mode (root)")
+        m.append_event(tmp_path, manifest, "eval")
+    finally:
+        os.chmod(target, stat.S_IRUSR | stat.S_IWUSR)
+    assert [e["event"] for e in m.load(tmp_path)["events"]] == ["eval"]
+
+
+def test_a_loaded_manifest_dumps_as_a_mapping():
+    import yaml
+
+    loaded = m.RunManifest({"a": 1, "events": []})
+    assert yaml.safe_load(yaml.safe_dump(loaded)) == {"a": 1, "events": []}

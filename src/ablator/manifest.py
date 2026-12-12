@@ -54,7 +54,7 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
     `environment` is what the run read on. A call that names nothing here records nothing, because a run cannot
     record an environment it did not read (issue #150).
     """
-    manifest: dict[str, Any] = {
+    manifest: dict[str, Any] = RunManifest({
         "manifest_version": MANIFEST_VERSION,
         "created_at": _now(),
         "model": model,
@@ -62,27 +62,35 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
         "seed": seed,
         "environment": environment,
         "events": [],
-    }
+    })
     # A run dir is started with this record, so it replaces what the dir held rather than being folded into it.
     write(run_dir, manifest, replace=True)
     return manifest
 
 
-# The record as this process last read or wrote it, per manifest object (issue #682). A write folds in what another
-# process put on disk since then: its events are kept beside this process's, and a section only the other process
-# changed is taken from disk rather than written back as this process read it. The object is held with its reading,
-# so an id is not read for another object after the first is gone.
-_READ_AS: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+class RunManifest(dict):
+    """A manifest read from a run dir, holding the record as this process last read or wrote it (issue #682).
+
+    A write folds in what another process put on disk since then: its events are kept beside this process's, and a
+    section only the other process changed is taken from disk rather than written back as this process read it. The
+    reading lives on the manifest itself, so it goes when the caller drops the manifest (PR #748 review round 1).
+    YAML writes it as the mapping it is.
+    """
+
+    _read_as: dict[str, Any] | None = None
+
+
+yaml.SafeDumper.add_representer(RunManifest, yaml.representer.SafeRepresenter.represent_dict)
 _MISSING = object()
 
 
 def _remember(manifest: dict[str, Any]) -> None:
-    _READ_AS[id(manifest)] = (manifest, copy.deepcopy(manifest))
+    if isinstance(manifest, RunManifest):
+        manifest._read_as = copy.deepcopy(dict(manifest))
 
 
 def _reading_of(manifest: dict[str, Any]) -> dict[str, Any] | None:
-    held = _READ_AS.get(id(manifest))
-    return held[1] if held is not None and held[0] is manifest else None
+    return manifest._read_as if isinstance(manifest, RunManifest) else None
 
 
 def load(run_dir: Path) -> dict[str, Any]:
@@ -90,6 +98,7 @@ def load(run_dir: Path) -> dict[str, Any]:
     with open(path, encoding="utf-8") as f:
         manifest = yaml.safe_load(f)
     if isinstance(manifest, dict):
+        manifest = RunManifest(manifest)
         _remember(manifest)
     return manifest
 
@@ -152,14 +161,23 @@ def _fold_in_disk(target: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     try:
         with open(target, encoding="utf-8") as f:
             disk = yaml.safe_load(f)
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError):
+        # A record this user may write but not read is written as before, without the read-back (PR #748 review
+        # round 1).
         return merged
     if not isinstance(disk, dict):
         return merged
     theirs = disk.get("events") or []
-    if "events" in merged or theirs:
-        merged["events"] = list(theirs) + _events_not_in(merged.get("events") or [], theirs)
     base = _reading_of(manifest)
+    if "events" in merged or theirs:
+        mine = merged.get("events") or []
+        read = (base or {}).get("events") or []
+        # This process's events are the ones it added since it read the record, read against its own reading, so an
+        # event another command wrote with the same content in the same second is not taken for this one (PR #748
+        # review round 1). A manifest this process did not read from the record is read against the record itself.
+        new_mine = (mine[len(read):] if base is not None and mine[:len(read)] == read
+                    else _events_not_in(mine, theirs))
+        merged["events"] = list(theirs) + new_mine
     for key in [k for k in dict.fromkeys([*disk, *merged]) if k != "events"]:
         held, written = merged.get(key, _MISSING), disk.get(key, _MISSING)
         if base is None:
@@ -207,10 +225,12 @@ def write(run_dir: Path, manifest: dict[str, Any], *, replace: bool = False) -> 
     writes the manifest as handed, for a call that starts the record.
     """
     run_dir.mkdir(parents=True, exist_ok=True)
-    with _locked(run_dir):
-        target = run_dir / MANIFEST_NAME
-        if target.is_symlink():
-            target = target.resolve()
+    target = run_dir / MANIFEST_NAME
+    if target.is_symlink():
+        target = target.resolve()
+    # The lock is taken on the dir the record is in, so two run dirs that link to one record share it (PR #748 review
+    # round 1).
+    with _locked(target.parent):
         # What another process wrote since this one read the record is folded in before the text is rendered, so
         # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
         # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
