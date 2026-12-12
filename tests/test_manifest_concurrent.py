@@ -147,3 +147,42 @@ def test_a_loaded_manifest_dumps_as_a_mapping():
 
     loaded = m.RunManifest({"a": 1, "events": []})
     assert yaml.safe_load(yaml.safe_dump(loaded)) == {"a": 1, "events": []}
+
+
+def test_two_run_dirs_that_hard_link_one_record_keep_both_events(tmp_path):
+    import os
+
+    shared = tmp_path / "shared"
+    m.init_manifest(shared, model="x", config="c")
+    (tmp_path / "other").mkdir()
+    os.link(shared / m.MANIFEST_NAME, tmp_path / "other" / m.MANIFEST_NAME)
+    a = m.load(shared)
+    b = m.load(tmp_path / "other")
+    m.append_event(shared, a, "eval")
+    m.append_event(tmp_path / "other", b, "capability")
+    assert [e["event"] for e in m.load(shared)["events"]] == ["eval", "capability"]
+    assert [e["event"] for e in m.load(tmp_path / "other")["events"]] == ["eval", "capability"]
+
+
+def _append_many_through(run_dir, name, count):
+    _append_many(run_dir, name, count)
+
+
+def test_processes_writing_through_a_hard_link_and_the_record_lose_no_event(tmp_path):
+    import os
+
+    shared = tmp_path / "shared"
+    m.init_manifest(shared, model="x", config="c")
+    (tmp_path / "other").mkdir()
+    os.link(shared / m.MANIFEST_NAME, tmp_path / "other" / m.MANIFEST_NAME)
+    ctx = multiprocessing.get_context("spawn")
+    procs = [ctx.Process(target=_append_many_through, args=(d, name, 15))
+             for d, name in ((shared, "a"), (tmp_path / "other", "b"))]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+        assert p.exitcode == 0
+    events = m.load(shared)["events"]
+    assert sorted((e["event"], e["details"]["i"]) for e in events) == sorted(
+        (name, i) for name in ("a", "b") for i in range(15))

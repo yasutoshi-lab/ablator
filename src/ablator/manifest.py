@@ -104,26 +104,49 @@ def load(run_dir: Path) -> dict[str, Any]:
 
 
 @contextlib.contextmanager
-def _locked(run_dir: Path):
-    """Hold the run dir's record lock while the record is read back and replaced (issue #682).
+def _locked(target: Path):
+    """Hold the record's lock while it is read back and replaced (issue #682).
 
     Two commands on one run dir each read the record when they start and write it when they end; without the lock
-    and the read-back, the one that ends last writes the record as it read it, and the other's events are gone. The
-    lock is taken on the run dir itself, so no lock file is left beside the record; a dir that cannot be opened is
-    written as before, without the lock.
+    and the read-back, the one that ends last writes the record as it read it, and the other's events are gone.
+
+    The lock is taken on the record file itself, so every path to it shares the lock: a run dir that links the
+    record, by a symlink or a hard link, locks the same file (PR #748 review rounds 1 and 2). A write replaces the
+    file by a rename, so a writer that waited on the file the rename took away opens the record again and locks the
+    one now in place. The file is opened for reading, or for writing when this user may only write it; a record
+    not yet written, or one that cannot be opened either way, is written as before, without the lock.
     """
     try:
         import fcntl
     except ImportError:  # pragma: no cover - not a POSIX system
         yield
         return
+    while True:
+        fd = None
+        for flags in (os.O_RDONLY, os.O_WRONLY):
+            try:
+                fd = os.open(target, flags)
+                break
+            except OSError:
+                continue
+        if fd is None:
+            yield
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held, now = os.fstat(fd), None
+            try:
+                now = os.stat(target)
+            except FileNotFoundError:
+                pass
+            if now is not None and (held.st_dev, held.st_ino) == (now.st_dev, now.st_ino):
+                break
+        except BaseException:
+            os.close(fd)
+            raise
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
     try:
-        fd = os.open(run_dir, os.O_RDONLY)
-    except OSError:
-        yield
-        return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         try:
@@ -228,9 +251,8 @@ def write(run_dir: Path, manifest: dict[str, Any], *, replace: bool = False) -> 
     target = run_dir / MANIFEST_NAME
     if target.is_symlink():
         target = target.resolve()
-    # The lock is taken on the dir the record is in, so two run dirs that link to one record share it (PR #748 review
-    # round 1).
-    with _locked(target.parent):
+    # The lock is taken on the record file, so every path to it shares it (PR #748 review rounds 1 and 2).
+    with _locked(target):
         # What another process wrote since this one read the record is folded in before the text is rendered, so
         # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
         # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
