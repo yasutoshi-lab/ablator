@@ -62,3 +62,14 @@ def test_an_index_with_missing_shards_and_no_total_does_not_size_other_shards(tm
         "weight_map": {"w": "model-00001-of-00002.safetensors"}}), encoding="utf-8")
     size, how = backend.weights_bytes(directory)
     assert size != 256 * 256 * 2 and "measured" not in how
+
+
+def test_a_total_that_is_not_a_number_falls_to_the_estimate(tmp_path):
+    """PR #793 review round 3."""
+    directory = tmp_path / "h"
+    directory.mkdir()
+    (directory / "model.safetensors.index.json").write_text(json.dumps({"metadata": {"total_size": "n/a"}}),
+                                                             encoding="utf-8")
+    (directory / "config.json").write_text('{"num_hidden_layers": 3, "hidden_size": 32, "vocab_size": 128}')
+    size, how = backend.weights_bytes(directory)
+    assert size is not None and "not measured" in how

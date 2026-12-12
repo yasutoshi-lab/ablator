@@ -242,6 +242,11 @@ def _indexed_size(path: Path, index: Path, resolved_from: str) -> tuple[int | No
         return size, (f"measured from the tensor shapes the headers of the shards the index names, at bf16's 2 "
                       f"bytes, read through {resolved_from}")
     total = (named.get("metadata") or {}).get("total_size") if isinstance(named.get("metadata"), dict) else None
+    # A total that is not a whole number is not a size; the call goes on to the estimate (PR #793 review round 3).
+    try:
+        total = int(total) if total is not None and not isinstance(total, bool) else None
+    except (TypeError, ValueError):
+        total = None
     if total:
         why = ("the index names no shard" if not shards else
                "some shards the index names are not on disk" if not have_all else
