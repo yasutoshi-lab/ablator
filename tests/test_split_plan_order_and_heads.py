@@ -49,3 +49,19 @@ def test_the_head_counts_are_read_from_the_config(tmp_path):
     assert heads["num_attention_heads"] == 40 and heads["num_key_value_heads"] == 8
     (tmp_path / "config.json").write_text(json.dumps({"num_attention_heads": 12}))
     assert b.head_counts(str(tmp_path))["num_key_value_heads"] == 12
+
+
+def test_the_head_counts_are_read_under_each_family_s_key(tmp_path):
+    """PR #762 review round 1."""
+    import json
+
+    def read(config):
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        heads = b.head_counts(str(tmp_path))
+        return heads["num_attention_heads"], heads["num_key_value_heads"]
+
+    assert read({"model_type": "gpt2", "n_head": 12}) == (12, 12)
+    assert read({"model_type": "falcon", "num_attention_heads": 48, "num_kv_heads": 8,
+                 "new_decoder_architecture": True}) == (48, 8)
+    assert read({"model_type": "falcon", "num_attention_heads": 71, "multi_query": True}) == (71, 1)
+    assert read({"model_type": "mpt", "n_heads": 32}) == (32, 32)

@@ -378,6 +378,11 @@ def card_capacity(card: dict) -> int:
     return max(card["free_bytes"] - card["headroom_bytes"], 0)
 
 
+# The keys a config names its attention and KV head counts under, in the order they are read (issue #693).
+HEAD_KEYS = ("num_attention_heads", "n_head", "n_heads", "num_heads")
+KV_HEAD_KEYS = ("num_key_value_heads", "num_kv_heads", "n_head_kv", "multi_query_group_num")
+
+
 def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any]:
     """The attention and KV head counts the model's config names, read from the cache the run resolves to (issue
     #693). A tensor split has to divide them, so a split the config does not allow is not one the engine starts."""
@@ -388,15 +393,28 @@ def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any
     if not config:
         return {"num_attention_heads": None, "num_key_value_heads": None,
                 "read_from": f"no config read ({resolved_from})"}
-    found: dict[str, Any] = {}
-    for _where, block in config_blocks(config):
-        for key in ("num_attention_heads", "num_key_value_heads"):
-            value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
-            if key not in found and isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                found[key] = value
-    heads = found.get("num_attention_heads")
-    return {"num_attention_heads": heads, "num_key_value_heads": found.get("num_key_value_heads", heads),
-            "read_from": f"the config, read through {resolved_from}"}
+    def first(keys: tuple[str, ...]) -> tuple[int | None, str | None]:
+        for _where, block in config_blocks(config):
+            for key in keys:
+                value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+                if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                    return value, key
+        return None, None
+
+    def flag(key: str) -> bool:
+        return any((block.get(key) if isinstance(block, dict) else getattr(block, key, None)) is True
+                   for _where, block in config_blocks(config))
+
+    # Each family names the counts under its own key: GPT-2 and BLOOM `n_head`, MPT `n_heads`, Falcon `num_kv_heads`
+    # or `n_head_kv`, ChatGLM `multi_query_group_num`; a multi-query config holds one KV head (PR #762 review round 1).
+    heads, heads_key = first(HEAD_KEYS)
+    kv, kv_key = first(KV_HEAD_KEYS)
+    if kv is None and heads is not None and (flag("multi_query") and not flag("new_decoder_architecture")):
+        kv, kv_key = 1, "multi_query"
+    if kv is None:
+        kv, kv_key = heads, heads_key
+    return {"num_attention_heads": heads, "num_key_value_heads": kv,
+            "read_from": f"the config keys {heads_key} and {kv_key}, read through {resolved_from}"}
 
 
 def tensor_sizes_allowed(heads: dict[str, Any] | None) -> tuple[Callable[[int], bool], str]:
