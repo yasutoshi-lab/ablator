@@ -222,7 +222,7 @@ def test_the_venv_and_tokenizer_are_made_under_a_lock_the_build_shares(made, hf,
     real = fcntl.flock
 
     def flock(f, op):
-        if Path(f.name).name == ".serve-setup.lock":
+        if str(getattr(f, "name", "")).endswith(".serve-setup.lock"):
             held.append(op)
         return real(f, op)
 
