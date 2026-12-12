@@ -1377,7 +1377,7 @@ def test_an_engine_that_does_not_import_names_no_targets(monkeypatch):
     assert backend.vllm_takes_offload_params() is False
 
 
-def test_the_leading_weights_are_weighed_when_no_expert_only_trial_produces_a_rate(monkeypatch):
+def test_the_leading_weights_are_weighed_when_the_expert_only_offload_produces_no_rate(monkeypatch):
     monkeypatch.setattr(backend, "vllm_available", lambda: True)
     monkeypatch.setattr(backend, "vllm_takes_offload_params", lambda: True)
     monkeypatch.setattr(backend, "expert_bytes", lambda m, r=None: (61 * GIB, 1536 * 2**20, "named by the test"))
@@ -1400,10 +1400,15 @@ def test_the_leading_weights_are_weighed_when_no_expert_only_trial_produces_a_ra
     seen.clear()
     decision = backend.decide_backend("auto", "m", 256, lambda st: run_trial(st, works=False), snapshot=s,
                                       size=66 * GIB, trials_limit=3)
-    assert seen == [(["experts"], 1), (["experts"], 2), (["experts"], 4), (None, 1), (None, 2), (None, 4)]
-    assert decision["chosen"]["cpu_offload_params"] is None and decision["chosen"]["max_num_seqs"] == 4
-    assert decision["candidates_weighed"] == 6 and decision["candidates_failed"] == 3
+    # the first expert-only step answers, and the rest of the limit is the leading weights from the first step up
+    assert seen == [(["experts"], 1), (None, 1), (None, 2)]
+    assert decision["chosen"]["cpu_offload_params"] is None and decision["chosen"]["max_num_seqs"] == 2
+    assert decision["candidates_weighed"] == 3 and decision["candidates_failed"] == 1
     assert decision["backend"] == "vllm"
+    # one trial only: the leading weights
+    seen.clear()
+    backend.decide_backend("auto", "m", 256, run_trial, snapshot=s, size=66 * GIB, trials_limit=1)
+    assert seen == [(None, 1)]
 
 
 def test_the_pinning_copy_counts_against_the_ram():

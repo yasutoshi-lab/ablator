@@ -1572,6 +1572,31 @@ def summarize(trials: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def at_leading_weights(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The candidates again at the leading-weight offload, the offload the engine read before targets were named."""
+    return [{**c, "cpu_offload_params": None,
+             "cpu_offload_params_named_by": ("the leading weights up to the amount: the expert-only offload "
+                                             "produced no rate on the first step")} for c in candidates]
+
+
+def tune_targets(candidates: list[dict[str, Any]], limit: int, run_trial: Callable[[dict], dict]) -> dict[str, Any]:
+    """Weigh expert-only candidates within `limit` trials, falling back to the leading weights (issue #778).
+
+    The targets are a name segment, and an engine that names its experts otherwise (`text_experts`,
+    `vision_experts`) offloads none of them under it, so the expert-only trials can fail where the leading weights
+    load. The first step answers which: when it produces a rate the others are weighed expert-only, and when it
+    does not the rest of the limit is weighed at the leading weights from the first step up, so the concurrency is
+    still tuned and the run makes no more trials than it was given (review rounds 3 to 6). With one trial only,
+    that trial is the leading weights', the offload that loaded before the targets were named.
+    """
+    limit = max(limit, 0)
+    if limit <= 1:
+        return tune(at_leading_weights(candidates)[:limit], run_trial)
+    first = tune(candidates[:1], run_trial)
+    rest = candidates[1:limit] if first["chosen"] else at_leading_weights(candidates)[:limit - 1]
+    return summarize(first["trials"] + tune(rest, run_trial)["trials"])
+
+
 def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[[dict], dict],
                    snapshot: dict[str, Any] | None = None, size: int | None = None,
                    size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
@@ -1606,7 +1631,8 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         size_from = size_from or "no size named by the caller"
     experts = expert_bytes(model, revision) if vllm_takes_offload_params() else None
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
-                                 heads=head_counts(model, revision), experts=experts)[:max(trials_limit, 0)]
+                                 heads=head_counts(model, revision), experts=experts)
+    candidates = candidates if any(c.get("cpu_offload_params") for c in candidates) else candidates[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
                   f"planned on it" if logical_card is not None and not planned["gpus"] and snap.get("gpus") else
@@ -1624,16 +1650,10 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         record["card_named_by_the_flag"] = logical_card
         return record
 
-    decision = tune(candidates, weighed)
-    if not decision["chosen"] and any(c.get("cpu_offload_params") for c in candidates):
-        # The targets are a name segment, and an engine that names its experts otherwise (`text_experts`,
-        # `vision_experts`) offloads none of them under it, so every expert-only trial can fail where the leading
-        # weights load. The same steps are then weighed at the leading-weight offload, as they were before the
-        # targets were named, and the record holds both sets of trials (issue #778, review rounds 3 to 5).
-        leading = [{**c, "cpu_offload_params": None,
-                    "cpu_offload_params_named_by": ("the leading weights up to the amount: no expert-only "
-                                                    "candidate produced a rate")} for c in candidates]
-        decision = summarize(decision["trials"] + tune(leading, weighed)["trials"])
+    if any(c.get("cpu_offload_params") for c in candidates):
+        decision = tune_targets(candidates, trials_limit, weighed)
+    else:
+        decision = tune(candidates, weighed)
     decision["requested"] = requested
     decision["weight_size"] = size
     decision["weight_size_from"] = size_from
