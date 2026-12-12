@@ -35,3 +35,13 @@ def test_a_set_with_no_pair_counts_nothing():
     mixing = heal.refusal_mixing([], KeywordJudge(), scope="answer_segment")
     kept, policy = heal.apply_mixing_policy([], mixing, limit=0.1, exclude=False)
     assert kept == [] and policy["policy"] == "nothing counted" and policy["kept"] == 0
+
+
+def test_an_answer_the_judge_left_unlabelled_is_not_named_as_a_missing_segment():
+    """PR #769 review round 1."""
+    pairs = [{"prompt": "p", "target": "an answer", "input": "x"}] * 2
+    mixing = {"pairs": 2, "teacher_answers_judged": 0, "share": None, "rows_without_teacher_answer": [],
+              "answer_segment_missing": 0, "refusal_rows": []}
+    _, policy = heal.apply_mixing_policy(pairs, mixing, limit=0.1, exclude=False)
+    assert policy["policy"].startswith("stopped") and "answer segment the rule" not in policy["reason"]
+    assert "labelled none of the 2" in policy["reason"]

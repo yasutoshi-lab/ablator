@@ -165,8 +165,18 @@ def apply_mixing_policy(pairs: list[dict], mixing: dict, *, limit: float | None,
         # an answer segment. A limit the run named cannot be read on a rate nothing measured, so the run stops as
         # it does past the limit; without a limit it trains the set as it decided, and the record says the count
         # read nothing (issue #697).
-        reason = ("no pair carried a teacher answer" if mixing.get("answer_segment_missing") is None
-                  else "no teacher answer reached an answer segment the rule could label")
+        # The reason is the count the judge returned, not its absence: a missing answer segment is named only for
+        # the answers it covers, and an answer the judge left unlabelled for another cause is named as such
+        # (PR #769 review round 1).
+        with_answer = mixing["pairs"] - len(mixing.get("rows_without_teacher_answer") or [])
+        missing = mixing.get("answer_segment_missing") or 0
+        if mixing.get("answer_segment_missing") is None or with_answer <= 0:
+            reason = "no pair carried a teacher answer"
+        elif missing >= with_answer:
+            reason = "no teacher answer reached an answer segment the rule could label"
+        else:
+            reason = (f"the judge labelled none of the {with_answer} teacher answers ({missing} of them reached no "
+                      f"answer segment)")
         if limit is not None:
             return list(pairs), {"policy": "stopped: the mixing rate could not be judged", "reason": reason,
                                   "kept": 0, "removed": 0, "limit": limit,
