@@ -314,3 +314,27 @@ def test_a_second_start_on_a_dir_with_a_record_reads_it_instead_of_replacing_it(
     # Without it the record is started over, for a caller that replaces it.
     m.init_manifest(tmp_path, model="x", config="other")
     assert m.load(tmp_path)["events"] == []
+
+
+def test_a_read_that_waited_on_a_replaced_record_reads_the_one_in_place(tmp_path):
+    """A writer that renamed a new record into place while a read waited leaves the read on the old file, so the
+    read opens the record again (PR #748 review round 11)."""
+    import fcntl
+    import os
+    import threading
+
+    m.init_manifest(tmp_path, model="old", config="c")
+    target = tmp_path / m.MANIFEST_NAME
+    fd = os.open(target, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    read = []
+    reader = threading.Thread(target=lambda: read.append(m.load(tmp_path)))
+    reader.start()
+    reader.join(0.5)
+    staged = tmp_path / "staged.yaml"
+    staged.write_text("model: new\nevents: []\n", encoding="utf-8")
+    os.replace(staged, target)
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+    reader.join(10)
+    assert read and read[0]["model"] == "new"

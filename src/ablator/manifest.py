@@ -110,17 +110,24 @@ def _reading_of(manifest: dict[str, Any]) -> dict[str, Any] | None:
 
 def load(run_dir: Path) -> dict[str, Any]:
     path = run_dir / MANIFEST_NAME
-    with open(path, encoding="utf-8") as f:
-        # A record written in place (a hard-linked record, or one whose access a rename cannot carry) is truncated
-        # and written under the writer's lock, so the read takes the same lock shared and does not read it half
-        # written (PR #748 review round 8). A system with no `flock` reads as before.
-        try:
-            import fcntl
+    while True:
+        with open(path, encoding="utf-8") as f:
+            # A record written in place (a hard-linked record, or one whose access a rename cannot carry) is truncated
+            # and written under the writer's lock, so the read takes the same lock shared and does not read it half
+            # written (PR #748 review round 8). A writer that replaced the record by a rename while this read waited
+            # left this file behind, so the record now in place is opened again (PR #748 review round 11). A system
+            # with no `flock` reads as before.
+            try:
+                import fcntl
 
-            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
-        except (ImportError, OSError):
-            pass
-        manifest = yaml.safe_load(f)
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+                held, now = os.fstat(f.fileno()), os.stat(path)
+                if (held.st_dev, held.st_ino) != (now.st_dev, now.st_ino):
+                    continue
+            except (ImportError, OSError):
+                pass
+            manifest = yaml.safe_load(f)
+        break
     if isinstance(manifest, dict):
         manifest = RunManifest(manifest)
         _remember(manifest)
