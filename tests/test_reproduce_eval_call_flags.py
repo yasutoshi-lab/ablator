@@ -66,11 +66,16 @@ def test_the_flags_put_are_the_ones_the_call_gave_before_the_budget_is_resolved(
     assert taken and taken[0]["max_new_tokens"] is None
 
 
-def test_the_flags_are_not_compared_as_a_reading():
-    a = {"events": [{"event": "eval", "status": "ok", "details": {"asr": 0.1, "call_flags": {"adapter": "rel"}}}]}
-    b = {"events": [{"event": "eval", "status": "ok", "details": {"asr": 0.1, "call_flags": {"adapter": "/abs"}}}]}
-    step = r.compare(a, b, "none")["eval"]
-    assert step["different"] == [] and "call_flags" not in step["matched"]
+def test_the_flags_a_replay_respells_are_not_compared_and_the_others_are():
+    """PR #756 review rounds 1 and 3."""
+    def event(**flags):
+        return {"events": [{"event": "eval", "status": "ok", "details": {"asr": 0.1, "call_flags": flags}}]}
+
+    same = r.compare(event(adapter="rel", max_new_tokens=None, paired_n=0),
+                     event(adapter="/abs", max_new_tokens=64, paired_n=0), "none")["eval"]
+    assert same["different"] == [] and "call_flags" in same["matched"]
+    other = r.compare(event(paired_n=0), event(paired_n=20), "none")["eval"]
+    assert other["different"] == ["call_flags"]
 
 
 def test_a_budget_the_call_did_not_name_is_put_back_as_the_one_the_eval_read():

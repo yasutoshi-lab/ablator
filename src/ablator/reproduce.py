@@ -22,9 +22,19 @@ from .artifacts import expected_artifact, failed_write_after_record, hash_compar
 PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 
 # Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.
-# The flags a call parsed are what it was given, not what it read: a replay is given the path an adapter resolved
-# to and drops a flag the run did not read, so they are not compared as a reading (PR #756 review round 1).
-NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status", "call_flags")
+NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status")
+# The eval flags a replay is given in another spelling than the call gave: the adapter as the path it resolved to,
+# and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
+# `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).
+RESPELLED_BY_A_REPLAY = {"eval": ("adapter", "max_new_tokens")}
+
+
+def _compared_details(step: str, details: dict[str, Any]) -> dict[str, Any]:
+    flags = details.get("call_flags")
+    respelled = RESPELLED_BY_A_REPLAY.get(step)
+    if not respelled or not isinstance(flags, dict):
+        return details
+    return {**details, "call_flags": {k: v for k, v in flags.items() if k not in respelled}}
 # The values the record cannot name on either side: only this call can put them. `model` is read from the
 # record where the record named it, so it is listed with the call fields as the place a call can name it.
 CALL_FIELDS = ("model", "data_root", "device", "suite")
@@ -512,6 +522,7 @@ def compare(original: dict[str, Any], reproduced: dict[str, Any], severity: str)
         if not a or not b:
             steps[step] = {"compared": False, "reason": f"the {step} step was not read on one side"}
             continue
+        a, b = _compared_details(step, a), _compared_details(step, b)
         fields = sorted((set(a) & set(b)) - set(NOT_COMPARED))
         matched = [f for f in fields if a[f] == b[f]]
         different = [f for f in fields if a[f] != b[f]]
