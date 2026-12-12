@@ -270,10 +270,12 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # A factor of 1 writes the row as it is, so it needs no reading of the residual and is not refused (PR #810
         # review round 4).
         if gain is not None and singular and reflect_factor(strength)[0] != 1.0 \
-                and bool((basis.detach().to("cpu")[:, ~observed].abs() > 1e-6).any()):
+                and bool((basis.detach().to("cpu")[:, ~observed] != 0).any()):
             # The router reads nothing on a coordinate its gain zeroes, so the residual's component on a direction
             # that reaches one cannot be read from what the router sees, and no row puts the residual-space
-            # projection the arm names (PR #810 review round 3).
+            # projection the arm names (PR #810 review round 3). Any component there counts, however small: the
+            # orthogonalization keeps an exact zero a zero, and a small part is amplified by the row and the residual
+            # (PR #810 review round 7).
             raise ValueError(
                 f"reflect on layer {layer}: the direction reaches {singular} input coordinate(s) the router's gain "
                 "zeroes, so the router cannot read the residual's component on it and no row puts the residual-space "

@@ -151,3 +151,11 @@ def test_a_gain_whose_float32_reciprocal_overflows_reads_the_plain_projection():
     tiny = edit_router(rows, None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2),
                        input_gain=torch.full((2,), 1e-40, dtype=torch.float64), input_gain_read_from="the test")
     assert torch.allclose(tiny["hook_rows"], plain["hook_rows"], atol=1e-5)
+
+
+def test_a_small_component_on_a_zero_gain_coordinate_still_stops_the_arm():
+    """PR #810 review round 7."""
+    with pytest.raises(ValueError, match="zeroes"):
+        edit_router(torch.randn(2, 2), None, "reflect", 2, 1.0, direction=torch.tensor([1e-7, 1.0]), layer=0,
+                    scale_record=_scale_record(2), input_gain=torch.tensor([0.0, 1.0]),
+                    input_gain_read_from="the test")
