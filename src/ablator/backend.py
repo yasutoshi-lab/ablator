@@ -171,7 +171,10 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
     if path is None:
         return None, f"no size named ({resolved_from})"
     index = path / "model.safetensors.index.json"
-    if path.is_dir() and index.is_file():
+    # The single file is the checkpoint the loader picks when it is there, so an index beside it is not what the load
+    # reads (PR #450 review round 3, PR #793 review round 1).
+    indexed = path.is_dir() and index.is_file() and not (path / "model.safetensors").is_file()
+    if indexed:
         try:
             named = json_loads(index) or {}
         except (ValueError, OSError):
@@ -198,7 +201,9 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
         if have_all:
             return sum(f.stat().st_size for f in shards), (
                 f"measured from the files the index names on disk, as saved, read through {resolved_from}")
-    if path.is_dir():
+    # An index that named shards it could not size leaves the shards on disk unread: a set from an older save is not
+    # the files the index names (PR #793 review round 1), so the size is the config's estimate.
+    if path.is_dir() and not indexed:
         # A directory with no index (a small model, or an artifact saved as one file) still holds the weights on
         # disk, so they are read there instead of estimated from the config's shape (issue #410). Only the names
         # transformers writes for the base checkpoint are read: an adapter or another file beside it is not the

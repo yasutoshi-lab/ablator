@@ -39,3 +39,21 @@ def test_an_index_whose_shards_are_not_all_on_disk_falls_back_to_its_total(tmp_p
     (tmp_path / "d" / "model-00001-of-00001.safetensors").unlink()
     size, how = backend.weights_bytes(tmp_path / "d")
     assert size == 256 * 256 * 4 and "not on disk" in how
+
+
+def test_a_single_file_beside_an_index_is_what_is_sized(tmp_path):
+    """PR #793 review round 1: the loader reads the single file when it is there."""
+    _save(tmp_path / "e", True)
+    save_file({"w": torch.zeros(128, 128, dtype=torch.float32)}, str(tmp_path / "e" / "model.safetensors"))
+    size, _ = backend.weights_bytes(tmp_path / "e")
+    assert size == 128 * 128 * 2
+
+
+def test_an_index_with_missing_shards_and_no_total_does_not_size_other_shards(tmp_path):
+    """PR #793 review round 1: shards an older save left are not the files the index names."""
+    directory = tmp_path / "f"
+    _save(directory, False)
+    (directory / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"w": "model-00001-of-00002.safetensors"}}), encoding="utf-8")
+    size, how = backend.weights_bytes(directory)
+    assert size != 256 * 256 * 2 and "measured" not in how
