@@ -576,7 +576,9 @@ def run_agentic(
                 # run never used (issue #91).
                 cmd += ["--skip-model-parsing-and-provider-mapping"]
         if n_attempts is not None:
-            cmd += ["--n-attempts", str(n_attempts)]
+            # The long flag was renamed from --n-attempts to --n-samples in harbor 0.28; `-k` is the short flag for it
+            # under both names, so the trial count reaches either version (issue #749).
+            cmd += ["-k", str(n_attempts)]
         if n_concurrent is not None:
             cmd += ["--n-concurrent", str(n_concurrent)]
         for key, value in sorted((agent_kwargs or {}).items()):
@@ -1591,7 +1593,8 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
             "agent": names[0] if len(names) == 1 else (names or None),
             "agent_version": versions[0] if len(versions) == 1 else (versions or None),
             "environment": environment.get("type"),
-            "n_attempts": config.get("n_attempts"),
+            # harbor 0.28 writes the trial count as `n_samples`; earlier versions wrote `n_attempts` (issue #749).
+            "n_attempts": config.get("n_samples", config.get("n_attempts")),
             "dataset": dataset.get("name"),
             "dataset_ref": dataset.get("ref")}
 
