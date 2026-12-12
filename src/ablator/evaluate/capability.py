@@ -1380,6 +1380,52 @@ def harbor_result(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
     return _read_json(harbor_job_dir(arm_dir) / "result.json")
 
 
+def harbor_trials(arm_dir: Path, benchmark: str = "terminal_bench") -> list[dict]:
+    """Every trial record the job holds, one per trial (issue #751).
+
+    harbor writes each trial's result to `<job>/<trial>/result.json` and leaves `trial_results` out of the job's own
+    `result.json` (`_write_job_result(exclude_trial_results=True)`, in every version read from 0.20.0 to 0.28.0).
+    The trial files are read first; a job result that does carry the list adds the trials no file names. A trial is
+    read once, by its name.
+    """
+    return _harbor_trials_with_source(arm_dir, benchmark)[0]
+
+
+def _harbor_trials_with_source(arm_dir: Path, benchmark: str = "terminal_bench") -> tuple[list[dict], bool]:
+    """The trials, and whether any was read from a trial's own file rather than the job's result (issue #751)."""
+    job = harbor_job_dir(arm_dir)
+    found: dict[str, dict] = {}
+    if job.is_dir():
+        for child in sorted(job.iterdir()):
+            path = child / "result.json"
+            if child.is_dir() and path.is_file():
+                record = _read_json(path)
+                name = str(record.get("trial_name") or "")
+                if name and record.get("task_name"):
+                    found.setdefault(name, record)
+    # The trials the job's own result names; any other trial was read from its own file (review round 3: the set is
+    # built once, not once per trial).
+    in_result: set[str] = set()
+    for trial in harbor_result(arm_dir, benchmark).get("trial_results") or []:
+        if isinstance(trial, dict):
+            name = str(trial.get("trial_name") or "")
+            if name:
+                in_result.add(name)
+                found.setdefault(name, trial)
+    from_files = any(name not in in_result for name in found)
+
+    return sorted(found.values(), key=lambda trial: (str(trial.get("started_at") or ""),
+                                                      str(trial.get("trial_name") or ""))), from_files
+
+
+def harbor_trial_count(arm_dir: Path, benchmark: str = "terminal_bench") -> int | None:
+    """The number of trials the harness's own job result says the job ran, or None when it names none (issue
+    #751)."""
+    result = harbor_result(arm_dir, benchmark)
+    count = result.get("n_total_trials")
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+
 def trial_status(trial: dict) -> str:
     """What a trial record can say about the work the agent did inside its environment (issue #91).
 
@@ -1406,9 +1452,21 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     is the share of the trials this run could read. A trial whose reward is not valid is named with its status
     and stays out of the paired sample (docs/evaluation.md 7-A-5, issue #8).
     """
-    result = harbor_result(arm_dir, benchmark)
+    # The harness counts the trials it ran. A read that found fewer would take a share of the job for all of it, in
+    # the record and in every comparison read on it later, so every reader stops here instead (issue #751, review
+    # round 1).
+    trials, from_files = _harbor_trials_with_source(arm_dir, benchmark)
+    ran = harbor_trial_count(arm_dir, benchmark)
+    # Trials read from their own files are a complete job only against the count the job's result names. A job
+    # whose result is missing or unreadable cannot be shown complete, so it is not read either (review round 2).
+    if from_files and ran is None:
+        raise RuntimeError(f"{harbor_job_dir(arm_dir)} holds trial results but no job result naming how many "
+                           "trials ran, so the job cannot be shown complete and is not read (issue #751)")
+    if ran is not None and ran != len(trials):
+        raise RuntimeError(f"harbor names {ran} trials for the job and {len(trials)} could be found in "
+                           f"{harbor_job_dir(arm_dir)}, so the job is not read (issue #751)")
     out: dict[str, dict] = {}
-    for trial in result.get("trial_results") or []:
+    for trial in trials:
         task = str(trial.get("task_name") or "")
         if not task:
             continue
@@ -1573,7 +1631,7 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
     datasets = [item for item in (config.get("datasets") or []) if isinstance(item, dict)]
     dataset = datasets[0] if len(datasets) == 1 else {}
     versions = sorted({str((trial.get("agent_info") or {}).get("version") or "")
-                       for trial in (harbor_result(arm_dir, benchmark).get("trial_results") or [])} - {""})
+                       for trial in harbor_trials(arm_dir, benchmark)} - {""})
     return {"model": agent.get("model_name"),
             "model_backend": agent.get("model_api_format"),
             "model_loading": None,
