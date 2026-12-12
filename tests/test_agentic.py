@@ -177,6 +177,13 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     started[4242] = 900
     assert main([*base, "--server-record", str(rec)]) == 1
     started[4242] = 777
+    # a record whose start the launcher could not read names no process that can be checked
+    data = json.loads(rec.read_text())
+    rec.write_text(json.dumps({**data, "process": {"pid": 4242, "start_ticks": None}}))
+    started[4242] = None
+    assert main([*base, "--server-record", str(rec)]) == 1
+    rec.write_text(json.dumps(data))
+    started[4242] = 777
     # a server that took the port after the recorded one, or nothing answering, is not the recorded server
     live.update(model_path="/g/other.gguf")
     assert main([*base, "--server-record", str(rec)]) == 1

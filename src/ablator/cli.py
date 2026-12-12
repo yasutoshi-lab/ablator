@@ -8036,7 +8036,9 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         # the endpoint has to be the one the record names: llama-server reports the file it read and its alias on
         # /props (review round 4).
         process = data.get("process") if isinstance(data.get("process"), dict) else {}
-        if not process.get("pid") or process_started_at(process["pid"]) != process.get("start_ticks"):
+        started = process_started_at(process["pid"]) if process.get("pid") else None
+        # a start the launcher could not read names no process, and a missing process matches nothing (round 7)
+        if process.get("start_ticks") is None or started is None or started != process["start_ticks"]:
             raise ValueError(f"the server process {path} names (pid {process.get('pid')}) is not running, so the "
                              f"server at {endpoint} is not the one it names")
         props = live_server_props(endpoint)

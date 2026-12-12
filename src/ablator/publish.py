@@ -868,8 +868,9 @@ def server_settings(details: dict) -> list[str]:
         source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
         converter = source.get("converter") if isinstance(source.get("converter"), dict) else {}
         # the build that converted the file is part of what the server read, as the build that serves it is
-        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}, outtype={source.get('outtype')}, "
-                    f"converter={converter.get('engine')}@{converter.get('commit')}")
+        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}/{engine.get('gpu_archs')}, "
+                    f"outtype={source.get('outtype')}, "
+                    f"converter={converter.get('engine')}@{converter.get('commit')}/{converter.get('gpu_archs')}")
     return kept
 
 

@@ -34,6 +34,8 @@ def test_the_weight_flags_differ_by_design_and_the_engine_is_compared():
                        {**ENGINE, "source": {**ENGINE["source"], "converter": {"engine": "llama.cpp",
                                                                                "commit": "e" * 40}}})
     assert publish.server_settings(base) != publish.server_settings(reconverted)
+    other_cards = side(["-m", "/g/edited.gguf", "-c", "8"], {**ENGINE, "gpu_archs": "89"})
+    assert publish.server_settings(base) != publish.server_settings(other_cards)
     # a server with no engine record reads as before: only the commit is left out, and a file or an alias the
     # record cannot check stays a setting the sides are compared on
     assert publish.server_settings(side(["--revision", "a" * 40, "--max-model-len", "8"])) == ["--max-model-len", "8"]
