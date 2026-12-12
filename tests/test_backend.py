@@ -1383,15 +1383,17 @@ def test_the_expert_only_candidates_are_weighed_beside_one_at_the_leading_weight
                                        experts=(61 * GIB, 1536 * 2**20, "named by the test"))
     assert len(targeted) == len(backend.CONCURRENCY_STEPS)
     kept = backend.with_leading_fallback(targeted, 6)
-    # five expert-only steps, then the largest of them again at the leading weights
+    # five expert-only steps, then the lowest concurrency again at the leading weights
     assert len(kept) == 6 and [c["cpu_offload_params"] for c in kept] == [["experts"]] * 5 + [None]
-    assert kept[-1]["max_num_seqs"] == kept[-2]["max_num_seqs"]
+    assert kept[-1]["max_num_seqs"] == min(backend.CONCURRENCY_STEPS)
     assert "weighed beside" in kept[-1]["cpu_offload_params_named_by"]
     # fewer candidates than the limit: all of them, and the fallback after
     short = backend.with_leading_fallback(targeted[:2], 6)
     assert [c["cpu_offload_params"] for c in short] == [["experts"], ["experts"], None]
-    # one trial only, or nothing targeted: as they were
-    assert backend.with_leading_fallback(targeted, 1) == targeted[:1]
+    # one trial only: the leading weights, which loaded before the targets were named
+    only = backend.with_leading_fallback(targeted, 1)
+    assert len(only) == 1 and only[0]["cpu_offload_params"] is None and only[0]["max_num_seqs"] == 1
+    # nothing targeted: as they were
     plain = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS)
     assert backend.with_leading_fallback(plain, 6) == plain[:6]
 

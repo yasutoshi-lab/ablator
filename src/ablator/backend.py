@@ -1543,19 +1543,19 @@ def with_leading_fallback(candidates: list[dict[str, Any]], limit: int) -> list[
     The targets are a name segment, and an architecture whose engine names its experts otherwise (`text_experts`,
     `vision_experts`) matches none of them, so every expert-only trial would fail where the leading weights load.
     The tuner adopts the fastest measured, so a fallback that loads is adopted only when it is faster or the
-    expert-only trials failed. It is the largest concurrency weighed, so a fallback adopted is not the slowest step.
+    expert-only trials failed. It is the lowest concurrency, the setting the leading-weight offload loaded at
+    before the targets were named, so it answers whether that offload loads at all; with one trial only, it is the
+    one weighed (review round 4).
     """
     kept = candidates[:max(limit, 0)]
     if not any(c.get("cpu_offload_params") for c in kept):
         return kept
     head = candidates if len(candidates) < limit else candidates[:limit - 1]
-    if not head:
-        return kept  # one trial only: no room beside it
-    fallback = {**head[-1], "cpu_offload_params": None,
+    fallback = {**candidates[0], "cpu_offload_params": None,
                 "cpu_offload_params_named_by": ("the leading weights up to the amount, weighed beside the "
                                                 "expert-only candidates: an engine that names its experts "
                                                 "otherwise offloads none of them under that segment")}
-    return head + [fallback]
+    return head + [fallback]  # one trial only: head is empty and the fallback is the trial
 
 
 def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:
