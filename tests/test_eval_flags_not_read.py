@@ -49,3 +49,15 @@ def test_the_event_names_an_unread_flag_apart(tiny_model_and_tokenizer, tmp_path
     assert event["flags_not_read"] == {"sampling_temperature": 0.7}
     # The flags kept for a reproduction do not restore it as a condition (PR #784 review round 2).
     assert event["call_flags"]["sampling_temperature"] is None
+
+
+def test_a_replay_is_not_read_as_differing_on_the_flags_the_original_did_not_read():
+    """PR #784 review round 3: the replay names no unread flag, and the comparison does not count that."""
+    from ablator.reproduce import compare
+
+    def manifest(unread):
+        return {"events": [{"event": "eval", "status": "ok",
+                            "details": {"refusal_rate": 0.1, "flags_not_read": unread}}]}
+
+    eval_step = compare(manifest({"sampling_temperature": 0.7}), manifest(None), "judged")["eval"]
+    assert eval_step["compared"] and eval_step["different"] == []
