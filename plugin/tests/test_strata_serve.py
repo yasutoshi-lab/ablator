@@ -78,7 +78,8 @@ class FakeServer:
     def poll(self):
         self.ready_after -= 1
         if self.ready_after <= 0 and self.code is None:
-            self.ready.write_text(json.dumps({"pid": self.ready_pid, "model_state": self.state}))
+            self.ready.write_text(json.dumps({"pid": self.ready_pid, "model_state": self.state,
+                                                     "instance_id": "inst-1"}))
         return self.code
 
     def wait(self, timeout=None):
@@ -121,6 +122,7 @@ def test_serve_makes_its_python_and_tokenizer_once_and_records_the_server_it_sta
     rec = plan.record(made, gguf, proc.pid)
     assert rec["engine"] == "strata" and rec["commit"] == COMMIT and rec["patches"] == "sha256:p"
     assert rec["process"] == {"pid": 4321, "start_ticks": 99} and rec["tokenizer"] == serve_mod.tokenizer_digest(hf)
+    assert rec["instance_id"] == "inst-1"
     assert rec["server_args"] == "--alias base --host 127.0.0.1 --port 8031 --ctx 8192 --parallel 2"
     assert rec["source"] is None   # a GGUF with no sidecar names no checkpoint
 
@@ -146,6 +148,24 @@ def test_serve_makes_its_python_and_tokenizer_once_and_records_the_server_it_sta
                     port=8031, unit=None, run=fake_run(seen), popen=popen, sleep=lambda s: None,
                     is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
     assert len(seen) == 1 and seen[0][1] == "-c"
+    # tokenizer_config.json (read by the conversion for the EOS token) is part of what a conversion is made from
+    seen.clear()
+    (hf / "tokenizer_config.json").write_text('{"eos_token": "<|im_end|>"}')
+    serve_mod.serve(made, gguf, hf, alias="base", ctx=8192, slots=1, ram_budget=None, log=tmp_path / "log",
+                    port=8031, unit=None, run=fake_run(seen), popen=popen, sleep=lambda s: None,
+                    is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert len(seen) == 1 and seen[0][1] == "-c"
+    # a GGUF written while the server loaded (no sidecar to tell it by) is refused, and the server stopped
+
+    def popen_rewrite(argv, **kw):
+        gguf.write_bytes(b"GGUF-other-weights")
+        return popen(argv, **kw)
+
+    with pytest.raises(RuntimeError, match="changed while"):
+        serve_mod.serve(made, gguf, hf, alias="base", ctx=8192, slots=1, ram_budget=None, log=tmp_path / "log",
+                        port=8031, unit=None, run=fake_run([]), popen=popen_rewrite, sleep=lambda s: None,
+                        is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert started[-1].code == -15
 
 
 def test_a_server_that_does_not_come_up_or_a_taken_port_is_refused(made, hf, tmp_path):
@@ -206,7 +226,7 @@ def test_the_tokenizer_defaults_to_the_checkpoint_the_gguf_was_converted_from(tm
 
     args = argparse.Namespace(tokenizer_dir=None)
     assert cli_mod.tokenizer_dir(args, gguf, download=download) == tmp_path / "snap"
-    assert called == [("org/m", "a" * 40, ["tokenizer.json", "chat_template.jinja"])]
+    assert called == [("org/m", "a" * 40, ["tokenizer.json", "chat_template.jinja", "tokenizer_config.json"])]
     # a GGUF with no verified sidecar names no checkpoint: the folder has to be named
     monkeypatch.setattr("ablator_plugin.llama_cpp.convert.verified_source", lambda g: None)
     with pytest.raises(RuntimeError, match="--tokenizer-dir"):

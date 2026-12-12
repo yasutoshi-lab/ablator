@@ -252,12 +252,14 @@ def test_a_strata_servers_record_is_read_as_the_server_at_the_endpoint(monkeypat
     rec.write_text(json.dumps({
         "engine": "strata", "commit": "c" * 40, "patches": "d" * 64, "gpu_archs": "86", "gguf": "/g/m.gguf",
         "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16"}, "tokenizer": "e" * 64,
-        "process": {"pid": 4243, "start_ticks": 778},
+        "process": {"pid": 4243, "start_ticks": 778}, "instance_id": "i1",
         "server_args": "--alias fixture --host 127.0.0.1 --port 8000 --ctx 8192 --parallel 1", "ram_budget_gib": 48.0}))
     base = ["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
     # Strata's server lists the model it answers to on /v1/models, and it is the process the launcher started
     models = ["fixture"]
     monkeypatch.setattr(cli_mod, "live_server_models", lambda endpoint: models)
+    instance = ["i1"]
+    monkeypatch.setattr(cli_mod, "live_server_instance", lambda endpoint: instance[0])
     started = {4243: 778}
     monkeypatch.setattr(cli_mod, "process_started_at", lambda pid: started.get(pid))
     # /props is llama-server's: a Strata record never asks for it
@@ -265,7 +267,13 @@ def test_a_strata_servers_record_is_read_as_the_server_at_the_endpoint(monkeypat
     assert main([*base, "--server-record", str(rec)]) == 0
     server = _yaml_load(run_dir / "manifest.yaml")["events"][-1]["details"]["server"]
     assert server["engine"]["engine"] == "strata" and server["engine"]["patches"] == "d" * 64
-    assert server["engine"]["tokenizer"] == "e" * 64
+    assert server["engine"]["tokenizer"] == "e" * 64 and server["engine"]["instance_id"] == "i1"
+    # another server that took the port while the recorded process lives on names another instance
+    instance[0] = "i2"
+    assert main([*base, "--server-record", str(rec)]) == 1
+    instance[0] = None
+    assert main([*base, "--server-record", str(rec)]) == 1
+    instance[0] = "i1"
     # another model at the endpoint, nothing answering, or the recorded process gone is not the recorded server
     models[:] = ["other"]
     assert main([*base, "--server-record", str(rec)]) == 1

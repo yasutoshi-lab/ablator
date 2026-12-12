@@ -29,6 +29,8 @@ GIB = 1 << 30
 # llama.cpp's converter names the pre-tokenizer of the Qwen3.5 / 3.6 family so; Strata's tokenizer splits by it
 PRE = "qwen35"
 TOKENIZER_FILES = ("tokenizer.json", "chat_template.jinja")
+# read by extract_hf when present (the EOS token), so its contents are part of what a conversion is made from
+TOKENIZER_OPTIONAL = ("tokenizer_config.json",)
 VENV_STAMP = ".ablator-requirements"
 
 
@@ -69,6 +71,9 @@ def tokenizer_digest(hf_dir: Path) -> str:
         if not f.is_file():
             raise RuntimeError(f"{hf_dir} has no {name}; name a folder with the checkpoint's tokenizer files")
         h.update(name.encode() + b"\0" + f.read_bytes() + b"\0")
+    for name in TOKENIZER_OPTIONAL:
+        f = Path(hf_dir) / name
+        h.update(name.encode() + (b"\1" + f.read_bytes() if f.is_file() else b"\0") + b"\0")
     return h.hexdigest()
 
 
@@ -103,6 +108,8 @@ class Plan:
     ram_budget: int | None
     tokenizer_digest: str
     loaded_source: dict | None = None
+    # the id Strata's server names itself by in its ready file and on /v1/telemetry
+    instance_id: str | None = None
 
     def record(self, engine: build_mod.StrataBuild, gguf: Path, pid: int) -> dict:
         """What a run names the server by (`ablator agentic --server-record`)."""
@@ -112,6 +119,7 @@ class Plan:
         return {**engine.describe(), "gguf": str(gguf), "source": source,
                 "process": {"pid": pid, "start_ticks": llama_serve.process_start(pid)},
                 "server_args": shlex.join(self.server_args), "tokenizer": self.tokenizer_digest,
+                "instance_id": self.instance_id,
                 "ram_budget_gib": None if self.ram_budget is None else round(self.ram_budget / GIB, 2)}
 
 
@@ -158,6 +166,7 @@ def start(p: Plan, *, cwd: Path, log: Path, timeout: float = 1800, popen: Callab
             ready = read_ready(p.ready)
             # the ready file is the one this process wrote: its pid (systemd-run --scope runs the server as itself)
             if ready and ready.get("pid") == proc.pid and ready.get("model_state") == "ready" and proc.poll() is None:
+                p.instance_id = ready.get("instance_id")
                 return proc
             sleep(2)
             waited += 2
@@ -174,7 +183,7 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
           popen: Callable = subprocess.Popen, sleep: Callable = time.sleep,
           is_free: Callable = llama_serve.port_free, lock_dir: Path | None = None, echo: Callable = print):
     """Make the Python environment and the tokenizer, then start the server and wait for it."""
-    from ..llama_cpp.convert import verified_source
+    from ..llama_cpp.convert import fingerprint, verified_source
 
     # the server runs in the clone's terminal/ folder, so every path it is handed is absolute
     engine = dataclasses.replace(engine, root=Path(engine.root).resolve())
@@ -198,11 +207,16 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
         p = plan(engine, py, gguf, tok, alias=alias, ctx=ctx, slots=slots, host=host, port=port,
                  ram_budget=ram_budget, unit=unit, workdir=engine.root / "serve", tok_digest=tok_digest)
         p.loaded_source = verified_source(gguf)
+        loaded_file = fingerprint(gguf)
         echo(f"starting Strata's server: {shlex.join(p.argv)}")
         proc = start(p, cwd=terminal(engine), log=log, popen=popen, sleep=sleep)
         if proc is None:
             raise RuntimeError(f"Strata's server did not come up; see {log}")
-        if verified_source(gguf) != p.loaded_source:
+        if not p.instance_id:
+            # a run ties the endpoint to the server by this id, so a server that names none cannot be recorded
+            llama_serve.stop(proc)
+            raise RuntimeError("Strata's server wrote no instance id in its ready file; see " + str(log))
+        if verified_source(gguf) != p.loaded_source or fingerprint(gguf) != loaded_file:
             # the file or its sidecar changed while the server loaded, so which one it read cannot be named
             llama_serve.stop(proc)
             raise RuntimeError(f"{gguf} or its sidecar changed while Strata's server loaded it; start it again")

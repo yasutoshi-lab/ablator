@@ -67,7 +67,7 @@ def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
     """The checkpoint's tokenizer files: --tokenizer-dir, or the checkpoint the GGUF's sidecar names it was converted
     from, read from the Hugging Face cache (downloaded there when missing)."""
     from ..llama_cpp.convert import verified_source
-    from .serve import TOKENIZER_FILES
+    from .serve import TOKENIZER_FILES, TOKENIZER_OPTIONAL
 
     if args.tokenizer_dir:
         return Path(args.tokenizer_dir)
@@ -80,7 +80,7 @@ def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
         return Path(source["repo"])
     if download is None:
         from huggingface_hub import snapshot_download as download
-    return Path(download(source["repo"], revision=source["revision"], allow_patterns=list(TOKENIZER_FILES)))
+    return Path(download(source["repo"], revision=source["revision"], allow_patterns=[*TOKENIZER_FILES, *TOKENIZER_OPTIONAL]))
 
 
 def _port(text: str) -> int:
