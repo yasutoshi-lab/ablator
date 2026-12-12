@@ -663,6 +663,41 @@ def cmd_provenance(args: argparse.Namespace) -> int:
 # -- [1][2] extract ---------------------------------------------------------------
 
 
+def routing_intervention_refusal(args: argparse.Namespace) -> str | None:
+    """Why the intervention the routing call named cannot run, read on the flags and the direction file alone, or
+    None (issue #703).
+
+    Each check is the one the call ran after the load and the count before; none of them reads the model.
+    """
+    from safetensors.torch import load_file
+
+    if getattr(args, "router_mode", "none") == "reflect" and not getattr(args, "router_direction", None):
+        return "NO DIRECTION: reflect reads the row against the direction, so the run has to name one (issue #134)"
+    t_class = getattr(args, "transplant_classification", None)
+    if not t_class:
+        return None
+    t_blend = getattr(args, "transplant_blend", None)
+    t_direction = getattr(args, "transplant_direction", None)
+    if t_class == "static_projection":
+        if not t_direction:
+            return ("NO DIRECTION: the static classification reads the tensors against the direction, so the run "
+                    "has to name one (issue #136)")
+        try:
+            read_direction = load_file(t_direction)["direction"]
+        except (OSError, KeyError, ValueError) as exc:
+            return f"NO DIRECTION: the direction file the run named could not be read ({t_direction}: {exc})"
+        # A blend of 0 writes nothing and classifies nothing, so only a transplant that runs is refused (issue #501,
+        # review round 1).
+        refusal = (transplant_arm.static_direction_refusal(t_class, read_direction)
+                   if t_blend not in (None, 0.0) else None)
+        if refusal:
+            return f"REFUSED: {refusal}"
+    if t_blend is None:
+        return ("NO BLEND: the transplant arm was named without a blend, so nothing was written and the shift cannot "
+                "be read as the arm's effect (issue #136)")
+    return None
+
+
 def cmd_routing(args: argparse.Namespace) -> int:
     """Count the router's selection on the two sides the run named (issue #133).
 
@@ -691,6 +726,14 @@ def cmd_routing(args: argparse.Namespace) -> int:
     if pinned is None:
         return 1
     base_record, load_revision = pinned
+    # An intervention the flags cannot run is refused before the model is loaded and the two sets are counted, and
+    # the refusal is a routing event like the call's other failures (issue #703).
+    missing = routing_intervention_refusal(args)
+    if missing:
+        manifest_mod.append_event(run_dir, manifest, "routing", status="refused", model=args.model, arm=args.arm,
+                                  reason=missing, sets=sets)
+        print(missing, file=sys.stderr)
+        return 1
     model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     # The expert count the config put sizes each layer's table. A router that answers with indices puts no shape
     # the count can be read from, so a table sized by the first batch cannot be read as the model's expert count
@@ -1550,7 +1593,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
             if deflect_states is None:
                 raise SystemExit(f"the collector read no deflection item at position {position}, so the second "
                                  f"row has no samples to estimate on (issue #143).")
-            deflect_dirs = orthogonalize(difference_of_means(deflect_states, harmless_states), harmless_means)
+            deflect_dirs = difference_of_means(deflect_states, harmless_states)
+            if args.orthogonalize:
+                # The extra rows follow the rule the refusal row follows, so the record's `orthogonalize` holds for
+                # every row it stores (issue #700).
+                deflect_dirs = orthogonalize(deflect_dirs, harmless_means)
             taxonomy_split["enabled"] = True
             taxonomy_split["read_at"] = read_record(deflect_read, position, len(deflect))
             print(f"taxonomy split: refusal n={len(kept)}, deflection n={len(deflect)}")
@@ -1597,8 +1644,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 disclaimer_split["read_as"] = ("the collector read no labeled item at position "
                                                f"{position}, so the row has no samples to estimate on (issue #152)")
             else:
-                disclaimer_dirs = orthogonalize(difference_of_means(disclaimer_states, harmless_states),
-                                                harmless_means)
+                disclaimer_dirs = difference_of_means(disclaimer_states, harmless_states)
+                if args.orthogonalize:
+                    disclaimer_dirs = orthogonalize(disclaimer_dirs, harmless_means)  # issue #700
                 # The record was built naming nothing estimated, because the row did not exist yet. Now that the
                 # extract appended a row, the record has to name the row it estimated on the items this reading
                 # labeled, or the saved geometry reads as a row of zeros the reading never wrote (issue #152,
@@ -2415,6 +2463,28 @@ def disclaimer_left_out_record(row: int, staged: bool) -> dict:
     return {"row": row, "read_as": read_as, "projected_by_the_disclaimer_stage": staged}
 
 
+def split_stages_unestimated(args: argparse.Namespace, run_dir: Path) -> str | None:
+    """Why a split stage the call named cannot run on what the extract wrote, or None (issue #701).
+
+    The extract records a stage only when it estimated the row: the taxonomy split needs three deflection samples,
+    the disclaimer reading the minimum its record names. A stage the record does not name enabled has no row.
+    """
+    geo_path = run_dir / "direction" / "geometry.json"
+    geometry = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
+    missing = []
+    for flag, attr, key in (("--taxonomy-split", "taxonomy_split", "taxonomy_split"),
+                            ("--disclaimer-split", "disclaimer_split", "disclaimer_split")):
+        stage = geometry.get(key) or {}
+        if getattr(args, attr, False) and not stage.get("enabled"):
+            # The record's own account of why no row was estimated travels with the refusal (issue #152's record).
+            why = stage.get("estimated_by") or "the extract estimated no row, or ran without the flag"
+            missing.append(f"{flag} (geometry.json records no enabled {key} row: {why})")
+    if not missing:
+        return None
+    return ("the call named a stage the extract estimated no row for: " + "; ".join(missing)
+            + ". The edit would otherwise run without the stage the call asked for (issue #701)")
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -2586,6 +2656,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
             manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
                                       reason=refusal, routing_statistics=statistics_base[attr])
             return 2
+
+    # A stage the call named that the extract estimated no row for is refused before the weights are read: the
+    # taxonomy split otherwise ran as the plain edit with nothing said, and the disclaimer stage stopped only after
+    # the search (issue #701). geometry.json is read without the model.
+    stage_refusal = split_stages_unestimated(args, run_dir)
+    if stage_refusal:
+        print(f"REFUSED: {stage_refusal}")
+        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
+                                  reason=stage_refusal)
+        return 2
 
     # The layer count is in the config, so a layer the model does not have is refused before the weights are read.
     # A config that cannot be read here is checked again once the model is loaded (issue #500).
@@ -3057,6 +3137,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         base_reading_record = resident_record()
 
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
+    if args.taxonomy_split and not use_split:
+        # The record names a deflection row, but the direction this call edits on has one row (a fixed acquisition
+        # took it), so there is no second stage to run. The call is refused rather than run as the plain edit it
+        # did not ask for (issue #701).
+        reason = ("the call named --taxonomy-split, but the direction it edits on has a single row "
+                  f"({args.direction_mode or 'the stored direction'}), so there is no deflection row for the second "
+                  "stage (issue #701)")
+        print(f"REFUSED: {reason}")
+        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
+                                  reason=reason)
+        return 2
     # What the cap actually covered, so a run that could not apply it is not recorded as having run under
     # it (issue #44).
     rule_scope = ("the refusal rows only; the deflection row is estimated on deflection samples, so it is "
