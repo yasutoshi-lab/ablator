@@ -8163,7 +8163,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     served = args.server_model or args.model
     # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
     # record would lose the server's sampling settings that made the number.
-    server = {"model_id": served, "args": shlex.split(args.server_args or "")}
+    try:
+        server_argv = shlex.split(args.server_args or "")
+    except ValueError as exc:
+        # flags the shell cannot split are refused in the block that records the refusal, and kept as given
+        # (review round 11)
+        server_argv = [args.server_args]
+        record_conflict = record_conflict or f"--server-args the shell cannot split: {exc}"
+    server = {"model_id": served, "args": server_argv}
     if engine is not None:
         # The record the server's launcher wrote names the engine, its build and the weights it read, so the record
         # holds them beside the flags; the flags are the launcher's when the call named none (issue #778).

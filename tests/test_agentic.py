@@ -224,3 +224,17 @@ def test_a_local_address_is_one_this_machine_can_bind():
     assert is_local_address("127.0.0.1")
     # TEST-NET-1 (RFC 5737) is assigned to no machine, so no interface here holds it
     assert not is_local_address("192.0.2.123")
+
+
+def test_flags_the_shell_cannot_split_are_recorded_as_a_refused_call(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    base = ["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
+    assert main(base) == 0
+    rec = tmp_path / "server.json"
+    rec.write_text('{"engine": "llama.cpp", "server_args": "-c 8"}')
+    for extra in (["--server-args", "-c '8"], ["--server-record", str(rec), "--server-args", "-c '8"]):
+        assert main([*base, *extra]) == 1
+        last = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+        assert last["event"] == "agentic" and last["status"] != "ok"
