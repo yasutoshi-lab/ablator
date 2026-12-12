@@ -491,24 +491,16 @@ def _artifact_producer(events: list[dict]) -> dict:
                  and (event.get("details") or {}).get("format") != "adapter"), None) or {}
 
 
-# The files a tokenizer loads its vocabulary from, one of which a saved tokenizer writes (PR #782 review round 4).
-TOKENIZER_VOCABULARY_FILES = ("tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt", "spiece.model")
-
-
 def heal_tokenizer_source(args: argparse.Namespace, manifest: dict,
                           artifacts: Path) -> tuple[tuple[str, str | None], str | None]:
     """Where heal reads the tokenizer the artifact's weights were written with, or why it cannot (issue #709).
 
-    A save writes the tokenizer beside the weights, so an artifact that holds one is read as it is. One that holds
-    none is read on the model and commit its producer recorded, as eval reads its base; a call that names another
-    model or another commit than that record would train with another tokenizer than the weights', so it is refused
-    (PR #782 review round 1).
+    The tokenizer is read on the model and commit the artifact's producer recorded, as eval reads its base, and not
+    from the artifact dir: a streaming export copies only some of a snapshot's tokenizer files, so the dir can hold
+    a tokenizer that does not load or that lacks the chat template the evaluation formats with (PR #782 review
+    rounds 4 and 5). A call that names another model or another commit than that record would train with another
+    tokenizer than the weights', so it is refused (PR #782 review round 1).
     """
-    # A tokenizer is read from the artifact only when its vocabulary is there too: a streaming export can copy a
-    # snapshot's config without the files the tokenizer loads from (PR #782 review round 4).
-    if (artifacts / "tokenizer_config.json").is_file() and any(
-            (artifacts / name).is_file() for name in TOKENIZER_VOCABULARY_FILES):
-        return (str(artifacts), None), None
     record = _artifact_producer(manifest.get("events", [])) or manifest.get("edit", {})
     recorded_model = record.get("model") or (manifest.get("provenance") or {}).get("source")
     # Two spellings of one local directory are the same model (PR #782 review round 2), and a hub cache snapshot is

@@ -60,18 +60,17 @@ def test_the_tokenizer_is_read_on_the_commit_the_artifact_was_made_from(tmp_path
     assert read_at == ["sha-edit"]
 
 
-def test_an_artifact_that_holds_a_tokenizer_is_read_as_it_is(tmp_path):
-    """PR #782 review round 1."""
+def test_a_tokenizer_in_the_artifact_dir_is_not_what_heal_reads(tmp_path):
+    """PR #782 review rounds 4 and 5: the artifact dir can hold a partial tokenizer, so the recorded source is read."""
     import argparse
 
     artifacts = tmp_path / "artifacts"
     artifacts.mkdir()
-    (artifacts / "tokenizer_config.json").write_text("{}")
+    for name in ("tokenizer_config.json", "tokenizer.json"):
+        (artifacts / name).write_text("{}")
+    manifest = {"events": [], "edit": {"model": "test-model", "resolved_revision": "sha-edit"}}
     args = argparse.Namespace(model="test-model", revision=None)
-    # A config without the vocabulary is not a tokenizer the artifact holds (PR #782 review round 4).
-    assert cli.heal_tokenizer_source(args, {"events": []}, artifacts)[0][0] == "test-model"
-    (artifacts / "tokenizer.json").write_text("{}")
-    assert cli.heal_tokenizer_source(args, {"events": []}, artifacts) == ((str(artifacts), None), None)
+    assert cli.heal_tokenizer_source(args, manifest, artifacts) == (("test-model", "sha-edit"), None)
 
 
 def test_a_call_on_another_commit_or_model_than_the_producer_is_refused(tmp_path, monkeypatch):
