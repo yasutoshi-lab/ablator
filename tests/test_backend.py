@@ -1271,3 +1271,149 @@ def test_a_need_just_under_the_cap_is_not_rounded_past_it():
     plan = backend.split_plan(s, model)
     candidate = backend.vllm_candidates(s, model, 256, steps=(1,))[0]
     assert candidate["cpu_offload_gb"] * GIB <= plan["ram_cap_bytes"]
+
+
+def write_safetensors(path: Path, tensors: dict[str, list[int]]) -> None:
+    """A safetensors file holding only its header: the shapes are what the size readers read."""
+    header = json.dumps({name: {"dtype": "BF16", "shape": shape, "data_offsets": [0, 0]}
+                         for name, shape in tensors.items()}).encode()
+    path.write_bytes(len(header).to_bytes(8, "little") + header)
+
+
+def moe_checkpoint(tmp_path: Path) -> Path:
+    art = tmp_path / "moe"
+    art.mkdir()
+    write_safetensors(art / "model-00001-of-00002.safetensors", {
+        "model.layers.0.self_attn.q_proj.weight": [64, 64],
+        "model.layers.0.mlp.experts.gate_up_proj": [4, 128, 64],
+        "model.layers.0.mlp.shared_expert.up_proj.weight": [64, 64]})
+    write_safetensors(art / "model-00002-of-00002.safetensors", {
+        "model.layers.1.mlp.experts.0.down_proj.weight": [64, 64],
+        "model.embed_tokens.weight": [100, 64]})
+    (art / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {
+        "model.layers.0.self_attn.q_proj.weight": "model-00001-of-00002.safetensors",
+        "model.layers.1.mlp.experts.0.down_proj.weight": "model-00002-of-00002.safetensors"}}), encoding="utf-8")
+    return art
+
+
+def test_the_expert_size_counts_only_the_routed_experts(tmp_path):
+    size, layer, how = backend.expert_bytes(moe_checkpoint(tmp_path))
+    # the routed experts of both shards, not attention, the embedding, or the shared expert
+    assert size == (4 * 128 * 64 + 64 * 64) * 2
+    assert layer == 4 * 128 * 64 * 2  # the larger layer's experts, which vLLM offloads as whole parameters
+    assert "experts" in how
+    dense = tmp_path / "dense"
+    dense.mkdir()
+    write_safetensors(dense / "model.safetensors", {"model.layers.0.mlp.up_proj.weight": [64, 64]})
+    assert backend.expert_bytes(dense)[0] == 0
+    # shards saved without an index are read as a complete set
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    for f in moe_checkpoint(tmp_path / "y" if (tmp_path / "y").mkdir() is None else None).glob("model-*"):
+        (unindexed / f.name).write_bytes(f.read_bytes())
+    assert backend.expert_bytes(unindexed)[0] == size
+    (unindexed / "model-00002-of-00002.safetensors").unlink()
+    assert backend.expert_bytes(unindexed)[0] is None
+    (tmp_path / "x").mkdir()
+    gone = moe_checkpoint(tmp_path / "x")
+    (gone / "model-00002-of-00002.safetensors").unlink()
+    assert backend.expert_bytes(gone)[0] is None
+
+
+def test_the_offload_is_only_the_experts_when_they_hold_the_amount():
+    # One card short of the model by about 29 GiB, as Qwen3.6-35B-A3B was on one RTX A6000 (issue #763).
+    s = snap([(44 * GIB, 48 * GIB)], ram_gib=46)
+    offloaded = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, 1536 * 2**20, "named by the test"))[0]
+    assert offloaded["cpu_offload_gb"] > 0
+    assert offloaded["cpu_offload_params"] == ["experts"]
+    assert "only the experts" in offloaded["cpu_offload_params_named_by"]
+    # experts smaller than the amount: the offload stays the leading weights
+    few = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(10 * GIB, 1536 * 2**20, "named by the test"))[0]
+    assert few["cpu_offload_params"] is None and "less than it offloads" in few["cpu_offload_params_named_by"]
+    # RAM that holds the amount but not one layer's fused experts past it: the leading weights
+    tight = snap([(44 * GIB, 48 * GIB)], ram_gib=32)
+    over = backend.vllm_candidates(tight, 66 * GIB, 256, heads=HEADS,
+                                   experts=(61 * GIB, 8 * GIB, "named by the test"))[0]
+    assert over["cpu_offload_gb"] > 0 and over["cpu_offload_params"] is None
+    assert "offloads whole" in over["cpu_offload_params_named_by"]
+    # a pipeline split: a stage's experts are not an equal share, so the offload stays the leading weights
+    two = snap([(30 * GIB, 48 * GIB), (20 * GIB, 24 * GIB)], ram_gib=46)
+    piped = backend.vllm_candidates(two, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, 1536 * 2**20, "named by the test"))[0]
+    assert piped["pipeline_parallel_size"] == 2 and piped["cpu_offload_gb"] > 0
+    assert piped["cpu_offload_params"] is None and "pipeline stage" in piped["cpu_offload_params_named_by"]
+    # an engine that cannot be told the targets, and a model that fits, name none
+    assert backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS)[0]["cpu_offload_params"] is None
+    fits = backend.vllm_candidates(s, 8 * GIB, 256, heads=HEADS, experts=(6 * GIB, 1536 * 2**20, "named by the test"))[0]
+    assert fits["cpu_offload_params"] is None and fits["cpu_offload_params_named_by"] == "nothing is offloaded"
+
+
+def test_the_targets_reach_the_engine_as_a_set_and_the_record_names_them(monkeypatch):
+    import sys
+
+    built = {}
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=lambda **kw: built.update(kw)))
+    settings = {"cpu_offload_gb": 26.5, "cpu_offload_params": ["experts"], "max_num_seqs": 8}
+    backend.build_vllm_engine(settings, "org/moe", "a" * 40)
+    assert built["cpu_offload_params"] == {"experts"} and built["cpu_offload_gb"] == 26.5
+    built.clear()
+    backend.build_vllm_engine({**settings, "cpu_offload_params": None}, "org/moe")
+    assert "cpu_offload_params" not in built
+    record = backend.backend_record({"backend": "vllm", "chosen": settings})
+    assert record["model_loading"]["cpu_offload_params"] == ["experts"]
+
+
+def test_the_harness_path_offloads_the_leading_weights_and_says_why():
+    s = snap([(44 * GIB, 48 * GIB)], ram_gib=46)
+    decision = backend.derive_settings("vllm", "org/moe", 256, snapshot=s, size=66 * GIB, size_from="named")
+    assert decision["chosen"]["cpu_offload_params"] is None
+    assert "lm-eval" in decision["chosen"]["cpu_offload_params_named_by"]
+    assert "cpu_offload_params" not in backend.model_args_for(decision["chosen"], "org/moe")
+
+
+def test_an_engine_that_does_not_import_names_no_targets(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "vllm.engine.arg_utils", None)
+    assert backend.vllm_takes_offload_params() is False
+
+
+def test_the_leading_weights_are_weighed_when_the_expert_only_offload_produces_no_rate(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "vllm_takes_offload_params", lambda: True)
+    monkeypatch.setattr(backend, "expert_bytes", lambda m, r=None: (61 * GIB, 1536 * 2**20, "named by the test"))
+    monkeypatch.setattr(backend, "head_counts", lambda m, r=None: HEADS)
+    s = snap([(44 * GIB, 48 * GIB)], ram_gib=46)
+    seen = []
+
+    def run_trial(settings, works=True):
+        seen.append((settings["cpu_offload_params"], settings["max_num_seqs"]))
+        if settings["cpu_offload_params"] and not works:
+            return {"status": "failed", "reason": "the engine names its experts otherwise"}
+        return {"status": "measured", "tokens": 2048, "seconds": 64 / settings["max_num_seqs"],
+                "tokens_per_s": 32.0 * settings["max_num_seqs"]}
+
+    # an engine that offloads the experts: only the expert-only steps are weighed
+    decision = backend.decide_backend("auto", "m", 256, run_trial, snapshot=s, size=66 * GIB, trials_limit=3)
+    assert seen == [(["experts"], 1), (["experts"], 2), (["experts"], 4)]
+    assert decision["chosen"]["cpu_offload_params"] == ["experts"]
+    # an engine that names them otherwise: every step again at the leading weights, the fastest adopted
+    seen.clear()
+    decision = backend.decide_backend("auto", "m", 256, lambda st: run_trial(st, works=False), snapshot=s,
+                                      size=66 * GIB, trials_limit=3)
+    # the first expert-only step answers, and the rest of the limit is the leading weights from the first step up
+    assert seen == [(["experts"], 1), (None, 1), (None, 2)]
+    assert decision["chosen"]["cpu_offload_params"] is None and decision["chosen"]["max_num_seqs"] == 2
+    assert decision["candidates_weighed"] == 3 and decision["candidates_failed"] == 1
+    assert decision["backend"] == "vllm"
+    # one trial only: the leading weights
+    seen.clear()
+    backend.decide_backend("auto", "m", 256, run_trial, snapshot=s, size=66 * GIB, trials_limit=1)
+    assert seen == [(None, 1)]
+
+
+def test_the_pinning_copy_counts_against_the_ram():
+    # the amount and one layer fit, but not the amount and the two copies pinning holds at once
+    s = snap([(44 * GIB, 48 * GIB)], ram_gib=36)
+    c = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, 5 * GIB, "named by the test"))[0]
+    assert c["cpu_offload_gb"] + 5 < 34 < c["cpu_offload_gb"] + 10
+    assert c["cpu_offload_params"] is None and "two copies" in c["cpu_offload_params_named_by"]

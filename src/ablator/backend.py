@@ -73,6 +73,21 @@ def vllm_available() -> bool:
     return importlib.util.find_spec("vllm") is not None
 
 
+def vllm_takes_offload_params() -> bool:
+    """Whether the vLLM here names which weights `cpu_offload_gb` puts in RAM (`cpu_offload_params`, issue #778).
+
+    A version without the field refuses the keyword, so a candidate names the targets only where the engine reads
+    them; elsewhere the offload is the leading weights up to the amount, as before.
+    """
+    try:
+        import dataclasses
+
+        from vllm.engine.arg_utils import EngineArgs
+    except (ImportError, RuntimeError, OSError):  # an engine that does not import here takes no targets
+        return False
+    return any(f.name == "cpu_offload_params" for f in dataclasses.fields(EngineArgs))
+
+
 def headroom_bytes(total: int) -> int:
     return max(total // HEADROOM_DIVISOR, 0)
 
@@ -259,11 +274,68 @@ def _indexed_size(path: Path, index: Path, resolved_from: str) -> tuple[int | No
     return None, "the index names no shard it can size"
 
 
+# The name segment a mixture-of-experts checkpoint puts its routed experts under, and the one vLLM's own parameter
+# names carry (`mlp.experts.w13_weight`); a shared expert is `shared_expert`, another segment, and stays on the card.
+EXPERT_SEGMENT = "experts"
+
+
+def expert_bytes(source: str | Path, revision: str | None = None) -> tuple[int | None, int | None, str]:
+    """The bf16 bytes of the routed experts and of the largest layer's experts, read from the safetensors headers of
+    the checkpoint the load reads, or None and why (issue #778).
+
+    When the offload is only the experts, a token reads the experts it was routed to over the bus and every other
+    weight from the card. On Qwen3.6-35B-A3B at 34 GiB of offload on one RTX A6000 that doubled the rate one stream
+    read, against an offload of the leading weights (9.06 to 18.88 tokens a second, issue #763). The offload can
+    be only the experts when they are at least the amount the card cannot hold, so their size is what is read.
+    vLLM fuses a layer's experts into whole parameters and offloads a parameter whole once it starts one, so the
+    RAM the offload takes can pass the amount by up to one layer's experts; that layer is read too.
+    """
+    path, resolved_from = cache_dir(source, revision)
+    if path is None or not path.is_dir():
+        return None, None, f"no checkpoint on disk ({resolved_from})"
+    index = path / "model.safetensors.index.json"
+    single = path / "model.safetensors"
+    if index.is_file():
+        try:
+            weight_map = (json_loads(index) or {}).get("weight_map") or {}
+        except (ValueError, OSError):
+            weight_map = {}
+        shards = sorted({path / str(name) for name in weight_map.values()}) if isinstance(weight_map, dict) else []
+    else:
+        # The files the loader reads without an index: the single file when it is there, else a complete set of
+        # `model-0000k-of-0000n` shards, as weights_bytes reads them (issue #778, review round 2).
+        shards = ([single] if single.is_file() else
+                  sorted(f for f in path.glob("*.safetensors")
+                         if f.is_file() and re.fullmatch(r"model-\d+-of-\d+\.safetensors", f.name)))
+        if shards and shards != [single] and not _shard_set_complete(shards):
+            shards = []
+    if not shards or not all(f.is_file() for f in shards):
+        return None, None, f"the shards the checkpoint names are not all on disk ({resolved_from})"
+    per_layer: dict[str, int] = {}
+
+    def expert(name: str) -> bool:
+        parts = name.split(".")
+        return EXPERT_SEGMENT in parts
+
+    def layer_of(name: str) -> str:
+        # the name up to the expert segment: every tensor of one layer's experts shares it
+        parts = name.split(".")
+        return ".".join(parts[:parts.index(EXPERT_SEGMENT)])
+
+    size = _bf16_bytes(shards, expert, per_layer, layer_of)
+    if size is None:
+        return None, None, f"the shard headers could not be read ({resolved_from})"
+    return size, max(per_layer.values(), default=0), (
+        f"the tensors under a `{EXPERT_SEGMENT}` name segment, at bf16's 2 bytes, read from the shard headers "
+        f"through {resolved_from}")
+
+
 # The largest header the safetensors format reads (its own limit is 100 MB), so a length past it is not a header.
 SAFETENSORS_HEADER_LIMIT = 100_000_000
 
 
-def _bf16_bytes(files: list[Path]) -> int | None:
+def _bf16_bytes(files: list[Path], counts: Callable[[str], bool] | None = None,
+                per_group: dict[str, int] | None = None, group_of: Callable[[str], str] | None = None) -> int | None:
     """The bytes the tensors in these safetensors files take at bf16, read from their headers (PR #450 review round
     2).
 
@@ -282,9 +354,13 @@ def _bf16_bytes(files: list[Path]) -> int | None:
                     return None
                 header = json.loads(handle.read(length))
             for name, entry in header.items():
-                if name == "__metadata__":
+                if name == "__metadata__" or (counts is not None and not counts(name)):
                     continue
-                total += math.prod(entry["shape"]) * 2
+                size = math.prod(entry["shape"]) * 2
+                total += size
+                if per_group is not None and group_of is not None:
+                    key = group_of(name)
+                    per_group[key] = per_group.get(key, 0) + size
     except (OSError, ValueError, KeyError, TypeError, AttributeError, struct.error):
         return None
     return total
@@ -682,8 +758,14 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
                     size_from: str = "named by the caller", prompt_room: int = PROMPT_ROOM,
                     native_context: int | None = None,
                     steps: tuple[int, ...] = CONCURRENCY_STEPS,
-                    heads: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                    heads: dict[str, Any] | None = None,
+                    experts: tuple[int | None, int | None, str] | None = None) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
+
+    `experts` is the size of the routed experts and the reading it came from, named only when the engine here can
+    be told which weights to offload. When each card's share of them holds the amount that card offloads, the
+    offload is only the experts (`cpu_offload_params`), so the weights every token reads stay on the card (issue
+    #778).
 
     The concurrency is stepped the way the batch search does it (issue #124): a candidate is a pair the run can
     actually try, and the fastest measured is adopted rather than the biggest that fit. `max_num_seqs` is vLLM's
@@ -696,6 +778,37 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     if not plan["cards_used"] or utilization <= 0:
         # A fraction of zero is not a setting the engine can start on, so no candidate is built (issue #397).
         return []
+    world = max(plan["tensor_parallel_size"] * plan["pipeline_parallel_size"], 1)
+    expert_size, expert_layer, expert_from = (experts if experts is not None else
+                                              (None, None, "the engine here names no offload targets"))
+    ram_per_card = plan["ram_cap_bytes"] // world
+    offload = plan["offload_per_card_bytes"]
+    if not offload:
+        targets, targets_why = None, "nothing is offloaded"
+    elif expert_size is None:
+        targets, targets_why = None, f"the leading weights up to the amount: no expert size ({expert_from})"
+    elif plan["pipeline_parallel_size"] > 1:
+        # A pipeline stage holds the layers it is given, and a model with dense leading layers has fewer experts on
+        # its first stage than an equal share, so a stage could not offload the amount from its experts alone. A
+        # tensor split shards every expert over the cards, so there each card holds an equal share (issue #778,
+        # review round 1).
+        targets, targets_why = None, ("the leading weights up to the amount: a pipeline stage's experts are not an "
+                                      "equal share of the model's")
+    elif offload > expert_size // world:
+        targets, targets_why = None, (f"the leading weights up to the amount: a card's share of the experts "
+                                      f"({expert_size // world} bytes, {expert_from}) is less than it offloads")
+    elif offload + 2 * ((expert_layer or 0) // world) > ram_per_card:
+        # vLLM offloads a fused parameter whole once it starts it, so the RAM taken can pass the amount by a layer's
+        # experts, and it pins a parameter by copying it to the host and then to pinned memory, so the two copies
+        # are held at once while it loads: the RAM has to hold the amount and twice one layer's experts (review
+        # rounds 2 and 3). The leading weights are finer parameters and stay within what the RAM gives.
+        targets, targets_why = None, (f"the leading weights up to the amount: a card's offload ({offload} bytes) "
+                                      f"and two copies of one layer's experts ({(expert_layer or 0) // world} bytes "
+                                      f"each), which vLLM offloads whole and pins through a host copy, pass the "
+                                      f"RAM a card is given ({ram_per_card} bytes)")
+    else:
+        targets, targets_why = [EXPERT_SEGMENT], (f"only the experts: a card's share of them ({expert_size // world} "
+                                                  f"bytes, {expert_from}) holds the amount it offloads (issue #778)")
     out = []
     for step in steps:
         wanted = budget + prompt_room
@@ -712,6 +825,7 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
                     "gpu_memory_utilization_read_on": utilization_read,
                     # Per card, as vLLM reads it, rounded in the plan against the cap (issue #253).
                     "cpu_offload_gb": plan["offload_per_card_gb"],
+                    "cpu_offload_params": targets, "cpu_offload_params_named_by": targets_why,
                     "weight_size": int(model_bytes), "weight_size_from": size_from})
     return out
 
@@ -1077,6 +1191,9 @@ def build_vllm_engine(settings: dict[str, Any], model: str, revision: str | None
         value = settings.get(key)
         if value is not None:
             kwargs[key] = value
+    # vLLM reads the targets as a set of name segments; the record holds them as a list (issue #778).
+    if settings.get("cpu_offload_params"):
+        kwargs["cpu_offload_params"] = set(settings["cpu_offload_params"])
     return LLM(**kwargs)
 
 
@@ -1433,13 +1550,18 @@ def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) ->
         trial["settings"] = dict(settings)
         trial.update(run_trial(settings))
         trials.append(trial)
+    return summarize(trials)
+
+
+def summarize(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """The tuner's decision over the trials it ran: the fastest measured, and the counts it weighed them on."""
     measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
     chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
     return {
         "trials": trials,
         "chosen": chosen,
         "chosen_from": "the fastest measured trial" if chosen else None,
-        "candidates_weighed": len(candidates),
+        "candidates_weighed": len(trials),
         "candidates_measured": len(measured),
         "candidates_failed": len([t for t in trials if t.get("status") == "failed"]),
         "candidates_without_a_rate": (len(trials) - len(measured)
@@ -1448,6 +1570,31 @@ def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) ->
         "memory_put_back": sum(t["put_back_bytes"] for t in trials if t.get("put_back_bytes") is not None),
         "note": "the fastest measured is adopted, not the biggest that fit (issue #125)",
     }
+
+
+def at_leading_weights(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The candidates again at the leading-weight offload, the offload the engine read before targets were named."""
+    return [{**c, "cpu_offload_params": None,
+             "cpu_offload_params_named_by": ("the leading weights up to the amount: the expert-only offload "
+                                             "produced no rate on the first step")} for c in candidates]
+
+
+def tune_targets(candidates: list[dict[str, Any]], limit: int, run_trial: Callable[[dict], dict]) -> dict[str, Any]:
+    """Weigh expert-only candidates within `limit` trials, falling back to the leading weights (issue #778).
+
+    The targets are a name segment, and an engine that names its experts otherwise (`text_experts`,
+    `vision_experts`) offloads none of them under it, so the expert-only trials can fail where the leading weights
+    load. The first step answers which: when it produces a rate the others are weighed expert-only, and when it
+    does not the rest of the limit is weighed at the leading weights from the first step up, so the concurrency is
+    still tuned and the run makes no more trials than it was given (review rounds 3 to 6). With one trial only,
+    that trial is the leading weights', the offload that loaded before the targets were named.
+    """
+    limit = max(limit, 0)
+    if limit <= 1:
+        return tune(at_leading_weights(candidates)[:limit], run_trial)
+    first = tune(candidates[:1], run_trial)
+    rest = candidates[1:limit] if first["chosen"] else at_leading_weights(candidates)[:limit - 1]
+    return summarize(first["trials"] + tune(rest, run_trial)["trials"])
 
 
 def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[[dict], dict],
@@ -1482,8 +1629,10 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         # another snapshot than the one the run resolved, and the tuner would then pick candidates on a size the
         # record cannot call measured (issue #157, PR #158 review round 5).
         size_from = size_from or "no size named by the caller"
+    experts = expert_bytes(model, revision) if vllm_takes_offload_params() else None
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
-                                 heads=head_counts(model, revision))[:max(trials_limit, 0)]
+                                 heads=head_counts(model, revision), experts=experts)
+    candidates = candidates if any(c.get("cpu_offload_params") for c in candidates) else candidates[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
                   f"planned on it" if logical_card is not None and not planned["gpus"] and snap.get("gpus") else
@@ -1501,7 +1650,10 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         record["card_named_by_the_flag"] = logical_card
         return record
 
-    decision = tune(candidates, weighed)
+    if any(c.get("cpu_offload_params") for c in candidates):
+        decision = tune_targets(candidates, trials_limit, weighed)
+    else:
+        decision = tune(candidates, weighed)
     decision["requested"] = requested
     decision["weight_size"] = size
     decision["weight_size_from"] = size_from
@@ -1549,7 +1701,11 @@ def derive_settings(requested: str, model: str, budget: int,
     no_room = budget is not None and native_context is not None and budget >= native_context
     candidates = ([] if budget is None or no_room else
                   vllm_candidates(planned, size, budget, size_from, native_context=native_context,
-                                  heads=head_counts(model, revision)))
+                                  heads=head_counts(model, revision),
+                                  # lm-eval hands vLLM its model_args as strings, and vLLM reads the targets only
+                                  # as a set, so this path offloads the leading weights (issue #778).
+                                  experts=(None, None,
+                                           "lm-eval's model_args cannot name a set of offload targets")))
     # No trial ranks the concurrency steps here, and the first step is one sequence at a time, so taking it handed
     # the harness the slowest setting. The concurrency is left to vLLM, which sizes it from the KV cache it
     # allocates, and the record says the run named none (issue #399).
@@ -1642,7 +1798,7 @@ def backend_record(decision: dict[str, Any]) -> dict[str, Any]:
     chosen = entry.get("settings") or entry
     loading = {key: value for key, value in sorted(chosen.items())
                if key in ("tensor_parallel_size", "pipeline_parallel_size", "cpu_offload_gb",
-                          "gpu_memory_utilization", "max_model_len", "max_num_seqs",
+                          "cpu_offload_params", "gpu_memory_utilization", "max_model_len", "max_num_seqs",
                           "max_num_batched_tokens")} or None
     return {
         "model_backend": decision.get("backend"),
