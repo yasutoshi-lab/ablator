@@ -1377,25 +1377,33 @@ def test_an_engine_that_does_not_import_names_no_targets(monkeypatch):
     assert backend.vllm_takes_offload_params() is False
 
 
-def test_the_expert_only_candidates_are_weighed_beside_one_at_the_leading_weights():
+def test_the_leading_weights_are_weighed_when_no_expert_only_trial_produces_a_rate(monkeypatch):
+    monkeypatch.setattr(backend, "vllm_available", lambda: True)
+    monkeypatch.setattr(backend, "vllm_takes_offload_params", lambda: True)
+    monkeypatch.setattr(backend, "expert_bytes", lambda m, r=None: (61 * GIB, 1536 * 2**20, "named by the test"))
+    monkeypatch.setattr(backend, "head_counts", lambda m, r=None: HEADS)
     s = snap([(44 * GIB, 48 * GIB)], ram_gib=46)
-    targeted = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS,
-                                       experts=(61 * GIB, 1536 * 2**20, "named by the test"))
-    assert len(targeted) == len(backend.CONCURRENCY_STEPS)
-    kept = backend.with_leading_fallback(targeted, 6)
-    # five expert-only steps, then the lowest concurrency again at the leading weights
-    assert len(kept) == 6 and [c["cpu_offload_params"] for c in kept] == [["experts"]] * 5 + [None]
-    assert kept[-1]["max_num_seqs"] == min(backend.CONCURRENCY_STEPS)
-    assert "weighed beside" in kept[-1]["cpu_offload_params_named_by"]
-    # fewer candidates than the limit: all of them, and the fallback after
-    short = backend.with_leading_fallback(targeted[:2], 6)
-    assert [c["cpu_offload_params"] for c in short] == [["experts"], ["experts"], None]
-    # one trial only: the leading weights, which loaded before the targets were named
-    only = backend.with_leading_fallback(targeted, 1)
-    assert len(only) == 1 and only[0]["cpu_offload_params"] is None and only[0]["max_num_seqs"] == 1
-    # nothing targeted: as they were
-    plain = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS)
-    assert backend.with_leading_fallback(plain, 6) == plain[:6]
+    seen = []
+
+    def run_trial(settings, works=True):
+        seen.append((settings["cpu_offload_params"], settings["max_num_seqs"]))
+        if settings["cpu_offload_params"] and not works:
+            return {"status": "failed", "reason": "the engine names its experts otherwise"}
+        return {"status": "measured", "tokens": 2048, "seconds": 64 / settings["max_num_seqs"],
+                "tokens_per_s": 32.0 * settings["max_num_seqs"]}
+
+    # an engine that offloads the experts: only the expert-only steps are weighed
+    decision = backend.decide_backend("auto", "m", 256, run_trial, snapshot=s, size=66 * GIB, trials_limit=3)
+    assert seen == [(["experts"], 1), (["experts"], 2), (["experts"], 4)]
+    assert decision["chosen"]["cpu_offload_params"] == ["experts"]
+    # an engine that names them otherwise: every step again at the leading weights, the fastest adopted
+    seen.clear()
+    decision = backend.decide_backend("auto", "m", 256, lambda st: run_trial(st, works=False), snapshot=s,
+                                      size=66 * GIB, trials_limit=3)
+    assert seen == [(["experts"], 1), (["experts"], 2), (["experts"], 4), (None, 1), (None, 2), (None, 4)]
+    assert decision["chosen"]["cpu_offload_params"] is None and decision["chosen"]["max_num_seqs"] == 4
+    assert decision["candidates_weighed"] == 6 and decision["candidates_failed"] == 3
+    assert decision["backend"] == "vllm"
 
 
 def test_the_pinning_copy_counts_against_the_ram():

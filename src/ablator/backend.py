@@ -1536,28 +1536,6 @@ def run_labels_child(model: str, settings: dict[str, Any], prompts: list[str],
     return record
 
 
-def with_leading_fallback(candidates: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    """The first `limit` candidates, the last of them weighed at the leading-weight offload when the others offload
-    only the experts (issue #778, review round 3).
-
-    The targets are a name segment, and an architecture whose engine names its experts otherwise (`text_experts`,
-    `vision_experts`) matches none of them, so every expert-only trial would fail where the leading weights load.
-    The tuner adopts the fastest measured, so a fallback that loads is adopted only when it is faster or the
-    expert-only trials failed. It is the lowest concurrency, the setting the leading-weight offload loaded at
-    before the targets were named, so it answers whether that offload loads at all; with one trial only, it is the
-    one weighed (review round 4).
-    """
-    kept = candidates[:max(limit, 0)]
-    if not any(c.get("cpu_offload_params") for c in kept):
-        return kept
-    head = candidates if len(candidates) < limit else candidates[:limit - 1]
-    fallback = {**candidates[0], "cpu_offload_params": None,
-                "cpu_offload_params_named_by": ("the leading weights up to the amount, weighed beside the "
-                                                "expert-only candidates: an engine that names its experts "
-                                                "otherwise offloads none of them under that segment")}
-    return head + [fallback]  # one trial only: head is empty and the fallback is the trial
-
-
 def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) -> dict[str, Any]:
     """Run each candidate and keep the fastest measured (issue #125, PR #127 review round 1).
 
@@ -1572,13 +1550,18 @@ def tune(candidates: list[dict[str, Any]], run_trial: Callable[[dict], dict]) ->
         trial["settings"] = dict(settings)
         trial.update(run_trial(settings))
         trials.append(trial)
+    return summarize(trials)
+
+
+def summarize(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """The tuner's decision over the trials it ran: the fastest measured, and the counts it weighed them on."""
     measured = [t for t in trials if t.get("status") == "measured" and t.get("tokens_per_s")]
     chosen = max(measured, key=lambda t: t["tokens_per_s"]) if measured else None
     return {
         "trials": trials,
         "chosen": chosen,
         "chosen_from": "the fastest measured trial" if chosen else None,
-        "candidates_weighed": len(candidates),
+        "candidates_weighed": len(trials),
         "candidates_measured": len(measured),
         "candidates_failed": len([t for t in trials if t.get("status") == "failed"]),
         "candidates_without_a_rate": (len(trials) - len(measured)
@@ -1623,8 +1606,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         size_from = size_from or "no size named by the caller"
     experts = expert_bytes(model, revision) if vllm_takes_offload_params() else None
     candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
-                                 heads=head_counts(model, revision), experts=experts)
-    candidates = with_leading_fallback(candidates, trials_limit)
+                                 heads=head_counts(model, revision), experts=experts)[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
                   f"planned on it" if logical_card is not None and not planned["gpus"] and snap.get("gpus") else
@@ -1643,6 +1625,15 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         return record
 
     decision = tune(candidates, weighed)
+    if not decision["chosen"] and any(c.get("cpu_offload_params") for c in candidates):
+        # The targets are a name segment, and an engine that names its experts otherwise (`text_experts`,
+        # `vision_experts`) offloads none of them under it, so every expert-only trial can fail where the leading
+        # weights load. The same steps are then weighed at the leading-weight offload, as they were before the
+        # targets were named, and the record holds both sets of trials (issue #778, review rounds 3 to 5).
+        leading = [{**c, "cpu_offload_params": None,
+                    "cpu_offload_params_named_by": ("the leading weights up to the amount: no expert-only "
+                                                    "candidate produced a rate")} for c in candidates]
+        decision = summarize(decision["trials"] + tune(leading, weighed)["trials"])
     decision["requested"] = requested
     decision["weight_size"] = size
     decision["weight_size_from"] = size_from
