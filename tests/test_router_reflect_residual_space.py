@@ -180,3 +180,14 @@ def test_basis_rows_whose_parts_cancel_on_a_zero_gain_are_written():
                       input_gain=gain, input_gain_read_from="the test")
     # Factor 0 on the whole space: every logit the router reads goes to 0.
     assert torch.allclose(arm["hook_rows"] @ (gain * torch.randn(2)), torch.zeros(2), atol=1e-6)
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_a_full_rank_random_basis_on_a_zero_gain_is_written(seed):
+    """PR #810 review round 10: the float32 basis is made orthonormal again before the parts are summed."""
+    torch.manual_seed(seed)
+    rows = torch.randn(2, 2)
+    gain = torch.tensor([0.0, 1.0])
+    arm = edit_router(rows, None, "reflect", 2, 1.0, direction=torch.randn(2, 2), layer=0,
+                      scale_record=_scale_record(2), input_gain=gain, input_gain_read_from="the test")
+    assert torch.allclose(arm["hook_rows"] @ (gain * torch.randn(2)), torch.zeros(2), atol=1e-5)

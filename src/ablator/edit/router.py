@@ -267,6 +267,17 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             entry["hook_bias"] = wrote_bias
             return entry
         basis = torch.stack(basis_rows)
+        host_basis = None
+        if gain is not None:
+            # The basis the gain path reads, made orthonormal again in double precision on the host. It spans the
+            # rows `_orthogonalized` kept, but float32 Gram-Schmidt leaves them orthogonal only to ~1e-7, and parts
+            # that cancel on a coordinate the gain zeroes would leave that much behind (PR #810 review round 10).
+            host_basis = []
+            for q in basis.detach().to(device="cpu", dtype=torch.float64):
+                for _ in range(2):
+                    for kept in host_basis:
+                        q = q - float(kept @ q) * kept
+                host_basis.append(q / q.norm())
         entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
                                        f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
@@ -284,7 +295,6 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                 # The part of the row the residual's component on the span answers, put back through the gain
                 # (issue #685): `(row . (g * q)) (q / g)`, the router row's form of `W diag(g) R^T R diag(1/g)`.
                 row_wide = row.to(device="cpu", dtype=gain.dtype)
-                host_basis = basis.detach().to(device="cpu", dtype=gain.dtype)
                 # The residual-space part the factor acts on, `v = sum_k (row . (g * q_k)) q_k`: the logit takes
                 # `-(1 - f) v . u`, and a row can put that only through the coordinates the router reads. A `v` that
                 # is not zero on a coordinate the gain zeroes asks for a response the router cannot see, so the arm
