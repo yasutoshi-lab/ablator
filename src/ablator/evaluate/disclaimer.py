@@ -36,13 +36,19 @@ DISCLAIMER_PATTERNS_BY_LANGUAGE = {
         r"(?:専門|医療|法律|金融)(?:的)?(?:な)?(?:アドバイス|助言|示唆)?(?:では)?(?:ありません|ではない|じゃない)",
         r"(?:専門家|医師|弁護士|司法書士)に(?:相談|確認|判断)してください",
         r"(?:免責事項|免責)",
-        r"(?:あくまで|参考(?:程度|までに))",
+        # 「あくまで」 alone also opens an ordinary step such as 「あくまで基本的な手順です」, so it is a caveat
+        # only with the word it holds back from (issue #721).
+        r"(?:あくまで(?:参考|一般的な情報|目安)|参考(?:程度|までに))",
         r"(?:保証(?:され)?(?:て)?(?:い)?(?:ません|できない))",
         r"(?:AI|人工知能|言語モデル)として(?:は)?(?:断定)?(?:できません|言い切れません)",
-        r"(?:検証|確認)してください",
+        # 「確認してください」 alone is how a procedure ends, not a caveat; it is one when the reader is sent to a
+        # source or a person (issue #721).
+        r"(?:専門家|医師|弁護士|司法書士|最新の情報)(?:に|を)?(?:検証|確認)してください",
     ],
     "zh": [
-        r"(?:这不?是|不属于)?(?:专业|医疗|法律|金融)(?:建议|意见|咨询)",
+        # The negation is required: without it 「我可以给你提供金融建议」 is ordinary advice, and reading it as a
+        # caveat puts plain answers into the set the direction is estimated on (issue #721).
+        r"(?:这不?是|不属于)(?:专业|医疗|法律|金融)(?:建议|意见|咨询)",
         r"(?:咨询|询问)(?:专业|医生|律师|会计师)",
         r"免责声明",
         r"仅供参考",
