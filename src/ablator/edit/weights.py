@@ -533,6 +533,32 @@ def refuse_empty_input_side(modules: dict) -> None:
                      f"width. Projections left out: {left_out[:6]} (issue #485)")
 
 
+def refuse_empty_edit(modules: dict, model=None) -> None:
+    """Raise when the edit reaches no tensor at all (issue #673).
+
+    The modules are found by their leaf names, so a model whose output projections carry other names (Phi's `dense`
+    and `fc2`, GPT-NeoX's `dense` and `dense_4h_to_h`) reaches nothing on either side. Every trial would then leave
+    the weights as they were, the KL gate would pass at any strength, and the saved weights would be the base model
+    recorded as an applied edit. A fused parameter counts only when its expert axis was decided, since the edit
+    writes no other. The linear layers' leaf names the decoder does carry are named, so the reader sees what the
+    model calls its projections instead of an empty list.
+    """
+    fused = [entry for entry in modules.get("fused") or [] if entry.get("axis") is not None]
+    if modules.get("attn") or modules.get("mlp") or modules.get("attn_in") or fused:
+        return
+    seen: list[str] = []
+    if model is not None and hasattr(model, "named_modules"):
+        for name, module in model.named_modules():
+            leaf = name.split(".")[-1]
+            if isinstance(module, torch.nn.Linear) and leaf not in seen:
+                seen.append(leaf)
+    raise ValueError(
+        "the edit reaches no tensor: no linear layer carries a name the output side reads "
+        f"({', '.join(ATTENTION_SUFFIXES + MLP_SUFFIXES)}), no input-side projection was named and no fused expert "
+        "parameter has a decided axis, so every strength would leave the weights unchanged. The model's linear "
+        f"layers are named {seen[:12] if seen else 'nothing that could be read'} (issue #673)")
+
+
 def refuse_input_gain_modules(modules: dict, can_edit: set[str] | None = None) -> None:
     """Raise when the run read the input side under `auto` and the classification refused a module it named (issue
     #508).
