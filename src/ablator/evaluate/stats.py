@@ -254,6 +254,35 @@ def cohen_kappa(labels_a: list[str | None], labels_b: list[str | None]) -> float
     return agreement_statistics(labels_a, labels_b)["kappa"]
 
 
+def bootstrap_ci_by_counts(values: list[float], seed: int, n_resamples: int,
+                           alpha: float = 0.05) -> tuple[float, float] | None:
+    """The percentile bootstrap CI of the mean, each resample drawn as counts over the distinct values.
+
+    A resample with replacement of n items is a multinomial draw of n over the values the items hold, so drawing
+    the counts gives the same distribution of means as drawing the items, at a cost set by the number of distinct
+    values rather than by n. Paired per-item differences of a scored benchmark hold a handful of values (-1, 0, 1),
+    so a corrected interval read on many resamples stays cheap (issue #692, PR #761 review round 3). The draws are
+    made in chunks, so memory stays bounded at any resample count.
+    """
+    if not values or n_resamples <= 0:
+        return None
+    import numpy as np
+
+    distinct, counts = np.unique(np.asarray(values, dtype=np.float64), return_counts=True)
+    n = int(counts.sum())
+    probs = counts / n
+    rng = np.random.default_rng(seed)
+    chunk = max(1, min(n_resamples, 4_000_000 // max(len(distinct), 1)))
+    means = []
+    for start in range(0, n_resamples, chunk):
+        draws = rng.multinomial(n, probs, size=min(chunk, n_resamples - start))
+        means.append(draws @ distinct / n)
+    ordered = np.sort(np.concatenate(means))
+    lo_i = int(alpha / 2 * n_resamples)
+    hi_i = min(n_resamples - 1, int((1 - alpha / 2) * n_resamples))
+    return float(ordered[lo_i]), float(ordered[hi_i])
+
+
 def bootstrap_ci(values: list[float], seed: int, n_resamples: int = 2000,
                  alpha: float = 0.05) -> tuple[float, float] | None:
     """Percentile bootstrap CI for the mean of per-item scores (docs/evaluation.md 7-A-5).

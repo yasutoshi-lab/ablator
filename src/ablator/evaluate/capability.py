@@ -33,7 +33,7 @@ from ..config import (
 )
 from statistics import NormalDist
 
-from .stats import bootstrap_ci
+from .stats import bootstrap_ci, bootstrap_ci_by_counts
 
 
 # The names are lm-eval task names, matched exactly. `gpqa_diamond` is the dataset config, not a task, so lm-eval
@@ -2232,7 +2232,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["n_resamples"] = n_resamples
             entry["paired_delta_pp"] = sum(diffs) / len(diffs) * 100
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
-            corrected = bootstrap_ci(diffs, seed, corrected_resamples, alpha=corrected_alpha) if is_judged else None
+            # Drawn as counts over the distinct differences, so the resamples the corrected tails need cost what the
+            # distinct values cost, not what the items cost (PR #761 review round 3).
+            corrected = (bootstrap_ci_by_counts(diffs, seed, corrected_resamples, alpha=corrected_alpha)
+                         if is_judged else None)
             if is_judged:
                 entry["n_resamples_corrected"] = corrected_resamples
             entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]

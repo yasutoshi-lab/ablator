@@ -74,3 +74,21 @@ def test_the_corrected_bootstrap_reads_enough_resamples_for_its_tails(tmp_path, 
     entry = out["deltas"]["t0"]
     assert entry["method"] == "bootstrap_ci"
     assert entry["n_resamples_corrected"] * 0.05 / 100 / 2 >= 10
+
+
+def test_the_counts_bootstrap_reads_the_interval_the_item_bootstrap_reads():
+    """PR #761 review round 3: drawing counts over the distinct values is the same resample as drawing items."""
+    import random
+
+    from ablator.evaluate.stats import bootstrap_ci, bootstrap_ci_by_counts
+
+    rng = random.Random(1)
+    diffs = [rng.choice([-1.0, 0.0, 0.0, 1.0]) for _ in range(400)]
+    by_items = bootstrap_ci(diffs, 0, 4000)
+    by_counts = bootstrap_ci_by_counts(diffs, 0, 4000)
+    assert abs(by_items[0] - by_counts[0]) < 0.02 and abs(by_items[1] - by_counts[1]) < 0.02
+    # The draw is a count per distinct value, so a corrected tail read on many resamples of a large item set holds
+    # one number per value per resample, not one per item.
+    lo, hi = bootstrap_ci_by_counts([rng.choice([-1.0, 0.0, 1.0]) for _ in range(14000)], 0, 400_000,
+                                    alpha=0.05 / 100)
+    assert lo < hi
