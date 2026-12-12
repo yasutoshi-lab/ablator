@@ -175,7 +175,9 @@ def start(p: Plan, *, cwd: Path, log: Path, timeout: float = 1800, popen: Callab
             if proc.poll() is not None:
                 return None
             ready = read_ready(p.ready)
-            # the ready file is the one this process wrote: its pid (systemd-run --scope runs the server as itself)
+            # the ready file is the one this process wrote: its pid. `systemd-run --scope` registers the scope and then
+            # execs the command in its own process (no child), so the pid popen returned is the server's: on ws2-arc the
+            # capped server's ready file named the pid popen returned, and that pid is the one the record names
             if ready and ready.get("pid") == proc.pid and ready.get("model_state") == "ready" and proc.poll() is None:
                 p.instance_id = ready.get("instance_id")
                 return proc
