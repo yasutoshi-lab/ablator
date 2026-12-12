@@ -1274,7 +1274,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         # being past that K is a fact about the setting. The rows listed are the edit basis's rows by
         # number, which the rule does not say are the components it measured.
         sc = edit["rank_against_decided_k"]
-        prov = edit.get("stability_record") or {}
+        # The stability record is named apart from the base model's provenance, which the Base model section reads
+        # below (issue #695).
+        stab = edit.get("stability_record") or {}
         row = (f"- rank {sc.get('rank_used')} (issue #44): the run ran on rank {sc.get('rank_used')} "
                f"on the edit basis"
                # The stage this block describes, so the card's energy numbers — which can come from another
@@ -1283,10 +1285,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         if sc.get("decided_k") is None:
             # The row shares alone make this block, but there is no decision to pair them with. Printing a
             # decision here would present an unmeasured rule as a result (issue #44).
-            row += f"; no decision to pair them with ({prov.get('reason') or 'no stability record was read'})"
+            row += f"; no decision to pair them with ({stab.get('reason') or 'no stability record was read'})"
         else:
-            row += (f"; the rule decided {sc.get('decided_k')} on {prov.get('splits_used')} splits of "
-                    f"`{prov.get('pool')}` (threshold {prov.get('threshold')}, record `{prov.get('source')}`)")
+            row += (f"; the rule decided {sc.get('decided_k')} on {stab.get('splits_used')} splits of "
+                    f"`{stab.get('pool')}` (threshold {stab.get('threshold')}, record `{stab.get('source')}`)")
             if sc.get("rank_over_decided_k"):
                 row += "; the rank is past that K — recorded as the setting, not as a rule failed"
         if sc.get("row_offset"):
