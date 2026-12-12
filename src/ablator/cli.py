@@ -3289,6 +3289,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
                    "alpha_in": result.get("alpha_in"),
                    "stats": stage1_stats,
                    "refusal_rows_capped": bool(rule_applied and refusal_rows < defl_row),
+                   # The stage's share of the subspace energy, which its row list adds up to (issue #688).
+                   "energy_removed": result["chosen"].get("energy_removed"),
                    "energy_removed_by_component": result["chosen"].get("energy_removed_by_component"),
                    "energy_removed_by_component_measured_on":
                        result["chosen"].get("energy_removed_by_component_measured_on")}]
@@ -3314,6 +3316,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
                        "stats": stage2_stats,
                        # The row's share of the activation energy was never measured (it was estimated on
                        # deflection samples), so only the weight-side breakdown is recorded here (issue #44).
+                       # The stage's share of the subspace energy, which its row list adds up to (issue #688).
+                       "energy_removed": result2["chosen"].get("energy_removed"),
                        "energy_removed_by_component": result2["chosen"].get("energy_removed_by_component"),
                        "energy_removed_by_component_measured_on":
                            result2["chosen"].get("energy_removed_by_component_measured_on")})
@@ -9755,8 +9759,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the number of comparisons the run makes, used for the corrected floor "
                         "(docs/evaluation.md 7-A-5, issue #12)")
     p.add_argument("--energy-budget", type=float, default=None,
-                   help="max fraction of the edit subspace's energy a trial may remove "
-                        "(alpha^2 of the component; alpha=1.0 removes all of it). With it the "
+                   help="max fraction of the edit subspace's energy a trial may remove, read on the "
+                        "weights: the energy the trial's projection took, through the kernel and the "
+                        "excluded layers, over the energy the unedited weights carry on the subspace "
+                        "across every layer (issue #688). With it the "
                         "selection rule becomes the removal energy itself and the point estimates "
                         "become the tie-break (issue #10); without it the energy is recorded per "
                         "trial but the choice stays on the point-estimate rule")
