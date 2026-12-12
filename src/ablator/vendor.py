@@ -6,7 +6,7 @@ pinned: a git source by its full commit, a pip package by its exact version. ``a
 that pin under ``vendor/<name>/`` and builds it; the sources and the builds are not committed.
 
 A finished engine carries a stamp (``vendor/<name>/.ablator-vendor.json``) naming what was built: the pin, and
-for a CUDA build the compute capabilities it was built for. A second call whose stamp still names the same build
+for a llama.cpp build the cards it was built for (CUDA compute capabilities, or AMD gfx targets for HIP). A second call whose stamp still names the same build
 does nothing, and a call that fails leaves no stamp, so a half-built engine is never read as finished.
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ import yaml
 MANIFEST_NAME = "manifest.yaml"
 STAMP_NAME = ".ablator-vendor.json"
 # Raised when what a step does changes, so a build an older ablator made is made again.
-STEPS_VERSION = 1
+STEPS_VERSION = 2
 BUILDS = ("llama_cpp",)
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 # One requirement pinned to one version: a range or a bare name would let the engine move under the record.
@@ -121,11 +121,45 @@ def cuda_archs(run: Callable = subprocess.run) -> str | None:
     return ";".join(caps)
 
 
+def hip_archs(run: Callable = subprocess.run) -> str | None:
+    """The gfx targets of the AMD cards rocminfo lists ("gfx1100", "gfx1100;gfx90a"), or None."""
+    if shutil.which("rocminfo") is None:
+        return None
+    try:
+        res = run(["rocminfo"], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    # gfx000 is the agent rocminfo lists for the CPU
+    targets = sorted(set(re.findall(r"\bgfx[0-9a-f]+\b", res.stdout)) - {"gfx000"})
+    return ";".join(targets) or None
+
+
+def gpu_archs(run: Callable = subprocess.run) -> str | None:
+    """The cards a llama.cpp build is for: CUDA compute capabilities, else AMD gfx targets, else None (CPU)."""
+    return cuda_archs(run) or hip_archs(run)
+
+
+def _gpu_flags(archs: str | None) -> list[str]:
+    if not archs:
+        return ["-DGGML_CUDA=OFF"]
+    if archs.startswith("gfx"):
+        return ["-DGGML_HIP=ON", f"-DAMDGPU_TARGETS={archs}"]
+    return ["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={archs}"]
+
+
+def _gpu_name(archs: str | None) -> str:
+    if not archs:
+        return "the CPU (no card found)"
+    return f"HIP {archs}" if archs.startswith("gfx") else f"CUDA {archs}"
+
+
 def build_key(engine: Engine, archs: str | None) -> str:
     """What one build is: the pin, the cards a CUDA build is for, and the steps' own version."""
     body = {"pin": engine.pin(), "steps": STEPS_VERSION}
     if engine.build == "llama_cpp":
-        body["cuda_archs"] = archs
+        body["gpu_archs"] = archs
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
@@ -146,9 +180,9 @@ def steps(engine: Engine, dest: Path, archs: str | None, jobs: int) -> list[Step
         out.append(Step(("git", "-C", d, "checkout", "--detach", engine.commit), "check out the pinned commit"))
     if engine.build == "llama_cpp":
         build = str(dest / "build")
-        cuda = (["-DGGML_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={archs}"] if archs else ["-DGGML_CUDA=OFF"])
+        cuda = _gpu_flags(archs)
         out.append(Step(("cmake", "-S", d, "-B", build, *cuda, "-DCMAKE_BUILD_TYPE=Release", "-DLLAMA_CURL=OFF"),
-                        "configure llama.cpp" + (f" for CUDA {archs}" if archs else " for the CPU (no card found)")))
+                        f"configure llama.cpp for {_gpu_name(archs)}"))
         out.append(Step(("cmake", "--build", build, "-j", str(jobs), "--target", *LLAMA_CPP_TARGETS),
                         "build " + ", ".join(LLAMA_CPP_TARGETS)))
         venv = str(dest / ".venv-convert")
@@ -225,7 +259,8 @@ def _finished(engine: Engine, dest: Path, run: Callable) -> list[str]:
     return missing
 
 
-def check(vendor_dir: Path, name: str, run: Callable | None = None) -> str | None:
+def check(vendor_dir: Path, name: str, run: Callable | None = None,
+          archs: str | None | bool = False) -> str | None:
     """Why ``vendor/<name>`` is not the finished engine the manifest pins, or None when it is.
 
     A reader that runs a vendored engine asks this first: the stamp alone says a build once finished, not that
@@ -243,8 +278,14 @@ def check(vendor_dir: Path, name: str, run: Callable | None = None) -> str | Non
     stamp = read_stamp(dest)
     if stamp is None:
         return "it has no stamp of a finished build (run `ablator vendor`)"
-    if stamp.get("key") != build_key(engine, stamp.get("cuda_archs")):
+    if stamp.get("key") != build_key(engine, stamp.get("gpu_archs")):
         return "its stamp names another pin than the manifest's (run `ablator vendor`)"
+    if engine.build == "llama_cpp":
+        # A build is for the cards it was compiled for: one made for other cards may hold no code for these
+        here = gpu_archs(run) if archs is False else archs
+        if here != stamp.get("gpu_archs"):
+            return (f"it was built for {_gpu_name(stamp.get('gpu_archs'))}, and the cards here are "
+                    f"{_gpu_name(here)} (run `ablator vendor`)")
     try:
         head, dirty = _source_state(engine, dest, run)
     except (RuntimeError, OSError) as exc:
@@ -278,7 +319,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
     if missing:
         raise ValueError(f"{vendor_dir / MANIFEST_NAME} names no engine {missing}; it names {list(engines)}")
     if archs is False:
-        archs = cuda_archs(run) if any(engines[n].build == "llama_cpp" for n in chosen) else None
+        archs = gpu_archs(run) if any(engines[n].build == "llama_cpp" for n in chosen) else None
     jobs = jobs or max(1, min(os.cpu_count() or 1, 16))
     outcome = {}
     for name in chosen:
@@ -319,7 +360,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         built = engine.build is not None or engine.pip is not None
         stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": STEPS_VERSION, "built": built}
         if engine.build == "llama_cpp":
-            stamp["cuda_archs"] = archs
+            stamp["gpu_archs"] = archs
         (dest / STAMP_NAME).write_text(json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         # A source with no build in the manifest is fetched and checked out, nothing more; it is reported as such,
         # not as an engine ready to run (Strata is built by its plugin, which patches it first).
@@ -335,7 +376,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
 def _describe(engine: Engine, archs: str | None) -> str:
     what = engine.pip if engine.pip else f"{engine.git}@{engine.commit[:12]}"
     if engine.build == "llama_cpp":
-        what += f", CUDA {archs}" if archs else ", CPU only"
+        what += f", {_gpu_name(archs)}" if archs else ", CPU only"
     return what
 
 

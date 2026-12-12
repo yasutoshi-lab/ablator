@@ -17,6 +17,12 @@ from ablator.cli import main
 REPO = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def cards_here(monkeypatch):
+    """The cards a check compares a build with are named here (CUDA 8.6), not read from the host."""
+    monkeypatch.setattr(vendor, "gpu_archs", lambda run=None: "86")
+
+
 def git(cwd, *args):
     return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -354,3 +360,22 @@ def test_a_checkout_git_cannot_read_is_not_ready_and_the_next_candidate_is_tried
     (fallback / "convert_hf_to_gguf.py").write_text("# stub")
     monkeypatch.setattr(vendor.subprocess, "run", no_git)
     assert export_mod.resolve_llama_cpp(None) == Path("llama.cpp")
+
+
+def test_a_build_for_other_cards_is_not_ready_here(tmp_path):
+    vendored_llama_cpp(tmp_path)
+    vdir = tmp_path / "vendor"
+    assert vendor.check(vdir, "llama.cpp") is None
+    assert "built for CUDA 86, and the cards here are CUDA 89" in vendor.check(vdir, "llama.cpp", archs="89")
+    assert "the CPU (no card found)" in vendor.check(vdir, "llama.cpp", archs=None)
+
+
+def test_amd_cards_are_read_from_rocminfo_and_built_with_hip(monkeypatch):
+    monkeypatch.setattr(vendor.shutil, "which", lambda name: "/opt/rocm/bin/rocminfo" if name == "rocminfo" else None)
+    out = "Name: AMD Ryzen\n  Name: gfx000\n  Name: gfx1100\n  Name: gfx1100\n  Name: gfx90a\n"
+    fake = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, out, "")
+    assert vendor.hip_archs(fake) == "gfx1100;gfx90a"
+    engine = vendor.Engine("llama.cpp", git="https://example.invalid/x", commit="a" * 40, build="llama_cpp")
+    conf = next(s.argv for s in vendor.steps(engine, Path("v/llama.cpp"), "gfx1100", 4) if "-S" in s.argv)
+    assert "-DGGML_HIP=ON" in conf and "-DAMDGPU_TARGETS=gfx1100" in conf
+    assert not any(a.startswith("-DGGML_CUDA") for a in conf)
