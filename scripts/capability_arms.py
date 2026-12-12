@@ -92,8 +92,10 @@ def main() -> None:
                      "generation_budget": cap})
         print(f"{name}: " + ", ".join(
             f"{t} {d['before']:.4f} -> {d['after']:.4f} ({delta_text(d)}, "
-            f"{d['method']} 95% CI [{(d['ci_95_pp'] or [0, 0])[0]:+.2f}, "
-            f"{(d['ci_95_pp'] or [0, 0])[1]:+.2f}]pp, decided {d['decidable']})"
+            # A row that read no interval says so, not [0, 0] (PR #805 review round 2).
+            + (f"{d['method']} 95% CI [{d['ci_95_pp'][0]:+.2f}, {d['ci_95_pp'][1]:+.2f}]pp"
+               if d.get("ci_95_pp") else f"no interval ({d.get('ci_read_as') or 'none was read'})")
+            + f", decided {d['decidable']})"
             for t, d in deltas.items()), flush=True)
 
     out_root.mkdir(parents=True, exist_ok=True)

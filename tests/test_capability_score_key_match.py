@@ -55,3 +55,16 @@ def test_paired_items_decide_nothing_when_the_keys_differ(tmp_path, monkeypatch)
     before["scores"]["hellaswag"].pop("acc_norm,none")
     entry = capability.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a")["deltas"]["hellaswag"]
     assert entry["method"] == "bootstrap_ci" and entry["decidable"] is True
+
+
+def test_evalscope_reports_read_on_different_metrics_name_no_change():
+    """PR #805 review round 2."""
+    before = {"scores": {"scicode": {"metrics": [{"name": "main_problem_pass_rate", "score": 0.4}]}}}
+    after = {"scores": {"scicode": {"metrics": [{"name": "subproblem_pass_rate", "score": 0.6}]}}}
+    entry = compare(before, after, method="harness_stderr")["deltas"]["scicode"]
+    assert entry["delta_pp"] is None
+    assert entry["score_key"] == {"before": "report metric main_problem_pass_rate",
+                                  "after": "report metric subproblem_pass_rate"}
+    after["scores"]["scicode"]["metrics"][0]["name"] = "main_problem_pass_rate"
+    entry = compare(before, after, method="harness_stderr")["deltas"]["scicode"]
+    assert abs(entry["delta_pp"] - 20.0) < 1e-9

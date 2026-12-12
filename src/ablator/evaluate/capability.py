@@ -2420,16 +2420,23 @@ def report_score(report: dict, field: str | None = None) -> float | None:
     the task table names when the report names no primary. A count (`num`) is bookkeeping, not a score, and a
     report whose metric list holds no usable score is not read as 0.
     """
+    metric = _report_metric(report, field)
+    return float(metric["score"]) if metric is not None else None
+
+
+def _report_metric(report: dict, field: str | None = None) -> dict | None:
+    """The metric entry `report_score` reads its score from, so the score's name can be named beside it (issue
+    #732)."""
     metrics = [metric for metric in (report.get("metrics") or []) if isinstance(metric, dict)]
     named = (report.get("primary_metric_identity") or {}).get("name")
     for metric in metrics:
         if metric.get("name") in (field, named) and isinstance(metric.get("score"), (int, float)) \
                 and not isinstance(metric.get("score"), bool):
-            return float(metric["score"])
+            return metric
     for metric in metrics:
         score = metric.get("score")
         if isinstance(score, (int, float)) and not isinstance(score, bool):
-            return float(score)
+            return metric
     return None
 
 
@@ -2453,7 +2460,10 @@ def _score_key(entry: dict) -> str | None:
     """The key `_primary_score` reads a harness entry's score on: an evalscope report's own score, or the harness
     row's primary metric (issue #732)."""
     if isinstance(entry.get("metrics"), list):
-        return "report score"
+        # The metric the report's score was read from, by its own name: two reports read on different metrics are
+        # not one score (PR #805 review round 2).
+        metric = _report_metric(entry)
+        return f"report metric {metric.get('name')}" if metric is not None else None
     return primary_metric_key(entry)
 
 
