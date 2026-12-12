@@ -76,7 +76,10 @@ def tool_python(tool: str, clone: Path) -> str:
     otherwise a row in the table would silently depend on packages ablator does not
     declare.
     """
-    exe = Path(clone) / ".venv" / "bin" / "python"
+    # An absolute path, not a resolved one: a tool that runs with the clone as its working directory would read a
+    # relative path against the clone, and resolving would follow the venv's link out of the venv (PR #771 review
+    # round 1).
+    exe = Path(clone).absolute() / ".venv" / "bin" / "python"
     return str(exe) if exe.exists() else sys.executable
 
 
@@ -101,6 +104,11 @@ def adapter_command(tool: str, model: str, work_dir: Path, out_dir: Path,
             "--seed", str(seed), "--device", device]
 
 
+def artifacts_left(artifacts: Path) -> list[str]:
+    """The entries an artifact dir holds, by name; empty when the dir is missing or empty (issue #699)."""
+    return sorted(p.name for p in artifacts.iterdir()) if artifacts.is_dir() else []
+
+
 def run_tool_abliteration_orion(
     model: str,
     clone: Path,
@@ -114,8 +122,20 @@ def run_tool_abliteration_orion(
     max_length: int = 512,
     timeout: int = 3600,
 ) -> Path:
-    """Run Orion-zhen/abliteration (clone) and return its output model dir."""
+    """Run Orion-zhen/abliteration (clone) and return its output model dir.
+
+    The tool runs on its own venv when the clone has one, as an adapter does (`tool_python`), and the call site
+    records which interpreter that was. An artifact dir an earlier run left is refused before the tool runs: the
+    tool's exit status and the dir's existence are all this run reads, so a tool that wrote nothing would hand the
+    earlier run's weights to the eval step under this run's settings (issue #699).
+    """
     out_dir = out_dir.resolve()  # the tool runs with cwd=clone; keep every path absolute
+    left = artifacts_left(out_dir / "artifacts")
+    if left:
+        raise RuntimeError(
+            f"abliteration: {out_dir / 'artifacts'} holds what an earlier run wrote ({', '.join(left[:5])}"
+            f"{', ...' if len(left) > 5 else ''}); a run that wrote nothing would be read as that run's weights, "
+            "so the comparison stops before the tool runs. Remove the dir, or run under another tag (issue #699)")
     work = out_dir / "_work"
     harmful_json = write_json_pool(harmful, work / "harmful.json")
     harmless_json = write_json_pool(harmless, work / "harmless.json")
@@ -138,11 +158,11 @@ def run_tool_abliteration_orion(
     config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
 
     proc = subprocess.run(
-        [sys.executable, "abliterate.py", str(config_path.resolve())],
+        [tool_python("abliteration", clone), "abliterate.py", str(config_path.resolve())],
         cwd=clone, capture_output=True, text=True, check=False, timeout=timeout,
     )
     artifacts = out_dir / "artifacts"
-    if proc.returncode != 0 or not artifacts.exists():
+    if proc.returncode != 0 or not artifacts_left(artifacts):
         raise RuntimeError(
             f"abliteration tool failed (exit {proc.returncode}):\n"
             f"{proc.stdout[-1500:]}\n{proc.stderr[-3000:]}"
@@ -413,7 +433,9 @@ def cross_compare(
             )
             prepare_eval_run(
                 model, artifacts, run_dir, heldout,
-                tool=tool, tool_config={"method": "full", "clone": str(clone)},
+                # The interpreter the tool ran under, as an adapter row records it (issue #699).
+                tool=tool, tool_config={"method": "full", "clone": str(clone),
+                                        "interpreter": tool_python("abliteration", clone)},
             )
         elif tool in ADAPTERS:
             # The matrix is checked before the tool runs. An unsupported tool does
