@@ -68,3 +68,14 @@ def test_a_run_evalscope_answered_through_its_mock_records_nothing(tmp_path, mon
                                tasks=[BENCHMARK], judge=SNAPSHOT["judge"], no_timestamp=True)
     assert capability.evalscope_eval_type(tmp_path / "out") == "mock_llm"
     assert yaml.safe_load((tmp_path / "out" / "configs" / "task_config.yaml").read_text())["eval_type"] == "mock_llm"
+
+
+@pytest.mark.parametrize("args", [["--model", "other"], ["--eval-type=mock_llm"], ["--limit", "1", "--api-url", "x"]])
+def test_harness_arguments_cannot_name_the_model_again(tmp_path, monkeypatch, args):
+    """The flags that decide the model are the run's own (issue #667 review round 1)."""
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    with pytest.raises(RuntimeError, match="--harness-args"):
+        capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path, model_name="served",
+                               tasks=[BENCHMARK], judge=SNAPSHOT["judge"], extra_args=args)
+    assert calls == []

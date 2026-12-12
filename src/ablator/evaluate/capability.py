@@ -54,6 +54,8 @@ SMOKE_TASKS = ["gsm8k", "ifeval"]
 COMMAND_HARNESSES = ("evalscope", "harbor")
 # The backend evalscope reaches the run's server through: the OpenAI-compatible endpoint the caller started (issue #667).
 EVALSCOPE_EVAL_TYPE = "openai_api"
+# The evalscope flags that decide which model answered (issue #667).
+EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url", "--api-key")
 
 
 def evalscope_eval_type(run_dir: Path) -> str | None:
@@ -580,6 +582,15 @@ def run_agentic(
             cmd += ["--agent-kwarg", f"{key}={value}"]
     else:
         raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl', 'tau2', 'evalscope' or 'harbor')")
+    if runner == "evalscope":
+        # The flags that decide which model answered are this run's own. A harness argument that names one again would
+        # be read after them and send the items elsewhere, while the record names the served model (PR review round 1
+        # of issue #667).
+        named_again = sorted({arg.split("=", 1)[0] for arg in (extra_args or [])
+                              if arg.split("=", 1)[0] in EVALSCOPE_MODEL_FLAGS})
+        if named_again:
+            raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which the run sets itself from the "
+                               "endpoint and --server-model; name the model there instead (issue #667)")
     cmd += extra_args or []
 
     try:
