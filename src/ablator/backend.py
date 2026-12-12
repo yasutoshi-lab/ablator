@@ -480,7 +480,10 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     fractions = [card_fraction(c) for c in cards]
 
     def room_at(i: int, shared: float) -> float:
-        return caps[i] - (fractions[i] - shared) * int(cards[i]["total_bytes"])
+        # What the engine may use on the card at the shared fraction, less the activation headroom vLLM fits inside
+        # it, and never more than the card has free after that headroom (PR #762 review round 6).
+        pool = shared * int(cards[i]["total_bytes"]) - int(cards[i]["headroom_bytes"])
+        return min(caps[i], pool)
 
     def best_set(n: int) -> tuple[int, ...] | None:
         # The shared fraction is one of the cards' own. At each, the cards that can give it are read at what it

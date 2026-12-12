@@ -89,3 +89,13 @@ def test_a_host_with_many_cards_is_planned_without_reading_every_subset():
     plan = b.split_plan(_snap(*sizes), 288 * G, heads={"num_attention_heads": 32, "num_key_value_heads": 8,
                                                           "read_from": "named by the test"})
     assert plan["tensor_parallel_size"] == 16 and 0 not in plan["cards_used"]
+
+
+def test_a_card_is_read_at_what_its_own_fraction_lets_the_engine_use():
+    """PR #762 review round 6: two free 8 GiB cards give a fraction under their free memory, so a 14.4 GiB model is
+    not split over them without offload."""
+    snap = {"gpus": [{"index": i, "total_bytes": 8 * G, "free_bytes": 8 * G, "headroom_bytes": int(0.4 * G)}
+                     for i in range(2)],
+            "ram_available_bytes": 64 * G}
+    plan = b.split_plan(snap, int(14.4 * G), heads=HEADS_32_8)
+    assert plan["tensor_parallel_size"] == 1
