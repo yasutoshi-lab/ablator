@@ -7449,8 +7449,20 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     )
 
     run_dir = Path(args.run_dir)
+    # The record ties the run to the model the provenance step named, so a run dir with no manifest has nothing to tie
+    # it to; the step to run first is named instead of a traceback (issue #669).
+    if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
+        print(f"{run_dir} has no {manifest_mod.MANIFEST_NAME}; record the model first with `ablator provenance "
+              f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
+        return 1
     manifest = manifest_mod.load(run_dir)
     config_root = Path(args.config_root or "configs")
+    # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
+    # defaults, which keep every benchmark off, and the stop would name a file the run never read (issue #669).
+    if not (config_root / "eval" / "default.yaml").is_file():
+        print(f"--config-root {config_root} holds no eval/default.yaml; name the configs dir itself, the one that "
+              "holds eval/default.yaml (issue #669)", file=sys.stderr)
+        return 1
     asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
     # Only the benchmarks a toggle names are gated by it, so a run that asks for another evalscope benchmark is
     # not refused for a block it never had (issues #92 and #90). The block is found through the benchmark name the
@@ -9405,7 +9417,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "the run's artifacts. The hub card compares the two sides of a runner; evalscope and "
                         "harbor only, since they read their scores into the record (issue #547)")
     p.add_argument("--config-root", default="configs",
-                   help="where configs/eval/default.yaml is. The `capability.long_context` block decides whether "
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: configs). A dir "
+                        "that holds no eval/default.yaml is refused (issue #669). The `capability.long_context` "
+                        "block decides whether "
                         "AA-LCR is read at all, and names the judge and the context length the run reads under "
                         "(issue #92)")
     p.add_argument("--judge", default=None,

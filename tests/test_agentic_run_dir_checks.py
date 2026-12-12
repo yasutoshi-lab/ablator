@@ -1,0 +1,42 @@
+"""issue #669: `agentic` names the step to run first when the run dir has no manifest, and refuses a --config-root
+that holds no eval/default.yaml instead of reading the defaults. `subprocess.run` is patched so no harness runs."""
+
+import subprocess
+
+import pytest
+import yaml
+
+from ablator.cli import main
+from ablator.manifest import init_manifest
+
+
+@pytest.fixture
+def no_harness(monkeypatch):
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    return calls
+
+
+def _root(tmp_path):
+    root = tmp_path / "configs"
+    (root / "eval").mkdir(parents=True)
+    (root / "eval" / "default.yaml").write_text(yaml.safe_dump({"capability": {}}), encoding="utf-8")
+    return root
+
+
+def test_a_run_dir_with_no_manifest_names_the_provenance_step(tmp_path, no_harness, capsys):
+    code = main(["agentic", "--model", "m", "--run-dir", str(tmp_path / "run"), "--runner", "evalscope",
+                 "--config-root", str(_root(tmp_path))])
+    assert code == 1 and no_harness == []
+    assert "ablator provenance" in capsys.readouterr().err
+
+
+def test_a_config_root_one_level_too_high_is_refused(tmp_path, no_harness, capsys):
+    """The parent of the configs dir, as the old help text read (issue #669)."""
+    _root(tmp_path)
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="m", config="agentic")
+    code = main(["agentic", "--model", "m", "--run-dir", str(run_dir), "--runner", "evalscope",
+                 "--config-root", str(tmp_path)])
+    assert code == 1 and no_harness == []
+    assert "holds no eval/default.yaml" in capsys.readouterr().err
