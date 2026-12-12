@@ -63,11 +63,12 @@ def test_a_git_engine_is_checked_out_at_its_pin_stamped_and_then_left_alone(tmp_
     vdir = tmp_path / "vendor"
     write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
     rec = Recorder()
-    assert vendor.setup(vdir, run=rec, archs=None, echo=lambda s: None) == {"eng": "built"}
+    assert vendor.setup(vdir, run=rec, archs=None, echo=lambda s: None) == {"eng": "fetched"}
     assert git(vdir / "eng", "rev-parse", "HEAD") == first
     assert (vdir / "eng" / "a.txt").read_text() == "one\n"
     stamp = json.loads((vdir / "eng" / vendor.STAMP_NAME).read_text())
     assert stamp["pin"] == {"git": str(src), "commit": first}
+    assert stamp["built"] is False
 
     rec2 = Recorder()
     assert vendor.setup(vdir, run=rec2, archs=None, echo=lambda s: None) == {"eng": "up to date"}
@@ -80,7 +81,7 @@ def test_a_new_pin_in_the_manifest_is_fetched_again(tmp_path):
     write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
     vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
     write_manifest(vdir, {"eng": {"git": str(src), "commit": second}})
-    assert vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None) == {"eng": "built"}
+    assert vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None) == {"eng": "fetched"}
     assert git(vdir / "eng", "rev-parse", "HEAD") == second
 
 
@@ -90,7 +91,7 @@ def test_a_checkout_moved_off_the_pin_is_not_read_as_up_to_date(tmp_path):
     write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
     vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
     git(vdir / "eng", "checkout", "-q", "--detach", second)
-    assert vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None) == {"eng": "built"}
+    assert vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None) == {"eng": "fetched"}
     assert git(vdir / "eng", "rev-parse", "HEAD") == first
 
 
@@ -176,3 +177,58 @@ def test_the_command_names_an_engine_the_manifest_does_not(tmp_path, capsys):
     write_manifest(tmp_path, {"eng": {"pip": "x==1"}})
     assert main(["vendor", "--vendor-dir", str(tmp_path), "--only", "other", "--dry-run"]) == 1
     assert "names no engine ['other']" in capsys.readouterr().err
+
+
+def test_a_new_url_in_the_manifest_is_the_one_fetched_from(tmp_path):
+    old, first, _ = source_repo(tmp_path, "old")
+    new, _, _ = source_repo(tmp_path, "new")
+    (new / "b.txt").write_text("only at the new URL\n")
+    git(new, "add", "b.txt")
+    git(new, "commit", "-q", "-m", "three")
+    only_new = git(new, "rev-parse", "HEAD")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"eng": {"git": str(old), "commit": first}})
+    vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
+    write_manifest(vdir, {"eng": {"git": str(new), "commit": only_new}})
+    vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
+    assert git(vdir / "eng", "rev-parse", "HEAD") == only_new
+    assert git(vdir / "eng", "remote", "get-url", "origin") == str(new)
+
+
+def test_the_export_reads_the_vendored_llama_cpp_once_it_is_built(tmp_path, monkeypatch):
+    from ablator import export as export_mod
+
+    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    monkeypatch.chdir(tmp_path)
+    vendored = tmp_path / "vendor" / "llama.cpp"
+    vendored.mkdir(parents=True)
+    (vendored / "convert_hf_to_gguf.py").write_text("# stub")
+    with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
+        export_mod.resolve_llama_cpp(None)
+    (vendored / vendor.STAMP_NAME).write_text("{}")
+    assert export_mod.resolve_llama_cpp(None) == Path("vendor") / "llama.cpp"
+
+
+def test_the_conversion_runs_in_the_converter_venv_when_the_checkout_has_one(tmp_path, monkeypatch):
+    from ablator import export as export_mod
+
+    seen = []
+
+    def fake_run(cmd, **kw):
+        seen.append(cmd)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(export_mod.subprocess, "run", fake_run)
+    llama = tmp_path / "llama.cpp"
+    llama.mkdir()
+    export_mod.convert_to_gguf(tmp_path, tmp_path / "a.gguf", llama)
+    assert seen[-1][0] == "python3"
+    (llama / ".venv-convert" / "bin").mkdir(parents=True)
+    (llama / ".venv-convert" / "bin" / "python").write_text("")
+    export_mod.convert_to_gguf(tmp_path, tmp_path / "b.gguf", llama)
+    assert seen[-1][0] == str(llama / ".venv-convert" / "bin" / "python")
+
+
+def test_llama_cpp_builds_the_programs_the_export_runs():
+    assert {"llama-quantize", "llama-cli", "llama-server"} <= set(vendor.LLAMA_CPP_TARGETS)

@@ -27,7 +27,8 @@ stays in the record as unmeasured instead of disappearing from it.
 llama.cpp location resolution order:
   1. constructor/env argument
   2. ABULATOR_LLAMA_CPP env var
-  3. ./llama.cpp in the repository root
+  3. vendor/llama.cpp, once `ablator vendor` has finished building it (issue #778)
+  4. ./llama.cpp in the repository root
 """
 
 from __future__ import annotations
@@ -45,12 +46,16 @@ from .heal import prompt_set_id
 from .retention import SECTION_FILES
 
 DEFAULT_QUANT_LEVELS = ["Q8_0", "Q4_K_M"]
+VENDORED_LLAMA_CPP = Path("vendor") / "llama.cpp"
 
 
 def resolve_llama_cpp(path: str | None = None) -> Path:
     candidates = [
         Path(path) if path else None,
         Path(os.environ.get("ABULATOR_LLAMA_CPP", "")) if os.environ.get("ABULATOR_LLAMA_CPP") else None,
+        # The vendored checkout is read only when its build finished: a fetch that stopped before the build has
+        # the converter but none of the programs the export runs after it (issue #778).
+        VENDORED_LLAMA_CPP if (VENDORED_LLAMA_CPP / ".ablator-vendor.json").exists() else None,
         Path("llama.cpp"),
     ]
     for candidate in candidates:
@@ -58,7 +63,8 @@ def resolve_llama_cpp(path: str | None = None) -> Path:
             return candidate
     raise RuntimeError(
         "llama.cpp repository not found. Set ABULATOR_LLAMA_CPP to a checkout "
-        "containing convert_hf_to_gguf.py, or clone it into ./llama.cpp "
+        "containing convert_hf_to_gguf.py, build the pinned one with `ablator vendor --only llama.cpp`, "
+        "or clone it into ./llama.cpp "
         "(GGUF conversion runs as an external process by design, docs/pipeline.md 4.2 [5])."
     )
 
@@ -66,8 +72,11 @@ def resolve_llama_cpp(path: str | None = None) -> Path:
 def convert_to_gguf(model_dir: Path, out_file: Path, llama_cpp: Path, *, outtype: str = "f16") -> Path:
     """Run convert_hf_to_gguf.py on the edited BF16 weights."""
     out_file.parent.mkdir(parents=True, exist_ok=True)
+    # `ablator vendor` gives the checkout a venv holding the converter's own requirements (issue #778); a checkout
+    # without one is run with the python on PATH, as before.
+    venv_python = llama_cpp / ".venv-convert" / "bin" / "python"
     cmd = [
-        "python3", str(llama_cpp / "convert_hf_to_gguf.py"),
+        str(venv_python) if venv_python.exists() else "python3", str(llama_cpp / "convert_hf_to_gguf.py"),
         str(model_dir), "--outfile", str(out_file), "--outtype", outtype,
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

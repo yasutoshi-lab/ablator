@@ -32,8 +32,9 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 # One requirement pinned to one version: a range or a bare name would let the engine move under the record.
 EXACT_PIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.+!-]+")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-# The llama.cpp programs the plugins launch: the server answers the harnesses, the bench measures a placement.
-LLAMA_CPP_TARGETS = ("llama-server", "llama-bench")
+# The llama.cpp programs ablator runs: the server answers the harnesses, the bench measures a placement, and the
+# GGUF export quantizes with llama-quantize and rechecks each level with llama-cli (export.py).
+LLAMA_CPP_TARGETS = ("llama-server", "llama-bench", "llama-quantize", "llama-cli")
 CONVERT_REQUIREMENTS = "requirements/requirements-convert_hf_to_gguf.txt"
 
 
@@ -133,6 +134,10 @@ def steps(engine: Engine, dest: Path, archs: str | None, jobs: int) -> list[Step
         if not (dest / ".git").exists():
             out.append(Step(("git", "clone", "--filter=blob:none", engine.git, d),
                             "fetch the source"))
+        else:
+            # A manifest that moved the engine to another URL is fetched from that URL, not from the one the first
+            # clone recorded: the stamp names the URL, so it has to be the one the commit came from.
+            out.append(Step(("git", "-C", d, "remote", "set-url", "origin", engine.git), "point origin at the pin's URL"))
         out.append(Step(("git", "-C", d, "fetch", "--filter=blob:none", "origin", engine.commit),
                         "fetch the pinned commit"))
         out.append(Step(("git", "-C", d, "checkout", "--detach", engine.commit), "check out the pinned commit"))
@@ -188,7 +193,11 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
           echo: Callable[[str], None] = print) -> dict[str, str]:
     """Bring the engines named (all of the manifest's when none are) to their pins and build them.
 
-    Returns each engine's outcome: ``up to date``, ``built`` or, on a dry run, ``would build``.
+    Returns each engine's outcome: ``up to date``, ``built``, ``fetched`` (a source the manifest names no build
+    for) or, on a dry run, ``would build``.
+
+    A pip engine is installed in a venv of its own under ``vendor/<name>/.venv`` and is run from there as a
+    server; it is not the copy ablator's in-process backend imports, which stays the one in ablator's own venv.
     """
     vendor_dir = Path(vendor_dir)
     engines = read_manifest(vendor_dir / MANIFEST_NAME)
@@ -234,12 +243,19 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         if engine.git is not None and (head != engine.commit or dirty):
             raise RuntimeError(f"vendor/{name}: after the checkout HEAD is {head} "
                                f"({'with changed files' if dirty else 'clean'}), not the pinned {engine.commit}")
-        stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": STEPS_VERSION}
+        built = engine.build is not None or engine.pip is not None
+        stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": STEPS_VERSION, "built": built}
         if engine.build == "llama_cpp":
             stamp["cuda_archs"] = archs
         (dest / STAMP_NAME).write_text(json.dumps(stamp, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        echo(f"{name}: built ({_describe(engine, archs)})")
-        outcome[name] = "built"
+        # A source with no build in the manifest is fetched and checked out, nothing more; it is reported as such,
+        # not as an engine ready to run (Strata is built by its plugin, which patches it first).
+        word = "built" if built else "fetched"
+        echo(f"{name}: {word} ({_describe(engine, archs)})")
+        if engine.pip is not None:
+            echo(f"{name}: installed in {dest / '.venv'}; it serves from there (`{dest / '.venv' / 'bin'}/...`), "
+                 "apart from the venv ablator itself runs in")
+        outcome[name] = word
     return outcome
 
 
