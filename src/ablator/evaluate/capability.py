@@ -54,6 +54,8 @@ SMOKE_TASKS = ["gsm8k", "ifeval"]
 COMMAND_HARNESSES = ("evalscope", "harbor")
 # The backend evalscope reaches the run's server through: the OpenAI-compatible endpoint the caller started (issue #667).
 EVALSCOPE_EVAL_TYPE = "openai_api"
+# The API format harbor hands an agent for the run's OpenAI-compatible server (issue #755).
+HARBOR_API_FORMAT = "openai_chat_completions"
 # The evalscope flags that decide which model answered (issue #667). The API key is not one of them: it is the
 # credential the endpoint asks for, so it is still handed on through the harness arguments (review round 2).
 EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url")
@@ -574,7 +576,10 @@ def run_agentic(
                 # The harness maps a model string to a provider before it calls the endpoint. A local server's model
                 # id names no provider, so the string is passed unchanged instead of being mapped to a provider the
                 # run never used (issue #91).
-                cmd += ["--skip-model-parsing-and-provider-mapping"]
+                # The harness hands the unchanged string to the agent's client only together with an API format;
+                # without one the client is handed a name with no provider and refuses it before any call. The run
+                # talks to an OpenAI-compatible server, so the format is its chat completions API (issue #755).
+                cmd += ["--skip-model-parsing-and-provider-mapping", "--api-format", HARBOR_API_FORMAT]
         if n_attempts is not None:
             # The long flag was renamed from --n-attempts to --n-samples in harbor 0.28; `-k` is the short flag for it
             # under both names, so the trial count reaches either version (issue #749).
