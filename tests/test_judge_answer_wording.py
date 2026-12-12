@@ -438,6 +438,10 @@ def test_the_run_gives_every_judge_load_the_identity_it_resolved_before_the_load
     monkeypatch.setattr(cli, "find_edit_modules", lambda model, moe_experts="shared", targets="out", **path_read: {"attn": [], "mlp": [], "fused": [], "moe_experts": moe_experts})
     monkeypatch.setattr(cli, "reproduced_recorded_edit", lambda *a, **k: False)
     monkeypatch.setattr(cli, "_load_direction", lambda run_dir: FakeDirection())
+    # The reconstruction path reads the direction file the edit ran on, so the run holds one; its content is
+    # the stub above (issue #710).
+    (run / "direction").mkdir(exist_ok=True)
+    (run / "direction" / "direction.safetensors").write_bytes(b"")
 
     def record_call(kind, value):
         def call(model, *args, **kwargs):
