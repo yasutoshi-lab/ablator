@@ -172,6 +172,15 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     monkeypatch.setattr(cli_mod, "this_hosts_addresses", lambda: {"gpu-host", "192.0.2.5"})
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.7:8000/v1"]) == 1
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.5:8000/v1"]) == 0
+    # an IPv4 wildcard does not answer on the IPv6 loopback, where another server can listen on the same port
+    assert main([*base, "--server-record", str(rec), "--endpoint", "http://[::1]:8000/v1"]) == 1
+    # a named loopback is that listener only
+    data = json.loads(rec.read_text())
+    rec.write_text(json.dumps({**data, "server_args": data["server_args"].replace("0.0.0.0", "127.0.0.1")}))
+    assert main([*base, "--server-record", str(rec), "--endpoint", "http://[::1]:8000/v1"]) == 1
+    assert main([*base, "--server-record", str(rec), "--endpoint", "http://localhost:8000/v1"]) == 1
+    assert main([*base, "--server-record", str(rec)]) == 0
+    rec.write_text(json.dumps(data))
     assert main([*base, "--server-record", str(rec), "--server-args", "-c 16"]) == 1
     # the recorded process gone, or another process under its pid, is not the recorded server
     started[4242] = 900

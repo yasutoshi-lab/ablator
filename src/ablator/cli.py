@@ -8022,11 +8022,18 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
             at = url.port or (443 if url.scheme == "https" else 80)
         except ValueError:
             at = None
-        loopback = {"127.0.0.1", "localhost", "::1"}
-        # A wildcard bind answers on this machine's own addresses only, so the endpoint has to name this machine;
-        # a launcher that named no host bound the loopback (review round 3).
-        same_host = (url.hostname in loopback or url.hostname in this_hosts_addresses() if host in (None, "0.0.0.0", "::")
-                     else {host, url.hostname} <= loopback or host == url.hostname)
+        # A wildcard bind answers on this machine's own addresses only, so the endpoint has to name this machine,
+        # in the family the bind took: 0.0.0.0 is IPv4, `::` takes both (review round 3). A named address is the
+        # one the endpoint has to name: 127.0.0.1 and ::1 are two listeners, and `localhost` can reach either, so
+        # it names neither (review round 8). llama-server binds 127.0.0.1 when no host is named.
+        named = url.hostname or ""
+        local = named in ("127.0.0.1", "::1") or named in this_hosts_addresses()
+        if host == "0.0.0.0":
+            same_host = local and ":" not in named
+        elif host == "::":
+            same_host = local
+        else:
+            same_host = named == (host or "127.0.0.1")
         if port is None or str(at) != port or not same_host:
             raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
                              "reads; name the endpoint that server answers on")
