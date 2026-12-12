@@ -1519,10 +1519,22 @@ class StrengthSearch:
             for start in range(0, len(self.harmless.prompts), self.batch_size):
                 batch = self.harmless.prompts[start:start + self.batch_size]
                 _last_position_logits(base, _build_inputs(self.tokenizer, batch, device), device)
-            if self.capability is not None:
-                self._capability_values()
-            if self.degeneration_gate is not None:
-                self._base_degeneration_reference()
+            # A two-stage run reads its trials at the short budget first and its top set at the full one, and each
+            # budget asks the base for its own continuations, so both are read here (issue #686). The short budget is
+            # read first, so the references cached when this returns are the full budget's, as before.
+            full = self.max_new_tokens
+            budgets = [full]
+            if self.two_stage() and self.explore_budget != full:
+                budgets.insert(0, self.explore_budget)
+            for budget in budgets:
+                self.max_new_tokens = budget
+                self._capability_refs, self._capability_scores = None, None
+                self._base_deg_rate, self._base_capability_nll = None, None
+                if self.capability is not None:
+                    self._capability_values()
+                if self.degeneration_gate is not None:
+                    self._base_degeneration_reference()
+            self.max_new_tokens = full
 
     def _base_reference_nll(self) -> float:
         """The base model's own NLL on its reference continuations, computed once.
