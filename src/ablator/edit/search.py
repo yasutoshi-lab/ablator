@@ -1143,6 +1143,7 @@ class StrengthSearch:
         nothing_judged = trial_of(best).get(count_field) == 0
         best_value = scorers.value_of(trial_of(best), reads)
         runner_value = scorers.value_of(trial_of(runner_up), reads) if runner_up else None
+        n_runner_up = (trial_of(runner_up).get(count_field) or len(self.harmful_dev.prompts)) if runner_up else None
         gap = abs(best_value - runner_value) if best_value is not None and runner_value is not None else 0.0
         if reads not in RATE_MEASURES:
             # The measure is not a rate read over a sample, so there is no sampling floor to clear: the
@@ -1154,11 +1155,16 @@ class StrengthSearch:
             # cannot be made on a measure the run did not read (issue #141, issue #8).
             floor, decidable = None, False
         else:
-            p = max(best_value, runner_value if runner_value is not None else 0.0)
-            floor = corrected_floor(p, n, m_tests)
+            # Two rates are compared, so the floor reads both rates on their own counts. A single rate's SE collapses
+            # to 0 when the larger rate sits at 0 or 1, and a 1-item gap then read as a decision (issue #687, as
+            # `two_proportion_floor` reads it for issue #19). A candidate with no runner-up has nothing to compare.
+            if runner_value is not None:
+                floor = two_proportion_floor(best_value, n, runner_value, n_runner_up, m_tests)
+            else:
+                floor = corrected_floor(best_value, n, m_tests)
             decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
         return {
-            "n": n, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
+            "n": n, "n_runner_up": n_runner_up, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
             # What made the choice a decision, or what stopped it from being one (issue #8, #141).
             "count_read_on": count_field,
