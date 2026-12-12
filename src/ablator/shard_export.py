@@ -76,15 +76,24 @@ def shard_map(artifact: Path) -> tuple[dict[str, str], str | None, list[str]]:
         if (artifact / single).is_file():
             if single.endswith(".bin"):
                 return {}, None, [single]
-            return {name: single for name in load_file(artifact / single)}, None, []
+            return {name: single for name in _tensor_names(artifact / single)}, None, []
         if (artifact / index_name).is_file():
             return _index_map(artifact, index_name)
     if len(weights) == 1:
         single = weights[0]
         if single.endswith(".bin"):
             return {}, None, [single]
-        return {name: single for name in load_file(artifact / single)}, None, []
+        return {name: single for name in _tensor_names(artifact / single)}, None, []
     return {}, None, [w for w in weights if w.endswith(".bin")]
+
+
+def _tensor_names(path: Path) -> list[str]:
+    """The tensor names a safetensors file holds, read from its header alone: the map needs the names, and the
+    write loop reads the tensors when it writes them (issue #726)."""
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt") as f:
+        return list(f.keys())
 
 
 def _index_map(artifact: Path, index: str) -> tuple[dict[str, str], str | None, list[str]]:
