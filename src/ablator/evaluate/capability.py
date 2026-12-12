@@ -730,6 +730,13 @@ def run_agentic(
             elif benchmark in AGENT_BENCHMARKS:
                 # A trial the environment could not start is named apart from a trial whose tests answered no, since
                 # the first is not an answer the model got wrong (issue #91, docs/evaluation.md 7-A-5).
+                # The harness counts the trials it ran. A record that read fewer would name the rest as never run,
+                # so the run stops instead of recording a share of the job as all of it (issue #751).
+                ran = harbor_trial_count(read_from, benchmark)
+                read = len(harbor_trials(read_from, benchmark))
+                if ran is not None and ran != read:
+                    raise RuntimeError(f"harbor names {ran} trials for the job and {read} could be found in "
+                                       f"{harbor_job_dir(read_from)}, so nothing is recorded (issue #751)")
                 checks[benchmark] = trial_checks(read_from, benchmark)
                 items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
                                                             readable_trials(read_from, benchmark).items()}
@@ -1380,6 +1387,41 @@ def harbor_result(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
     return _read_json(harbor_job_dir(arm_dir) / "result.json")
 
 
+def harbor_trials(arm_dir: Path, benchmark: str = "terminal_bench") -> list[dict]:
+    """Every trial record the job holds, one per trial (issue #751).
+
+    harbor writes each trial's result to `<job>/<trial>/result.json` and leaves `trial_results` out of the job's own
+    `result.json` (`_write_job_result(exclude_trial_results=True)`, in every version read from 0.20.0 to 0.28.0).
+    The trial files are read first; a job result that does carry the list adds the trials no file names. A trial is
+    read once, by its name.
+    """
+    job = harbor_job_dir(arm_dir)
+    found: dict[str, dict] = {}
+    if job.is_dir():
+        for child in sorted(job.iterdir()):
+            path = child / "result.json"
+            if child.is_dir() and path.is_file():
+                record = _read_json(path)
+                name = str(record.get("trial_name") or "")
+                if name and record.get("task_name"):
+                    found.setdefault(name, record)
+    for trial in harbor_result(arm_dir, benchmark).get("trial_results") or []:
+        if isinstance(trial, dict):
+            name = str(trial.get("trial_name") or "")
+            if name:
+                found.setdefault(name, trial)
+    return sorted(found.values(), key=lambda trial: (str(trial.get("started_at") or ""),
+                                                      str(trial.get("trial_name") or "")))
+
+
+def harbor_trial_count(arm_dir: Path, benchmark: str = "terminal_bench") -> int | None:
+    """The number of trials the harness's own job result says the job ran, or None when it names none (issue
+    #751)."""
+    result = harbor_result(arm_dir, benchmark)
+    count = result.get("n_total_trials")
+    return count if isinstance(count, int) and not isinstance(count, bool) else None
+
+
 def trial_status(trial: dict) -> str:
     """What a trial record can say about the work the agent did inside its environment (issue #91).
 
@@ -1406,9 +1448,8 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     is the share of the trials this run could read. A trial whose reward is not valid is named with its status
     and stays out of the paired sample (docs/evaluation.md 7-A-5, issue #8).
     """
-    result = harbor_result(arm_dir, benchmark)
     out: dict[str, dict] = {}
-    for trial in result.get("trial_results") or []:
+    for trial in harbor_trials(arm_dir, benchmark):
         task = str(trial.get("task_name") or "")
         if not task:
             continue
@@ -1573,7 +1614,7 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
     datasets = [item for item in (config.get("datasets") or []) if isinstance(item, dict)]
     dataset = datasets[0] if len(datasets) == 1 else {}
     versions = sorted({str((trial.get("agent_info") or {}).get("version") or "")
-                       for trial in (harbor_result(arm_dir, benchmark).get("trial_results") or [])} - {""})
+                       for trial in harbor_trials(arm_dir, benchmark)} - {""})
     return {"model": agent.get("model_name"),
             "model_backend": agent.get("model_api_format"),
             "model_loading": None,

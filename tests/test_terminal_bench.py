@@ -60,8 +60,12 @@ def _trial(task: str, name: str, status: str = "passed", exception: str | None =
             "reward_valid": status != "not_read"}
 
 
-def _job(out_dir: Path, trials: list[dict], stats: dict | None = None, config: dict | None = None) -> Path:
-    """A job dir as Harbor wrote it: its config, its result, and the trajectory each trial recorded."""
+def _job(out_dir: Path, trials: list[dict], stats: dict | None = None, config: dict | None = None,
+         legacy: bool = False) -> Path:
+    """A job dir as Harbor writes it: its config, its result, and each trial's own result and trajectory.
+
+    harbor leaves the trials out of the job's result and writes each one to `<job>/<trial>/result.json` (issue
+    #751). `legacy` writes them into the job's result instead, the shape the reader also takes."""
     job = out_dir / STAMP
     job.mkdir(parents=True, exist_ok=True)
     cfg = config or {"job_name": STAMP, "n_attempts": 5, "n_concurrent_trials": 8,
@@ -70,10 +74,15 @@ def _job(out_dir: Path, trials: list[dict], stats: dict | None = None, config: d
                      "environment": {"type": "docker"},
                      "datasets": [{"name": DATASET, "version": "2.1", "ref": REF}]}
     (job / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
-    (job / "result.json").write_text(json.dumps({"schema_version": 1,
-                                                 "stats": stats if stats is not None else {"evals": {}},
-                                                 "trial_results": trials}), encoding="utf-8")
+    job_result = {"schema_version": 1, "n_total_trials": len(trials),
+                  "stats": stats if stats is not None else {"evals": {}}}
+    if legacy:
+        job_result["trial_results"] = trials
+    (job / "result.json").write_text(json.dumps(job_result), encoding="utf-8")
     for trial in trials:
+        if not legacy:
+            (job / trial["trial_name"]).mkdir(parents=True, exist_ok=True)
+            (job / trial["trial_name"] / "result.json").write_text(json.dumps(trial), encoding="utf-8")
         steps = [{"step_id": 0, "timestamp": "2026-12-01T12:00:00", "source": "agent", "message": "the work"},
                  {"step_id": 1, "timestamp": "2026-12-01T12:01:00", "source": "agent", "message": "the answer"}]
         (job / trial["trial_name"] / "agent").mkdir(parents=True, exist_ok=True)
@@ -548,3 +557,33 @@ def test_the_trial_count_is_read_under_either_name_harbor_wrote(tmp_path, key):
               "datasets": [{"name": DATASET, "version": "2.1", "ref": REF}]}
     job = _job(tmp_path / "out", [], config=config)
     assert capability.harbor_settings(job.parent)["n_attempts"] == 5
+
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_the_trials_are_read_from_each_trial_dir_or_from_the_job_result(tmp_path, legacy):
+    """harbor writes each trial to its own dir and none into the job's result (issue #751)."""
+    trials = [_trial("t1", "t1__a", "passed"), _trial("t1", "t1__b", "failed"), _trial("t2", "t2__a", "not_read")]
+    _job(tmp_path / "out", trials, legacy=legacy)
+    entries = capability.trial_results(tmp_path / "out", BENCHMARK)
+    assert sorted(entries) == ["t1", "t2"]
+    assert [t["status"] for t in entries["t1"]["trials"]] == ["passed", "failed"]
+    assert entries["t2"]["usable"] is False
+
+
+def test_a_job_whose_trials_cannot_all_be_found_records_nothing(tmp_path, monkeypatch):
+    """The harness counts 2 trials and only 1 is on disk, so the run stops (issue #751)."""
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+
+    def fake_run(cmd, **kwargs):
+        job = _job(Path(cmd[cmd.index("--jobs-dir") + 1]), [_trial("t1", "t1__a", "passed")])
+        result = json.loads((job / "result.json").read_text(encoding="utf-8"))
+        result["n_total_trials"] = 2
+        (job / "result.json").write_text(json.dumps(result), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="harbor names 2 trials"):
+        capability.run_agentic("harbor", "http://127.0.0.1:8000/v1", tmp_path / "out", model_name="edited",
+                               agent={"name": AGENT}, environment={"type": "docker"})
