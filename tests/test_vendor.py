@@ -334,3 +334,23 @@ def test_a_manifest_that_is_not_yaml_is_refused_and_does_not_stop_a_named_checko
     assert export_mod.resolve_llama_cpp(str(named)) == named
     with pytest.raises(RuntimeError, match="not found"):
         export_mod.resolve_llama_cpp(None)
+
+
+def test_a_checkout_git_cannot_read_is_not_ready_and_the_next_candidate_is_tried(tmp_path, monkeypatch):
+    from ablator import export as export_mod
+
+    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    monkeypatch.chdir(tmp_path)
+    vendored_llama_cpp(tmp_path)
+
+    def no_git(argv, **kw):
+        if argv[0] == "git":
+            raise FileNotFoundError("git")
+        return subprocess.run(argv, check=False, **kw)
+
+    assert "cannot be read with git" in vendor.check(tmp_path / "vendor", "llama.cpp", run=no_git)
+    fallback = tmp_path / "llama.cpp"
+    fallback.mkdir()
+    (fallback / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.setattr(vendor.subprocess, "run", no_git)
+    assert export_mod.resolve_llama_cpp(None) == Path("llama.cpp")

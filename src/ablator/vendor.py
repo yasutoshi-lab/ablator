@@ -225,12 +225,13 @@ def _finished(engine: Engine, dest: Path, run: Callable) -> list[str]:
     return missing
 
 
-def check(vendor_dir: Path, name: str, run: Callable = subprocess.run) -> str | None:
+def check(vendor_dir: Path, name: str, run: Callable | None = None) -> str | None:
     """Why ``vendor/<name>`` is not the finished engine the manifest pins, or None when it is.
 
     A reader that runs a vendored engine asks this first: the stamp alone says a build once finished, not that
     the checkout is still at the pin, unchanged, and still holds what the build made.
     """
+    run = run or subprocess.run
     vendor_dir = Path(vendor_dir)
     try:
         engine = read_manifest(vendor_dir / MANIFEST_NAME).get(name)
@@ -246,8 +247,9 @@ def check(vendor_dir: Path, name: str, run: Callable = subprocess.run) -> str | 
         return "its stamp names another pin than the manifest's (run `ablator vendor`)"
     try:
         head, dirty = _source_state(engine, dest, run)
-    except RuntimeError as exc:
-        return str(exc)
+    except (RuntimeError, OSError) as exc:
+        # git missing from PATH, or failing on the checkout: the checkout cannot be shown to be the pin
+        return f"the checkout cannot be read with git: {exc}"
     if engine.git is not None and head != engine.commit:
         return f"HEAD is {head}, not the pinned {engine.commit}"
     if dirty:
