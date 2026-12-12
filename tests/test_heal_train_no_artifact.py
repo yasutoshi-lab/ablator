@@ -92,3 +92,27 @@ def test_a_call_on_another_commit_or_model_than_the_producer_is_refused(tmp_path
     _, refusal = cli.heal_tokenizer_source(argparse.Namespace(model="test-model", revision="sha-other"), manifest,
                                            artifacts)
     assert refusal and "sha-export" in refusal
+
+
+def test_two_spellings_of_one_local_directory_are_the_same_model(tmp_path, monkeypatch):
+    """PR #782 review round 2."""
+    import argparse
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    monkeypatch.chdir(tmp_path)
+    manifest = {"events": [{"event": "save", "status": "ok",
+                            "details": {"model": str(model_dir), "resolved_revision": "local"}}]}
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    _, refusal = cli.heal_tokenizer_source(argparse.Namespace(model="./model", revision=None), manifest, artifacts)
+    assert refusal is None
+
+
+def test_a_refused_tokenizer_source_stops_before_the_load(tmp_path, monkeypatch):
+    """PR #782 review round 2."""
+    run_dir = _run(tmp_path, monkeypatch, with_artifact=True)
+    monkeypatch.setattr(cli, "load_artifact_model", lambda *a, **k: pytest.fail("the artifact was loaded"))
+    assert main(["heal", "--model", "other-model", "--run-dir", str(run_dir), "--train"]) == 1
+    event = manifest_mod.load(run_dir)["events"][-1]
+    assert event["status"] == "refused" and "other-model" in event["details"]["error"]

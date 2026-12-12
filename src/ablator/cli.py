@@ -504,7 +504,10 @@ def heal_tokenizer_source(args: argparse.Namespace, manifest: dict,
         return (str(artifacts), None), None
     record = _artifact_producer(manifest.get("events", [])) or manifest.get("edit", {})
     recorded_model = record.get("model") or (manifest.get("provenance") or {}).get("source")
-    if recorded_model and recorded_model != args.model:
+    # Two spellings of one local directory are the same model (PR #782 review round 2).
+    same_dir = (recorded_model and Path(str(recorded_model)).exists() and Path(args.model).exists()
+                and Path(str(recorded_model)).resolve() == Path(args.model).resolve())
+    if recorded_model and recorded_model != args.model and not same_dir:
         return (args.model, None), (f"the artifact was written from {recorded_model}, and the call names "
                                     f"{args.model}; its tokenizer is not the artifact's (issue #709)")
     pinned, revision = pinned_commit(record, manifest.get("provenance", {}), args.model, args.revision)
@@ -8157,6 +8160,14 @@ def cmd_heal(args: argparse.Namespace) -> int:
             manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
                                       error=missing, mixing=mixing, policy=policy, trained=False)
             return 1
+        # The tokenizer's source is decided before the weights are read, so a call on another model or commit than
+        # the artifact's is refused without the load (PR #782 review round 2).
+        tokenizer_source, tokenizer_refusal = heal_tokenizer_source(args, manifest, artifacts)
+        if tokenizer_refusal:
+            print(f"heal: {tokenizer_refusal}", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+                                      error=tokenizer_refusal, mixing=mixing, policy=policy, trained=False)
+            return 1
         # The cap is named at the moment of the load, and the parts are named with it, so a record that trained
         # nothing names no cap (issue #83, issue #154).
         heal_cap, heal_parts = max_memory_parts()
@@ -8164,12 +8175,6 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
         # review round 2).
         heal_shard = largest_shard_file(artifacts)
-        tokenizer_source, tokenizer_refusal = heal_tokenizer_source(args, manifest, artifacts)
-        if tokenizer_refusal:
-            print(f"heal: {tokenizer_refusal}", file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
-                                      error=tokenizer_refusal, mixing=mixing, policy=policy, trained=False)
-            return 1
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_source[0], revision=tokenizer_source[1])
         ensure_pad_token(tokenizer)  # the training batches pad as every other step does (issue #185)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
