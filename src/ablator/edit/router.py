@@ -219,12 +219,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         put_back = None
         singular = 0
         if input_gain is not None:
-            # Read at the widest float the device holds: the reciprocal of a gain below ~3e-39 is past float32 even
-            # when the row it puts back is not (PR #810 review round 5).
-            from .weights import wide_dtype
-
-            wide = wide_dtype(raw.device)
-            gain = input_gain.to(device=raw.device, dtype=wide).reshape(-1)
+            # Read in double precision on the host: the reciprocal of a gain below ~3e-39 is past float32 even when
+            # the row it puts back is not, and MPS holds no float64. A router's rows are a few vectors of the hidden
+            # width, so the host reads them at no real cost (PR #810 review rounds 5 and 6).
+            gain = input_gain.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
             # The router never reads an input coordinate whose gain is zero, so the row's entry there moves no
             # logit and is left as it is: dividing by a floored gain would write a huge number there, which a half-
             # precision router holds as infinity and turns into NaN logits (PR #810 review round 1).
@@ -272,7 +270,7 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # A factor of 1 writes the row as it is, so it needs no reading of the residual and is not refused (PR #810
         # review round 4).
         if gain is not None and singular and reflect_factor(strength)[0] != 1.0 \
-                and bool((basis[:, ~observed].abs() > 1e-6).any()):
+                and bool((basis.detach().to("cpu")[:, ~observed].abs() > 1e-6).any()):
             # The router reads nothing on a coordinate its gain zeroes, so the residual's component on a direction
             # that reaches one cannot be read from what the router sees, and no row puts the residual-space
             # projection the arm names (PR #810 review round 3).
@@ -296,17 +294,17 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             else:
                 # The part of the row the residual's component on the span answers, put back through the gain
                 # (issue #685): `(row . (g * q)) (q / g)`, the router row's form of `W diag(g) R^T R diag(1/g)`.
-                row_wide = row.to(gain.dtype)
-                inside = sum(float((gain * b.to(gain.dtype)) @ row_wide) * (b.to(gain.dtype) * put_back)
-                             for b in basis)
+                row_wide = row.to(device="cpu", dtype=gain.dtype)
+                inside = sum(float((gain * q) @ row_wide) * (q * put_back)
+                             for q in basis.detach().to(device="cpu", dtype=gain.dtype))
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
             # The change is computed on its own and taken from the row once: a part inside the span put back through
             # a small gain can be far larger than the row, and `row - inside + factor * inside` would lose the row to
             # rounding even at a factor of 1 (PR #810 review round 3).
-            written = (row.to(inside.dtype) - (1.0 - factor) * inside).to(torch.float32) \
-                if torch.is_tensor(inside) else row
+            written = ((row.to(device=inside.device, dtype=inside.dtype) - (1.0 - factor) * inside)
+                       .to(device=row.device, dtype=torch.float32)) if torch.is_tensor(inside) else row
             # The row is stored in the router's own dtype. Put back through a small gain, an entry can be past what
             # that dtype holds (65504 in half precision), and the router would read an infinite weight: the arm stops
             # instead of writing it (PR #810 review round 2).
