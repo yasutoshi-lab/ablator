@@ -613,9 +613,11 @@ def cmd_provenance(args: argparse.Namespace) -> int:
 
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
+    # A record another command started on this dir is read, not replaced: the check is made under the lock
+    # (issue #682, PR #748 review round 9).
     if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
         manifest_mod.init_manifest(run_dir, model=args.model, config=args.config,
-                             environment=environment.collect())
+                                   environment=environment.collect(), if_absent=True)
     manifest = manifest_mod.load(run_dir)
     # The provenance block is the record a report reads to say which revision the run was measured on, so a
     # second call into a cited run replaces it. The check is read before the write: a comparison that reaches
@@ -8309,7 +8311,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         # A fresh manifest per seed (init skips if present).
         if not (run_dir / manifest_mod.MANIFEST_NAME).exists():
             manifest_mod.init_manifest(run_dir, model=args.model, config=f"sweep-seed{seed}", seed=seed,
-                                environment=environment.collect())
+                                       environment=environment.collect(), if_absent=True)
         # The guard reads the committed reports, which is the directory the sweep's own table lives in, so
         # each seed is judged against the same reports the sweep would write (issue #49). The steps are
         # separate calls, so the overwrite the caller stated here has to travel with them: once the sweep's

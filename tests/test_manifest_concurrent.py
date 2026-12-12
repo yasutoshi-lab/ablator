@@ -301,3 +301,16 @@ def test_a_read_waits_for_a_write_in_place_to_finish(tmp_path):
     os.close(fd)
     reader.join(10)
     assert read and read[0]["model"] == "x"
+
+
+def test_a_second_start_on_a_dir_with_a_record_reads_it_instead_of_replacing_it(tmp_path):
+    """`if_absent` decides under the lock, so a command that started after another wrote the record keeps it (PR
+    #748 review round 9)."""
+    first = m.init_manifest(tmp_path, model="x", config="c", if_absent=True)
+    m.append_event(tmp_path, first, "provenance")
+    second = m.init_manifest(tmp_path, model="x", config="other", if_absent=True)
+    assert second["config"] == "c" and [e["event"] for e in second["events"]] == ["provenance"]
+    assert [e["event"] for e in m.load(tmp_path)["events"]] == ["provenance"]
+    # Without it the record is started over, for a caller that replaces it.
+    m.init_manifest(tmp_path, model="x", config="other")
+    assert m.load(tmp_path)["events"] == []

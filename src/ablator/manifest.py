@@ -49,11 +49,15 @@ def create_run_dir(runs_root: Path, model_name: str, config_name: str) -> Path:
 
 
 def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = None,
-                  environment: dict[str, Any] | None = None) -> dict[str, Any]:
+                  environment: dict[str, Any] | None = None, if_absent: bool = False) -> dict[str, Any]:
     """The record a run dir starts with.
 
     `environment` is what the run read on. A call that names nothing here records nothing, because a run cannot
     record an environment it did not read (issue #150).
+
+    `if_absent` starts the record only when the dir holds none, decided under the record's lock: of two commands
+    that start on one new run dir, the second reads the record the first wrote instead of replacing it (PR #748
+    review round 9). Without it the record is replaced, for a caller that starts the record over.
     """
     manifest: dict[str, Any] = RunManifest({
         "manifest_version": MANIFEST_VERSION,
@@ -65,7 +69,9 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
         "events": [],
     })
     # A run dir is started with this record, so it replaces what the dir held rather than being folded into it.
-    write(run_dir, manifest, replace=True)
+    with _IN_PROCESS:
+        if not _write(run_dir, manifest, True, only_if_absent=if_absent):
+            return load(run_dir)
     return manifest
 
 
@@ -300,13 +306,17 @@ def write(run_dir: Path, manifest: dict[str, Any], *, replace: bool = False) -> 
         _write(run_dir, manifest, replace, appended=_APPENDING)
 
 
-def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dict[str, Any] | None = None) -> None:
+def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dict[str, Any] | None = None,
+           only_if_absent: bool = False) -> bool:
+    """Write the record under its lock; False, writing nothing, when `only_if_absent` finds a record there."""
     run_dir.mkdir(parents=True, exist_ok=True)
     target = run_dir / MANIFEST_NAME
     if target.is_symlink():
         target = target.resolve()
     # The lock is taken on the record file, so every path to it shares it (PR #748 review rounds 1 and 2).
     with _locked(target):
+        if only_if_absent and target.exists():
+            return False
         # What another process wrote since this one read the record is folded in before the text is rendered, so
         # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
         # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
@@ -314,6 +324,7 @@ def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dic
         _write_text(target, yaml.safe_dump(merged, allow_unicode=True, sort_keys=False))
         _take_merged(manifest, merged)
         _remember(manifest)
+    return True
 
 
 def _write_text(target: Path, text: str) -> None:
