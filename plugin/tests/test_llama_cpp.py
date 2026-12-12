@@ -1,0 +1,355 @@
+"""The llama.cpp plugin: BF16 conversion, the fitted placement and its RAM check, and serving (issue #778).
+
+llama.cpp's programs, the Hub, the card and the server are stood in for here; nothing reads the network, a card, or the
+host's RAM.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+from pathlib import Path
+
+import pytest
+from ablator_plugin.llama_cpp import convert as convert_mod
+from ablator_plugin.llama_cpp import fit as fit_mod
+from ablator_plugin.llama_cpp import serve as serve_mod
+from ablator_plugin.llama_cpp.engine import LlamaCpp, locate
+
+COMMIT = "a" * 40
+REVISION = "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
+# What llama-fit-params printed on ws2-arc (A6000 48 GB) for Qwen3.6-35B-A3B BF16 at 8 x 32768, shortened.
+FIT_OUT = ('-c 262144 -ngl 42 -ot "blk\\.24\\.ffn_(gate|up|gate_up|down).*=CPU,'
+           'blk\\.25\\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU"\n')
+
+
+def engine(tmp_path) -> LlamaCpp:
+    return LlamaCpp(root=tmp_path / "llama.cpp", commit=COMMIT, gpu_archs="86")
+
+
+PRINT_OUT = "CUDA0 40598 5622 620\nHost 25554 0 48\n"
+
+
+def fit_run(stdout=FIT_OUT, returncode=0, seen=None, printed=PRINT_OUT):
+    """Stands in for llama-fit-params: the fitted arguments, or with --fit-print the memory per device."""
+    def run(cmd, **kw):
+        if seen is not None:
+            seen.append(cmd)
+        out = printed if "-fitp" in cmd else stdout
+        return subprocess.CompletedProcess(cmd, returncode, out, "fit stderr")
+    return run
+
+
+def test_the_printed_fit_is_read_into_its_arguments():
+    placed = fit_mod.parse_fit("llama_fit_params: noise\n" + FIT_OUT)
+    assert placed.ctx == 262144 and placed.n_gpu_layers == 42
+    assert placed.overrides == ["blk\\.24\\.ffn_(gate|up|gate_up|down).*=CPU",
+                                "blk\\.25\\.ffn_(up|down|gate_up|gate)_(ch|)exps=CPU"]
+    assert placed.args()[:4] == ["-c", "262144", "-ngl", "42"]
+    with pytest.raises(RuntimeError, match="no fitted arguments"):
+        fit_mod.parse_fit("nothing\n")
+    with pytest.raises(RuntimeError, match="does not know"):
+        fit_mod.parse_fit("-c 10 -ngl 2 --mystery 1\n")
+
+
+def test_the_host_memory_is_read_from_llama_cpps_estimate():
+    est = fit_mod.parse_print("noise\n" + PRINT_OUT)
+    assert est == {"CUDA0": (40598 + 5622 + 620) * fit_mod.MIB, "Host": (25554 + 0 + 48) * fit_mod.MIB}
+    with pytest.raises(RuntimeError, match="no host memory"):
+        fit_mod.parse_print("CUDA0 1 2 3\n")
+
+
+def test_a_fit_is_asked_for_the_whole_context_and_checked_against_the_ram(tmp_path):
+    g = tmp_path / "m.gguf"
+    seen = []
+    out = "-c 24 -ngl 99 -ot \"blk\\.2\\.ffn_(up|down|gate)_exps=CPU\"\n"
+    placed = fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
+                         run=fit_run(out, seen=seen))
+    cmd = seen[0]
+    assert cmd[cmd.index("-c") + 1] == "24" and cmd[cmd.index("-np") + 1] == "3"
+    assert cmd[cmd.index("-fitc") + 1] == "24"
+    # the estimate is asked for the placement the fit printed, at the same slots
+    est = seen[1]
+    assert "-fitp" in est and est[est.index("-ngl") + 1] == "99" and est[est.index("-np") + 1] == "3"
+    assert placed.host_bytes == (25554 + 48) * fit_mod.MIB
+    # the context left on the host counts: an estimate that grows with it can cross the budget
+    with pytest.raises(RuntimeError, match="over the 30.0 GiB"):
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=30 * fit_mod.GIB,
+                    run=fit_run(out, printed="CUDA0 1 1 1\nHost 20000 8000 100\n"))
+    with pytest.raises(RuntimeError, match="shrank the context to 16"):
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
+                    run=fit_run("-c 16 -ngl 99\n"))
+    with pytest.raises(RuntimeError, match="could not fit"):
+        fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
+                    run=fit_run("", returncode=1))
+
+
+def test_the_server_runs_the_fitted_placement_unmapped_and_under_the_ram_cap(tmp_path, monkeypatch):
+    g = tmp_path / "m.gguf"
+    monkeypatch.setattr(serve_mod.shutil, "which", lambda name: "/usr/bin/systemd-run")
+    p = serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
+                       threads=4, unit="u", run=fit_run("-c 24 -ngl 99\n"))
+    assert p.argv[:6] == ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--unit=u"]
+    assert f"MemoryMax={40 * fit_mod.GIB}" in p.argv and "MemorySwapMax=0" in p.argv
+    args = p.server_args
+    for flag, value in (("--fit", "off"), ("-lm", "none"), ("-np", "3"), ("-c", "24"), ("-ngl", "99"),
+                        ("--alias", "m"), ("-t", "4")):
+        assert args[args.index(flag) + 1] == value
+    assert p.record(engine(tmp_path), g)["commit"] == COMMIT
+    monkeypatch.setattr(serve_mod.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="no-ram-cap"):
+        serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
+                       unit="u", run=fit_run("-c 24 -ngl 99\n"))
+
+
+class Proc:
+    def __init__(self, exits, stubborn=False):
+        self.exits, self.stubborn, self.signals = exits, stubborn, []
+
+    def poll(self):
+        return 1 if self.exits else None
+
+    def terminate(self):
+        self.signals.append("term")
+        self.exits = not self.stubborn
+
+    def kill(self):
+        self.signals.append("kill")
+        self.exits = True
+
+    def wait(self, timeout=None):
+        if not self.exits:
+            raise subprocess.TimeoutExpired("llama-server", timeout)
+        return 1
+
+
+def test_a_server_that_does_not_come_up_is_fitted_again_with_a_wider_margin_once(tmp_path):
+    g = tmp_path / "m.gguf"
+    seen, starts = [], []
+
+    def popen(argv, **kw):
+        starts.append(argv)
+        return Proc(exits=len(starts) == 1)
+
+    serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3,
+                    ram_budget=40 * fit_mod.GIB, log=tmp_path / "s.log", unit=None,
+                    run=fit_run("-c 24 -ngl 99\n", seen=seen), popen=popen,
+                    is_healthy=lambda h, port: len(starts) == 2, sleep=lambda s: None,
+                    is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert len(starts) == 2
+    margins = [c[c.index("-fitt") + 1] for c in seen if "-fitt" in c]
+    assert margins == ["1024", "2048"]
+
+    starts.clear()
+    with pytest.raises(RuntimeError, match="did not come up twice"):
+        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=3, ram_budget=40 * fit_mod.GIB,
+                        log=tmp_path / "s.log", unit=None, run=fit_run("-c 24 -ngl 99\n"),
+                        popen=lambda argv, **kw: (starts.append(argv), Proc(exits=True))[1],
+                        is_healthy=lambda h, port: False, sleep=lambda s: None,
+                        is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
+
+
+def test_a_port_already_taken_is_refused_even_before_its_server_answers(tmp_path):
+    g = tmp_path / "m.gguf"
+    with pytest.raises(RuntimeError, match="already taken"):
+        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=fit_mod.GIB,
+                        log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
+                        is_healthy=lambda h, port: False, is_free=lambda h, port: False, lock_dir=tmp_path,
+                        echo=lambda s: None)
+    with socket.socket() as listening:
+        listening.bind(("127.0.0.1", 0))
+        listening.listen()
+        assert not serve_mod.port_free("127.0.0.1", listening.getsockname()[1])
+
+
+def plan_for(tmp_path):
+    return serve_mod.Plan(argv=["llama-server"], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1),
+                          ram_budget=fit_mod.GIB)
+
+
+def test_an_interrupt_while_the_server_loads_stops_it(tmp_path):
+    proc = Proc(exits=False)
+
+    def interrupted(seconds):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        serve_mod.start(plan_for(tmp_path), host="127.0.0.1", port=1, log=tmp_path / "s.log",
+                        popen=lambda argv, **kw: proc, is_healthy=lambda h, port: False, sleep=interrupted)
+    assert proc.signals == ["term"] and proc.exits
+
+
+def test_a_server_that_does_not_answer_in_time_is_stopped_and_waited_for(tmp_path):
+    proc = Proc(exits=False, stubborn=True)
+    assert serve_mod.start(plan_for(tmp_path), host="127.0.0.1", port=1, log=tmp_path / "s.log", timeout=10,
+                           popen=lambda argv, **kw: proc, is_healthy=lambda h, port: False,
+                           sleep=lambda s: None) is None
+    assert proc.signals == ["term", "kill"] and proc.exits
+
+
+def convert_run(seen):
+    def run(cmd):
+        seen.append(cmd)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    return run
+
+
+def test_a_checkpoint_is_converted_once_to_bf16_and_named_by_its_revision(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    out = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                              echo=lambda s: None)
+    assert out == tmp_path / "gguf" / "org--model" / f"{REVISION}-BF16.gguf"
+    assert seen[0][0] == str(e.python) and seen[0][seen[0].index("--outtype") + 1] == "bf16"
+    side = json.loads(convert_mod.sidecar(out).read_text())
+    assert side == {"repo": "org/model", "revision": REVISION, "outtype": "bf16", "converter": e.describe()}
+    assert not list(out.parent.glob("*.partial"))
+
+    seen.clear()
+    assert convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                               echo=lambda s: None) == out
+    assert seen == []
+
+    other = LlamaCpp(root=e.root, commit="b" * 40, gpu_archs="86")
+    with pytest.raises(RuntimeError, match="remove it to convert again"):
+        convert_mod.convert(other, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                            echo=lambda s: None)
+
+
+def test_a_failed_conversion_leaves_nothing_under_the_final_name(tmp_path):
+    def run(cmd):
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("half")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    with pytest.raises(RuntimeError, match="exited 1"):
+        convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=run,
+                            snapshot=lambda repo_id, revision: "snap", echo=lambda s: None)
+    left = sorted(p.name for p in (tmp_path / "gguf").rglob("*") if p.is_file())
+    assert left == [f"{REVISION}-BF16.gguf.lock"]
+
+
+@pytest.mark.parametrize("revision", ["main", "345d467b", "v1.0"])
+def test_a_revision_that_is_not_a_full_commit_is_refused(tmp_path, revision):
+    with pytest.raises(ValueError, match="full 40-character"):
+        convert_mod.convert(engine(tmp_path), "org/model", revision, tmp_path, run=None, snapshot=None)
+
+
+def test_a_vendor_dir_without_the_finished_build_is_refused(tmp_path):
+    (tmp_path / "manifest.yaml").write_text(json.dumps(
+        {"engines": {"llama.cpp": {"git": "https://example.invalid/x", "commit": COMMIT, "build": "llama_cpp"}}}))
+    with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
+        locate(tmp_path)
+
+
+def test_the_ram_ceiling_is_the_smallest_limit_on_the_cgroup_or_above_it(tmp_path):
+    root = tmp_path / "cg"
+    leaf = root / "user.slice" / "app.scope"
+    leaf.mkdir(parents=True)
+    (root / "memory.max").write_text("max\n")
+    (root / "user.slice" / "memory.max").write_text(f"{3 * fit_mod.GIB}\n")
+    (leaf / "memory.max").write_text("max\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/user.slice/app.scope\n")
+    assert fit_mod.ram_ceiling(root, proc) == 3 * fit_mod.GIB
+    (leaf / "memory.max").write_text(f"{2 * fit_mod.GIB}\n")
+    assert fit_mod.ram_ceiling(root, proc) == 2 * fit_mod.GIB
+
+
+@pytest.mark.parametrize("host, url", [
+    ("127.0.0.1", "http://127.0.0.1:8000/health"),
+    ("0.0.0.0", "http://127.0.0.1:8000/health"),
+    ("::", "http://[::1]:8000/health"),
+    ("::1", "http://[::1]:8000/health"),
+    ("example.internal", "http://example.internal:8000/health"),
+])
+def test_the_health_probe_goes_where_a_client_reaches_the_bind(host, url):
+    assert serve_mod.probe_url(host, 8000) == url
+
+
+def test_stopping_signals_the_servers_process_group(tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(serve_mod.os, "killpg", lambda pgid, sig: sent.append((pgid, sig)))
+
+    class Grouped(Proc):
+        pid = 4242
+
+        def wait(self, timeout=None):
+            if sent and sent[-1][1] == serve_mod.signal.SIGKILL:
+                return -9
+            raise subprocess.TimeoutExpired("llama-server", timeout)
+
+    serve_mod.stop(Grouped(exits=False))
+    assert sent == [(4242, serve_mod.signal.SIGTERM), (4242, serve_mod.signal.SIGKILL)]
+
+
+def test_the_ram_ceiling_reads_the_cgroup_v1_memory_controller(tmp_path):
+    root = tmp_path / "cg"
+    leaf = root / "memory" / "docker" / "abc"
+    leaf.mkdir(parents=True)
+    (root / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n")
+    (root / "memory" / "docker" / "memory.limit_in_bytes").write_text(f"{5 * fit_mod.GIB}\n")
+    (leaf / "memory.limit_in_bytes").write_text("9223372036854771712\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("12:cpu,cpuacct:/docker/abc\n9:memory:/docker/abc\n1:name=systemd:/docker/abc\n")
+    assert fit_mod.ram_ceiling(root, proc) == 5 * fit_mod.GIB
+
+
+def test_a_second_conversion_of_the_same_output_waits_and_reads_the_first(tmp_path):
+    import threading
+
+    started, release, seen = threading.Event(), threading.Event(), []
+
+    def slow(cmd):
+        seen.append(cmd)
+        started.set()
+        release.wait(5)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    snap = lambda repo_id, revision: "snap"
+    kw = {"snapshot": snap, "echo": lambda s: None}
+    first = threading.Thread(target=convert_mod.convert,
+                             args=(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf"), kwargs={"run": slow, **kw})
+    first.start()
+    assert started.wait(5)
+    results = []
+    second = threading.Thread(target=lambda: results.append(convert_mod.convert(
+        engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=slow, **kw)))
+    second.start()
+    second.join(0.5)
+    assert second.is_alive()  # held on the lock while the first converts
+    release.set()
+    first.join(5)
+    second.join(5)
+    assert len(seen) == 1 and results == [convert_mod.gguf_path(tmp_path / "gguf", "org/model", REVISION)]
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0", "::1"])
+def test_a_second_start_on_the_same_port_is_refused_while_the_first_holds_it(tmp_path, host):
+    import fcntl
+
+    # the first start's lock is the port's, whichever address it bound: the addresses overlap on one port
+    with open(tmp_path / "ablator-llama-server-8000.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(RuntimeError, match="another ablator-llama-cpp is starting"):
+            serve_mod.serve(engine(tmp_path), tmp_path / "m.gguf", alias="m", ctx_per_slot=8, slots=1,
+                            ram_budget=fit_mod.GIB, log=tmp_path / "s.log", unit=None, run=fit_run(), popen=None,
+                            host=host, port=8000, is_free=lambda h, port: True, lock_dir=tmp_path,
+                            echo=lambda s: None)
+
+
+def test_a_port_lock_another_user_left_read_only_can_still_be_taken(tmp_path):
+    import fcntl
+    import os
+
+    path = tmp_path / "ablator-llama-server-8000.lock"
+    path.write_text("")
+    os.chmod(path, 0o444)  # what a file another user created looks like to this one: no write access
+    with serve_mod._port_lock(path) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    fresh = tmp_path / "ablator-llama-server-8001.lock"
+    with serve_mod._port_lock(fresh):
+        pass
+    assert fresh.stat().st_mode & 0o004

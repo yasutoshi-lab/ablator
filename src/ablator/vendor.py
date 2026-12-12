@@ -26,15 +26,16 @@ import yaml
 MANIFEST_NAME = "manifest.yaml"
 STAMP_NAME = ".ablator-vendor.json"
 # Raised when what a step does changes, so a build an older ablator made is made again.
-STEPS_VERSION = 2
+STEPS_VERSION = 3
 BUILDS = ("llama_cpp",)
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 # One requirement pinned to one version: a range or a bare name would let the engine move under the record.
 EXACT_PIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.+!-]+")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # The llama.cpp programs ablator runs: the server answers the harnesses, the bench measures a placement, and the
-# GGUF export quantizes with llama-quantize and rechecks each level with llama-cli (export.py).
-LLAMA_CPP_TARGETS = ("llama-server", "llama-bench", "llama-quantize", "llama-cli")
+# GGUF export quantizes with llama-quantize and rechecks each level with llama-cli (export.py), and the plugin fits
+# the placement to the host's card with llama-fit-params (plugin/ablator_plugin/llama_cpp/fit.py).
+LLAMA_CPP_TARGETS = ("llama-server", "llama-bench", "llama-quantize", "llama-cli", "llama-fit-params")
 CONVERT_REQUIREMENTS = "requirements/requirements-convert_hf_to_gguf.txt"
 
 

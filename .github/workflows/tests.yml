@@ -62,7 +62,7 @@ jobs:
 
           RULE_SECONDS = 600
           start = time.monotonic()
-          status = subprocess.call(["uv", "run", "--no-sync", "python", "-m", "pytest", "tests", "-q"])
+          status = subprocess.call(["uv", "run", "--no-sync", "python", "-m", "pytest", "tests", "plugin/tests", "-q"])
           # A clock that reads whole seconds truncates both ends, so a run of 600.5 s can show 600 s and pass the
           # rule it broke. The elapsed time is read from a monotonic clock at subsecond precision (issue #94, PR #122
           # review round 1).

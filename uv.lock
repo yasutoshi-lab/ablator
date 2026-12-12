@@ -52,6 +52,11 @@ train = [
     { name = "peft", version = "0.22.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "ablator-plugin" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = ">=0.30" },
@@ -70,6 +75,20 @@ requires-dist = [
     { name = "transformers", specifier = ">=4.44" },
 ]
 provides-extras = ["report", "train", "dev", "judge"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "ablator-plugin", editable = "plugin" }]
+
+[[package]]
+name = "ablator-plugin"
+version = "0.1.0"
+source = { editable = "plugin" }
+dependencies = [
+    { name = "huggingface-hub" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "huggingface-hub", specifier = ">=0.23" }]
 
 [[package]]
 name = "accelerate"
