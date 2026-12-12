@@ -3730,8 +3730,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # none is pooled as before (issue #262, PR #330 review round 1).
         "bias_rule": BIAS_RULE if biases_in_reach(model, find_edit_modules(model, args.moe_experts),
                                                   hidden=_direction_width(direction)) else None,
-        # The rows those biases were read against when the edit read a row per layer, so a per-layer run made before
-        # the bias took its layer's row is told apart (issue #713, PR #786 review round 1).
+        # The row each layer of the final edit read, when it read a row per layer, and the rule its biases were read
+        # under then, so a per-layer run made before the bias took its layer's row is told apart and a replay that
+        # applies the rows as one basis is not read as reproducing it (issue #713, PR #786 review rounds 1 and 2).
+        "rows_by_layer": ({int(k): int(v) for k, v in final_rows.items()} if final_rows else None),
         "bias_rows_rule": (BIAS_ROWS_RULE if final_rows and biases_in_reach(
             model, find_edit_modules(model, args.moe_experts), hidden=_direction_width(direction)) else None),
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
@@ -7137,6 +7139,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # A record made before the bias took the projection left the biases as stored, so a path that projects the
     # biases it reaches does not write the record's weights (issue #262, PR #330 review round 1).
     if bias_rule_cannot_be_read(edit_cfg, biases_reached):
+        return False
+    # An edit that read each layer against its own row of a stack is not what any replay path writes: each applies
+    # the stored rows as one basis on every layer, so the weights it writes are not the record's (PR #786 review
+    # round 2).
+    if (edit_cfg or {}).get("rows_by_layer"):
         return False
     # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read

@@ -961,17 +961,9 @@ def biases_in_reach(model, modules: dict, attn_strengths: dict | None = None,
 
 
 # The rows a bias is read against under a per-layer stack. An edit made before issue #713 projected the bias on every
-# row of the stack while the weight took its layer's row, so a per-layer record that names no such rule is not the
-# biases this code writes (PR #786 review round 1).
+# row of the stack while the weight took its layer's row, so a per-layer run that names the rule is not pooled with
+# one that does not (PR #786 review round 1).
 BIAS_ROWS_RULE = "under a per-layer stack a bias is projected on its layer's own row, as its weight is (issue #713)"
-# The acquisitions that read a row per layer (issue #140, issue #477).
-ROW_PER_LAYER_ACQUISITIONS = ("per_layer", "interpolated")
-
-
-def reads_a_row_per_layer(edit_cfg: dict) -> bool:
-    """Whether the recorded edit read each layer against its own row of a per-layer stack (issue #713)."""
-    acquisition = (edit_cfg or {}).get("direction_acquisition")
-    return isinstance(acquisition, dict) and acquisition.get("mode") in ROW_PER_LAYER_ACQUISITIONS
 
 
 def bias_rule_cannot_be_read(edit_cfg: dict, reached) -> str | None:
@@ -982,10 +974,6 @@ def bias_rule_cannot_be_read(edit_cfg: dict, reached) -> str | None:
         return (f"the record names no bias rule, and this code projects {len(reached)} bias(es) the scope reaches "
                 "that the recorded edit left as stored, so the weights it writes are not the weights the record "
                 "names")
-    if reads_a_row_per_layer(edit_cfg) and edit_cfg.get("bias_rows_rule") != BIAS_ROWS_RULE:
-        return (f"the record read a row per layer and names no bias rows rule, so its edit projected the "
-                f"{len(reached)} bias(es) the scope reaches on every row of the stack, and this code projects each "
-                "on its layer's own row (issue #713)")
     return None
 
 

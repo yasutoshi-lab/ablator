@@ -72,15 +72,10 @@ def test_a_fused_bias_is_projected_on_its_layers_row():
         assert read["rows"] == [layer] and len(read["removed_energy_by_row"]) == 1
 
 
-def test_a_per_layer_record_made_before_the_rule_is_not_reproduced_where_a_bias_is_reached():
-    """PR #786 review round 1: such a record projected the biases on every row of the stack."""
-    from ablator.edit.weights import BIAS_ROWS_RULE, BIAS_RULE, bias_rule_cannot_be_read
+def test_a_record_that_read_a_row_per_layer_is_not_reproduced_by_a_replay(monkeypatch):
+    """PR #786 review round 2: every replay path applies the stored rows as one basis on every layer."""
+    from ablator import cli
 
-    reached = ["model.layers.0.self_attn.o_proj.bias"]
-    older = {"bias_rule": BIAS_RULE, "direction_acquisition": {"mode": "per_layer"}}
-    assert "issue #713" in bias_rule_cannot_be_read(older, reached)
-    assert bias_rule_cannot_be_read({**older, "bias_rows_rule": BIAS_ROWS_RULE}, reached) is None
-    # A record that read the rows as one basis is not touched by the rule, and nothing is said without a bias.
-    assert bias_rule_cannot_be_read({"bias_rule": BIAS_RULE, "direction_acquisition": {"mode": "single_layer"}},
-                                    reached) is None
-    assert bias_rule_cannot_be_read(older, []) is None
+    monkeypatch.setattr(cli, "same_base_as_recorded", lambda *a, **k: True)
+    edit_cfg = {"rank": 2, "rows_by_layer": {0: 1, 1: 2}}
+    assert cli.reproduced_recorded_edit(edit_cfg, {}, 3, {}, []) is False
