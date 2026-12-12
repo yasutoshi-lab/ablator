@@ -491,6 +491,10 @@ def _artifact_producer(events: list[dict]) -> dict:
                  and (event.get("details") or {}).get("format") != "adapter"), None) or {}
 
 
+# The files a tokenizer loads its vocabulary from, one of which a saved tokenizer writes (PR #782 review round 4).
+TOKENIZER_VOCABULARY_FILES = ("tokenizer.json", "tokenizer.model", "vocab.json", "vocab.txt", "spiece.model")
+
+
 def heal_tokenizer_source(args: argparse.Namespace, manifest: dict,
                           artifacts: Path) -> tuple[tuple[str, str | None], str | None]:
     """Where heal reads the tokenizer the artifact's weights were written with, or why it cannot (issue #709).
@@ -500,7 +504,10 @@ def heal_tokenizer_source(args: argparse.Namespace, manifest: dict,
     model or another commit than that record would train with another tokenizer than the weights', so it is refused
     (PR #782 review round 1).
     """
-    if (artifacts / "tokenizer_config.json").is_file():
+    # A tokenizer is read from the artifact only when its vocabulary is there too: a streaming export can copy a
+    # snapshot's config without the files the tokenizer loads from (PR #782 review round 4).
+    if (artifacts / "tokenizer_config.json").is_file() and any(
+            (artifacts / name).is_file() for name in TOKENIZER_VOCABULARY_FILES):
         return (str(artifacts), None), None
     record = _artifact_producer(manifest.get("events", [])) or manifest.get("edit", {})
     recorded_model = record.get("model") or (manifest.get("provenance") or {}).get("source")

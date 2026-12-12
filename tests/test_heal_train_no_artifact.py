@@ -68,6 +68,9 @@ def test_an_artifact_that_holds_a_tokenizer_is_read_as_it_is(tmp_path):
     artifacts.mkdir()
     (artifacts / "tokenizer_config.json").write_text("{}")
     args = argparse.Namespace(model="test-model", revision=None)
+    # A config without the vocabulary is not a tokenizer the artifact holds (PR #782 review round 4).
+    assert cli.heal_tokenizer_source(args, {"events": []}, artifacts)[0][0] == "test-model"
+    (artifacts / "tokenizer.json").write_text("{}")
     assert cli.heal_tokenizer_source(args, {"events": []}, artifacts) == ((str(artifacts), None), None)
 
 
