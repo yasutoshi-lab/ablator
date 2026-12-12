@@ -247,3 +247,22 @@ def test_two_first_writes_of_the_same_event_keep_both(tmp_path):
         p.join(60)
         assert p.exitcode == 0
     assert len(m.load(tmp_path)["events"]) == 2
+
+
+def test_threads_appending_to_one_manifest_lose_no_event(tmp_path):
+    import threading
+
+    m.init_manifest(tmp_path, model="x", config="c")
+    shared = m.load(tmp_path)
+
+    def append(name):
+        for i in range(25):
+            m.append_event(tmp_path, shared, name, i=i)
+
+    threads = [threading.Thread(target=append, args=(name,)) for name in ("a", "b", "c")]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert len(m.load(tmp_path)["events"]) == 75
+    assert len(shared["events"]) == 75

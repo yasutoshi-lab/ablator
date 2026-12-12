@@ -13,6 +13,7 @@ import os
 import shutil
 import stat
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -84,6 +85,9 @@ class RunManifest(dict):
 
 yaml.SafeDumper.add_representer(RunManifest, yaml.representer.SafeRepresenter.represent_dict)
 _MISSING = object()
+# The file lock serializes processes; threads of one process that share a manifest are serialized here, so an event
+# one thread appends while another writes is not taken back by that write (PR #748 review round 5).
+_IN_PROCESS = threading.RLock()
 
 
 def _remember(manifest: dict[str, Any]) -> None:
@@ -269,6 +273,11 @@ def write(run_dir: Path, manifest: dict[str, Any], *, replace: bool = False) -> 
     back under the run dir's lock and what the other wrote is folded in (`_fold_in_disk`, issue #682). `replace`
     writes the manifest as handed, for a call that starts the record.
     """
+    with _IN_PROCESS:
+        _write(run_dir, manifest, replace)
+
+
+def _write(run_dir: Path, manifest: dict[str, Any], replace: bool) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     target = run_dir / MANIFEST_NAME
     if target.is_symlink():
@@ -360,18 +369,19 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
     entry: dict[str, Any] = {"time": _now(), "event": event, "status": status}
     if details:
         entry["details"] = details
-    events = manifest.setdefault("events", [])
-    events.append(entry)
-    try:
-        write(run_dir, manifest)
-    except BaseException:
-        # Taken out by identity, wherever it sits: another append can have put an entry after it (PR #439 review
-        # round 4).
-        for index in range(len(events) - 1, -1, -1):
-            if events[index] is entry:
-                del events[index]
-                break
-        raise
+    with _IN_PROCESS:
+        events = manifest.setdefault("events", [])
+        events.append(entry)
+        try:
+            write(run_dir, manifest)
+        except BaseException:
+            # Taken out by identity, wherever it sits: another append can have put an entry after it (PR #439 review
+            # round 4).
+            for index in range(len(events) - 1, -1, -1):
+                if events[index] is entry:
+                    del events[index]
+                    break
+            raise
 
 
 def update(manifest: dict[str, Any], **fields: Any) -> None:
