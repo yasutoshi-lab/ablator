@@ -22,15 +22,62 @@ from .artifacts import expected_artifact, failed_write_after_record, hash_compar
 PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 
 # Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.
-NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status")
+NOT_COMPARED = ("time", "path", "out", "run_dir", "error", "status",
+                # The eval flags a call named that set nothing: a replay does not restore them, so the original's
+                # names are not a condition the replay could differ on (PR #784 review round 3).
+                "flags_not_read")
 # The eval flags a replay is given in another spelling than the call gave: the adapter as the path it resolved to,
 # and the budget as the one the eval read. They are compared through the event's own `adapter` reading and
 # `generation_budget`, not through the flags (PR #756 review rounds 1 and 3).
 RESPELLED_BY_A_REPLAY = {"eval": ("adapter", "max_new_tokens")}
 
 
+# The eval flags a reading reads only when its own flag builds it, by the flag that builds it (issue #711).
+EVAL_FLAGS_READ_ONLY_WITH = {
+    "sampling_temperature": ("sampling_n",), "sampling_top_p": ("sampling_n",), "sampling_seed": ("sampling_n",),
+    "lookahead_tokens": ("clamp_percentile", "fire_above"), "disclaimer_split": ("clamp_percentile", "fire_above"),
+    "political_judge_model": ("political_set",),
+}
+
+
+def _eval_reading_built_by(flags: dict[str, Any], need: str) -> bool:
+    """Whether the flag builds its reading, read as `cmd_eval` reads it: a sampling count above 0, a political set
+    named, and a clamp level named at any value, 0 included (PR #784 review round 1)."""
+    value = flags.get(need)
+    if need in ("clamp_percentile", "fire_above"):
+        return value is not None
+    return bool(value)
+
+
+def eval_flags_not_read(flags: dict[str, Any]) -> dict[str, Any]:
+    """The flags an eval call named whose reading it does not build, by name, with the value named (issue #711).
+
+    Each is read inside the reading its own flag builds, so without that flag it sets no condition the call ran
+    under. A number of 0 is a value the call named; only an absent flag (None) or an unset switch (False) is not
+    (PR #784 review round 1).
+    """
+    unread = {}
+    for name, needs in EVAL_FLAGS_READ_ONLY_WITH.items():
+        value = flags.get(name)
+        if value is None or value is False:
+            continue
+        if not any(_eval_reading_built_by(flags, need) for need in needs):
+            unread[name] = value
+    return unread
+
+
 def _compared_details(step: str, details: dict[str, Any]) -> dict[str, Any]:
     flags = details.get("call_flags")
+    if step == "eval":
+        # A flag the call named that set nothing is not a condition either side ran under, whether the record was
+        # written before issue #711 (which kept it as a condition) or after (which names it apart), so both sides are
+        # read with it at its default (PR #784 review round 4).
+        unread = eval_flags_not_read(flags if isinstance(flags, dict) else details)
+        if unread:
+            details = {**details, **{name: None for name in unread}}
+            if isinstance(flags, dict):
+                flags = {**flags, **{name: (False if name == "disclaimer_split" else None) for name in unread}}
+                details["call_flags"] = flags
     respelled = RESPELLED_BY_A_REPLAY.get(step)
     if not respelled or not isinstance(flags, dict):
         return details
