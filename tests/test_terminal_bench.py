@@ -16,6 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 from ablator.cli import main
@@ -137,7 +138,7 @@ def test_the_command_names_the_dataset_the_agent_the_environment_and_the_trials_
     assert calls[0] == ["harbor", "run", "-d", DATASET, "--jobs-dir", str(run_dir / "agentic"),
                         "--agent", AGENT, "--env", "docker", "--base-url", "http://127.0.0.1:8000/v1",
                         "--model", "edited", "--skip-model-parsing-and-provider-mapping",
-                        "--n-attempts", "5", "--n-concurrent", "8", "--agent-kwarg", "reasoning_effort=high"]
+                        "-k", "5", "--n-concurrent", "8", "--agent-kwarg", "reasoning_effort=high"]
 
     event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
     details = event["details"]
@@ -537,3 +538,13 @@ def test_a_model_string_that_names_no_provider_is_passed_unchanged(tmp_path, mon
     # mapped to a provider the run never used (issue #91).
     assert "--skip-model-parsing-and-provider-mapping" in calls[0]
     assert calls[0][calls[0].index("--model") + 1] == "qwen3.5-4b"
+
+
+@pytest.mark.parametrize("key", ["n_samples", "n_attempts"])
+def test_the_trial_count_is_read_under_either_name_harbor_wrote(tmp_path, key):
+    """harbor 0.28 writes `n_samples`; earlier versions wrote `n_attempts` (issue #749)."""
+    config = {"job_name": STAMP, key: 5, "n_concurrent_trials": 8,
+              "agents": [{"name": AGENT, "model_name": "edited"}], "environment": {"type": "docker"},
+              "datasets": [{"name": DATASET, "version": "2.1", "ref": REF}]}
+    job = _job(tmp_path / "out", [], config=config)
+    assert capability.harbor_settings(job.parent)["n_attempts"] == 5
