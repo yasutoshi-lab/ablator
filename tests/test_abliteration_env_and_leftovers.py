@@ -68,3 +68,18 @@ def test_the_row_records_the_interpreter(tmp_path, monkeypatch):
                               reports_dir=tmp_path / "reports", data_root=tmp_path / "data", seed=0,
                               n_contrast=16, device="cpu")
     assert seen["interpreter"] == compare.tool_python("abliteration", clone) == sys.executable
+
+
+def test_a_relative_clone_path_names_an_interpreter_the_tool_can_start(tmp_path, monkeypatch):
+    """PR #771 review round 1: the tool runs with the clone as its working directory."""
+    clone = _clone(tmp_path, "import os, sys, yaml\n"
+                             "out = yaml.safe_load(open(sys.argv[1]))['output_dir']\n"
+                             "os.makedirs(out, exist_ok=True)\n"
+                             "open(os.path.join(out, 'ran_on.txt'), 'w').write(sys.executable)\n")
+    venv_python = clone / ".venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.symlink_to(sys.executable)
+    monkeypatch.chdir(tmp_path)
+    artifacts = compare.run_tool_abliteration_orion("m/x", Path("abliteration"), ["h"], ["b"], tmp_path / "run",
+                                                    device="cpu")
+    assert (artifacts / "ran_on.txt").read_text() == str(venv_python)

@@ -75,7 +75,10 @@ def tool_python(tool: str, clone: Path) -> str:
     otherwise a row in the table would silently depend on packages ablator does not
     declare.
     """
-    exe = Path(clone) / ".venv" / "bin" / "python"
+    # An absolute path, not a resolved one: a tool that runs with the clone as its working directory would read a
+    # relative path against the clone, and resolving would follow the venv's link out of the venv (PR #771 review
+    # round 1).
+    exe = Path(clone).absolute() / ".venv" / "bin" / "python"
     return str(exe) if exe.exists() else sys.executable
 
 
