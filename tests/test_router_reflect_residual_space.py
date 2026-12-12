@@ -58,6 +58,7 @@ def test_a_zero_gain_coordinate_writes_no_huge_entry():
     gain = torch.rand(hidden) * 3 + 0.05
     gain[2] = 0.0
     r = torch.randn(hidden)
+    r[2] = 0.0
     r /= r.norm()
     arm = edit_router(rows, None, "reflect", 4, 1.0, direction=r, layer=0, scale_record=_scale_record(4),
                       input_gain=gain, input_gain_read_from="the test")
@@ -81,3 +82,49 @@ def test_a_row_its_storage_cannot_hold_is_not_written():
     arm = edit_router(rows.float(), None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2),
                       input_gain=gain, input_gain_read_from="the test")
     assert torch.isfinite(arm["hook_rows"]).all()
+
+
+def test_a_direction_that_reaches_a_zero_gain_coordinate_stops_the_arm():
+    """PR #810 review round 3: the router cannot read the residual's component there."""
+    rows = torch.randn(2, 2)
+    with pytest.raises(ValueError, match="zeroes"):
+        edit_router(rows, None, "reflect", 2, 1.0, direction=torch.tensor([1.0, 1.0]) / 2 ** 0.5, layer=0,
+                    scale_record=_scale_record(2), input_gain=torch.tensor([0.0, 1.0]),
+                    input_gain_read_from="the test")
+
+
+def test_a_factor_of_one_leaves_the_rows_through_a_small_gain():
+    """PR #810 review round 3: the change is taken from the row once, so a factor of 1 keeps the row."""
+    rows = torch.tensor([[1.0, 1.0], [1.0, -1.0]])
+    arm = edit_router(rows, None, "reflect", 2, 0.0, direction=torch.tensor([1.0, 1.0]) / 2 ** 0.5, layer=0,
+                      scale_record=_scale_record(2), input_gain=torch.tensor([1e-6, 1.0]),
+                      input_gain_read_from="the test")
+    assert arm["factor"] == 1.0 and torch.equal(arm["hook_rows"], rows)
+
+
+def test_a_layer_the_arm_refuses_leaves_no_earlier_layer_written():
+    """PR #810 review round 3: the writes wait until every layer was computed."""
+    from torch import nn
+
+    from ablator.edit.router import apply_router_arm
+
+    model = nn.Module()
+    model.config = {"num_experts": 2}
+    layers = []
+    for index in range(2):
+        layer = nn.Module()
+        router = nn.Module()
+        router.norm = nn.Module()
+        router.proj = nn.Linear(2, 2, bias=False).half()
+        router.proj.weight.data = torch.tensor([[1.0, 1.0], [1.0, -1.0]]).half()
+        router.scale = nn.Parameter(torch.tensor([1.0, 1.0] if index == 0 else [1e-6, 1.0]))
+        router.per_expert_scale = nn.Parameter(torch.ones(2))
+        layer.router = router
+        layers.append(layer)
+    model.layers = nn.ModuleList(layers)
+    before = model.layers[0].router.proj.weight.detach().clone()
+    record = {"per_layer": {i: {"scale": [1.0, 1.0], "excluded": []} for i in range(2)}}
+    with pytest.raises(ValueError, match="cannot represent"):
+        apply_router_arm(model, "reflect", 2, 1.0, direction=torch.tensor([1.0, 1.0]) / 2 ** 0.5,
+                         scale_record=record)
+    assert torch.equal(model.layers[0].router.proj.weight.detach(), before)

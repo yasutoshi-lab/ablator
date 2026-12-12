@@ -234,13 +234,12 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                                            "norm the router reads through: the factor lands on the residual's "
                                            "component on the direction, and a residual orthogonal to it moves no "
                                            "logit (issue #685)",
-                                # Coordinates the router cannot read: the residual's component on the direction
-                                # there is not seen, so a residual orthogonal to the direction that reaches them is
-                                # not held exactly (PR #810 review round 1).
+                                # Coordinates the router cannot read; a direction that reaches one stops the arm
+                                # (PR #810 review rounds 1 and 3).
                                 "coordinates_with_zero_gain": singular,
-                                **({"zero_gain_read_as": "the router reads no input on these coordinates, so the "
-                                                         "rows are left as they were there and the part of the "
-                                                         "direction on them is not read"} if singular else {})}
+                                **({"zero_gain_read_as": "the router reads no input on these coordinates and the "
+                                                         "direction does not reach them, so the rows are left as "
+                                                         "they were there"} if singular else {})}
                                if input_gain is not None else
                                {"read_from": None, "applied": False,
                                 "read_as": input_gain_read_from or (
@@ -265,6 +264,14 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             entry["hook_bias"] = wrote_bias
             return entry
         basis = torch.stack(basis_rows)
+        if gain is not None and singular and bool((basis[:, ~observed].abs() > 1e-6).any()):
+            # The router reads nothing on a coordinate its gain zeroes, so the residual's component on a direction
+            # that reaches one cannot be read from what the router sees, and no row puts the residual-space
+            # projection the arm names (PR #810 review round 3).
+            raise ValueError(
+                f"reflect on layer {layer}: the direction reaches {singular} input coordinate(s) the router's gain "
+                "zeroes, so the router cannot read the residual's component on it and no row puts the residual-space "
+                "projection (issue #685)")
         entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
                                        f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
@@ -282,7 +289,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
-            written = row - inside + factor * inside
+            # The change is computed on its own and taken from the row once: a part inside the span put back through
+            # a small gain can be far larger than the row, and `row - inside + factor * inside` would lose the row to
+            # rounding even at a factor of 1 (PR #810 review round 3).
+            written = row - (1.0 - factor) * inside
             # The row is stored in the router's own dtype. Put back through a small gain, an entry can be past what
             # that dtype holds (65504 in half precision), and the router would read an infinite weight: the arm stops
             # instead of writing it (PR #810 review round 2).
@@ -784,6 +794,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
     hook_bias_by_layer: dict[int, torch.Tensor | None] = {}
     looked_at, skipped = [], []
     written_params: set[int] = set()
+    pending: list[tuple] = []
     count, count_named_by = expert_count_from(getattr(model, "config", None))
     # A run that named no intervention wrote no row, so it does not look at the routers at all. A model that puts its
     # chooser outside a `layers.<index>` path cannot be read for a layer number, and an ordinary edit that asked
@@ -916,11 +927,14 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                             "module carries" if count is not None else
                                             "the rows the module carries, with no expert count put by the config")})
         if write_weights and arm["applied"]:
-            # Written in place into the tensor the forward reads: the parameter, or the offload hook's entry
-            # (issue #395).
-            _write_in_place(rows, arm["hook_rows"])
-            if arm["hook_bias"] is not None and bias is not None:
-                _write_in_place(bias, arm["hook_bias"])
+            pending.append((rows, arm["hook_rows"], bias, arm["hook_bias"]))
+    # Written in place into the tensor the forward reads: the parameter, or the offload hook's entry (issue #395).
+    # The writes wait until every layer was computed, so a layer the arm refuses leaves no earlier layer edited
+    # (PR #810 review round 3).
+    for rows, wrote_rows, bias, wrote_bias in pending:
+        _write_in_place(rows, wrote_rows)
+        if wrote_bias is not None and bias is not None:
+            _write_in_place(bias, wrote_bias)
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
                                   "written"), "layers": arms, "hook_modules": hook_modules,
             "hook_rows": hook_rows_by_layer, "hook_bias": hook_bias_by_layer,
