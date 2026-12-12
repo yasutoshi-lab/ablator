@@ -41,12 +41,17 @@ def test_an_index_whose_shards_are_not_all_on_disk_falls_back_to_its_total(tmp_p
     assert size == 256 * 256 * 4 and "not on disk" in how
 
 
-def test_a_single_file_beside_an_index_is_what_is_sized(tmp_path):
-    """PR #793 review round 1: the loader reads the single file when it is there."""
+def test_a_single_file_beside_an_index_is_weighed_with_it(tmp_path):
+    """PR #793 review rounds 1 and 2: Transformers reads the single file and vLLM the indexed shards, so the plan
+    weighs the larger of the two."""
     _save(tmp_path / "e", True)
     save_file({"w": torch.zeros(128, 128, dtype=torch.float32)}, str(tmp_path / "e" / "model.safetensors"))
-    size, _ = backend.weights_bytes(tmp_path / "e")
-    assert size == 128 * 128 * 2
+    size, how = backend.weights_bytes(tmp_path / "e")
+    assert size == 256 * 256 * 2 and "the larger of it" in how
+    _save(tmp_path / "g", True)
+    save_file({"w": torch.zeros(512, 512, dtype=torch.float32)}, str(tmp_path / "g" / "model.safetensors"))
+    size, how = backend.weights_bytes(tmp_path / "g")
+    assert size == 512 * 512 * 2 and "model.safetensors" in how
 
 
 def test_an_index_with_missing_shards_and_no_total_does_not_size_other_shards(tmp_path):

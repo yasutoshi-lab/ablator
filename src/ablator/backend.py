@@ -171,36 +171,22 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
     if path is None:
         return None, f"no size named ({resolved_from})"
     index = path / "model.safetensors.index.json"
-    # The single file is the checkpoint the loader picks when it is there, so an index beside it is not what the load
-    # reads (PR #450 review round 3, PR #793 review round 1).
-    indexed = path.is_dir() and index.is_file() and not (path / "model.safetensors").is_file()
+    indexed = path.is_dir() and index.is_file()
+    single = path / "model.safetensors"
     if indexed:
-        try:
-            named = json_loads(index) or {}
-        except (ValueError, OSError):
-            named = {}
-        # The shards the index names, and only those: an adapter or a file from an older save beside them is not
-        # the model the load reads (issue #720).
-        weight_map = named.get("weight_map") if isinstance(named.get("weight_map"), dict) else {}
-        shards = sorted({path / str(name) for name in weight_map.values()})
-        have_all = bool(shards) and all(f.is_file() for f in shards)
-        # The load reads the weights at bf16 whatever dtype they were saved in, so the size is read from the tensor
-        # shapes, as for a directory with no index; the index's `total_size` is the bytes as saved, twice the load
-        # for a float32 checkpoint (issue #720).
-        size = _bf16_bytes(shards) if have_all else None
+        size, how = _indexed_size(path, index, resolved_from)
+        # Transformers reads the single file when it is there and vLLM reads the shards the index names, so a single
+        # file beside an index is sized too, and the larger of the two is the one the plan weighs: it holds the load
+        # whichever loader reads the directory (PR #793 review rounds 1 and 2).
+        single_size = _bf16_bytes([single]) if path.is_dir() and single.is_file() else None
+        if single_size is not None and (size is None or single_size != size):
+            if size is None or single_size > size:
+                return single_size, (f"measured from the tensor shapes model.safetensors names, at bf16's 2 bytes, "
+                                     f"the larger of it and the index beside it ({how if size is not None else 'which could not be sized'}), "
+                                     f"read through {resolved_from}")
+            return size, f"{how}; the larger of it and the model.safetensors beside it ({single_size} bytes at bf16)"
         if size is not None:
-            return size, (f"measured from the tensor shapes the headers of the shards the index names, at bf16's 2 "
-                          f"bytes, read through {resolved_from}")
-        total = (named.get("metadata") or {}).get("total_size") if isinstance(named.get("metadata"), dict) else None
-        if total:
-            why = ("the index names no shard" if not shards else
-                   "some shards the index names are not on disk" if not have_all else
-                   "the shard headers could not be read")
-            return int(total), (f"the shard index's total_size, the bytes as saved rather than at the bf16 the load "
-                                f"reads ({why}), read through {resolved_from}")
-        if have_all:
-            return sum(f.stat().st_size for f in shards), (
-                f"measured from the files the index names on disk, as saved, read through {resolved_from}")
+            return size, how
     # An index that named shards it could not size leaves the shards on disk unread: a set from an older save is not
     # the files the index names (PR #793 review round 1), so the size is the config's estimate.
     if path.is_dir() and not indexed:
@@ -235,6 +221,37 @@ def weights_bytes(source: str | Path, revision: str | None = None) -> tuple[int 
             # a checkpoint carries (issue #188).
             return int(params) * 2, f"{basis}, not measured ({resolved_from})"
     return None, f"no size named ({resolved_from})"
+
+
+def _indexed_size(path: Path, index: Path, resolved_from: str) -> tuple[int | None, str]:
+    """The size of the shards a safetensors index names, at the bf16 the load reads, or None and why (issue #720).
+
+    Only the shards the index names are read: an adapter or a file from an older save beside them is not the model
+    the load reads. The index's `total_size` is the bytes as saved, twice the load for a float32 checkpoint, so it
+    is read only when the shards cannot be, and the record says so.
+    """
+    try:
+        named = json_loads(index) or {}
+    except (ValueError, OSError):
+        named = {}
+    weight_map = named.get("weight_map") if isinstance(named.get("weight_map"), dict) else {}
+    shards = sorted({path / str(name) for name in weight_map.values()})
+    have_all = bool(shards) and all(f.is_file() for f in shards)
+    size = _bf16_bytes(shards) if have_all else None
+    if size is not None:
+        return size, (f"measured from the tensor shapes the headers of the shards the index names, at bf16's 2 "
+                      f"bytes, read through {resolved_from}")
+    total = (named.get("metadata") or {}).get("total_size") if isinstance(named.get("metadata"), dict) else None
+    if total:
+        why = ("the index names no shard" if not shards else
+               "some shards the index names are not on disk" if not have_all else
+               "the shard headers could not be read")
+        return int(total), (f"the shard index's total_size, the bytes as saved rather than at the bf16 the load "
+                            f"reads ({why}), read through {resolved_from}")
+    if have_all:
+        return sum(f.stat().st_size for f in shards), (
+            f"measured from the files the index names on disk, as saved, read through {resolved_from}")
+    return None, "the index names no shard it can size"
 
 
 # The largest header the safetensors format reads (its own limit is 100 MB), so a length past it is not a header.
