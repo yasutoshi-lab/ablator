@@ -146,15 +146,18 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     rec.write_text(json.dumps({
         "engine": "llama.cpp", "commit": "b" * 40, "gpu_archs": "86", "gguf": "/g/m.gguf",
         "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16"},
-        "server_args": "-c 8 -ngl 42 --alias fixture", "host_memory_gib": 25.0, "ram_budget_gib": 48.0}))
+        "server_args": "-c 8 -ngl 42 --alias fixture --host 0.0.0.0 --port 8000", "host_memory_gib": 25.0, "ram_budget_gib": 48.0}))
     base = ["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
     assert main([*base, "--server-record", str(rec)]) == 0
     server = _yaml_load(run_dir / "manifest.yaml")["events"][-1]["details"]["server"]
-    assert server["args"] == ["-c", "8", "-ngl", "42", "--alias", "fixture"]
+    assert server["args"] == ["-c", "8", "-ngl", "42", "--alias", "fixture", "--host", "0.0.0.0", "--port", "8000"]
     assert server["engine"]["engine"] == "llama.cpp" and server["engine"]["source"]["revision"] == "a" * 40
     assert server["engine_read_from"] == str(rec)
     # the same flags named again are one description of the server; other flags are refused
-    assert main([*base, "--server-record", str(rec), "--server-args", "-c 8 -ngl 42 --alias fixture"]) == 0
+    assert main([*base, "--server-record", str(rec), "--server-args",
+                 "-c 8 -ngl 42 --alias fixture --host 0.0.0.0 --port 8000"]) == 0
+    # a record of a server on another port than the endpoint the harness reads is refused
+    assert main([*base, "--server-record", str(rec), "--endpoint", "http://127.0.0.1:8001/v1"]) == 1
     assert main([*base, "--server-record", str(rec), "--server-args", "-c 16"]) == 1
     rec.write_text("{}")
     assert main([*base, "--server-record", str(rec)]) == 1

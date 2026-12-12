@@ -30,6 +30,9 @@ def _ram_budget(args) -> int:
 def _gguf(args, engine) -> Path:
     if args.gguf:
         return Path(args.gguf)
+    if args.model and Path(args.model).is_dir():
+        # a local checkpoint (an edited artifact): named by its path and its content, so no revision is asked for
+        return convert_mod.convert_local(engine, Path(args.model), Path(args.out_dir))
     if not (args.model and args.revision):
         raise ValueError("name the weights by --gguf, or by --model and --revision to convert them first")
     return convert_mod.convert(engine, args.model, args.revision, Path(args.out_dir))
@@ -39,7 +42,8 @@ def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
     p.add_argument("--vendor-dir", default="vendor", help="where `ablator vendor` built llama.cpp")
     if weights:
         p.add_argument("--gguf", default=None, help="a GGUF to read (default: convert --model at --revision)")
-        p.add_argument("--model", default=None, help="Hugging Face repository to convert")
+        p.add_argument("--model", default=None,
+                       help="Hugging Face repository to convert, or a local checkpoint directory (an edited artifact)")
         p.add_argument("--revision", default=None, help="the full 40-character commit of --model")
         p.add_argument("--out-dir", default="outputs/gguf", help="where converted GGUFs are kept")
 
@@ -77,7 +81,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    record = Path(args.record_file) if getattr(args, "record_file", None) else None
     try:
+        if record is not None:
+            # A record left by an earlier launch is not this server's: it is removed before this launch, so a
+            # launch that fails leaves no record a run could read (issue #778, review round 2).
+            record.unlink(missing_ok=True)
         engine = locate(Path(args.vendor_dir))
         gguf = _gguf(args, engine)
         if args.cmd == "convert":
@@ -95,11 +104,13 @@ def main(argv: list[str] | None = None) -> int:
                                      ram_budget=budget, log=log, threads=args.threads, host=args.host,
                                      port=args.port,
                                      unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
-        if args.record_file:
+        if record is not None:
             try:
-                Path(args.record_file).parent.mkdir(parents=True, exist_ok=True)
-                Path(args.record_file).write_text(json.dumps(plan.record(engine, gguf), indent=2, sort_keys=True)
-                                                  + "\n", encoding="utf-8")
+                record.parent.mkdir(parents=True, exist_ok=True)
+                partial = record.with_name(record.name + ".partial")
+                partial.write_text(json.dumps(plan.record(engine, gguf), indent=2, sort_keys=True) + "\n",
+                                   encoding="utf-8")
+                partial.rename(record)
             except OSError:
                 # A server whose record could not be written is not one a run can name, so it is not left running
                 serve_mod.stop(proc)

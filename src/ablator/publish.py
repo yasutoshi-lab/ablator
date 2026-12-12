@@ -828,6 +828,18 @@ def served_engine(details: dict) -> dict | None:
     return engine if isinstance(engine, dict) else None
 
 
+def saved_digest(manifest: dict) -> str | None:
+    """The content digest of the artifacts the last successful save or export recorded (issue #778)."""
+    from .artifacts import content_digest
+
+    for event in reversed(manifest.get("events") or []):
+        details = event.get("details") or {}
+        if (event.get("event") in ("save", "export") and event.get("status") == "ok"
+                and details.get("format") != "adapter" and details.get("hashes")):
+            return content_digest(details["hashes"])
+    return None
+
+
 def served_checkpoint(details: dict) -> str | None:
     """The checkpoint the launcher's record names the served file was converted from: a repository id, or a path."""
     source = (served_engine(details) or {}).get("source")
@@ -912,6 +924,10 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
         elif served_engine(e_details) and (not served_checkpoint(e_details)
                                            or Path(served_checkpoint(e_details)).resolve() != artifacts):
             read_as[runner] = "the edited side's server read weights converted from another checkpoint"
+        elif served_engine(e_details) and served_revision(e_details) != saved_digest(manifest):
+            # The file was converted from the artifacts directory as it was then; a save after it wrote other
+            # weights there, so the digest of the content the save recorded names the file (issue #778).
+            read_as[runner] = "the edited side's server read a conversion of other content than the save recorded"
         elif written is None or e_at < written:
             read_as[runner] = "the edited side came before the save or export that wrote the artifact"
         elif any((details.get("server") or {}).get("model_id") != details.get("model")

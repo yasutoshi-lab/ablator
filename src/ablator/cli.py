@@ -7945,7 +7945,16 @@ def cmd_export(args: argparse.Namespace) -> int:
 SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "host_memory_gib", "ram_budget_gib")
 
 
-def read_server_record(path: str, server_args: str = "") -> dict:
+def _flag(args: list[str], name: str) -> str | None:
+    for index, arg in enumerate(args):
+        if arg == name and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def read_server_record(path: str, server_args: str = "", endpoint: str | None = None) -> dict:
     """The server a launcher started, as the record it wrote names it (`ablator-llama-cpp serve --record-file`,
     issue #778): the engine, its commit and the cards it was built for, the weights it read and the checkpoint
     they were converted from, and the flags it was started with.
@@ -7964,6 +7973,22 @@ def read_server_record(path: str, server_args: str = "") -> dict:
         recorded = shlex.split(data["server_args"])
     except ValueError as exc:
         raise ValueError(f"{path} names server_args the shell cannot split: {exc}") from None
+    if endpoint:
+        # The harness talks to the endpoint, so the record names the server there or another server's numbers would
+        # be put on this record's engine and weights. A wildcard bind answers on any address (review round 2).
+        from urllib.parse import urlsplit
+
+        url = urlsplit(endpoint)
+        host, port = _flag(recorded, "--host"), _flag(recorded, "--port")
+        try:
+            at = url.port or (443 if url.scheme == "https" else 80)
+        except ValueError:
+            at = None
+        same_host = host is None or host in ("0.0.0.0", "::") or (
+            {host, url.hostname} <= {"127.0.0.1", "localhost", "::1"}) or host == url.hostname
+        if port is None or str(at) != port or not same_host:
+            raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
+                             "reads; name the endpoint that server answers on")
     if server_args and shlex.split(server_args) != recorded:
         raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
     return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
@@ -8012,7 +8037,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
         return 1
     try:
-        engine = read_server_record(args.server_record, args.server_args) if args.server_record else None
+        engine = (read_server_record(args.server_record, args.server_args, args.endpoint) if args.server_record
+                  else None)
     except ValueError as exc:
         print(f"--server-record: {exc}", file=sys.stderr)
         return 1

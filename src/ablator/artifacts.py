@@ -106,6 +106,14 @@ def artifact_hashes(path: Path) -> dict[str, str]:
     return {p.name: hash_file(p) for p in sorted(path.iterdir()) if p.is_file()}
 
 
+def content_digest(hashes: dict[str, str]) -> str:
+    """One name for a directory's content: the hash of its files' names and content hashes, as `artifact_hashes`
+    reads them and a save records them. A file converted from the directory names it by this, so the file is tied
+    to the save that wrote the directory (issue #778)."""
+    text = json.dumps(sorted(hashes.items()), separators=(",", ":"))
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def expected_artifact(manifest: dict[str, Any]) -> dict[str, Any]:
     """The save or export event a later read compares against.
 

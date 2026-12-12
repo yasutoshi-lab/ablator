@@ -377,8 +377,58 @@ def test_a_server_whose_record_cannot_be_written_is_stopped(tmp_path, monkeypatc
     monkeypatch.setattr(cli_mod.serve_mod, "serve", lambda *a, **kw: (proc, serve_mod.Plan(
         argv=[], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1), ram_budget=fit_mod.GIB)))
     monkeypatch.setattr(cli_mod.serve_mod, "stop", lambda p, grace=60: stopped.append(p))
-    blocked = tmp_path / "file"
-    blocked.write_text("")
+    real_write = Path.write_text
+
+    def full_disk(self, *a, **kw):
+        if self.name.endswith(".partial"):
+            raise OSError(28, "No space left on device")
+        return real_write(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
     code = cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
-                         "--record-file", str(blocked / "record.json"), "--background"])
+                         "--record-file", str(tmp_path / "record.json"), "--background"])
     assert code == 1 and stopped == [proc]
+    assert not (tmp_path / "record.json").exists()
+
+
+def test_a_local_checkpoint_is_converted_and_named_by_its_content(tmp_path):
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+    seen = []
+
+    def run(cmd):
+        seen.append(cmd)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    out = convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
+    source = convert_mod.read_source(out)
+    assert source["repo"] == str(art.resolve())
+    assert source["revision"] == content_digest(artifact_hashes(art))
+    assert seen[0][2] == str(art.resolve())
+    # the same content is read again; other content is another file
+    assert convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None) == out
+    (art / "model.safetensors").write_text("other weights")
+    assert convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None) != out
+    with pytest.raises(ValueError, match="no config.json"):
+        convert_mod.convert_local(engine(tmp_path), tmp_path, tmp_path / "gguf", run=run)
+
+
+def test_a_record_from_an_earlier_launch_is_removed_before_this_one(tmp_path, monkeypatch):
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    stale = tmp_path / "record.json"
+    stale.write_text('{"engine": "llama.cpp", "server_args": "-c 8"}')
+    monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
+
+    def fails(*a, **kw):
+        raise RuntimeError("llama-server did not come up twice")
+
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", fails)
+    assert cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
+                         "--record-file", str(stale)]) == 1
+    assert not stale.exists()
