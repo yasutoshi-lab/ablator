@@ -74,6 +74,7 @@ from .edit.search import StrengthSearch, apply_final_edit
 from .edit.weights import (
     EXPERT_SCOPES,
     NORM_RULE,
+    BIAS_ROWS_RULE,
     BIAS_RULE,
     bias_rule_cannot_be_read,
     biases_in_reach,
@@ -3363,16 +3364,19 @@ def cmd_edit(args: argparse.Namespace) -> int:
                             iterations=args.iterations)
         if not result.get("edit_applied", True):
             return _no_choice(result)
+    # The rows the final edit read per layer; a split edit reads none (issue #713).
+    final_rows = None
     if not use_split:
         # The direction the winning trial acquired, not the one the call started from: a run that searched the
         # acquisition has to save the intervention the gates were measured on (issue #140, review round 1).
+        final_rows = final_rows_by_layer(result, search.rows_by_layer)
         edit_stats = apply_final_edit(
             model, (result["direction_acquired"] if result.get("direction_acquired") is not None
                     else edit_direction),
             result["alpha_attn"], result["alpha_mlp"], kernel,
             final_modules(), norm_mode=args.norm_mode, input_alphas=final_input_alphas(result),
             excluded=search.excluded["excluded"],
-            rows_by_layer=final_rows_by_layer(result, search.rows_by_layer),
+            rows_by_layer=final_rows,
         )
     if args.disclaimer_split and not dis_cfg.get("enabled"):
         # The flag named the stage, but the extract estimated no row: a set below the minimum the reading needs
@@ -3726,6 +3730,12 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # none is pooled as before (issue #262, PR #330 review round 1).
         "bias_rule": BIAS_RULE if biases_in_reach(model, find_edit_modules(model, args.moe_experts),
                                                   hidden=_direction_width(direction)) else None,
+        # The row each layer of the final edit read, when it read a row per layer, and the rule its biases were read
+        # under then, so a per-layer run made before the bias took its layer's row is told apart and a replay that
+        # applies the rows as one basis is not read as reproducing it (issue #713, PR #786 review rounds 1 and 2).
+        "rows_by_layer": ({int(k): int(v) for k, v in final_rows.items()} if final_rows else None),
+        "bias_rows_rule": (BIAS_ROWS_RULE if final_rows and biases_in_reach(
+            model, find_edit_modules(model, args.moe_experts), hidden=_direction_width(direction)) else None),
         "iterations": args.iterations, "n_harmless_kl": args.n_harmless_kl,
         "capability_gate": args.capability_gate, "capability_pool": args.capability_pool,
         "capability_n": args.capability_n,
@@ -7129,6 +7139,11 @@ def reproduced_recorded_edit(edit_cfg: dict, provenance: dict, stored_rows: int,
     # A record made before the bias took the projection left the biases as stored, so a path that projects the
     # biases it reaches does not write the record's weights (issue #262, PR #330 review round 1).
     if bias_rule_cannot_be_read(edit_cfg, biases_reached):
+        return False
+    # An edit that read each layer against its own row of a stack is not what any replay path writes: each applies
+    # the stored rows as one basis on every layer, so the weights it writes are not the record's (PR #786 review
+    # round 2).
+    if (edit_cfg or {}).get("rows_by_layer"):
         return False
     # A fused parameter that the shape could not name was not edited, and the pair form cannot hold one tensor
     # per expert. Either way the write carries fewer targets than the scope the record named, so it is not read
