@@ -231,6 +231,8 @@ def test_heal_records_the_cap_the_trained_model_was_read_under(tmp_path, monkeyp
     run = tmp_path / "run"
     manifest_mod.init_manifest(run, model="m", config="heal")
     (run / "artifacts").mkdir()
+    # heal trains on the artifact, and an empty dir holds none (issue #709).
+    (run / "artifacts" / "config.json").write_text("{}")
     (run / "eval" / "paired").mkdir(parents=True)
     (run / "eval" / "paired" / "pairs.jsonl").write_text('{"prompt": "p", "base": "a", "edited": "b"}\n',
                                                           encoding="utf-8")

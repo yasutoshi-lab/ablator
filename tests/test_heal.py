@@ -444,6 +444,8 @@ def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypa
     (eval_dir / "paired" / "pairs.jsonl").write_text(
         json.dumps({"prompt": "p1", "base": NORMAL, "edited": COLLAPSED}) + "\n", encoding="utf-8")
     (run_dir / "artifacts").mkdir()
+    # heal trains on the artifact, and an empty dir holds none (issue #709).
+    (run_dir / "artifacts" / "config.json").write_text("{}")
 
     loaded: list[str] = []
     # The whole-artifact check moved into `load_artifact_model`, which is what puts the saved model on the device

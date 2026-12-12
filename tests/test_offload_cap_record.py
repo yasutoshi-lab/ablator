@@ -332,6 +332,8 @@ def test_heal_names_the_artifact_it_loaded_and_not_a_shard_it_read_nothing_from(
     reports.mkdir()
     manifest_mod.init_manifest(run, model="m", config="heal")
     (run / "artifacts").mkdir()
+    # heal trains on the artifact, and an empty dir holds none (issue #709).
+    (run / "artifacts" / "config.json").write_text("{}")
     seen = []
 
     def fake_shard(source, revision=None):

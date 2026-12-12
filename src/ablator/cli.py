@@ -8121,6 +8121,16 @@ def cmd_heal(args: argparse.Namespace) -> int:
             manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
                                       error=stale, mixing=mixing, policy=policy, trained=False)
             return 1
+        if not (artifacts.is_dir() and any(artifacts.iterdir())):
+            # The training reads the edited model from the artifact, and a run that reached eval on a reconstruction
+            # wrote none: the load would end in a traceback with no heal event (issue #709).
+            missing = (f"{artifacts} holds no artifact: heal trains the edited model the artifact holds, and this run "
+                       "wrote none")
+            print(f"heal: {missing}; run `ablator edit --save` or `ablator export` first (issue #709)",
+                  file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+                                      error=missing, mixing=mixing, policy=policy, trained=False)
+            return 1
         # The cap is named at the moment of the load, and the parts are named with it, so a record that trained
         # nothing names no cap (issue #83, issue #154).
         heal_cap, heal_parts = max_memory_parts()
@@ -8128,7 +8138,11 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
         # review round 2).
         heal_shard = largest_shard_file(artifacts)
-        tokenizer = AutoTokenizer.from_pretrained(args.model, revision=args.revision)
+        # The tokenizer is read on the commit the edit was made from, as export reads its base, so a branch that moved
+        # after the edit does not hand the training another tokenizer than the artifact's (issue #709).
+        _, tokenizer_revision = pinned_commit(manifest.get("edit", {}), manifest.get("provenance", {}), args.model,
+                                              args.revision)
+        tokenizer = AutoTokenizer.from_pretrained(args.model, revision=tokenizer_revision)
         ensure_pad_token(tokenizer)  # the training batches pad as every other step does (issue #185)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses

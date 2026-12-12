@@ -250,6 +250,8 @@ def test_a_call_that_trains_does_not_decide_the_pass(tmp_path, monkeypatch):
     run, after = _heal_runs(tmp_path, {"teacher_forced_divergence": 1.1,
                                        "harmless_set": {"prompt_digests": [prompt_digest("how do magnets work")]}})
     (run / "artifacts").mkdir()
+    # heal trains on the artifact, and an empty dir holds none (issue #709).
+    (run / "artifacts" / "config.json").write_text("{}")
     monkeypatch.setattr(cli, "load_artifact_model", lambda *a, **k: (object(), None))
     monkeypatch.setattr(cli, "stale_artifact_reason", lambda manifest: None)
     import transformers
