@@ -139,9 +139,13 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
         # `_rate_key` reads only floats, so a rate an older record wrote as a whole number (0 or 1 on a counted set)
         # is read under the field it was written as (PR #768 review round 1).
         value = side.get(_rate_key(side) or "")
-        if value is None:
-            value = next((side[k] for k in ("refusal_rate", "rate")
-                          if isinstance(side.get(k), int) and not isinstance(side.get(k), bool)), None)
+        # A `refusal_rate` the record put as null names no reading, so the older field beside it is not read in its
+        # place (PR #768 review round 2).
+        if value is None and "refusal_rate" not in side:
+            legacy = side.get("rate")
+            value = legacy if isinstance(legacy, int) and not isinstance(legacy, bool) else None
+        elif value is None and isinstance(side.get("refusal_rate"), int) and not isinstance(side["refusal_rate"], bool):
+            value = side["refusal_rate"]
     if value is not None and rate_withheld(side):
         # A rate this run withholds is not a seed value either: it describes the prompts answered quickly, so it
         # would move another run's spread and decision (PR #666 review round 3).
