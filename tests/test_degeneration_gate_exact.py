@@ -106,6 +106,7 @@ def test_a_rank_search_whose_planned_comparisons_rule_the_gate_out_stops_before_
     # The stub carries no module; the refusal of an edit that reaches nothing (issue #673) is set aside where the
     # code has it, so this test reads only the gate's check.
     monkeypatch.setattr(search_mod, "refuse_empty_edit", lambda *a, **k: None, raising=False)
+    monkeypatch.setattr("ablator.edit.weights.refuse_empty_edit", lambda *a, **k: None, raising=False)
     dev = PromptSet("dev/harmful", [f"p{i}" for i in range(32)])
     empty = PromptSet("e", [])
     search = search_mod.StrengthSearch(Stub(), None, kernel_weights=torch.ones(1), harmful_dev=dev, harmless=empty,
