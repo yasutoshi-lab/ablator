@@ -252,6 +252,7 @@ def test_a_call_that_trains_does_not_decide_the_pass(tmp_path, monkeypatch):
     (run / "artifacts").mkdir()
     # heal trains on the artifact, and an empty dir holds none (issue #709).
     (run / "artifacts" / "config.json").write_text("{}")
+    _weights(run / "artifacts")
     monkeypatch.setattr(cli, "load_artifact_model", lambda *a, **k: (object(), None))
     monkeypatch.setattr(cli, "stale_artifact_reason", lambda manifest: None)
     import transformers
@@ -292,3 +293,11 @@ def test_a_named_training_set_is_read_before_this_call_rewrites_it(tmp_path):
     # This call did rewrite the set from the audit; the check read it as it stood before.
     assert "magnets" not in (run / "heal" / "pairs.jsonl").read_text(encoding="utf-8")
     assert _decision(run)["training_overlap"]["overlap"] == 1
+
+
+def _weights(artifacts):
+    """A weights file the artifact check reads as complete; the loader itself is a stub (issue #709)."""
+    import torch
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.zeros(1)}, str(artifacts / "model.safetensors"))

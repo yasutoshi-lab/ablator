@@ -446,6 +446,7 @@ def test_the_training_path_does_not_load_the_base_model_again(tmp_path, monkeypa
     (run_dir / "artifacts").mkdir()
     # heal trains on the artifact, and an empty dir holds none (issue #709).
     (run_dir / "artifacts" / "config.json").write_text("{}")
+    _weights(run_dir / "artifacts")
 
     loaded: list[str] = []
     # The whole-artifact check moved into `load_artifact_model`, which is what puts the saved model on the device
@@ -546,3 +547,11 @@ def test_a_resumed_section_keeps_the_conditions_it_was_measured_under(tmp_path):
     assert read["judge_scope"] == "answer_segment" and read["max_new_tokens"] == 256
     # What the section cannot say still comes from the event.
     assert read["suite"] == "smoke"
+
+
+def _weights(artifacts):
+    """A weights file the artifact check reads as complete; the loader itself is a stub (issue #709)."""
+    import torch
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.zeros(1)}, str(artifacts / "model.safetensors"))

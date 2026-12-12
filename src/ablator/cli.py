@@ -504,10 +504,20 @@ def heal_tokenizer_source(args: argparse.Namespace, manifest: dict,
         return (str(artifacts), None), None
     record = _artifact_producer(manifest.get("events", [])) or manifest.get("edit", {})
     recorded_model = record.get("model") or (manifest.get("provenance") or {}).get("source")
-    # Two spellings of one local directory are the same model (PR #782 review round 2).
-    same_dir = (recorded_model and Path(str(recorded_model)).exists() and Path(args.model).exists()
-                and Path(str(recorded_model)).resolve() == Path(args.model).resolve())
-    if recorded_model and recorded_model != args.model and not same_dir:
+    # Two spellings of one local directory are the same model (PR #782 review round 2), and a hub cache snapshot is
+    # the repository and commit its path names, as a streaming export records it (PR #782 review round 3).
+    recorded_commit = record.get("resolved_revision") if record.get("model") else (
+        manifest.get("provenance") or {}).get("revision")
+    snapshot = (shard_dir_identity(args.model, record, manifest.get("provenance", {}))
+                if Path(args.model).is_dir() else {})
+    same_dir = bool(recorded_model) and Path(args.model).is_dir() and (
+        (Path(str(recorded_model)).exists() and Path(str(recorded_model)).resolve() == Path(args.model).resolve())
+        or (snapshot.get("model") == recorded_model
+            and snapshot.get("resolved_revision") in (recorded_commit, "local")))
+    if same_dir:
+        # The directory the call names is the source itself, so the tokenizer is read from it as it is.
+        return (args.model, None), None
+    if recorded_model and recorded_model != args.model:
         return (args.model, None), (f"the artifact was written from {recorded_model}, and the call names "
                                     f"{args.model}; its tokenizer is not the artifact's (issue #709)")
     pinned, revision = pinned_commit(record, manifest.get("provenance", {}), args.model, args.revision)
@@ -8150,11 +8160,13 @@ def cmd_heal(args: argparse.Namespace) -> int:
             manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
                                       error=stale, mixing=mixing, policy=policy, trained=False)
             return 1
-        if not (artifacts.is_dir() and any(artifacts.iterdir())):
-            # The training reads the edited model from the artifact, and a run that reached eval on a reconstruction
-            # wrote none: the load would end in a traceback with no heal event (issue #709).
+        # The training reads the edited model from the artifact. A run that reached eval on a reconstruction wrote
+        # none, and a dir without weights the loader can read is not one either: the load would end in a traceback
+        # with no heal event (issue #709, PR #782 review round 3).
+        incomplete = check_message(artifacts) if artifacts.is_dir() else None
+        if not artifacts.is_dir() or incomplete:
             missing = (f"{artifacts} holds no artifact: heal trains the edited model the artifact holds, and this run "
-                       "wrote none")
+                       "wrote none" if not artifacts.is_dir() else f"{incomplete}: heal cannot train on it")
             print(f"heal: {missing}; run `ablator edit --save` or `ablator export` first (issue #709)",
                   file=sys.stderr)
             manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),

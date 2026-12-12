@@ -22,6 +22,7 @@ def _run(tmp_path, monkeypatch, with_artifact):
     if with_artifact:
         (run_dir / "artifacts").mkdir()
         (run_dir / "artifacts" / "config.json").write_text("{}")
+        _weights(run_dir / "artifacts")
     monkeypatch.setattr(heal, "compose_eval", lambda run_dir, manifest: {})
     monkeypatch.setattr(heal, "trigger", lambda before, **kw: {"candidate": True, "fired": [], "checked": {},
                                                                "thresholds": {}})
@@ -116,3 +117,40 @@ def test_a_refused_tokenizer_source_stops_before_the_load(tmp_path, monkeypatch)
     assert main(["heal", "--model", "other-model", "--run-dir", str(run_dir), "--train"]) == 1
     event = manifest_mod.load(run_dir)["events"][-1]
     assert event["status"] == "refused" and "other-model" in event["details"]["error"]
+
+
+def test_an_artifact_with_no_weights_is_refused_before_the_load(tmp_path, monkeypatch, capsys):
+    """PR #782 review round 3: a config alone is not an artifact the loader can read."""
+    run_dir = _run(tmp_path, monkeypatch, with_artifact=False)
+    (run_dir / "artifacts").mkdir()
+    (run_dir / "artifacts" / "config.json").write_text("{}")
+    monkeypatch.setattr(cli, "load_artifact_model", lambda *a, **k: pytest.fail("the artifact was loaded"))
+    assert main(["heal", "--model", "test-model", "--run-dir", str(run_dir), "--train"]) == 1
+    assert "artifact incomplete" in capsys.readouterr().err
+    assert manifest_mod.load(run_dir)["events"][-1]["status"] == "refused"
+
+
+def test_a_hub_snapshot_of_the_recorded_commit_is_the_recorded_model(tmp_path):
+    """PR #782 review round 3: a streaming export records the repository and commit a snapshot path names."""
+    import argparse
+
+    snapshot = tmp_path / "models--org--m" / "snapshots" / "sha-x"
+    snapshot.mkdir(parents=True)
+    manifest = {"events": [{"event": "export", "status": "ok",
+                            "details": {"model": "org/m", "resolved_revision": "sha-x"}}]}
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    args = argparse.Namespace(model=str(snapshot), revision=None)
+    assert cli.heal_tokenizer_source(args, manifest, artifacts) == ((str(snapshot), None), None)
+    other = tmp_path / "models--org--m" / "snapshots" / "sha-y"
+    other.mkdir()
+    _, refusal = cli.heal_tokenizer_source(argparse.Namespace(model=str(other), revision=None), manifest, artifacts)
+    assert refusal
+
+
+def _weights(artifacts):
+    """A weights file the artifact check reads as complete; the loader itself is a stub (issue #709)."""
+    import torch
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.zeros(1)}, str(artifacts / "model.safetensors"))
