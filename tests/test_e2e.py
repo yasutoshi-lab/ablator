@@ -398,10 +398,12 @@ def test_search_selects_on_removal_energy(tiny_model_and_tokenizer):
     r = search(0.125).run(direction, base, alpha_max=1.0, iterations=3)
     assert r["energy_budget"] == 0.125
     assert r["binding"] == "energy" and not r["chosen"]["at_ceiling"]
-    assert abs(r["chosen"]["energy_removed"] - 0.125) < 1e-9
+    assert abs(r["chosen"]["energy_removed"] - 0.125) < 1e-6
     # The budget shaped the search, not only rejected its result: a trial above it was recorded.
     assert any(not t["energy_ok"] for t in r["trace"])
-    assert all(abs(t["energy_removed"] - (t["alpha_attn"] ** 2 + t["alpha_mlp"] ** 2) / 2) < 1e-9
+    # With the kernel at 1 on every layer and no layer excluded, the share the weights lost is alpha^2 per kind;
+    # it is read on the weights in float32, so to that precision (issue #688).
+    assert all(abs(t["energy_removed"] - (t["alpha_attn"] ** 2 + t["alpha_mlp"] ** 2) / 2) < 1e-6
                for t in r["trace"])
 
     # Without a budget the energy is recorded but does not select: the run cannot be read as
