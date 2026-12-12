@@ -7942,6 +7942,29 @@ def cmd_export(args: argparse.Namespace) -> int:
 # -- agentic harness (docs/evaluation.md 4.3.1, issue #15) ---------------------------
 
 
+SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "host_memory_gib", "ram_budget_gib")
+
+
+def read_server_record(path: str, server_args: str = "") -> dict:
+    """The server a launcher started, as the record it wrote names it (`ablator-llama-cpp serve --record-file`,
+    issue #778): the engine, its commit and the cards it was built for, the weights it read and the checkpoint
+    they were converted from, and the flags it was started with.
+
+    The flags are the record's. A call that names `--server-args` as well has to name the same flags, since the
+    record would otherwise hold two descriptions of one server.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} could not be read as a server record: {exc}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("server_args"), str) or not data.get("engine"):
+        raise ValueError(f"{path} names no engine and no server_args; write it with `ablator-llama-cpp serve "
+                         "--record-file`")
+    if server_args and shlex.split(server_args) != shlex.split(data["server_args"]):
+        raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
+    return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
+
+
 def cmd_agentic(args: argparse.Namespace) -> int:
     """Run an official Agentic harness as an external process against an OpenAI-compatible server.
 
@@ -7984,6 +8007,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"{run_dir} has no {manifest_mod.MANIFEST_NAME}; record the model first with `ablator provenance "
               f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
         return 1
+    try:
+        engine = read_server_record(args.server_record, args.server_args) if args.server_record else None
+    except ValueError as exc:
+        print(f"--server-record: {exc}", file=sys.stderr)
+        return 1
     manifest = manifest_mod.load(run_dir)
     config_root = Path(args.config_root or "configs")
     # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
@@ -8021,6 +8049,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
     # record would lose the server's sampling settings that made the number.
     server = {"model_id": served, "args": shlex.split(args.server_args or "")}
+    if engine is not None:
+        # The record the server's launcher wrote names the engine, its build and the weights it read, so the record
+        # holds them beside the flags; the flags are the launcher's when the call named none (issue #778).
+        server = {"model_id": served, "args": shlex.split(engine.pop("server_args")), "engine": engine,
+                  "engine_read_from": str(args.server_record)}
     judge_model = args.judge or (blocks.get("aa_lcr") or {}).get("judge_model")
     # A judge named as a model id is reached through the endpoint the run names; a judge named as JSON is
     # passed to the harness unchanged, since the harness owns the judge's own settings.
@@ -10072,6 +10105,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "(e.g. --server-args \"--gpu-memory-utilization 0.9\"). The same harness against "
                         "a differently configured server is a different measurement, so these are part "
                         "of the record")
+    p.add_argument("--server-record", default=None,
+                   help="the record the server's launcher wrote (`ablator-llama-cpp serve --record-file`): the "
+                        "engine, its commit, the weights and the checkpoint they came from, and the flags. The "
+                        "record keeps them beside --server-args, and the flags are read from it when "
+                        "--server-args is not named (issue #778)")
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")

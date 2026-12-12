@@ -70,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log", default=None, help="server log (default: logs/llama-server-<port>.log)")
     p.add_argument("--no-ram-cap", action="store_true", help="start without the systemd scope that caps the RAM")
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
+    p.add_argument("--record-file", default=None,
+                   help="write the server's record here once it answers, for `ablator agentic --server-record`")
     return ap
 
 
@@ -89,9 +91,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         alias = args.alias or args.model or gguf.stem
         log = Path(args.log or f"logs/llama-server-{args.port}.log")
-        proc, _ = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
-                                  ram_budget=budget, log=log, threads=args.threads, host=args.host, port=args.port,
-                                  unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
+        proc, plan = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
+                                     ram_budget=budget, log=log, threads=args.threads, host=args.host,
+                                     port=args.port,
+                                     unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
+        if args.record_file:
+            Path(args.record_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(args.record_file).write_text(json.dumps(plan.record(engine, gguf), indent=2, sort_keys=True) + "\n",
+                                              encoding="utf-8")
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"ablator-llama-cpp: {exc}", file=sys.stderr)
         return 1

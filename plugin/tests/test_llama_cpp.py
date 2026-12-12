@@ -353,3 +353,16 @@ def test_a_port_lock_another_user_left_read_only_can_still_be_taken(tmp_path):
     with serve_mod._port_lock(fresh):
         pass
     assert fresh.stat().st_mode & 0o004
+
+
+def test_the_record_names_the_checkpoint_the_gguf_was_converted_from(tmp_path):
+    g = tmp_path / "m.gguf"
+    g.write_text("gguf")
+    p = serve_mod.Plan(argv=["llama-server"], server_args=["-c", "8"], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1),
+                       ram_budget=fit_mod.GIB)
+    assert p.record(engine(tmp_path), g)["source"] is None
+    convert_mod.sidecar(g).write_text(json.dumps({"repo": "org/m", "revision": REVISION, "outtype": "bf16",
+                                                  "converter": {}}))
+    rec = p.record(engine(tmp_path), g)
+    assert rec["source"] == {"repo": "org/m", "revision": REVISION, "outtype": "bf16"}
+    assert rec["server_args"] == "-c 8"

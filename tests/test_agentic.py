@@ -134,3 +134,27 @@ def test_a_side_is_refused_for_a_runner_that_records_no_scores(tmp_path):
         assert main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", runner,
                      "--side", "base"]) == 1
     assert not (run_dir / "agentic").exists()
+
+
+def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp_path):
+    import json
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    rec = tmp_path / "server.json"
+    rec.write_text(json.dumps({
+        "engine": "llama.cpp", "commit": "b" * 40, "gpu_archs": "86", "gguf": "/g/m.gguf",
+        "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16"},
+        "server_args": "-c 8 -ngl 42 --alias fixture", "host_memory_gib": 25.0, "ram_budget_gib": 48.0}))
+    base = ["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
+    assert main([*base, "--server-record", str(rec)]) == 0
+    server = _yaml_load(run_dir / "manifest.yaml")["events"][-1]["details"]["server"]
+    assert server["args"] == ["-c", "8", "-ngl", "42", "--alias", "fixture"]
+    assert server["engine"]["engine"] == "llama.cpp" and server["engine"]["source"]["revision"] == "a" * 40
+    assert server["engine_read_from"] == str(rec)
+    # the same flags named again are one description of the server; other flags are refused
+    assert main([*base, "--server-record", str(rec), "--server-args", "-c 8 -ngl 42 --alias fixture"]) == 0
+    assert main([*base, "--server-record", str(rec), "--server-args", "-c 16"]) == 1
+    rec.write_text("{}")
+    assert main([*base, "--server-record", str(rec)]) == 1

@@ -801,27 +801,43 @@ def reported(record: dict, key: str) -> Any:
 
 
 def served_revision(details: dict) -> str | None:
-    """The commit the server was started at, as its recorded `--revision` flag names it."""
-    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    """The commit the server was started at, as its recorded `--revision` flag names it, or for a server that read a
+    converted file (a GGUF), the commit its launcher's record names that file was converted from (issue #778)."""
+    server = details.get("server") or {}
+    args = [str(arg) for arg in server.get("args") or []]
     for index, arg in enumerate(args):
         if arg == "--revision" and index + 1 < len(args):
             return args[index + 1]
         if arg.startswith("--revision="):
             return arg.split("=", 1)[1]
-    return None
+    source = (server.get("engine") or {}).get("source") if isinstance(server.get("engine"), dict) else None
+    revision = source.get("revision") if isinstance(source, dict) else None
+    return str(revision) if revision else None
+
+
+# The flags that name the weights a server reads rather than how it reads them: the base and the edited side load
+# different weights by design, and the weights are checked against the side's own model (issue #778).
+WEIGHT_FLAGS = ("--revision", "-m", "--model", "--alias")
 
 
 def server_settings(details: dict) -> list[str]:
-    """The server's flags apart from the commit it loaded, which only the base side names."""
-    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    """The server's flags apart from the weights it loaded, which differ between the sides by design, and the
+    engine that read them when the launcher's record names it: the same flags on another engine, another build of
+    it, or weights converted to another type are another measurement (issue #778)."""
+    server = details.get("server") or {}
+    args = [str(arg) for arg in server.get("args") or []]
     kept, skip = [], False
     for arg in args:
         if skip:
             skip = False
-        elif arg == "--revision":
+        elif arg in WEIGHT_FLAGS:
             skip = True
-        elif not arg.startswith("--revision="):
+        elif not any(arg.startswith(flag + "=") for flag in WEIGHT_FLAGS):
             kept.append(arg)
+    engine = server.get("engine") if isinstance(server.get("engine"), dict) else None
+    if engine:
+        source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
+        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}, outtype={source.get('outtype')}")
     return kept
 
 
