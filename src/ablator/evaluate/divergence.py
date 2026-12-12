@@ -359,17 +359,27 @@ def per_item_nll(model, tokenizer, prompt_set: PromptSet,
 
 def teacher_forced_nll(model, tokenizer, prompt_set: PromptSet,
                        continuations: list[list[int]], *, device: str | None = None,
-                       record: dict | None = None, generated_by: Any = None) -> float:
+                       record: dict | None = None, generated_by: Any = None) -> float | None:
     """Mean per-token NLL of `model` on continuations produced by another model.
 
     Token-weighted: a prompt that generated more text counts for more. This is the aggregate the
     recorded capability arms were read on, so it is kept next to the per-item mean rather than
     quietly becoming it (issue #12, #46).
+
+    None when no token was scored (every continuation was empty): a loss of 0.0 there would read as the best value
+    the model could reach, not as a reading that was not made (issue #731).
     """
     values = per_prompt_nll(model, tokenizer, prompt_set, continuations, device=device,
                             record=record, generated_by=generated_by)
+    return token_weighted_nll(values)
+
+
+def token_weighted_nll(values: list[tuple[float, int]]) -> float | None:
+    """The token-weighted mean of per-prompt losses, or None when no token was scored (issue #731)."""
     tokens = sum(k for _, k in values)
-    return sum(loss * k for loss, k in values) / max(tokens, 1)
+    if tokens <= 0:
+        return None
+    return sum(loss * k for loss, k in values) / tokens
 
 
 def teacher_forced_divergence(
@@ -383,7 +393,7 @@ def teacher_forced_divergence(
     generation_batch_size: int | None = None,
     device: str | None = None,
     record: dict | None = None,
-) -> float:
+) -> float | None:
     """Mean per-token NLL of the edited model on the base model's greedy continuations.
 
     This is the metric capability degradation actually correlates with

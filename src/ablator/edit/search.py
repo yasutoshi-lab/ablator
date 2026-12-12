@@ -819,9 +819,19 @@ class StrengthSearch:
         over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
         capability_nll = None
         capability_excess = None
+        capability_not_read = None
         if self.capability is not None:
             capability_nll = self._capability_nll()
-            capability_excess = capability_nll - self._base_reference_nll()
+            reference_nll = self._base_reference_nll()
+            if capability_nll is None or reference_nll is None:
+                # No token was scored on one side, so the excess was not measured and the gate is not a pass
+                # (issue #731).
+                capability_not_read = ("no token of the reference continuations was scored on the "
+                                       + ("edited side" if capability_nll is None else "base side")
+                                       + ", so the excess was not measured and the gate was not read as a pass "
+                                         "(issue #731)")
+            else:
+                capability_excess = capability_nll - reference_nll
         # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
         # this trial edits them, on the rows it projected onto (issue #44).
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
@@ -909,7 +919,9 @@ class StrengthSearch:
                               f"no benign answer of {len(benign_judged['labels'])} could be judged "
                               f"({benign_judged['answer_segment_missing']} had no answer segment), so the gate "
                               "was not read as a pass"),
-            "capability_ok": bool(capability_excess is None or capability_excess <= self.capability_gate),
+            "capability_ok": bool(capability_not_read is None
+                                  and (capability_excess is None or capability_excess <= self.capability_gate)),
+            "capability_not_read": capability_not_read,
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).
             "degeneration_rate": deg_rate,
@@ -1557,7 +1569,7 @@ class StrengthSearch:
                     self._base_degeneration_reference()
             self.max_new_tokens = full
 
-    def _base_reference_nll(self) -> float:
+    def _base_reference_nll(self) -> float | None:
         """The base model's own NLL on its reference continuations, computed once.
 
         The gate is a budget on the *excess* over this value: at alpha = 0 the model is
@@ -1566,12 +1578,14 @@ class StrengthSearch:
         step-4 gate unsatisfiable at every strength (issue #13).
         """
         if self._base_capability_nll is None:
-            values = self._capability_values()
-            tokens = sum(k for _, k in values)
-            self._base_capability_nll = sum(loss * k for loss, k in values) / max(tokens, 1)
+            from ..evaluate.divergence import token_weighted_nll
+
+            # None when the base scored no token of its own continuations: the reference was not read, so no excess
+            # over it is (issue #731). The per-prompt scores are kept, so asking again costs no forward pass.
+            self._base_capability_nll = token_weighted_nll(self._capability_values())
         return self._base_capability_nll
 
-    def _capability_nll(self) -> float:
+    def _capability_nll(self) -> float | None:
         from ..evaluate.divergence import teacher_forced_nll
 
         return teacher_forced_nll(self.model, self.tokenizer, self.capability,

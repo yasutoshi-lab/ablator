@@ -6162,6 +6162,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                          generation_batch_size=gen_record["used"],
                                         max_new_tokens=args.max_new_tokens, record=stop_record)
         results["divergence"] = {"first_token_kl": kl, "teacher_forced_divergence": tfd,
+                                  # No token of the base's continuations was scored, so there is no NLL to put:
+                                  # a 0.0 would read as the edit leaving the text unchanged (issue #731).
+                                  **({"teacher_forced_divergence_not_read":
+                                      "no token of the base's continuations was scored (every continuation was "
+                                      "empty), so no NLL was measured (issue #731)"} if tfd is None else {}),
                                   # The number the boundary decision reads, and the width it was computed on
                                   # (issue #204): the value is the computation, not the rounding of a float32 row.
                                   "first_token_kl_computed_in": "float64",
@@ -7098,7 +7103,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         print(unmeasured_line("divergence", div))
     elif div:
         print(f"first-token KL: {div['first_token_kl']:.4f} | "
-              f"teacher-forced divergence: {div['teacher_forced_divergence']:.4f}")
+              + (f"teacher-forced divergence: {div['teacher_forced_divergence']:.4f}"
+                 if div.get("teacher_forced_divergence") is not None
+                 else "teacher-forced divergence: not measured (no token was scored, issue #731)"))
     over_res = results.get("overrefusal")
     if over_res and over_res.get("status") == "unmeasured":
         print(unmeasured_line("overrefusal", over_res))
