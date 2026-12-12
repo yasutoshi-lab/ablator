@@ -160,9 +160,14 @@ def test_the_edit_refuses_a_disclaimer_stage_the_extract_estimated_no_row(tiny_m
                                     "estimated_by": "nothing: the reading labeled 2 of 8 items"}
     geo_path.write_text(json.dumps(geometry))
 
-    with pytest.raises(SystemExit, match="no enabled disclaimer row"):
-        main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
-             "--disclaimer-split", "--iterations", "2"])
+    # The refusal comes before the model is loaded, and names the record's reason (issue #701).
+    assert main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+                 "--disclaimer-split", "--iterations", "2"]) == 2
+    from ablator import manifest as manifest_mod
+
+    refused = [e for e in manifest_mod.load(run_dir)["events"] if e.get("event") == "edit"][-1]
+    assert refused["status"] == "refused"
+    assert "no enabled disclaimer_split row: nothing: the reading labeled 2 of 8 items" in refused["details"]["reason"]
 
 def test_a_staged_clamp_record_prints_the_stages_apart(tmp_path):
     """The edit ran each stage on its own rows at its own strengths, so the card keeps the stages apart instead of
