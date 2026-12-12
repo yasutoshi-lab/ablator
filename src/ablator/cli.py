@@ -2447,6 +2447,22 @@ def cmd_edit_refusing_unreachable_gates(args: argparse.Namespace) -> int:
         raise SystemExit(str(exc)) from None
 
 
+def disclaimer_left_out_record(row: int, staged: bool) -> dict:
+    """Why the rank search reads the rows before the disclaimer row, as the run's stages make it true (issue #702).
+
+    The search leaves the row out either way. A run that named the disclaimer stage projects it afterwards as its
+    own stage, so the record says that instead of saying the run named no stage.
+    """
+    if staged:
+        read_as = ("the stored direction carries a disclaimer row; the rank search reads the rows before it and "
+                   "leaves the disclaimer row out, and the disclaimer stage the run named projects it on its own "
+                   "afterwards (issues #152, #702)")
+    else:
+        read_as = ("the stored direction carries a disclaimer row; the run named no disclaimer stage, so the rank "
+                   "search reads the rows before it and leaves the disclaimer row out (issue #152)")
+    return {"row": row, "read_as": read_as, "projected_by_the_disclaimer_stage": staged}
+
+
 def split_stages_unestimated(args: argparse.Namespace, run_dir: Path) -> str | None:
     """Why a split stage the call named cannot run on what the extract wrote, or None (issue #701).
 
@@ -3258,10 +3274,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         dis_row = dis_cfg.get("row_index") if dis_cfg.get("enabled") else None
         if dis_row is not None and int(dis_row) < max_rank:
             max_rank = int(dis_row)
-            disclaimer_left_out = {"row": int(dis_row),
-                                   "read_as": ("the stored direction carries a disclaimer row; the run named no "
-                                               "disclaimer stage, so the rank search reads the rows before it and "
-                                               "leaves the disclaimer row out (issue #152)")}
+            disclaimer_left_out = disclaimer_left_out_record(int(dis_row), bool(args.disclaimer_split))
         if rule_applied:
             # The rule is an operating choice, not a measurement: capping here says the run searched
             # inside the decided core, and the record says so rather than presenting the cap as a result
