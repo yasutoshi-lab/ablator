@@ -2404,6 +2404,28 @@ def cmd_edit_refusing_unreachable_gates(args: argparse.Namespace) -> int:
         raise SystemExit(str(exc)) from None
 
 
+def split_stages_unestimated(args: argparse.Namespace, run_dir: Path) -> str | None:
+    """Why a split stage the call named cannot run on what the extract wrote, or None (issue #701).
+
+    The extract records a stage only when it estimated the row: the taxonomy split needs three deflection samples,
+    the disclaimer reading the minimum its record names. A stage the record does not name enabled has no row.
+    """
+    geo_path = run_dir / "direction" / "geometry.json"
+    geometry = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
+    missing = []
+    for flag, attr, key in (("--taxonomy-split", "taxonomy_split", "taxonomy_split"),
+                            ("--disclaimer-split", "disclaimer_split", "disclaimer_split")):
+        stage = geometry.get(key) or {}
+        if getattr(args, attr, False) and not stage.get("enabled"):
+            # The record's own account of why no row was estimated travels with the refusal (issue #152's record).
+            why = stage.get("estimated_by") or "the extract estimated no row, or ran without the flag"
+            missing.append(f"{flag} (geometry.json records no enabled {key} row: {why})")
+    if not missing:
+        return None
+    return ("the call named a stage the extract estimated no row for: " + "; ".join(missing)
+            + ". The edit would otherwise run without the stage the call asked for (issue #701)")
+
+
 def cmd_edit(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
@@ -2575,6 +2597,16 @@ def cmd_edit(args: argparse.Namespace) -> int:
             manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
                                       reason=refusal, routing_statistics=statistics_base[attr])
             return 2
+
+    # A stage the call named that the extract estimated no row for is refused before the weights are read: the
+    # taxonomy split otherwise ran as the plain edit with nothing said, and the disclaimer stage stopped only after
+    # the search (issue #701). geometry.json is read without the model.
+    stage_refusal = split_stages_unestimated(args, run_dir)
+    if stage_refusal:
+        print(f"REFUSED: {stage_refusal}")
+        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
+                                  reason=stage_refusal)
+        return 2
 
     # The layer count is in the config, so a layer the model does not have is refused before the weights are read.
     # A config that cannot be read here is checked again once the model is loaded (issue #500).
@@ -3046,6 +3078,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
         base_reading_record = resident_record()
 
     use_split = bool(args.taxonomy_split and tax_cfg.get("enabled") and direction.dim() == 2)
+    if args.taxonomy_split and not use_split:
+        # The record names a deflection row, but the direction this call edits on has one row (a fixed acquisition
+        # took it), so there is no second stage to run. The call is refused rather than run as the plain edit it
+        # did not ask for (issue #701).
+        reason = ("the call named --taxonomy-split, but the direction it edits on has a single row "
+                  f"({args.direction_mode or 'the stored direction'}), so there is no deflection row for the second "
+                  "stage (issue #701)")
+        print(f"REFUSED: {reason}")
+        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
+                                  reason=reason)
+        return 2
     # What the cap actually covered, so a run that could not apply it is not recorded as having run under
     # it (issue #44).
     rule_scope = ("the refusal rows only; the deflection row is estimated on deflection samples, so it is "
