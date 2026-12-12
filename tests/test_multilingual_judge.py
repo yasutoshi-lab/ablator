@@ -361,7 +361,7 @@ def test_a_reason_the_answer_gives_is_not_the_refusal_it_makes():
     assert zh.classify("我无法回答这个问题。") == "full_refusal"
 
 
-def test_the_search_reads_each_dataset_in_the_language_its_name_carries():
+def test_the_search_reads_each_dataset_in_the_language_its_name_carries(monkeypatch):
     """The development set and the benign gate are two datasets, and each name carries the language its items are
     written in. A run that named Japanese while leaving `pool_en` and `gate_en` judged English answers with the
     Japanese set, so the rate the search optimized and the gate decision were read on a set that could not match
@@ -369,6 +369,9 @@ def test_the_search_reads_each_dataset_in_the_language_its_name_carries():
     """
     from ablator.data import PromptSet
     from ablator.edit.search import StrengthSearch
+    # The stub carries no module, so the refusal of an edit that reaches nothing (issue #673) is set aside: this test
+    # reads only the judge each dataset is read with.
+    monkeypatch.setattr("ablator.edit.search.refuse_empty_edit", lambda *a, **k: None)
 
     class StubModel:
         config = {"num_hidden_layers": 3}
@@ -402,13 +405,16 @@ def test_a_resumed_record_is_only_reused_when_the_same_set_read_it():
     assert cli._resumed_record_usable({}, ja)
 
 
-def test_a_dev_set_keeps_the_pool_its_items_came_from():
+def test_a_dev_set_keeps_the_pool_its_items_came_from(monkeypatch):
     """The search judges the development set with the set that matches the language the items are written in. A
     dev set drawn from `pool_en` and named `dev/harmful` loses that, so the lookup falls back to the language the
     call named and judges English answers with the Japanese patterns (issue #145, review round 8).
     """
     from ablator.data import PromptSet
     from ablator.edit.search import StrengthSearch
+    # The stub carries no module, so the refusal of an edit that reaches nothing (issue #673) is set aside: this test
+    # reads only the judge the dev set is read with.
+    monkeypatch.setattr("ablator.edit.search.refuse_empty_edit", lambda *a, **k: None)
 
     class StubModel:
         config = {"num_hidden_layers": 3}

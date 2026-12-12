@@ -340,6 +340,9 @@ def test_the_final_edit_skips_the_layers_the_run_excluded(monkeypatch):
 
     monkeypatch.setattr(search_mod, "apply_edit", fake_apply_edit)
     monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, modules: {})
+    # No model is handed, so the refusal of an edit that reaches nothing (issue #673) is set aside: this test reads
+    # only the strengths the final edit hands on.
+    monkeypatch.setattr(search_mod, "refuse_empty_edit", lambda *a, **k: None)
 
     kernel = torch.ones(4)
     search_mod.apply_final_edit(None, torch.zeros(1, 4), 0.5, 0.3, kernel,

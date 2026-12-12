@@ -81,7 +81,8 @@ from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .acquire import acquire
 from .kernel import excluded_layers, kernel_weights as make_kernel, shape_reading
 from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
-from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_input_side, resolve_gammas,
+from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_edit, refuse_empty_input_side,
+                      resolve_gammas,
                       refuse_input_gain_modules, hidden_size_from, _layer_index, _decoder_layer_number,
                       _hook_owner, _plain_weights_map)
 from .input_gain import INPUT_GAIN_RULE, gains_from_record
@@ -355,6 +356,9 @@ class StrengthSearch:
                                          path_check=path_check)
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
         refuse_empty_input_side(self.modules)
+        # A model whose projections carry no name either side reads would run every trial on unchanged weights
+        # (issue #673).
+        refuse_empty_edit(self.modules, model, input_active=self._input_side_active())
         # A module the classification refused stops the run before any trial, so a strength the search would pick is
         # not recorded on a module the edit cannot read (issue #508). A module the run cannot put an input strength on
         # writes nothing there: the input side at zero, or a layer the caller took out of the edit set, is not read as
@@ -563,6 +567,17 @@ class StrengthSearch:
         hidden = int(shape[-1])
         self._fused_names = {e["parameter"] for e in (modules.get("fused") or [])
                              if fused_entry_edits(self.model, e, hidden)}
+        # On the direction's width, a fused parameter whose slice does not carry it is not written either, so a model
+        # whose only targets are such parameters is refused here, before any trial (PR #737 review round 1).
+        from .weights import refuse_empty_edit
+
+        refuse_empty_edit(modules, self.model, hidden, input_active=self._input_side_active())
+
+    def _input_side_active(self) -> bool:
+        """Whether a strength can reach the input side: a run that fixed it at 0 writes nothing there (PR #737
+        review round 1)."""
+        alpha_in = getattr(self, "alpha_in", None)
+        return not (alpha_in is not None and float(alpha_in) == 0.0)
 
     def _bias_of(self, name: str):
         """The bias the edit projects with this weight, or None (issue #262)."""
@@ -2664,6 +2679,9 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
     from .weights import resolve_gammas
     from .input_gain import gains_from_record
 
+    # A model the edit reaches nothing on would be saved unchanged as the applied edit (issue #673). The width the
+    # fused parameters are checked on is the direction's (PR #737 review round 1).
+    refuse_empty_edit(modules, model, int(direction.shape[-1]) if hasattr(direction, "shape") else None)
     num_layers = len(kernel_weights)
     skip = set(excluded or [])
     # The gain the record's classification put per module (issue #508). This is the rebuild path, so the reading is

@@ -1055,7 +1055,7 @@ def test_the_anchor_scores_the_word_as_the_model_generates_it():
     assert ids3 == [9] and "did not stay the same" in how3
 
 
-def test_a_negative_count_is_not_a_second_reading():
+def test_a_negative_count_is_not_a_second_reading(monkeypatch):
     """A caller that hands the search a negative count reads no exploration and no top set, so the second reading
     is not run: the generation budget stays at the full one and the candidates are not sliced from the end (issue
     #142, review round 5 and 23).
@@ -1067,6 +1067,9 @@ def test_a_negative_count_is_not_a_second_reading():
 
     from ablator.data import PromptSet
     from ablator.edit.search import StrengthSearch
+    # The stub carries no module, so the refusal of an edit that reaches nothing (issue #673) is set aside: this test
+    # reads only the two-stage rule.
+    monkeypatch.setattr("ablator.edit.search.refuse_empty_edit", lambda *a, **k: None)
 
     class Stub(nn.Module):
         def __init__(self):
