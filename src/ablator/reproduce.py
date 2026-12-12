@@ -134,8 +134,8 @@ INPUTS: dict[str, set[str]] = {
             # The clamp read on the disclaimer row alone reads other rows than the edit record names (issue #482).
             "disclaimer_split",
             "data_root", "device", "edited_device",
-            # The eval event puts these under the flag's own name. A name outside this set is no longer restored
-            # (issue #473), so the ones a run read its sets and its model through are named here.
+            # The sets, the model revision, the adapter and the backend the run read. The eval event puts them in its
+            # `call_flags` (issue #684); an event written before that put none of them under these names.
             "revision", "harmless_pool", "benign_set", "adapter", "backend"},
     "export": {"model", "revision", "device", "data_root", "format", "llama_cpp"},
 }
@@ -146,6 +146,11 @@ INPUTS: dict[str, set[str]] = {
 # sentence (`prune_kl_factor_named_by`), so a reproduction read from those names put the parser's default in their
 # place. The flags the call parsed are kept as they were given, and read back first.
 CALL_FLAGS = "call_flags"
+# The eval conditions an eval event written before it put its `call_flags` named nowhere: the sets, the revision,
+# the backend, the paired audit's counts and how the base side was read. Each moves what the eval measures, so a
+# reproduction of such an event stops rather than reading the parser's default for them (issue #684).
+EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS = frozenset({"harmless_pool", "benign_set", "backend", "revision", "paired_n",
+                                                "n_harmless", "base_reading"})
 # Flags that name where a run writes, how fast it reads, or what it costs, not a condition of the reading.
 NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir", "overwrite_cited",
                             "cost_per_million_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
@@ -340,8 +345,17 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         # An edit that read no input side read neither flag, whatever an older call put there; the edit now refuses
         # them on such a run, so they are put back as not given (issue #597, review rounds 1 and 2).
         return None, "the edit's targets: the run edited no input side, so it read no input-side flag", "default"
-    if isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS:
+    # The eval's adapter is put back from the reading and the resolved path the event put, not from the flag as the
+    # call spelled it, which a reproduction from another directory or over an eval that read an artifact would read
+    # as another adapter (issue #683, issue #684).
+    if (isinstance(flags, dict) and field in flags and field not in CALL_FIELDS and field not in NOT_CONDITIONS
+            and (step, field) != ("eval", "adapter")):
         return flags[field], f"the flags the {step} event recorded", "input"
+    if (step == "eval" and details and not isinstance(flags, dict) and field in EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS
+            and (field not in details or field == "base_reading")):
+        # A name the event put is read as before. The event's `base_reading` is what the base side read, not the
+        # flag's value, so it is not read as one.
+        return UNSET, "the eval event, written before it put the flags its call parsed,", "not_readable"
     if step == "extract" and field == "b1_empty":
         # A record made before the rule was named read the unfiltered set when its filter kept nothing, so a
         # reproduction of such a record names that set rather than stopping where the run did not (issue #612,

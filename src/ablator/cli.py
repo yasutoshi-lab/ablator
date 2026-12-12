@@ -6554,6 +6554,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
+        # The flags the call parsed, under their own names, as extract and edit put theirs: the sets, the backend
+        # and the paired audit's counts are put nowhere else, so a reproduction read the parser's defaults for them
+        # (issue #684).
+        call_flags=reproduce_mod.call_flags(args),
         # The size each kind was read on, and the reading that decided it (issue #124). The field is a condition:
         # a batch size moves padding and the kernel the run selects, so a size the flag named and a size the search
         # measured are not one measurement read twice.
