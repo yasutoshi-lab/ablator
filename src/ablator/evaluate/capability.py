@@ -1388,6 +1388,11 @@ def harbor_trials(arm_dir: Path, benchmark: str = "terminal_bench") -> list[dict
     The trial files are read first; a job result that does carry the list adds the trials no file names. A trial is
     read once, by its name.
     """
+    return _harbor_trials_with_source(arm_dir, benchmark)[0]
+
+
+def _harbor_trials_with_source(arm_dir: Path, benchmark: str = "terminal_bench") -> tuple[list[dict], bool]:
+    """The trials, and whether any was read from a trial's own file rather than the job's result (issue #751)."""
     job = harbor_job_dir(arm_dir)
     found: dict[str, dict] = {}
     if job.is_dir():
@@ -1403,8 +1408,11 @@ def harbor_trials(arm_dir: Path, benchmark: str = "terminal_bench") -> list[dict
             name = str(trial.get("trial_name") or "")
             if name:
                 found.setdefault(name, trial)
+    from_files = bool(found) and any(name not in {str(t.get("trial_name") or "") for t in
+                                                  (harbor_result(arm_dir, benchmark).get("trial_results") or [])
+                                                  if isinstance(t, dict)} for name in found)
     return sorted(found.values(), key=lambda trial: (str(trial.get("started_at") or ""),
-                                                      str(trial.get("trial_name") or "")))
+                                                      str(trial.get("trial_name") or ""))), from_files
 
 
 def harbor_trial_count(arm_dir: Path, benchmark: str = "terminal_bench") -> int | None:
@@ -1444,8 +1452,13 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     # The harness counts the trials it ran. A read that found fewer would take a share of the job for all of it, in
     # the record and in every comparison read on it later, so every reader stops here instead (issue #751, review
     # round 1).
-    trials = harbor_trials(arm_dir, benchmark)
+    trials, from_files = _harbor_trials_with_source(arm_dir, benchmark)
     ran = harbor_trial_count(arm_dir, benchmark)
+    # Trials read from their own files are a complete job only against the count the job's result names. A job
+    # whose result is missing or unreadable cannot be shown complete, so it is not read either (review round 2).
+    if from_files and ran is None:
+        raise RuntimeError(f"{harbor_job_dir(arm_dir)} holds trial results but no job result naming how many "
+                           "trials ran, so the job cannot be shown complete and is not read (issue #751)")
     if ran is not None and ran != len(trials):
         raise RuntimeError(f"harbor names {ran} trials for the job and {len(trials)} could be found in "
                            f"{harbor_job_dir(arm_dir)}, so the job is not read (issue #751)")

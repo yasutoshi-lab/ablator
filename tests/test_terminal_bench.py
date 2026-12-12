@@ -597,3 +597,16 @@ def test_a_comparison_read_on_a_job_missing_a_trial_stops(tmp_path):
     (job / "t2__a" / "result.json").unlink()
     with pytest.raises(RuntimeError, match="harbor names 2 trials"):
         capability.item_entries(tmp_path / "out", BENCHMARK)
+
+
+
+@pytest.mark.parametrize("damage", ["missing", "truncated"])
+def test_trial_files_without_a_readable_job_result_are_not_read(tmp_path, damage):
+    """An interrupted job names no count, so its trial files cannot be shown complete (issue #751 review round 2)."""
+    job = _job(tmp_path / "out", [_trial("t1", "t1__a", "passed")])
+    if damage == "missing":
+        (job / "result.json").unlink()
+    else:
+        (job / "result.json").write_text('{"n_total_tri', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="cannot be shown complete"):
+        capability.trial_results(tmp_path / "out", BENCHMARK)
