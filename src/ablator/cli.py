@@ -8265,6 +8265,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         # The base the harness scored, by the commit it was pinned to before the load (issue #280).
         "base": loaded,
         "deltas": comparison["deltas"],
+        # The rows a decision was read on and the count it was corrected for (issue #692).
+        "decided_tasks": comparison.get("decided_tasks"),
+        "m_tests": comparison.get("m_tests"),
     }
     (eval_dir / "capability.json").write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -8277,7 +8280,9 @@ def cmd_capability(args: argparse.Namespace) -> int:
         ci = delta.get("ci_95_pp")
         ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
         print(f"  {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
-              f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, decided {delta['decidable']})")
+              f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
+              + (f"decided {delta['decidable']} at alpha 0.05/{comparison.get('m_tests')})"
+                 if delta.get("decidable") is not None else "not decided: not a task the run asked for)"))
     return 0
 
 

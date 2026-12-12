@@ -1684,7 +1684,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                     lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
                                  f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
-                                 f"decided {delta.get('decidable')})")
+                                 + (f"decided {delta.get('decidable')})" if delta.get("decidable") is not None
+                                    or "decided_on" not in delta
+                                    else "not decided: not a task the run asked for)"))
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
     # measurement, and a removal arm cannot support the sufficiency side, so the side the run measured nothing
     # on is printed as unmeasured rather than as a value.

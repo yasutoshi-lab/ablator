@@ -30,6 +30,8 @@ from ..config import (
     parse_gen_kwargs,
     read_cap,
 )
+from statistics import NormalDist
+
 from .stats import bootstrap_ci
 
 
@@ -2177,12 +2179,25 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     all that is left, and the report says which of the two it printed.
     """
     deltas = {}
+    # The rows a decision is read on are the tasks the run asked for. The harness also puts the categories and the
+    # subtasks of a group, and those rows are kept as values to read, not decided on: what is compared, and how many
+    # comparisons the decision is corrected for, is named by the run's own tasks (issue #692). A record that names
+    # no tasks decides on every row it scored, corrected for that count.
+    requested = before.get("tasks")
+    scored = [task for task in before.get("scores", {})
+              if _primary_score(before["scores"].get(task, {})) is not None
+              and _primary_score(after.get("scores", {}).get(task, {})) is not None]
+    judged = [task for task in scored if task in requested] if isinstance(requested, (list, tuple)) else scored
+    m_tests = max(len(judged), 1)
+    corrected_alpha = 0.05 / m_tests
+    corrected_z = NormalDist().inv_cdf(1 - corrected_alpha / 2)
     for task in before.get("scores", {}):
         b = _primary_score(before["scores"].get(task, {}))
         a = _primary_score(after["scores"].get(task, {}))
         if b is None or a is None:
             continue
         entry: dict[str, Any] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
+        is_judged = task in judged
         field, filt = HARNESS_FIELDS.get(task, (None, None))
         items_b = per_item_scores(base_dir, task, field, filt, no_timestamp) if base_dir else {}
         items_a = per_item_scores(edited_dir, task, field, filt, no_timestamp) if edited_dir else {}
@@ -2200,7 +2215,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["n_resamples"] = n_resamples
             entry["paired_delta_pp"] = sum(diffs) / len(diffs) * 100
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
-            entry["decidable"] = bool(ci and (ci[0] > 0 or ci[1] < 0))
+            corrected = bootstrap_ci(diffs, seed, n_resamples, alpha=corrected_alpha) if is_judged else None
+            entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]
+                                        if corrected else None)
         else:
             # The interval is centred on the difference and read from both arms' standard errors on the key the
             # score was read on, so it can exclude zero; read around zero from one arm's first stderr, it never
@@ -2233,8 +2250,23 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 entry["ci_95_pp"] = [round(entry["delta_pp"] - half, 4), round(entry["delta_pp"] + half, 4)]
                 entry["ci_read_as"] = ("delta ± 1.96·(se_before + se_after): the bound that holds for any "
                                        "covariance between the arms, which the harness's stderr does not carry")
-            entry["decidable"] = bool(entry["ci_95_pp"] and
-                                      (entry["ci_95_pp"][0] > 0 or entry["ci_95_pp"][1] < 0))
+                if is_judged:
+                    wide = corrected_z * (se_b + se_a) * 100
+                    entry["ci_corrected_pp"] = [round(entry["delta_pp"] - wide, 4),
+                                                round(entry["delta_pp"] + wide, 4)]
+            entry.setdefault("ci_corrected_pp", None)
+        if is_judged:
+            # The decision is read on the interval corrected for the rows decided on, not on the 95% one printed
+            # beside it (issue #692, as stats.py reads a run that makes m tests).
+            ci = entry["ci_corrected_pp"]
+            entry["decidable"] = bool(ci and (ci[0] > 0 or ci[1] < 0))
+            entry["decided_on"] = (f"the interval at alpha 0.05/{m_tests}, corrected for the {m_tests} task(s) the "
+                                   "run asked for")
+        else:
+            entry["decidable"] = None
+            entry.pop("ci_corrected_pp", None)
+            entry["decided_on"] = ("not decided: a row the harness put beside the tasks the run asked for (a "
+                                   "category or a subtask), kept as a value to read (issue #692)")
         unusable_b = unusable_names(item_entries(base_dir, task, field, no_timestamp)) if base_dir else {}
         unusable_a = unusable_names(item_entries(edited_dir, task, field, no_timestamp)) if edited_dir else {}
         if unusable_b or unusable_a:
@@ -2252,7 +2284,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples,
                                             no_timestamp, no_timestamp)
         deltas[task] = entry
-    return {"tasks": before.get("tasks"), "deltas": deltas}
+    return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests, "decided_tasks": judged}
 
 
 def report_score(report: dict, field: str | None = None) -> float | None:
