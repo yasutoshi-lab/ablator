@@ -2282,7 +2282,17 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         a = _primary_score(after["scores"].get(task, {}))
         if b is None or a is None:
             continue
-        entry: dict[str, Any] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
+        # The two sides' scores are one score only when they were read on the same key: a side whose record holds
+        # no `acc_norm` is read on `acc`, and the gap between two metrics is not a change (issue #732).
+        key_b = _score_key(before["scores"].get(task, {}))
+        key_a = _score_key(after["scores"].get(task, {}))
+        entry: dict[str, Any] = {"before": b, "after": a, "score_key": {"before": key_b, "after": key_a}}
+        if key_b == key_a:
+            entry["delta_pp"] = (a - b) * 100
+        else:
+            entry["delta_pp"] = None
+            entry["delta_not_read"] = (f"the sides read their scores on different keys ({key_b} before, {key_a} "
+                                       "after), so the difference is not one score's (issue #732)")
         is_judged = task in judged
         # The interval the decision reads, unrounded: a bound rounded to the reported places can land on zero
         # (PR #761 review round 7).
@@ -2295,7 +2305,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # interval, since a run with no pair on that level still read on it (issue #90, issue #12).
         entry["paired_by"] = HARNESS_ITEM_KEY.get(task, "doc_id")
         entry["paired_level"] = PAIR_LEVEL.get(task, "item")
-        if method == "bootstrap_ci" and common:
+        # Sides read on different keys decide nothing, paired or not: the interval would sit beside two scores that
+        # are not one metric's, so the row goes to the reading that names the keys apart and reads no interval
+        # (PR #805 review round 1).
+        if method == "bootstrap_ci" and common and key_b == key_a:
             diffs = [float(items_a[k]) - float(items_b[k]) for k in common]
             # One pair, or pairs that all differ by the same value, leave every resample on one mean: the interval
             # shrinks to a point that reads no spread between items, so it decides nothing, as a zero stderr does
@@ -2418,16 +2431,23 @@ def report_score(report: dict, field: str | None = None) -> float | None:
     the task table names when the report names no primary. A count (`num`) is bookkeeping, not a score, and a
     report whose metric list holds no usable score is not read as 0.
     """
+    metric = _report_metric(report, field)
+    return float(metric["score"]) if metric is not None else None
+
+
+def _report_metric(report: dict, field: str | None = None) -> dict | None:
+    """The metric entry `report_score` reads its score from, so the score's name can be named beside it (issue
+    #732)."""
     metrics = [metric for metric in (report.get("metrics") or []) if isinstance(metric, dict)]
     named = (report.get("primary_metric_identity") or {}).get("name")
     for metric in metrics:
         if metric.get("name") in (field, named) and isinstance(metric.get("score"), (int, float)) \
                 and not isinstance(metric.get("score"), bool):
-            return float(metric["score"])
+            return metric
     for metric in metrics:
         score = metric.get("score")
         if isinstance(score, (int, float)) and not isinstance(score, bool):
-            return float(score)
+            return metric
     return None
 
 
@@ -2445,6 +2465,25 @@ def report_metrics(report: dict) -> dict[str, dict]:
         if isinstance(score, (int, float)) and not isinstance(score, bool):
             out[str(metric.get("name"))] = {"score": float(score), "num": metric.get("num")}
     return out
+
+
+def _score_key(entry: dict) -> str | None:
+    """The key `_primary_score` reads a harness entry's score on: an evalscope report's own score, or the harness
+    row's primary metric (issue #732)."""
+    if isinstance(entry.get("metrics"), list):
+        # The metric the report's score was read from, by its own name: two reports read on different metrics are
+        # not one score (PR #805 review round 2).
+        metric = _report_metric(entry)
+        return f"report metric {metric.get('name')}" if metric is not None else None
+    return primary_metric_key(entry)
+
+
+def delta_text(delta: dict) -> str:
+    """The change a capability row names, or why it names none (issue #732)."""
+    value = delta.get("delta_pp")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{value:+.2f}pp"
+    return "not read: " + (delta.get("delta_not_read") or "no change was recorded")
 
 
 def _primary_score(entry: dict) -> float | None:

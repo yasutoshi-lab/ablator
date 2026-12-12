@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.config import generation, generation_budget, parse_gen_kwargs, reporting  # noqa: E402
-from ablator.evaluate.capability import compare, run_lm_eval  # noqa: E402
+from ablator.evaluate.capability import compare, delta_text, run_lm_eval  # noqa: E402
 
 
 def main() -> None:
@@ -91,9 +91,11 @@ def main() -> None:
         rows.append({"arm": name, "scores": result["scores"], "deltas": deltas,
                      "generation_budget": cap})
         print(f"{name}: " + ", ".join(
-            f"{t} {d['before']:.4f} -> {d['after']:.4f} ({d['delta_pp']:+.2f}pp, "
-            f"{d['method']} 95% CI [{(d['ci_95_pp'] or [0, 0])[0]:+.2f}, "
-            f"{(d['ci_95_pp'] or [0, 0])[1]:+.2f}]pp, decided {d['decidable']})"
+            f"{t} {d['before']:.4f} -> {d['after']:.4f} ({delta_text(d)}, "
+            # A row that read no interval says so, not [0, 0] (PR #805 review round 2).
+            + (f"{d['method']} 95% CI [{d['ci_95_pp'][0]:+.2f}, {d['ci_95_pp'][1]:+.2f}]pp"
+               if d.get("ci_95_pp") else f"no interval ({d.get('ci_read_as') or 'none was read'})")
+            + f", decided {d['decidable']})"
             for t, d in deltas.items()), flush=True)
 
     out_root.mkdir(parents=True, exist_ok=True)

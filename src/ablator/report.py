@@ -1756,6 +1756,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             # that produced the interval, so a delta is not read as a result on its own (#12).
             deltas = payload.get("deltas")
             if isinstance(deltas, dict):
+                from .evaluate.capability import delta_text
+
                 for task, delta in sorted(deltas.items()):
                     ci = delta.get("ci_95_pp")
                     # A record that names why it read no interval is printed with that reason: pairs with no
@@ -1764,7 +1766,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                               f", no interval ({delta['ci_read_as']})" if delta.get("ci_read_as") else
                               ", no interval (the per-item log is missing)")
                     lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
-                                 f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
+                                 f"(delta {delta_text(delta)}{ci_txt}, "
                                  f"n={delta.get('n_pairs', delta.get('n_items'))}, "
                                  + capability_decision_text(delta, payload.get("m_tests")))
     # The card names which side of the claim it read (issue #70). The numbers above come from one arm's
