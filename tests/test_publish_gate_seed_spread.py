@@ -57,3 +57,17 @@ def test_a_null_refusal_rate_is_not_read_through_the_older_field(tmp_path):
                                                      encoding="utf-8")
     pool = report.seed_pool(runs[0], "overrefusal", "refusal_rate", "edited")
     assert 1.0 not in (pool["values"] or [])
+
+
+def test_an_unreadable_sibling_is_left_out_with_the_reason(tmp_path):
+    """PR #768 review round 3."""
+    runs = _sweep(tmp_path, (0.02, 0.03), 0.3)
+    broken = tmp_path / "sweep-seed2"
+    (broken / "eval").mkdir(parents=True)
+    (broken / "manifest.yaml").write_text("model: m\n", encoding="utf-8")
+    (broken / "eval" / "overrefusal.json").write_text("{half written", encoding="utf-8")
+    pool = report.seed_pool(runs[0], "overrefusal", "refusal_rate", "edited")
+    left = {e["run"]: e["reason"] for e in pool["conditions"]["left_out"]}
+    assert "could not be read" in left["sweep-seed2"]
+    manifest = yaml.safe_load((runs[0] / "manifest.yaml").read_text(encoding="utf-8"))
+    assert "overrefusal" in publish.eval_decision(runs[0], manifest)["sections"]

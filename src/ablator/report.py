@@ -7,6 +7,7 @@ Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>
 from __future__ import annotations
 
 import json
+import yaml
 import math
 from pathlib import Path
 from typing import Any
@@ -286,7 +287,14 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
     for sibling in sorted(run_dir.parent.glob(f"*{SEED_MARK}*")):
         if not sibling.is_dir() or sibling == run_dir:
             continue
-        value, conditions = _seed_read(sibling, key, metric_key, arm)
+        try:
+            value, conditions = _seed_read(sibling, key, metric_key, arm)
+        except (OSError, ValueError, yaml.YAMLError) as exc:
+            # A sibling whose record cannot be read (one half written, or another experiment's) is left out with the
+            # reason, rather than failing the read of this run (PR #768 review round 3).
+            entries.append({"run": sibling.name, "value": None, "conditions": {},
+                            "unreadable": f"{type(exc).__name__}: {exc}"})
+            continue
         entries.append({"run": sibling.name, "value": value, "conditions": conditions})
     return pool_runs(entries, key, arm=arm)
 
@@ -317,7 +325,9 @@ def pool_runs(entries: list[dict], key: str, reference: dict | None = None, arm:
         name, conditions, value = entry["run"], entry["conditions"], entry["value"]
         if value is None:
             left_out.append({"run": name,
-                             "reason": "the run named no read on this key, or measured nothing on this metric"})
+                             "reason": (f"the run's record could not be read ({entry['unreadable']})"
+                                        if entry.get("unreadable") else
+                                        "the run named no read on this key, or measured nothing on this metric")})
             continue
         if name != own["run"] and _experiment(name) != _experiment(own["run"]):
             left_out.append({"run": name, "reason": "belongs to another sweep"})
