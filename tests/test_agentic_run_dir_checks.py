@@ -61,3 +61,15 @@ def test_a_cited_run_is_refused_by_its_guard_before_the_config_root_is_recorded(
     assert code != 0 and no_harness == []
     events = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8")).get("events") or []
     assert not any("eval/default.yaml" in str((e.get("details") or {}).get("error")) for e in events)
+
+
+def test_a_config_root_whose_eval_default_is_a_dir_is_refused_and_recorded(tmp_path, no_harness, capsys):
+    """issue #669 review round 4: a dir named eval/default.yaml is no file, so the run stops on the check."""
+    root = tmp_path / "configs"
+    (root / "eval" / "default.yaml").mkdir(parents=True)
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="m", config="agentic")
+    code = main(["agentic", "--model", "m", "--run-dir", str(run_dir), "--runner", "evalscope",
+                 "--config-root", str(root)])
+    assert code == 1 and no_harness == []
+    assert "holds no eval/default.yaml" in capsys.readouterr().err

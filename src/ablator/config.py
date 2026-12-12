@@ -341,7 +341,9 @@ def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
     """
     path = Path(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
-    if path.exists():
+    # A file only: a dir of that name is read as no file, so the caller's own check reports it (issue #669 review
+    # round 4).
+    if path.is_file():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     gen_kwargs = (cfg.get("capability") or {}).get("gen_kwargs") or "max_new_tokens=1024"
     parsed = parse_gen_kwargs(gen_kwargs)
@@ -390,7 +392,9 @@ def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_l
     """
     path = Path(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
-    if path.exists():
+    # A file only: a dir of that name is read as no file, so the caller's own check reports it (issue #669 review
+    # round 4).
+    if path.is_file():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     blocks = cfg.get("capability") or {}
     name = BLOCK_FOR.get(benchmark, benchmark)
@@ -465,7 +469,9 @@ def reporting(config_root: Path = Path("configs")) -> dict[str, Any]:
     """The `reporting` block of configs/eval/default.yaml, with the defaults filled in."""
     path = Path(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
-    if path.exists():
+    # A file only: a dir of that name is read as no file, so the caller's own check reports it (issue #669 review
+    # round 4).
+    if path.is_file():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     merged = {**DEFAULTS, **(cfg.get("reporting") or {})}
     merged.update(cfg.get("statistics") or {})
