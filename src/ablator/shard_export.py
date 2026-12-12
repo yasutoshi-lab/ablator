@@ -342,24 +342,47 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
 
     targets = {name: kind_of(name, moe_experts, edit_targets, model_type) for name in mapping
                if kind_of(name, moe_experts, edit_targets, model_type) and in_decoder(name)}
-    # A record whose strengths reach the routed experts, on a checkpoint whose routed experts this path reads under no
-    # name, would be written with the attention side alone and the experts as stored, while the whole-model path
-    # edits them (issue #676). The write is refused with the names, rather than written as the edit.
-    mlp_named = any(float(a) != 0.0 for _, _, m, _ in passes for a in (m or {}).values())
-    if mlp_named and reaches("routed", moe_experts) and not any(
-            kind == "mlp" and classify_expert(name) == "routed" for name, kind in targets.items()):
+    # A record whose strengths reach the routed experts of a layer, on a checkpoint whose routed experts in that layer
+    # this path reads under no name, would be written with the attention side alone and the experts as stored, while
+    # the whole-model path edits them (issue #676). The write is refused with the names, rather than written as the
+    # edit. A layer the MLP strengths leave at zero is left as stored by both paths, so it is not read here (PR #742
+    # review round 1).
+    mlp_layers = {int(layer) for _, _, m, _ in passes for layer, a in (m or {}).items() if float(a) != 0.0}
+    if mlp_layers and reaches("routed", moe_experts):
+        reached_layers = {decoder_layer_of(name, prefix) for name, kind in targets.items()
+                          if kind == "mlp" and classify_expert(name) == "routed"}
         routed = sorted(name for name in mapping
-                        if in_decoder(name) and classify_expert(name) == "routed" and not is_gate(name))
+                        if in_decoder(name) and classify_expert(name) == "routed" and not is_gate(name)
+                        and decoder_layer_of(name, prefix) in mlp_layers - reached_layers)
         if routed:
             return {"path": str(out), "streamed": False,
                     "reason": (f"the record reaches the routed experts ({moe_experts}), and the checkpoint holds them "
                                f"under names this path does not read as the output side ({routed[0]} and "
                                f"{len(routed) - 1} others) for {model_type or 'this family'}, so the shard write "
                                "would leave them as stored while the whole-model path edits them (issue #676)")}
+    # A family's per-expert output key is the slice the whole-model path reads out of the fused parameter it loads,
+    # and that path edits the fused parameter only when its shape names the expert axis against the expert count
+    # (issue #132). The fused shape is the expert count put before the key's shape, so a count that also matches the
+    # key's own dims, or no count at all, leaves the experts as stored on both paths and names them as not read here
+    # (PR #742 review round 1).
+    from safetensors import safe_open
+
+    per_expert_not_read: dict[str, str] = {}
+    for name in sorted(n for n, kind in targets.items() if kind == "mlp" and per_expert_output_leaf(n, model_type)):
+        with safe_open(artifact / mapping[name], framework="pt") as f:
+            shape = [int(d) for d in f.get_slice(name).get_shape()]
+        fused_shape = torch.empty([int(expert_count or 0), *shape], device="meta")
+        axis, note = expert_axis(fused_shape, expert_count,
+                                 expert_count_named_by or "the expert count config.json put, against the fused shape "
+                                                          "the whole-model path loads")
+        if axis != 0:
+            per_expert_not_read[name] = (note["read_as"] if axis is None else
+                                         f"the fused shape {[int(expert_count or 0), *shape]} names axis {axis}")
+    targets = {k: v for k, v in targets.items() if k not in per_expert_not_read}
+
     # The input side is read only on projections that take the residual width, as the whole-model path reads them
     # (issue #485): a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is named as not reached, so the path
     # does not put a shorter axis through the column multiplication (issue #508, review round 3).
-    from safetensors import safe_open
 
     input_not_reached: dict[str, str] = {}
     if edit_targets == "out+qkv":
@@ -530,7 +553,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     transplant_skipped: list[dict] = []
     copied: list[str] = []
     experts_read: dict[str, dict] = {}
-    experts_not_read: dict[str, str] = {}
+    experts_not_read: dict[str, str] = dict(per_expert_not_read)
     changed: dict[str, list[str]] = {}
     mixed: dict[str, dict] = {}
     # The input side is written on the path the classification read from the names the checkpoint holds, and a

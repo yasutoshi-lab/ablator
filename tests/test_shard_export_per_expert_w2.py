@@ -47,7 +47,7 @@ def test_the_experts_w2_is_edited_on_the_scope_that_reaches_them(tmp_path, model
     art, before = _checkpoint(tmp_path, model_type, _mixtral_experts())
     out = tmp_path / "out"
     rec = export_by_shard(art, out, _direction(), {0: 1.0}, {0: 1.0}, "none", model_type, moe_experts="all",
-                          layer_count=1)
+                          layer_count=1, expert_count=2)
     assert rec["streamed"] is True, rec
     after = load_file(str(out / "model.safetensors"))
     for e in range(2):
@@ -124,10 +124,45 @@ def test_the_shard_path_writes_the_experts_the_whole_model_path_writes(tmp_path)
 
     out = tmp_path / "sharded"
     info = export_by_shard(base, out, direction, {0: 1.0}, {0: 1.0}, "none", "mixtral", moe_experts="all",
-                           layer_count=1)
+                           layer_count=1, expert_count=2)
     assert info["streamed"] is True, info
     wrote = load_file(str(out / "model.safetensors"))
     for e in range(2):
         assert torch.equal(wrote[f"model.layers.0.block_sparse_moe.experts.{e}.w2.weight"], fused[e]), e
     assert torch.equal(wrote["model.layers.0.self_attn.o_proj.weight"],
                        model.get_submodule("model.layers.0.self_attn.o_proj").weight.detach())
+
+
+@pytest.mark.parametrize("expert_count", [None, 16, H])
+def test_a_fused_shape_that_cannot_name_the_expert_axis_leaves_the_experts_as_stored(tmp_path, expert_count):
+    """The whole-model path edits the fused parameter only when its shape names the expert axis. A count that also
+    matches the hidden (8) or intermediate (16) size, or no count, leaves the experts as stored on that path, so the
+    shard path does not write them either and names them as not read (PR #742 review round 1)."""
+    art, before = _checkpoint(tmp_path, "mixtral", _mixtral_experts())
+    out = tmp_path / "out"
+    rec = export_by_shard(art, out, _direction(), {0: 1.0}, {0: 1.0}, "none", "mixtral", moe_experts="all",
+                          layer_count=1, expert_count=expert_count)
+    assert rec["streamed"] is True, rec
+    after = load_file(str(out / "model.safetensors"))
+    for e in range(2):
+        w2 = f"model.layers.0.block_sparse_moe.experts.{e}.w2.weight"
+        assert torch.equal(after[w2], before[w2])
+        assert w2 in rec["fused_tensors_not_read"] and w2 not in rec["tensors_the_edit_lands_on"]
+
+
+def test_the_refusal_reads_only_the_layers_the_mlp_strengths_reach(tmp_path):
+    """Experts this path cannot name, on a layer whose MLP strength is zero, are left as stored by both paths, so a
+    strength on another layer does not refuse the write (PR #742 review round 1)."""
+    art = tmp_path / "artifact"
+    art.mkdir()
+    tensors = {f"model.layers.{i}.self_attn.o_proj.weight": torch.randn(H, H) for i in range(2)}
+    tensors.update({f"model.layers.0.block_sparse_moe.experts.{e}.w1.weight": torch.randn(16, H) for e in range(2)})
+    save_file({k: v.to(torch.bfloat16) for k, v in tensors.items()}, str(art / "model.safetensors"))
+    (art / "config.json").write_text(json.dumps({"model_type": "someothermoe", "num_hidden_layers": 2,
+                                                 "hidden_size": H}))
+    rec = export_by_shard(art, tmp_path / "out", _direction(), {0: 1.0, 1: 1.0}, {0: 0.0, 1: 1.0}, "none",
+                          "someothermoe", moe_experts="all", layer_count=2, expert_count=2)
+    assert rec["streamed"] is True, rec
+    rec = export_by_shard(art, tmp_path / "out2", _direction(), {0: 1.0, 1: 1.0}, {0: 1.0, 1: 0.0}, "none",
+                          "someothermoe", moe_experts="all", layer_count=2, expert_count=2)
+    assert rec["streamed"] is False and "issue #676" in rec["reason"]
