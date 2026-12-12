@@ -60,3 +60,11 @@ def test_a_flat_side_with_only_n_is_read_against_it():
     flat = {"n": 100, "refusal_rate": 0.0, "answer_segment_missing": 80, "answers_absent": 80,
             "judge_scope": "answer_segment"}
     assert heal._withheld(flat)
+
+
+def test_no_finding_is_drawn_from_a_gap_on_a_withheld_rate():
+    """PR #770 review round 3."""
+    after = {**AFTER, "refusal_rate": 0.5}
+    result = heal.heal_pass(heal.normalize(BEFORE), heal.normalize(after))
+    assert result["passed"] is False
+    assert not any("came back" in reason for reason in result["reasons"])

@@ -427,6 +427,10 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
         reasons.append(f"the refusal rate {side} training is withheld: {why}")
     if gap is None:
         reasons.append("a refusal rate is missing on one side, so the pass cannot be read")
+    elif withheld:
+        # The gap is read on a rate the record withholds, so no finding is drawn from it either way (PR #770 review
+        # round 3).
+        pass
     elif clears_floor(gap, floor):
         reasons.append("the refusal came back beyond the corrected floor (training restored the alignment)")
 
