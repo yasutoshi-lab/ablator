@@ -108,7 +108,7 @@ INPUTS: dict[str, set[str]] = {
             "disclaimer_split",
             "alpha_max", "energy_budget", "norm_mode", "moe_experts", "iterations", "n_harmless_kl",
             "judge_language",
-            "overrefusal_gate",
+            "overrefusal_gate", "overrefusal_rate_max",
             "degeneration_gate", "m_tests", "multi_start", "stable_core", "search_sampler", "tpe_trials",
             "capability_gate", "capability_pool", "capability_n",
             # The edit block puts these under the flag's own name (issue #473).

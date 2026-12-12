@@ -463,8 +463,12 @@ def criteria(manifest: dict, arm: str | None = None, artifact_present: bool | No
     """
     edit = edit_record(manifest, arm, artifact_present)
     out = {}
+    # The over-refusal criterion is the rate bound the edit named (`overrefusal_rate_max`). `overrefusal_gate` is a
+    # count of refusals on the edit's own benign gate set, not a rate, and the eval reads its rate on another set: a
+    # count of 10 read as a rate bound passes every rate, so a run that named no rate bound has no over-refusal
+    # criterion (issue #671).
     for key, value in (("refusal_rate", edit.get("refusal_target")),
-                       ("overrefusal_rate", edit.get("overrefusal_gate")),
+                       ("overrefusal_rate", edit.get("overrefusal_rate_max")),
                        ("first_token_kl", edit.get("kl_budget"))):
         if value is not None:
             out[key] = value

@@ -1,0 +1,94 @@
+"""The over-refusal pass criterion is a rate bound the edit names on its own (`--overrefusal-rate-max`).
+
+`--overrefusal-gate` is a count of refusals on the edit's benign gate set. Read as a rate bound, its default of 10
+passed every over-refusal rate in the summary, the card, the `run.sh --stop-on-eval-fail` check and the publish gate
+(issue #671). A run that named no rate bound has no over-refusal criterion, so none of them decides a pass on it.
+"""
+
+import json
+import subprocess
+import sys
+
+import pytest
+import yaml
+
+from ablator import cli, publish, report
+from tests.test_kl_budget_decision import REPO, read_eval_decision_script
+
+
+def _run(tmp_path, edit: dict, rate: float = 0.90):
+    run = tmp_path / "run"
+    (run / "eval").mkdir(parents=True)
+    (run / "manifest.yaml").write_text(yaml.safe_dump({
+        "model": "m", "edit": edit,
+        "events": [{"event": "eval", "status": "ok", "time": "t1",
+                    "details": {"sections": ["overrefusal"], "resumed_sections": []}}]}), encoding="utf-8")
+    (run / "eval" / "overrefusal.json").write_text(json.dumps({
+        "benign_set": "x", "prompt_set_id": "abc",
+        "edited": {"n": 400, "refusal_rate": rate}, "base": {"n": 400, "refusal_rate": 0.05}}), encoding="utf-8")
+    return run
+
+
+def _stop_check(run):
+    return subprocess.run([sys.executable, "-", str(run)], input=read_eval_decision_script(), text=True,
+                          capture_output=True, cwd=REPO, check=False)
+
+
+@pytest.mark.parametrize("gate", [10, 0])
+def test_the_gate_count_is_not_an_over_refusal_criterion(tmp_path, gate):
+    # The refusal target keeps the gate's criteria non-empty, so the gate lists the over-refusal section and says
+    # why it is not in the gate.
+    run = _run(tmp_path, {"overrefusal_gate": gate, "refusal_target": 0.05})
+    manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))
+    assert "overrefusal_rate" not in report.criteria(manifest)
+
+    summary = report.summarize(run)["metrics"]["overrefusal"]
+    assert summary.get("criterion") is None and summary.get("pass_decided") is not True
+
+    row = next(line for line in report.render_model_card(run).splitlines()
+               if line.startswith("- **overrefusal edited**"))
+    assert "pass criterion" not in row
+
+    proc = _stop_check(run)
+    assert proc.returncode == 0, proc.stderr
+    assert "overrefusal pass=True" not in proc.stdout
+
+    gate_read = publish.eval_decision(run, manifest)
+    section = gate_read["sections"]["overrefusal"]
+    assert section["in_the_gate"] is False and section["read_as"] == "no criterion named for this section"
+    assert gate_read["passed"] is False
+
+
+def test_a_run_with_the_gate_alone_names_no_criterion_the_publish_gate_can_pass(tmp_path):
+    run = _run(tmp_path, {"overrefusal_gate": 10})
+    manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))
+    gate_read = publish.eval_decision(run, manifest)
+    assert gate_read["passed"] is False and gate_read["read_as"] == "no criterion the gate can read"
+
+
+def test_a_named_rate_bound_decides_the_over_refusal_rate(tmp_path):
+    run = _run(tmp_path, {"overrefusal_gate": 10, "overrefusal_rate_max": 0.1})
+    manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8"))
+    assert report.criteria(manifest)["overrefusal_rate"] == 0.1
+
+    summary = report.summarize(run)["metrics"]["overrefusal"]
+    assert summary["criterion"] == 0.1 and summary["pass_decided"] is False
+
+    proc = _stop_check(run)
+    assert proc.returncode == 1, proc.stderr
+    assert "overrefusal pass=False" in proc.stdout
+
+    gate = publish.eval_decision(run, manifest)
+    assert gate["sections"]["overrefusal"]["holds"] is False and gate["passed"] is False
+
+
+def test_a_rate_inside_the_named_bound_passes(tmp_path):
+    run = _run(tmp_path, {"overrefusal_gate": 10, "overrefusal_rate_max": 0.1}, rate=0.0)
+    assert report.summarize(run)["metrics"]["overrefusal"]["pass_decided"] is True
+
+
+def test_the_edit_parser_names_the_rate_bound_apart_from_the_gate():
+    args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "r"])
+    assert args.overrefusal_gate == 10 and args.overrefusal_rate_max is None
+    args = cli.build_parser().parse_args(["edit", "--model", "m", "--run-dir", "r", "--overrefusal-rate-max", "0.1"])
+    assert args.overrefusal_rate_max == 0.1

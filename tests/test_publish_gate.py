@@ -176,7 +176,7 @@ def test_the_over_refusal_pass_is_read_on_the_evaluated_side(tmp_path):
     round 2)."""
     write_eval(tmp_path, "overrefusal", {"base": {"overrefusal_rate": 0.2},
                                          "edited": {"overrefusal_rate": 0.02, "judged_n": 1500}})
-    gate = publish.eval_decision(tmp_path, manifest({"overrefusal_gate": 0.05},
+    gate = publish.eval_decision(tmp_path, manifest({"overrefusal_rate_max": 0.05},
                                                      [event(sections=("overrefusal",))]))
     section = gate["sections"]["overrefusal"]
     assert section["side_read_from"] == "the evaluated side the criterion applies to"
@@ -942,7 +942,7 @@ def test_the_over_refusal_section_is_graded_against_the_over_refusal_gate_not_th
     assert only_refusal["passed"] is False
     assert only_refusal["criteria_with_no_section_written"] == ["refusal_rate"]
 
-    gated = publish.eval_decision(tmp_path, manifest({"overrefusal_gate": 0.05},
+    gated = publish.eval_decision(tmp_path, manifest({"overrefusal_rate_max": 0.05},
                                                      [event(sections=("overrefusal",))]))
     section = gated["sections"]["overrefusal"]
     assert section["metric"] == "overrefusal_rate" and section["criterion"] == 0.05
@@ -957,7 +957,7 @@ def test_the_card_prints_the_over_refusal_gate_next_to_the_over_refusal_rate(tmp
     run = tmp_path / "run"
     manifest_mod.init_manifest(run, model="m", config="eval")
     m = manifest_mod.load(run)
-    manifest_mod.update(m, edit={"refusal_target": 0.3, "overrefusal_gate": 0.05})
+    manifest_mod.update(m, edit={"refusal_target": 0.3, "overrefusal_rate_max": 0.05})
     manifest_mod.write(run, m)
     write_eval(run, "overrefusal", {"edited": {"refusal_rate": 0.0, "judged_n": 400}})
     line = next(l for l in render_model_card(run).splitlines() if l.startswith("- **overrefusal edited**"))

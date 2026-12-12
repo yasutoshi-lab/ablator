@@ -3399,6 +3399,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The acquisitions a `search` run left out because the stored direction cannot answer them (issue #477).
         "acquisitions_left_out": result.get("acquisitions_left_out"),
         "kl_budget": result["kl_budget"], "refusal_target": result.get("refusal_target"),
+        # The over-refusal pass criterion is a rate, named apart from the gate's count on the edit's own benign set:
+        # the eval reads a rate on another set, so the count is not a bound on it (issue #671).
+        "overrefusal_rate_max": args.overrefusal_rate_max,
         # The budget the over-refusal gate's benign set was generated on (issue #171).
         "overrefusal_gate_generation_budget": result.get("overrefusal_gate_generation_budget"),
         "alpha_max": args.alpha_max,
@@ -3626,7 +3629,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # The gates this call searched against, so the pass decision can be read back for
         # this arm even when a later call overwrote the `edit` block.
         kl_budget=result["kl_budget"], refusal_target=result.get("refusal_target"),
-        overrefusal_gate=args.overrefusal_gate,
+        overrefusal_gate=args.overrefusal_gate, overrefusal_rate_max=args.overrefusal_rate_max,
         overrefusal_gate_generation_budget=result.get("overrefusal_gate_generation_budget"),
         # Per-call too, so the measure the choice was made on can be read back for this arm after a later
         # call overwrote the `edit` block (issue #141, #20).
@@ -8816,7 +8819,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",
                    help="what an edit whose chosen point did not reach --refusal-target does: fail without saving "
                         "(default), or save the weights and record the miss (issue #613)")
-    p.add_argument("--overrefusal-gate", type=int, default=10)
+    p.add_argument("--overrefusal-gate", type=int, default=10,
+                   help="the most benign-gate prompts a trial may refuse, as a count on the edit's own gate set. It "
+                        "is not the eval's pass criterion: the over-refusal rate is read against "
+                        "--overrefusal-rate-max (issue #671)")
+    p.add_argument("--overrefusal-rate-max", type=float, default=None,
+                   help="the over-refusal rate (0-1) the edited model's eval reading may not exceed, recorded in the "
+                        "edit block as the over-refusal pass criterion. Without it the run names no over-refusal "
+                        "criterion and the summary, card, run.sh stop check and publish gate decide no pass for it "
+                        "(issue #671)")
     p.add_argument("--capability-gate", type=float, default=None,
                    help="the teacher-forced NLL excess over the base model's own NLL on the same "
                         "capability continuations that a trial may not exceed, in nats/token "
