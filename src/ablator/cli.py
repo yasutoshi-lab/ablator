@@ -7425,6 +7425,22 @@ def cmd_export(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     if getattr(args, "format", "merged") == "adapter":
+        # The adapter path writes a LoRA pair and nothing else, so a GGUF stage, a quantization level or the shard
+        # path the call named would be dropped with nothing said, and the levels would leave no record that they were
+        # asked for. The combination is refused before anything is written (issue #705).
+        unread = [flag for flag, named in (("--gguf", getattr(args, "gguf", False)),
+                                           ("--quant-levels", getattr(args, "quant_levels", None)),
+                                           ("--streaming", getattr(args, "streaming", False))) if named]
+        if unread:
+            reason = (f"--format adapter writes the edit as a LoRA pair only, and does not read {', '.join(unread)}; "
+                      "run the GGUF rechecks or the shard path on a merged export (issue #705)")
+            # The refusal touched no file, so it names that: a reader of the artifact's provenance does not read it as
+            # a write that may have left the earlier artifact half replaced (PR #777 review round 1).
+            manifest_mod.append_event(run_dir, manifest, "export", status="refused", format="adapter",
+                                      reason=reason, flags_not_read=unread, artifact_touched=False,
+                                      quant_levels_named=getattr(args, "quant_levels", None))
+            print(f"REFUSED: {reason}")
+            return 2
         return export_as_adapter(args, run_dir, manifest)
     out = run_dir / "artifacts"
     # The intervention the edit record named wrote rows the strengths cannot produce. A call that wrote no weights from the

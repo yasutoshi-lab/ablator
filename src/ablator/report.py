@@ -774,7 +774,10 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
     # A failed write after the last successful one does not establish that the earlier artifact is intact:
     # `save_pretrained` can have replaced files before raising, so the provenance becomes uncertain (issue #70,
     # PR #95 review round 9).
-    writes_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")]
+    # A refusal that names it touched no file is not a write at all, so it leaves the earlier artifact as it was
+    # (PR #777 review round 1).
+    writes_before = [event for event in events[:writer_position] if event.get("event") in ("save", "export")
+                     and (event.get("details") or {}).get("artifact_touched") is not False]
     artifacts_before = [event for event in writes_before if event.get("status") == "ok"]
     named_before = sorted({(event.get("details") or {}).get("arm") for event in edits_before} - {None})
     if evaluated is None:
