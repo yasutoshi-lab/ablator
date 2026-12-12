@@ -7,6 +7,7 @@ harness version is recorded in the manifest.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import importlib
 import json
@@ -2167,6 +2168,10 @@ def group_leaves(arm_dir: Path, task: str, no_timestamp: bool = False) -> list[s
     return sorted(leaves)
 
 
+def _is_task_pattern(name: str) -> bool:
+    return any(char in name for char in "*?[")
+
+
 def compare(before: dict[str, Any], after: dict[str, Any], *,
            base_dir: Path | None = None, edited_dir: Path | None = None,
            seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci",
@@ -2187,7 +2192,15 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     scored = [task for task in before.get("scores", {})
               if _primary_score(before["scores"].get(task, {})) is not None
               and _primary_score(after.get("scores", {}).get(task, {})) is not None]
-    judged = [task for task in scored if task in requested] if isinstance(requested, (list, tuple)) else scored
+    if isinstance(requested, (list, tuple)):
+        # A name the call gave as an lm-eval pattern (`mmlu_*`) is the tasks the harness expanded it to, so a row
+        # it matches is a task the run asked for (PR #761 review round 1).
+        names = [name for name in requested if isinstance(name, str)]
+        judged = [task for task in scored
+                  if task in names or any(_is_task_pattern(name) and fnmatch.fnmatchcase(task, name)
+                                          for name in names)]
+    else:
+        judged = scored
     m_tests = max(len(judged), 1)
     corrected_alpha = 0.05 / m_tests
     corrected_z = NormalDist().inv_cdf(1 - corrected_alpha / 2)

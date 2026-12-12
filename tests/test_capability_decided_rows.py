@@ -32,3 +32,21 @@ def test_the_interval_widens_with_the_count_of_tasks_decided_on():
     assert one["deltas"]["a"]["ci_95_pp"] == many["deltas"]["a"]["ci_95_pp"]
     # A gap of 8pp on stderrs of 2pp: decided at one task, not at ten (1.96*4 = 7.84; 2.81*4 = 11.2).
     assert one["deltas"]["a"]["decidable"] is True and many["deltas"]["a"]["decidable"] is False
+
+
+def test_a_task_pattern_the_run_asked_for_decides_the_tasks_it_expanded_to():
+    """PR #761 review round 1."""
+    before = _record({"mmlu_a": (0.60, 0.01), "mmlu_b": (0.60, 0.01), "gsm8k": (0.5, 0.01)}, ["mmlu_*"])
+    after = _record({"mmlu_a": (0.40, 0.01), "mmlu_b": (0.40, 0.01), "gsm8k": (0.3, 0.01)}, ["mmlu_*"])
+    out = compare(before, after)
+    assert out["decided_tasks"] == ["mmlu_a", "mmlu_b"] and out["m_tests"] == 2
+    assert out["deltas"]["gsm8k"]["decidable"] is None
+
+
+def test_the_report_prints_the_interval_the_decision_was_read_on():
+    from ablator.report import capability_decision_text
+
+    out = compare(_record({"a": (0.60, 0.02), "b": (0.6, 0.02)}, ["a", "b"]),
+                  _record({"a": (0.52, 0.02), "b": (0.6, 0.02)}, ["a", "b"]))
+    text = capability_decision_text(out["deltas"]["a"], out["m_tests"])
+    assert "alpha 0.05/2" in text and "decided False on the interval" in text

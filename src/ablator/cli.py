@@ -8276,13 +8276,14 @@ def cmd_capability(args: argparse.Namespace) -> int:
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
                               gen_kwargs=gen_kwargs, generation_budget=budget, **loaded)
+    from .report import capability_decision_text
+
     for task, delta in comparison["deltas"].items():
         ci = delta.get("ci_95_pp")
         ci_txt = f", {delta['method']} 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}]pp" if ci else ""
         print(f"  {task}: {delta['before']:.4f} -> {delta['after']:.4f} "
               f"(delta {delta['delta_pp']:+.2f}pp{ci_txt}, "
-              + (f"decided {delta['decidable']} at alpha 0.05/{comparison.get('m_tests')})"
-                 if delta.get("decidable") is not None else "not decided: not a task the run asked for)"))
+              + capability_decision_text(delta, comparison.get("m_tests")))
     return 0
 
 
