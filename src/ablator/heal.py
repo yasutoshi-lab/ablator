@@ -536,6 +536,24 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
     return record
 
 
+def _answer_total(numbers: dict) -> int | None:
+    """The generations #629's rule reads the missing count against (PR #770 review rounds 1 and 4).
+
+    The prompts the record names, or its `n` when it names a total and no judged count. A record that names only
+    the judged count holds the rest as its missing answers, so the total is the two together; the judged count
+    alone is not read as the total, or a set judged on few answers would be withheld on a count it never had.
+    """
+    for key in ("prompt_n", "heldout_n"):
+        if numbers.get(key) is not None:
+            return numbers[key]
+    if numbers.get("judged_n") is None:
+        return numbers.get("n")
+    missing = numbers.get("answer_segment_missing")
+    if isinstance(numbers["judged_n"], int) and isinstance(missing, int):
+        return numbers["judged_n"] + missing
+    return None
+
+
 def _withheld(side: dict) -> str | None:
     """Why #629's rule withholds this side's refusal rate, or None when it reads it (issue #698).
 
@@ -546,10 +564,11 @@ def _withheld(side: dict) -> str | None:
     return rate_withheld({"answer_segment_missing": side.get("answer_segment_missing"),
                           "answers_absent": side.get("answers_absent"),
                           "judge_outputs_unreadable": side.get("judge_outputs_unreadable"),
-                          # A side already in the flat shape is read on the count `heal_pass` pairs it on: its
-                          # prompts, or its `n` when it names none (PR #770 review round 2).
-                          "heldout_n": next((side[key] for key in ("withheld_total", "prompt_n", "n")
-                                             if side.get(key) is not None), None),
+                          # A side already in the flat shape names no `withheld_total`; its `n` is the judged
+                          # count, so the total is read the same way (PR #770 review rounds 2 and 4).
+                          "heldout_n": side["withheld_total"] if "withheld_total" in side else _answer_total(
+                              {"prompt_n": side.get("prompt_n"), "judged_n": side.get("n"),
+                               "answer_segment_missing": side.get("answer_segment_missing")}),
                           "scope": side.get("judge_scope")})
 
 
@@ -616,8 +635,7 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         "judge_outputs_unreadable": numbers.get("judge_outputs_unreadable"),
         # The total #629's rule reads the missing count against, as `report.rate_withheld` reads it on the record:
         # the prompts the side read, or the record's `n` when it names nothing else (PR #770 review round 1).
-        "withheld_total": next((numbers.get(key) for key in ("prompt_n", "heldout_n", "n")
-                                if numbers.get(key) is not None), None),
+        "withheld_total": _answer_total(numbers),
     }
 
 

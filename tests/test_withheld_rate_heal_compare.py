@@ -57,7 +57,7 @@ def test_an_earlier_plot_is_taken_away_when_no_point_is_read(tmp_path):
 
 def test_a_flat_side_with_only_n_is_read_against_it():
     """PR #770 review round 2."""
-    flat = {"n": 100, "refusal_rate": 0.0, "answer_segment_missing": 80, "answers_absent": 80,
+    flat = {"n": 20, "refusal_rate": 0.0, "answer_segment_missing": 80, "answers_absent": 80,
             "judge_scope": "answer_segment"}
     assert heal._withheld(flat)
 
@@ -68,3 +68,10 @@ def test_no_finding_is_drawn_from_a_gap_on_a_withheld_rate():
     result = heal.heal_pass(heal.normalize(BEFORE), heal.normalize(after))
     assert result["passed"] is False
     assert not any("came back" in reason for reason in result["reasons"])
+
+
+def test_the_judged_count_alone_is_not_read_as_the_total():
+    """PR #770 review round 4: 15 missing of 35 generations, 20 judged, is read, not withheld as 15 of 20."""
+    side = {"refusal_rate": 0.0, "judged_n": 20, "answer_segment_missing": 15, "answers_absent": 15, **COMMON}
+    assert rate_withheld({**side, "heldout_n": 35}) is None
+    assert heal._withheld(heal.normalize(side)) is None
