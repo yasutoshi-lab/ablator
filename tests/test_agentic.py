@@ -158,3 +158,14 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     assert main([*base, "--server-record", str(rec), "--server-args", "-c 16"]) == 1
     rec.write_text("{}")
     assert main([*base, "--server-record", str(rec)]) == 1
+
+
+def test_a_record_whose_flags_the_shell_cannot_split_is_refused(tmp_path):
+    import json
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    rec = tmp_path / "server.json"
+    rec.write_text(json.dumps({"engine": "llama.cpp", "server_args": "-c '8"}))
+    assert main(["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl",
+                 "--server-record", str(rec)]) == 1

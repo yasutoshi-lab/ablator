@@ -366,3 +366,19 @@ def test_the_record_names_the_checkpoint_the_gguf_was_converted_from(tmp_path):
     rec = p.record(engine(tmp_path), g)
     assert rec["source"] == {"repo": "org/m", "revision": REVISION, "outtype": "bf16"}
     assert rec["server_args"] == "-c 8"
+
+
+def test_a_server_whose_record_cannot_be_written_is_stopped(tmp_path, monkeypatch):
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    proc = Proc(exits=False)
+    stopped = []
+    monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", lambda *a, **kw: (proc, serve_mod.Plan(
+        argv=[], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1), ram_budget=fit_mod.GIB)))
+    monkeypatch.setattr(cli_mod.serve_mod, "stop", lambda p, grace=60: stopped.append(p))
+    blocked = tmp_path / "file"
+    blocked.write_text("")
+    code = cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
+                         "--record-file", str(blocked / "record.json"), "--background"])
+    assert code == 1 and stopped == [proc]

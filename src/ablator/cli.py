@@ -7960,7 +7960,11 @@ def read_server_record(path: str, server_args: str = "") -> dict:
     if not isinstance(data, dict) or not isinstance(data.get("server_args"), str) or not data.get("engine"):
         raise ValueError(f"{path} names no engine and no server_args; write it with `ablator-llama-cpp serve "
                          "--record-file`")
-    if server_args and shlex.split(server_args) != shlex.split(data["server_args"]):
+    try:
+        recorded = shlex.split(data["server_args"])
+    except ValueError as exc:
+        raise ValueError(f"{path} names server_args the shell cannot split: {exc}") from None
+    if server_args and shlex.split(server_args) != recorded:
         raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
     return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
 

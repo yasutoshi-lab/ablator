@@ -96,9 +96,14 @@ def main(argv: list[str] | None = None) -> int:
                                      port=args.port,
                                      unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
         if args.record_file:
-            Path(args.record_file).parent.mkdir(parents=True, exist_ok=True)
-            Path(args.record_file).write_text(json.dumps(plan.record(engine, gguf), indent=2, sort_keys=True) + "\n",
-                                              encoding="utf-8")
+            try:
+                Path(args.record_file).parent.mkdir(parents=True, exist_ok=True)
+                Path(args.record_file).write_text(json.dumps(plan.record(engine, gguf), indent=2, sort_keys=True)
+                                                  + "\n", encoding="utf-8")
+            except OSError:
+                # A server whose record could not be written is not one a run can name, so it is not left running
+                serve_mod.stop(proc)
+                raise
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"ablator-llama-cpp: {exc}", file=sys.stderr)
         return 1

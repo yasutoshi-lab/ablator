@@ -815,9 +815,24 @@ def served_revision(details: dict) -> str | None:
     return str(revision) if revision else None
 
 
-# The flags that name the weights a server reads rather than how it reads them: the base and the edited side load
-# different weights by design, and the weights are checked against the side's own model (issue #778).
+# The flags that name the weights a server reads rather than how it reads them. `--revision` is checked against the
+# artifact's commit. The others name a file and an alias, which are left out only when the launcher's record names
+# the checkpoint the file came from and that is checked against the side's own model (issue #778, review round 1).
+REVISION_FLAGS = ("--revision",)
 WEIGHT_FLAGS = ("--revision", "-m", "--model", "--alias")
+
+
+def served_engine(details: dict) -> dict | None:
+    """The engine block the launcher's record wrote for this side's server, or None."""
+    engine = (details.get("server") or {}).get("engine")
+    return engine if isinstance(engine, dict) else None
+
+
+def served_checkpoint(details: dict) -> str | None:
+    """The checkpoint the launcher's record names the served file was converted from: a repository id, or a path."""
+    source = (served_engine(details) or {}).get("source")
+    repo = source.get("repo") if isinstance(source, dict) else None
+    return str(repo) if repo else None
 
 
 def server_settings(details: dict) -> list[str]:
@@ -826,15 +841,16 @@ def server_settings(details: dict) -> list[str]:
     it, or weights converted to another type are another measurement (issue #778)."""
     server = details.get("server") or {}
     args = [str(arg) for arg in server.get("args") or []]
+    engine = served_engine(details)
+    dropped = WEIGHT_FLAGS if engine and served_checkpoint(details) else REVISION_FLAGS
     kept, skip = [], False
     for arg in args:
         if skip:
             skip = False
-        elif arg in WEIGHT_FLAGS:
+        elif arg in dropped:
             skip = True
-        elif not any(arg.startswith(flag + "=") for flag in WEIGHT_FLAGS):
+        elif not any(arg.startswith(flag + "=") for flag in dropped):
             kept.append(arg)
-    engine = server.get("engine") if isinstance(server.get("engine"), dict) else None
     if engine:
         source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
         kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}, outtype={source.get('outtype')}")
@@ -886,9 +902,16 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The server loads the hub's default branch unless it is told a commit, and the branch can have moved
             # since the artifact was made; the base side has to name the artifact's commit (PR #556 review round 21).
             read_as[runner] = "the base side's server did not name the commit the artifact was made from"
+        elif served_engine(b_details) and served_checkpoint(b_details) != base:
+            # A server the launcher's record names read the file converted from that checkpoint, whatever alias it
+            # answered to, so the checkpoint is the base the side names or the side is not the base (issue #778).
+            read_as[runner] = "the base side's server read weights converted from another checkpoint"
         elif not (e_details.get("model_path") or e_details.get("model")) or \
                 Path(str(e_details.get("model_path") or e_details["model"])).resolve() != artifacts:
             read_as[runner] = "the edited side did not score the run's artifacts"
+        elif served_engine(e_details) and (not served_checkpoint(e_details)
+                                           or Path(served_checkpoint(e_details)).resolve() != artifacts):
+            read_as[runner] = "the edited side's server read weights converted from another checkpoint"
         elif written is None or e_at < written:
             read_as[runner] = "the edited side came before the save or export that wrote the artifact"
         elif any((details.get("server") or {}).get("model_id") != details.get("model")

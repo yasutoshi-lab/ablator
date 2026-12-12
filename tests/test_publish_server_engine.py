@@ -29,5 +29,7 @@ def test_the_weight_flags_differ_by_design_and_the_engine_is_compared():
     assert publish.server_settings(base) != publish.server_settings(rebuilt)
     other_type = side(["-m", "/g/edited.gguf", "-c", "8"], {**ENGINE, "source": {**ENGINE["source"], "outtype": "q8_0"}})
     assert publish.server_settings(base) != publish.server_settings(other_type)
-    # a server with no engine record reads as before
+    # a server with no engine record reads as before: only the commit is left out, and a file or an alias the
+    # record cannot check stays a setting the sides are compared on
     assert publish.server_settings(side(["--revision", "a" * 40, "--max-model-len", "8"])) == ["--max-model-len", "8"]
+    assert publish.server_settings(side(["--model", "x", "--alias", "a"])) == ["--model", "x", "--alias", "a"]
