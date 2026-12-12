@@ -6888,9 +6888,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # compared (PR #800 review round 1).
         this_size = gen_record["used"] if (gen_record.get("measured") or gen_record.get("fell_back_to") is None) \
             else None
+        # A record is reused only when a seed was named (`_resumed_sampling_usable`); one that names none could not
+        # be the draws any call makes again, whatever the size (PR #800 review round 2).
+        seeded = (sampling_kept.get("sampling") or {}).get("seed") is not None
         sampling_batch = {
             "record": kept_size, "this_call": this_size,
-            "read_as": ("the record names no batch size, so whether its draws are the ones this call would make "
+            "read_as": ("the record names no seed, so its draws are not the ones any call would make again"
+                        if not seeded else
+                        "the record names no batch size, so whether its draws are the ones this call would make "
                         "is not known" if kept_size is None else
                         "this call resolved no batch size (no search ran under auto), so whether the draws are the "
                         "ones it would make is not known (issue #727)" if this_size is None else
