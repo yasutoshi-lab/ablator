@@ -1,0 +1,15 @@
+# The external inference engines `ablator vendor` fetches and builds (issue #778).
+#
+# Each engine is pinned: a git source by its full commit, a pip package by its exact version. The source and the
+# build land in vendor/<name>/ and are not committed; ablator's own changes to an engine go in plugin/, not here.
+engines:
+  llama.cpp:
+    git: https://github.com/ggml-org/llama.cpp
+    commit: bbad387cf9a58ed19722e3a14ea7bdf35331f067
+    build: llama_cpp
+  strata:
+    git: https://github.com/Niko1221/Strata
+    commit: 7db50583baa0cb355bcb156cd51651260c771546
+  vllm:
+    pip: vllm==0.35.0
+    python: "3.12"

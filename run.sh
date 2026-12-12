@@ -39,6 +39,8 @@ Setup and environment check:
   --with-capability         also install the capability harnesses: lm-eval into .venv, evalscope and harbor as
                             uv tools of their own (issue #617)
   --torch-backend <value>   how uv picks the torch build (auto, cpu, cu128, rocm6.4, ...)
+  --with-vendor <names|all> also fetch and build the inference engines vendor/manifest.yaml pins, under
+                            vendor/<name>/ (comma list of names, or all; issue #778)
   --check-only              environment check only, then stop
   --setup-only              environment check and setup, then stop. <MODEL> may be omitted
   --dry-run                 environment check, then print the setup and phase commands without running them
@@ -89,6 +91,7 @@ DRY_RUN=0
 CHECK_ONLY=0
 SETUP_ONLY=0
 WITH_CAPABILITY=0
+WITH_VENDOR=""
 ORIGINAL_PATH="$PATH"
 STOP_ON_EVAL_FAIL=0
 declare -A EXTRA=()
@@ -123,6 +126,7 @@ while [ "$#" -gt 0 ]; do
     --check-only) CHECK_ONLY=1; shift ;;
     --setup-only) SETUP_ONLY=1; shift ;;
     --with-capability) WITH_CAPABILITY=1; shift ;;
+    --with-vendor) need_value "$@"; WITH_VENDOR="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --stop-on-eval-fail) STOP_ON_EVAL_FAIL=1; shift ;;
     --run-dir) need_value "$@"; RUN_DIR="$2"; RUN_DIR_GIVEN=1; shift 2 ;;
@@ -313,6 +317,9 @@ torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKE
 # meet this venv's; the record reads their version from the command it launched (issue #617). evalscope is installed
 # with its sandbox extra: SciCode runs the model's code in a sandbox, and without the extra it cannot start (issue #668).
 capability_installs=("uv pip install --python .venv lm-eval" "uv tool install 'evalscope[sandbox]'" "uv tool install harbor")
+# The engines are fetched and built by the tool itself, which reads the pins from vendor/manifest.yaml (issue #778).
+vendor_cmd=(uv run --no-sync ablator vendor)
+[ -n "$WITH_VENDOR" ] && [ "$WITH_VENDOR" != all ] && vendor_cmd+=(--only "$WITH_VENDOR")
 
 echo "== setup (mode ${SETUP}, torch backend ${TORCH_BACKEND}) =="
 if [ "$DRY_RUN" = 1 ]; then
@@ -322,6 +329,7 @@ if [ "$DRY_RUN" = 1 ]; then
   if [ "$WITH_CAPABILITY" = 1 ]; then
     for c in "${capability_installs[@]}"; do echo "would run: $c"; done
   fi
+  [ -n "$WITH_VENDOR" ] && echo "would run: ${vendor_cmd[*]}"
   [ -n "$MAX_MEMORY" ] && echo "would set: ABULATOR_MAX_MEMORY=$(printf '%q' "$MAX_MEMORY")"
 else
   if [ ! -d "$REPO_DIR/.venv" ]; then
@@ -353,6 +361,9 @@ else
       *":${tool_bin}:"*) ;;
       *) echo "note: ${tool_bin} is not on PATH outside this run; add it (uv tool update-shell) so a later ablator call finds evalscope and harbor" ;;
     esac
+  fi
+  if [ -n "$WITH_VENDOR" ]; then
+    (cd "$REPO_DIR" && "${vendor_cmd[@]}") || die "setup failed: the vendored engines (${WITH_VENDOR})"
   fi
 fi
 

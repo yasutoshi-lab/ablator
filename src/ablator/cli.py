@@ -9809,6 +9809,16 @@ def build_parser() -> argparse.ArgumentParser:
     add_retention_args(p)
     p.set_defaults(fn=cmd_report, config="report")
 
+    p = sub.add_parser("vendor", help="fetch and build the inference engines vendor/manifest.yaml pins (issue #778)")
+    p.add_argument("--only", default="", help="comma list of engine names (default: every engine the manifest names)")
+    p.add_argument("--vendor-dir", default="vendor",
+                   help="the directory holding manifest.yaml, where each engine lands under its name")
+    p.add_argument("--dry-run", action="store_true", help="print the commands without running them")
+    p.add_argument("--force", action="store_true",
+                   help="build again even when the engine's stamp names the same build")
+    p.add_argument("--jobs", type=int, default=None, help="parallel build jobs (default: the CPU count, at most 16)")
+    p.set_defaults(fn=cmd_vendor, config="vendor")
+
     p = sub.add_parser("capability", help="lm-eval before/after comparison (4.3)")
     add_common(p)
     p.add_argument("--edited-path", default=None,
@@ -9982,6 +9992,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_publish, config="publish")
 
     return parser
+
+
+def cmd_vendor(args: argparse.Namespace) -> int:
+    """Fetch and build the inference engines vendor/manifest.yaml pins (issue #778)."""
+    from . import vendor
+
+    names = [n.strip() for n in (args.only or "").split(",") if n.strip()] or None
+    try:
+        vendor.setup(Path(args.vendor_dir), names, dry_run=args.dry_run, force=args.force, jobs=args.jobs)
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(f"vendor: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
