@@ -759,6 +759,13 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
         targets, targets_why = None, "nothing is offloaded"
     elif expert_size is None:
         targets, targets_why = None, f"the leading weights up to the amount: no expert size ({expert_from})"
+    elif plan["pipeline_parallel_size"] > 1:
+        # A pipeline stage holds the layers it is given, and a model with dense leading layers has fewer experts on
+        # its first stage than an equal share, so a stage could not offload the amount from its experts alone. A
+        # tensor split shards every expert over the cards, so there each card holds an equal share (issue #778,
+        # review round 1).
+        targets, targets_why = None, ("the leading weights up to the amount: a pipeline stage's experts are not an "
+                                      "equal share of the model's")
     elif offload > expert_size // world:
         targets, targets_why = None, (f"the leading weights up to the amount: a card's share of the experts "
                                       f"({expert_size // world} bytes, {expert_from}) is less than it offloads")

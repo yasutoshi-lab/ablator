@@ -1321,6 +1321,11 @@ def test_the_offload_is_only_the_experts_when_they_hold_the_amount():
     # experts smaller than the amount: the offload stays the leading weights
     few = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(10 * GIB, "named by the test"))[0]
     assert few["cpu_offload_params"] is None and "less than it offloads" in few["cpu_offload_params_named_by"]
+    # a pipeline split: a stage's experts are not an equal share, so the offload stays the leading weights
+    two = snap([(30 * GIB, 48 * GIB), (20 * GIB, 24 * GIB)], ram_gib=46)
+    piped = backend.vllm_candidates(two, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, "named by the test"))[0]
+    assert piped["pipeline_parallel_size"] == 2 and piped["cpu_offload_gb"] > 0
+    assert piped["cpu_offload_params"] is None and "pipeline stage" in piped["cpu_offload_params_named_by"]
     # an engine that cannot be told the targets, and a model that fits, name none
     assert backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS)[0]["cpu_offload_params"] is None
     fits = backend.vllm_candidates(s, 8 * GIB, 256, heads=HEADS, experts=(6 * GIB, "named by the test"))[0]
