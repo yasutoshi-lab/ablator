@@ -7959,7 +7959,7 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "process", "host_memory_gib",
-                      "ram_budget_gib")
+                      "ram_budget_gib", "patches", "tokenizer", "instance_id")
 
 
 def _flag(args: list[str], name: str) -> str | None:
@@ -7994,6 +7994,40 @@ def live_server_props(endpoint: str, timeout: float = 5) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def live_server_models(endpoint: str, timeout: float = 5) -> list[str] | None:
+    """The model ids the server at the endpoint lists on /v1/models, or None when nothing answers there."""
+    import urllib.request
+    from urllib.parse import urlsplit, urlunsplit
+
+    url = urlsplit(endpoint)
+    models = urlunsplit((url.scheme, url.netloc, "/v1/models", "", ""))
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(models, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    entries = data.get("data") if isinstance(data, dict) else None
+    return [str(m.get("id")) for m in entries if isinstance(m, dict)] if isinstance(entries, list) else None
+
+
+def live_server_instance(endpoint: str, timeout: float = 5) -> str | None:
+    """The instance id Strata's server at the endpoint names itself by on /v1/telemetry, or None."""
+    import urllib.request
+    from urllib.parse import urlsplit, urlunsplit
+
+    url = urlsplit(endpoint)
+    telemetry = urlunsplit((url.scheme, url.netloc, "/v1/telemetry", "", ""))
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(telemetry, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    instance = data.get("instance") if isinstance(data, dict) else None
+    return str(instance["id"]) if isinstance(instance, dict) and instance.get("id") else None
 
 
 def is_local_address(name: str) -> bool:
@@ -8068,7 +8102,7 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         if port is None or str(at) != port or not same_host:
             raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
                              "reads; name the endpoint that server answers on")
-    if endpoint and data.get("engine") == "llama.cpp":
+    if endpoint and data.get("engine") in ("llama.cpp", "strata"):
         # The process is read on this machine, so the record is one of a server this machine runs.
         # A record outlives its server, and another server can take the port after it, so the server answering at
         # the endpoint has to be the one the record names: llama-server reports the file it read and its alias on
@@ -8079,6 +8113,19 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         if process.get("start_ticks") is None or started is None or started != process["start_ticks"]:
             raise ValueError(f"the server process {path} names (pid {process.get('pid')}) is not running, so the "
                              f"server at {endpoint} is not the one it names")
+    if endpoint and data.get("engine") == "strata":
+        # Strata's server (`ablator-strata serve`) names the model it answers to on /v1/models, and itself by the
+        # instance id its ready file gave the launcher on /v1/telemetry: a recorded process still alive does not make
+        # another server that took the port the recorded one (review round 3)
+        alias = _flag(recorded, "--alias")
+        models = live_server_models(endpoint)
+        if models is None or alias not in models:
+            raise ValueError(f"the server at {endpoint} does not answer to the {alias} {path} names")
+        instance = live_server_instance(endpoint)
+        if not data.get("instance_id") or instance != data.get("instance_id"):
+            raise ValueError(f"the server at {endpoint} is instance {instance}, not the "
+                             f"{data.get('instance_id')} {path} names")
+    elif endpoint and data.get("engine") == "llama.cpp":
         props = live_server_props(endpoint)
         if props is None:
             raise ValueError(f"no llama-server answers /props at {endpoint}, so the server there cannot be read as "
