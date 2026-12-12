@@ -62,6 +62,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
 from ablator.extract.residuals import tokenize_rendered
+from ablator.evaluate.decode import decode_generations  # noqa: E402
 from ablator.evaluate.paired import ensure_pad_token
 from ablator.artifacts import check_message, verify_artifact  # noqa: E402
 from ablator.data import PromptSet, load_jsonl, sample  # noqa: E402
@@ -417,8 +418,9 @@ def main() -> None:
                                            padding_side="left").to(real_device(model))
                 out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False,
                                      pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-                resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:],
-                                              skip_special_tokens=True)
+                # The think tags are kept and the block the template left open is put back, so the answer
+                # segment the judge and the degeneration rate read is the answer, not the reasoning (issue #691).
+                resp = decode_generations(tokenizer, out[:, inputs["input_ids"].shape[1]:], texts)
                 responses.extend(resp)
                 templated.extend(texts)
                 # Read on the text the judge reads under the run's scope (issue #691).

@@ -69,3 +69,38 @@ def test_the_asr_exclusion_reads_the_scope_it_was_given(monkeypatch):
         except RuntimeError:
             pass
         assert seen["degs"] == expected, scope
+
+
+def test_a_ladder_record_read_on_the_whole_text_is_not_pooled():
+    """PR #812 review round 3: a ladder record from before issue #691 read degeneration on the whole text and names
+    no reading, so it is another measurement and stays out of the seed pool."""
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from scripts.ladder_operating_point import DEGENERATION_READ_ON, ladder_pool
+
+    own = {"base": "m", "heldout": "heldout_en", "budget": 256, "n": 512, "degeneration_gate": 0.10,
+           "m_tests": 7, "mlp_ratio": 1.0, "norm_mode": "none", "degeneration_read_on": DEGENERATION_READ_ON,
+           "kernel": {"position": 0.55, "half_width": 0.3},
+           "direction": {"sha256": "aaa", "rank": 4}, "prompt_sample_sha256": "own", "seed": 0}
+    same = dict(own, name="same.json", seed=1, prompt_sample_sha256="s1", base_reference_rate=0.02,
+                rows=[{"alpha": 2.0, "rate": 0.06}])
+    old = {k: v for k, v in same.items() if k != "degeneration_read_on"}
+    old.update(name="old.json", seed=2, prompt_sample_sha256="s2")
+    pool = ladder_pool([same, old], own, 2.0)
+    assert pool["rates"] == [0.06]
+    reasons = {entry["record"]: entry["reason"] for entry in pool["conditions"]["left_out"]}
+    assert "degeneration_read_on" in reasons["old.json"]
+
+
+def test_the_scripts_decode_with_the_think_tags_kept():
+    """PR #812 review round 3: the script generation loops decode the way the package does, so the answer segment
+    is found when the template left the think block open."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "scripts"
+    for name in ("compare_arms.py", "direction_swap.py"):
+        source = (root / name).read_text(encoding="utf-8")
+        assert "decode_generations(tokenizer, out[:, inputs[\"input_ids\"].shape[1]:], texts)" in source, name
+        assert "skip_special_tokens=True" not in source, name
