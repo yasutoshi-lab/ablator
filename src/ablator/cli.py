@@ -7378,8 +7378,10 @@ def cmd_export(args: argparse.Namespace) -> int:
         if unread:
             reason = (f"--format adapter writes the edit as a LoRA pair only, and does not read {', '.join(unread)}; "
                       "run the GGUF rechecks or the shard path on a merged export (issue #705)")
+            # The refusal touched no file, so it names that: a reader of the artifact's provenance does not read it as
+            # a write that may have left the earlier artifact half replaced (PR #777 review round 1).
             manifest_mod.append_event(run_dir, manifest, "export", status="refused", format="adapter",
-                                      reason=reason, flags_not_read=unread,
+                                      reason=reason, flags_not_read=unread, artifact_touched=False,
                                       quant_levels_named=getattr(args, "quant_levels", None))
             print(f"REFUSED: {reason}")
             return 2
