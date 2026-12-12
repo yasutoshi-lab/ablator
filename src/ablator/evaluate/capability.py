@@ -730,13 +730,6 @@ def run_agentic(
             elif benchmark in AGENT_BENCHMARKS:
                 # A trial the environment could not start is named apart from a trial whose tests answered no, since
                 # the first is not an answer the model got wrong (issue #91, docs/evaluation.md 7-A-5).
-                # The harness counts the trials it ran. A record that read fewer would name the rest as never run,
-                # so the run stops instead of recording a share of the job as all of it (issue #751).
-                ran = harbor_trial_count(read_from, benchmark)
-                read = len(harbor_trials(read_from, benchmark))
-                if ran is not None and ran != read:
-                    raise RuntimeError(f"harbor names {ran} trials for the job and {read} could be found in "
-                                       f"{harbor_job_dir(read_from)}, so nothing is recorded (issue #751)")
                 checks[benchmark] = trial_checks(read_from, benchmark)
                 items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
                                                             readable_trials(read_from, benchmark).items()}
@@ -1448,8 +1441,16 @@ def trial_results(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     is the share of the trials this run could read. A trial whose reward is not valid is named with its status
     and stays out of the paired sample (docs/evaluation.md 7-A-5, issue #8).
     """
+    # The harness counts the trials it ran. A read that found fewer would take a share of the job for all of it, in
+    # the record and in every comparison read on it later, so every reader stops here instead (issue #751, review
+    # round 1).
+    trials = harbor_trials(arm_dir, benchmark)
+    ran = harbor_trial_count(arm_dir, benchmark)
+    if ran is not None and ran != len(trials):
+        raise RuntimeError(f"harbor names {ran} trials for the job and {len(trials)} could be found in "
+                           f"{harbor_job_dir(arm_dir)}, so the job is not read (issue #751)")
     out: dict[str, dict] = {}
-    for trial in harbor_trials(arm_dir, benchmark):
+    for trial in trials:
         task = str(trial.get("task_name") or "")
         if not task:
             continue

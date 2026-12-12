@@ -587,3 +587,13 @@ def test_a_job_whose_trials_cannot_all_be_found_records_nothing(tmp_path, monkey
     with pytest.raises(RuntimeError, match="harbor names 2 trials"):
         capability.run_agentic("harbor", "http://127.0.0.1:8000/v1", tmp_path / "out", model_name="edited",
                                agent={"name": AGENT}, environment={"type": "docker"})
+
+
+
+def test_a_comparison_read_on_a_job_missing_a_trial_stops(tmp_path):
+    """The check is made where the trials are read, so a later comparison cannot pair a share of the job (issue
+    #751 review round 1)."""
+    job = _job(tmp_path / "out", [_trial("t1", "t1__a", "passed"), _trial("t2", "t2__a", "failed")])
+    (job / "t2__a" / "result.json").unlink()
+    with pytest.raises(RuntimeError, match="harbor names 2 trials"):
+        capability.item_entries(tmp_path / "out", BENCHMARK)
