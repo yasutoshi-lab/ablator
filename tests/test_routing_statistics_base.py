@@ -80,6 +80,11 @@ def test_statistics_on_the_same_base_go_through_and_an_old_artifact_is_read_on_i
         "--router-scale-record", str(_stats(tmp_path / "old2", model="org/A")),
         {"model": "org/B", "resolved_revision": "sha-b"})
     assert refusal is not None and "org/A" in refusal
+    # A field that is there and empty is a lookup that answered nothing, not an artifact that predates the field.
+    refusal, _ = cli._routing_statistics_base(
+        "--router-scale-record", str(_stats(tmp_path / "unresolved", model="org/B", resolved_revision=None)),
+        {"model": "org/B", "resolved_revision": "sha-b"})
+    assert refusal is not None and "no lookup resolved" in refusal
 
 
 def test_statistics_sized_by_another_expert_count_are_refused_after_the_config_is_read(tmp_path, monkeypatch):

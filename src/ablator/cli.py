@@ -1100,6 +1100,12 @@ def _routing_statistics_base(flag: str, path: str, base_record: dict) -> tuple[s
     if stats_model is None:
         return (f"{flag} {path} names no model it was counted on, so the statistics cannot be read as this "
                 f"base's (issue #680)"), record
+    if stats_commit is None and "resolved_revision" in named:
+        # The field is there and empty: routing ran after the commit was recorded, and the lookup answered nothing,
+        # so the weights it counted on are unverified. That is not an artifact that predates the field (PR #746
+        # review round 1).
+        return (f"{flag} {path} was counted on {stats_model} at a commit no lookup resolved, so the statistics cannot "
+                f"be shown to be this base's; run routing again where the commit resolves (issue #680)"), record
     if stats_commit is None:
         same = stats_model == model or (Path(stats_model).exists() and model is not None and Path(model).exists()
                                         and Path(stats_model).resolve() == Path(model).resolve())
