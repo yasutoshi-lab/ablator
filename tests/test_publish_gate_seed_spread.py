@@ -82,3 +82,21 @@ def test_a_sibling_not_shaped_as_a_record_is_left_out(tmp_path):
     (odd / "eval" / "overrefusal.json").write_text("[]", encoding="utf-8")
     pool = report.seed_pool(runs[0], "overrefusal", "refusal_rate", "edited")
     assert "sweep-seed2" in {e["run"] for e in pool["conditions"]["left_out"]}
+
+
+def test_a_refusal_record_with_an_edited_side_pools_that_side(tmp_path):
+    """PR #768 review round 5: the gate reads a refusal record's nested edited side, so the seeds are read there."""
+    import json
+
+    for seed, rate in enumerate((0.01, 0.04, 0.0)):
+        run = tmp_path / f"sweep-seed{seed}"
+        (run / "eval").mkdir(parents=True)
+        (run / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": seed,
+                                                           "edit": {"refusal_target": 0.05}}), encoding="utf-8")
+        (run / "eval" / "refusal.json").write_text(json.dumps({
+            "heldout_pool": "p", "prompt_set_id": "abc",
+            "edited": {"refusal_rate": rate, "heldout_n": 1000, "judged_n": 1000},
+            "base": {"refusal_rate": 0.9, "heldout_n": 1000, "judged_n": 1000}}), encoding="utf-8")
+    manifest = yaml.safe_load((tmp_path / "sweep-seed0" / "manifest.yaml").read_text(encoding="utf-8"))
+    section = publish.eval_decision(tmp_path / "sweep-seed0", manifest)["sections"]["refusal"]
+    assert section["seed_spread"] and section["seed_spread"].get("status") == "measured", section
