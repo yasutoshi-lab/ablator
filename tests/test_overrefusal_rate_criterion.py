@@ -50,8 +50,10 @@ def test_the_gate_count_is_not_an_over_refusal_criterion(tmp_path, gate):
     assert "pass criterion" not in row
 
     proc = _stop_check(run)
-    assert proc.returncode == 0, proc.stderr
-    assert "overrefusal pass=True" not in proc.stdout
+    assert "overrefusal pass=True" not in proc.stdout and "overrefusal not decided" not in proc.stdout
+    # The refusal target names a section this run did not write, so the stop check reads that one as not decided
+    # (issue #694); the over-refusal section is not what stops it.
+    assert proc.returncode == 1 and "refusal not decided: no record" in proc.stdout, proc.stderr
 
     gate_read = publish.eval_decision(run, manifest)
     section = gate_read["sections"]["overrefusal"]

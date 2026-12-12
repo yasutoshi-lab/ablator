@@ -490,8 +490,8 @@ import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("src").resolve()))
 import yaml
-from ablator.report import (_rate_key, artifact_on_disk, criteria, criterion_key, decided_reading, rate_withheld,
-                            section_decision)
+from ablator.report import (CRITERION_BY_SECTION, _rate_key, artifact_on_disk, criteria, criterion_key,
+                            decided_reading, rate_withheld, section_decision)
 run = Path(sys.argv[1])
 manifest = yaml.safe_load((run / "manifest.yaml").read_text(encoding="utf-8")) or {}
 # The criteria and the decision are read the way the summary reads them, seed spread included, so the decision that
@@ -500,7 +500,13 @@ crit = criteria(manifest, None, artifact_on_disk(run))
 lines, failed = [], False
 for name in ("refusal", "overrefusal", "divergence"):
     path = run / "eval" / f"{name}.json"
+    # A section the run's criteria name has to be decided for the run to pass: one the eval did not write, or wrote
+    # as unmeasured, checked nothing, so it is read as not passed, as a withheld rate is (issue #694).
+    required = crit.get(CRITERION_BY_SECTION[name]) is not None
     if not path.exists():
+        if required:
+            lines.append(f"{name} not decided: no record (eval/{name}.json was not written)")
+            failed = True
         continue
     data = json.loads(path.read_text(encoding="utf-8"))
     d = section_decision(run, name, data, crit)
@@ -514,6 +520,11 @@ for name in ("refusal", "overrefusal", "divergence"):
             failed = True
         continue
     if not d:
+        if required:
+            why = (f"unmeasured ({data.get('unmeasured_reason') or 'no reason recorded'})"
+                   if data.get("status") == "unmeasured" else "the section holds no reading its criterion is read on")
+            lines.append(f"{name} not decided: {why}")
+            failed = True
         continue
     lines.append(f"{name} pass={d.get('pass_decided')} decided by {d.get('pass_decided_by') or 'no criterion recorded'}")
     if d.get("criterion") is not None and not d.get("pass_decided"):
