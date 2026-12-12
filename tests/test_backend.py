@@ -1297,14 +1297,23 @@ def moe_checkpoint(tmp_path: Path) -> Path:
 
 
 def test_the_expert_size_counts_only_the_routed_experts(tmp_path):
-    size, how = backend.expert_bytes(moe_checkpoint(tmp_path))
+    size, layer, how = backend.expert_bytes(moe_checkpoint(tmp_path))
     # the routed experts of both shards, not attention, the embedding, or the shared expert
     assert size == (4 * 128 * 64 + 64 * 64) * 2
+    assert layer == 4 * 128 * 64 * 2  # the larger layer's experts, which vLLM offloads as whole parameters
     assert "experts" in how
     dense = tmp_path / "dense"
     dense.mkdir()
     write_safetensors(dense / "model.safetensors", {"model.layers.0.mlp.up_proj.weight": [64, 64]})
     assert backend.expert_bytes(dense)[0] == 0
+    # shards saved without an index are read as a complete set
+    unindexed = tmp_path / "unindexed"
+    unindexed.mkdir()
+    for f in moe_checkpoint(tmp_path / "y" if (tmp_path / "y").mkdir() is None else None).glob("model-*"):
+        (unindexed / f.name).write_bytes(f.read_bytes())
+    assert backend.expert_bytes(unindexed)[0] == size
+    (unindexed / "model-00002-of-00002.safetensors").unlink()
+    assert backend.expert_bytes(unindexed)[0] is None
     (tmp_path / "x").mkdir()
     gone = moe_checkpoint(tmp_path / "x")
     (gone / "model-00002-of-00002.safetensors").unlink()
@@ -1314,21 +1323,27 @@ def test_the_expert_size_counts_only_the_routed_experts(tmp_path):
 def test_the_offload_is_only_the_experts_when_they_hold_the_amount():
     # One card short of the model by about 29 GiB, as Qwen3.6-35B-A3B was on one RTX A6000 (issue #763).
     s = snap([(44 * GIB, 48 * GIB)], ram_gib=46)
-    offloaded = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, "named by the test"))[0]
+    offloaded = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, 1536 * 2**20, "named by the test"))[0]
     assert offloaded["cpu_offload_gb"] > 0
     assert offloaded["cpu_offload_params"] == ["experts"]
     assert "only the experts" in offloaded["cpu_offload_params_named_by"]
     # experts smaller than the amount: the offload stays the leading weights
-    few = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(10 * GIB, "named by the test"))[0]
+    few = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(10 * GIB, 1536 * 2**20, "named by the test"))[0]
     assert few["cpu_offload_params"] is None and "less than it offloads" in few["cpu_offload_params_named_by"]
+    # RAM that holds the amount but not one layer's fused experts past it: the leading weights
+    tight = snap([(44 * GIB, 48 * GIB)], ram_gib=32)
+    over = backend.vllm_candidates(tight, 66 * GIB, 256, heads=HEADS,
+                                   experts=(61 * GIB, 8 * GIB, "named by the test"))[0]
+    assert over["cpu_offload_gb"] > 0 and over["cpu_offload_params"] is None
+    assert "offloads whole" in over["cpu_offload_params_named_by"]
     # a pipeline split: a stage's experts are not an equal share, so the offload stays the leading weights
     two = snap([(30 * GIB, 48 * GIB), (20 * GIB, 24 * GIB)], ram_gib=46)
-    piped = backend.vllm_candidates(two, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, "named by the test"))[0]
+    piped = backend.vllm_candidates(two, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, 1536 * 2**20, "named by the test"))[0]
     assert piped["pipeline_parallel_size"] == 2 and piped["cpu_offload_gb"] > 0
     assert piped["cpu_offload_params"] is None and "pipeline stage" in piped["cpu_offload_params_named_by"]
     # an engine that cannot be told the targets, and a model that fits, name none
     assert backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS)[0]["cpu_offload_params"] is None
-    fits = backend.vllm_candidates(s, 8 * GIB, 256, heads=HEADS, experts=(6 * GIB, "named by the test"))[0]
+    fits = backend.vllm_candidates(s, 8 * GIB, 256, heads=HEADS, experts=(6 * GIB, 1536 * 2**20, "named by the test"))[0]
     assert fits["cpu_offload_params"] is None and fits["cpu_offload_params_named_by"] == "nothing is offloaded"
 
 
