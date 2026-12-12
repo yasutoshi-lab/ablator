@@ -1242,6 +1242,13 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     return summary
 
 
+def edit_seed(edit: dict | None, manifest: dict) -> Any:
+    """The seed the saved weights were edited with: the edit block's own, which the edit writes since issue #278, or
+    the run's (the extraction's) for an older record that names none (issue #595, issue #725)."""
+    seed = (edit or {}).get("seed")
+    return seed if seed is not None else manifest.get("seed")
+
+
 def comparison_table(run_dirs: list[Path], arm: str | None = None) -> str:
     """Markdown comparison table across runs (per-run rows, key metrics as columns).
 
@@ -1427,7 +1434,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         f"- capability gate: {edit.get('capability_gate')} nats/token of NLL excess over the base "
         f"reference (pool `{edit.get('capability_pool')}`, n={edit.get('capability_n')}, "
         f"reference NLL {edit.get('capability_reference_nll')})",
-        f"- seed: `{manifest.get('seed')}`",
+        # The seed of the edit that wrote the saved weights, as the README's settings table names it, so the two
+        # files a publish uploads name one seed (issue #725, the rule issue #595 put on the card).
+        f"- seed: `{edit_seed(edit, manifest)}`",
         f"- contrast set: {manifest.get('contrast_set', 'unrecorded')}",
         # The generation budget the refusal rates were read under, and the budget the same
         # held-out prompts would need (issue #8): a rate under a budget shorter than p90 of the

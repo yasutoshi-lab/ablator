@@ -415,7 +415,7 @@ def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
         # its place, so a later edit that did not save is not read here. The extraction's own seed is not put on the
         # card: the edit does not record which extraction it read, so a later extraction's seed would be named as
         # the saved model's (issue #595 review round 1).
-        ("seed", edit.get("seed") if edit.get("seed") is not None else manifest.get("seed")),
+        ("seed", _edit_seed(edit, manifest)),
         # Whether the saved edit reached the refusal target it was searched for, and the routed experts a `shared`
         # scope left unedited, so a card does not read a miss or a partial reach as a removal (issue #613).
         # A status the run could not read is named as such rather than left off (review round 5).
@@ -784,3 +784,10 @@ def base_card_from_hub(base: str | None, revision: str | None) -> str | None:
 
 
 BaseCardReader = Callable[[str | None, str | None], str | None]
+
+
+def _edit_seed(edit: dict, manifest: dict):
+    """The rule `report.edit_seed` reads, so the README and the full report name one seed (issue #725)."""
+    from .report import edit_seed
+
+    return edit_seed(edit, manifest)
