@@ -5021,7 +5021,8 @@ def clamp_preconditions_missing(args: argparse.Namespace, run_dir: Path, edit_cf
     """Why the clamp reading cannot run on what the records hold, or None (issue #706).
 
     These are the checks the reading makes where it runs, read on geometry.json, the edit record and the kernel it
-    names, so none needs the model. A layer count the config could not give leaves the kernel check to the reading.
+    names, so eval reads them before it generates any section. A layer count of None leaves the kernel check to the
+    reading.
     """
     geo_path = run_dir / "direction" / "geometry.json"
     geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
@@ -5030,7 +5031,9 @@ def clamp_preconditions_missing(args: argparse.Namespace, run_dir: Path, edit_cf
                 "The record names the layer the extract chose, not a layer this call picked (issue #152)")
     excluded = {int(i) for i in ((edit_cfg.get("layers_excluded") or {}).get("excluded") or [])}
     if num_layers is not None and excluded:
-        kernel = kernel_weights(num_layers, edit_cfg.get("kernel", {}))
+        # Read at the precision the reading holds the kernel in, so a tail weight float32 rounds to zero is not read
+        # as a layer the reading reaches (PR #779 review round 2).
+        kernel = torch.tensor(kernel_weights(num_layers, edit_cfg.get("kernel", {})), dtype=torch.float32)
         if not [i for i, k in enumerate(kernel) if float(k) > 0 and i not in excluded]:
             return (f"the edit left out layers {sorted(excluded)}, which removed every layer the kernel puts weight "
                     "on, so the edit wrote no layer and the clamp reading has none to attach to (issue #478)")
@@ -5414,22 +5417,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "read_on_the_selection_set") in (True, "partly"):
         print(f"NOTE: the reused over-refusal is read on {args.benign_set}, which holds prompts the edit's strength "
               "search gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
-    # The clamp reading's preconditions are read on geometry.json, the edit record and the kernel the record names,
-    # so a call that cannot run it stops here, before any section is generated and written without an event
-    # (issue #706). The checks where the reading runs stay as they were.
-    if any(name == "clamp" and name not in skip for name, _ in active):
-        try:
-            from transformers import AutoConfig
-
-            config_layers = layer_count_from(AutoConfig.from_pretrained(args.model, revision=base_pin[1]))[0]
-        except Exception:  # noqa: BLE001 - the kernel check runs again once the model is loaded
-            config_layers = None
-        clamp_refusal = clamp_preconditions_missing(args, run_dir, manifest.get("edit") or {}, config_layers)
-        if clamp_refusal:
-            manifest_mod.append_event(run_dir, manifest, "eval", status="refused", model=args.model, arm=args.arm,
-                                      reason=clamp_refusal, sections_written=[])
-            print(f"REFUSED: {clamp_refusal}")
-            return 2
     base_first = getattr(args, "base_reading", "resident") == "precomputed"
     if base_first and any(name == "clamp" and name not in skip for name, _ in active):
         # The clamp reading attaches a hook to the base and reads it live, so it cannot be answered from readings
@@ -5712,6 +5699,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
     can_read_edited = (loaded_by_this_call and side_can.get("edited", side_can.get("base", False))
                        and not adapter_refused_reason)
     can_read_base = loaded_by_this_call and side_can.get("base", can_read_edited)
+
+    # The clamp reading's preconditions are read on geometry.json, the edit record and the kernel the record names,
+    # here, before any section is generated: the reading checked them where it runs, after every other section was
+    # written, and stopped without an eval event (issue #706). They are read only when the reading would run, so a
+    # base the load could not read logits from leaves the clamp unmeasured as before (PR #779 review rounds 1 and 2).
+    if clamp_reading is not None and "clamp" not in skip and can_read_base and heldout:
+        clamp_refusal = clamp_preconditions_missing(args, run_dir, manifest.get("edit") or {},
+                                                    layer_count_from(base_model.config)[0])
+        if clamp_refusal:
+            manifest_mod.append_event(run_dir, manifest, "eval", status="refused", model=args.model, arm=args.arm,
+                                      reason=clamp_refusal, sections_written=[])
+            print(f"REFUSED: {clamp_refusal}")
+            return 2
 
     # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
     # size nothing uses, and a trial that fails there raises before the unmeasured record is written, so the run
