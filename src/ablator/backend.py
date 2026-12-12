@@ -378,7 +378,49 @@ def card_capacity(card: dict) -> int:
     return max(card["free_bytes"] - card["headroom_bytes"], 0)
 
 
-def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: int = RAM_RESERVE) -> dict[str, Any]:
+def head_counts(model: str | Path, revision: str | None = None) -> dict[str, Any]:
+    """The attention and KV head counts the model's config names, read from the cache the run resolves to (issue
+    #693). A tensor split has to divide them, so a split the config does not allow is not one the engine starts."""
+    from .edit.weights import config_blocks
+
+    path, resolved_from = cache_dir(model, revision)
+    config = json_loads(path / "config.json") if path is not None else None
+    if not config:
+        return {"num_attention_heads": None, "num_key_value_heads": None,
+                "read_from": f"no config read ({resolved_from})"}
+    found: dict[str, Any] = {}
+    for _where, block in config_blocks(config):
+        for key in ("num_attention_heads", "num_key_value_heads"):
+            value = block.get(key) if isinstance(block, dict) else getattr(block, key, None)
+            if key not in found and isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                found[key] = value
+    heads = found.get("num_attention_heads")
+    return {"num_attention_heads": heads, "num_key_value_heads": found.get("num_key_value_heads", heads),
+            "read_from": f"the config, read through {resolved_from}"}
+
+
+def tensor_sizes_allowed(heads: dict[str, Any] | None) -> tuple[Callable[[int], bool], str]:
+    """Which tensor-parallel sizes the head counts allow, and what that was read from (issue #693).
+
+    vLLM splits the attention heads over the tensor-parallel ranks, so the size has to divide them. The KV heads
+    are split when the size divides them and copied when the size is a multiple of them. A config that names no
+    head count allows no split: a size the run cannot check is not one it hands the engine.
+    """
+    attention = (heads or {}).get("num_attention_heads")
+    kv = (heads or {}).get("num_key_value_heads") or attention
+    if not attention:
+        return (lambda n: n == 1), ("no head count was read, so no tensor split is planned: "
+                                    + str((heads or {}).get("read_from") or "the caller named none"))
+
+    def allowed(n: int) -> bool:
+        return attention % n == 0 and (kv % n == 0 or n % kv == 0)
+
+    return allowed, (f"sizes that divide the {attention} attention heads and divide, or are a multiple of, the {kv} "
+                     f"KV heads ({(heads or {}).get('read_from')})")
+
+
+def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: int = RAM_RESERVE,
+               heads: dict[str, Any] | None = None) -> dict[str, Any]:
     """Equal shares first, then a split that lets cards hold different amounts, then RAM (issue #125).
 
     The transfer between CPU and GPU is what makes the generation slow, so the cards are asked for the weights
@@ -397,9 +439,13 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
                 for c in host_cards if card_capacity(c) <= 0 or card_fraction(c) <= 0]
     cards = [c for c in host_cards if c["index"] not in {e["index"] for e in left_out}]
     caps = [card_capacity(c) for c in cards]
+    # The tensor split is read on the cards with the most room, so the plan does not change with the order the
+    # host numbers its cards in, and only on the sizes the model's head counts allow (issue #693).
+    allowed, tp_named_by = tensor_sizes_allowed(heads)
+    by_room = sorted(range(len(cards)), key=lambda i: (-caps[i], cards[i]["index"]))
     tp = 1
     for n in range(len(cards), 1, -1):
-        if all(cap >= model_bytes / n for cap in caps[:n]):
+        if allowed(n) and all(caps[i] >= model_bytes / n for i in by_room[:n]):
             tp = n
             break
     # A model one card holds is not split over cards that have to pipeline it: the card with the most room takes
@@ -410,7 +456,8 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     if alone is not None:
         cards, caps = [cards[alone]], [caps[alone]]
     elif tp > 1:
-        cards, caps = cards[:tp], caps[:tp]
+        chosen = sorted(by_room[:tp], key=lambda i: cards[i]["index"])
+        cards, caps = [cards[i] for i in chosen], [caps[i] for i in chosen]
     capacity = sum(caps)
     ram_cap = max(snapshot.get("ram_available_bytes", 0) - ram_reserve_bytes, 0)
     # vLLM reads `cpu_offload_gb` per card: each worker puts up to that much of its own share in RAM, and the
@@ -427,7 +474,7 @@ def split_plan(snapshot: dict[str, Any], model_bytes: int, ram_reserve_bytes: in
     per_card_gb = min(needed_gb, cap_gb)
     per_card = int(per_card_gb * GIB)
     ram_taken = world * min(per_card, math.ceil(share))
-    return {"tensor_parallel_size": tp, "pipeline_parallel_size": pp,
+    return {"tensor_parallel_size": tp, "pipeline_parallel_size": pp, "tensor_parallel_named_by": tp_named_by,
             # The cards the engine is given, in the order it is given them; the child's mapping is narrowed to
             # them, so a card the split left out is not one of the devices the engine counts (issue #397).
             "cards_used": [c["index"] for c in cards],
@@ -524,7 +571,8 @@ def utilization_for(snapshot: dict[str, Any], plan: dict[str, Any]) -> tuple[flo
 def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: int,
                     size_from: str = "named by the caller", prompt_room: int = PROMPT_ROOM,
                     native_context: int | None = None,
-                    steps: tuple[int, ...] = CONCURRENCY_STEPS) -> list[dict[str, Any]]:
+                    steps: tuple[int, ...] = CONCURRENCY_STEPS,
+                    heads: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """The settings the tuner can weigh, built from what the environment has rather than from a fixed default.
 
     The concurrency is stepped the way the batch search does it (issue #124): a candidate is a pair the run can
@@ -533,7 +581,7 @@ def vllm_candidates(snapshot: dict[str, Any], model_bytes: int | None, budget: i
     """
     if model_bytes is None or not snapshot.get("gpus"):
         return []
-    plan = split_plan(snapshot, model_bytes)
+    plan = split_plan(snapshot, model_bytes, heads=heads)
     utilization, utilization_read = utilization_for(snapshot, plan)
     if not plan["cards_used"] or utilization <= 0:
         # A fraction of zero is not a setting the engine can start on, so no candidate is built (issue #397).
@@ -1296,7 +1344,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                    snapshot: dict[str, Any] | None = None, size: int | None = None,
                    size_from: str | None = None, trials_limit: int = 6, warmup: int = 1,
                    logical_card: int | None = None, prompt_room: int = PROMPT_ROOM,
-                   native_context: int | None = None) -> dict[str, Any]:
+                   native_context: int | None = None, revision: str | None = None) -> dict[str, Any]:
     """The backend this call reads through, and what the tuner weighed to pick it (issue #125).
 
     `auto` is a request to measure, not a name for a backend: the run runs each candidate the environment can
@@ -1324,7 +1372,8 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
         # another snapshot than the one the run resolved, and the tuner would then pick candidates on a size the
         # record cannot call measured (issue #157, PR #158 review round 5).
         size_from = size_from or "no size named by the caller"
-    candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context)[:max(trials_limit, 0)]
+    candidates = vllm_candidates(planned, size, budget, size_from, prompt_room, native_context,
+                                 heads=head_counts(model, revision))[:max(trials_limit, 0)]
     if not candidates:
         reason = (f"the card the run named ({logical_card}) is not in the snapshot, so no candidate could be "
                   f"planned on it" if logical_card is not None and not planned["gpus"] and snap.get("gpus") else
@@ -1389,7 +1438,8 @@ def derive_settings(requested: str, model: str, budget: int,
     # review round 3).
     no_room = budget is not None and native_context is not None and budget >= native_context
     candidates = ([] if budget is None or no_room else
-                  vllm_candidates(planned, size, budget, size_from, native_context=native_context))
+                  vllm_candidates(planned, size, budget, size_from, native_context=native_context,
+                                  heads=head_counts(model, revision)))
     # No trial ranks the concurrency steps here, and the first step is one sequence at a time, so taking it handed
     # the harness the slowest setting. The concurrency is left to vLLM, which sizes it from the KV cache it
     # allocates, and the record says the run named none (issue #399).
@@ -1402,7 +1452,7 @@ def derive_settings(requested: str, model: str, budget: int,
     # Cards the snapshot holds but the split could give no share or no memory fraction to (issue #397).
     no_room_on_cards = (not candidates and not no_room and budget is not None and size is not None
                         and bool(planned.get("gpus"))
-                        and (not (plan := split_plan(planned, size))["cards_used"]
+                        and (not (plan := split_plan(planned, size, heads=head_counts(model, revision)))["cards_used"]
                              or utilization_for(planned, plan)[0] <= 0))
     return {"requested": requested, "backend": backend_name, "chosen": chosen,
             "cards_planned_on": planned.get("cards_planned_on"), "native_context": native_context,

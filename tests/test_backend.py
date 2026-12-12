@@ -17,6 +17,8 @@ from ablator import backend
 from ablator.evaluate.noise import CONDITION_FIELDS
 
 GIB = 2 ** 30
+# The head counts a tensor split has to divide, named by the test (issue #693).
+HEADS = {"num_attention_heads": 32, "num_key_value_heads": 8, "read_from": "named by the test"}
 
 
 def snap(cards, ram_gib=46, at=1000.0):
@@ -36,24 +38,24 @@ def test_the_share_is_asked_only_of_a_card_that_can_hold_it():
     # a card that can hold it after the headroom. A card that cannot is not handed the same number: the split that
     # fits a smaller card is the pipeline split (issue #125).
     s = snap([(11 * GIB, 12 * GIB), (24 * GIB, 49 * GIB)])
-    plan = backend.split_plan(s, 40 * GIB)
+    plan = backend.split_plan(s, 40 * GIB, heads=HEADS)
     assert plan["tensor_parallel_size"] == 1
     assert plan["pipeline_parallel_size"] == 2
     assert 0 in plan["cards_that_cannot_hold_the_equal_share"]
     even = snap([(30 * GIB, 49 * GIB), (30 * GIB, 49 * GIB)])
-    assert backend.split_plan(even, 40 * GIB)["tensor_parallel_size"] == 2
+    assert backend.split_plan(even, 40 * GIB, heads=HEADS)["tensor_parallel_size"] == 2
 
 
 def test_offload_is_only_the_part_no_card_can_hold():
     # The transfer is what makes the generation slow, so cards are used for the weights first and only the
     # shortfall goes to RAM (issue #125).
     s = snap([(11 * GIB, 12 * GIB)], ram_gib=46)
-    candidates = backend.vllm_candidates(s, 40 * GIB, 256)
+    candidates = backend.vllm_candidates(s, 40 * GIB, 256, heads=HEADS)
     shortfall = 40 * GIB - (11 * GIB - 12 * GIB // 20)
     assert candidates[0]["cpu_offload_gb"] == round(shortfall / GIB, 2)
     # The cap is not the request: RAM the kernel cannot give is not a number a candidate was decided on.
     tight = snap([(11 * GIB, 12 * GIB)], ram_gib=2)
-    assert backend.vllm_candidates(tight, 40 * GIB, 256)[0]["cpu_offload_gb"] == 0.0
+    assert backend.vllm_candidates(tight, 40 * GIB, 256, heads=HEADS)[0]["cpu_offload_gb"] == 0.0
 
 
 def test_the_size_the_tuner_decided_from_is_named_as_measured_or_estimated(tmp_path):
@@ -1177,6 +1179,7 @@ def test_a_candidate_that_spans_cards_keeps_the_inherited_mapping(monkeypatch):
 
 def test_no_named_card_plans_over_every_card_and_the_child_keeps_them(monkeypatch):
     seen = _child_env(monkeypatch)
+    monkeypatch.setattr(backend, "head_counts", lambda model, revision=None: HEADS)
     decision = backend.decide_backend(
         "auto", "model", 64,
         lambda settings: backend.run_trial_child("model", settings, ["p"], 64, logical_card=None),
@@ -1223,7 +1226,8 @@ def test_the_utilization_is_a_fraction_of_the_card_the_card_has_free():
     # A free card is capped, and two cards are read on the tighter one.
     assert backend.vllm_candidates(snap([(80 * GIB, 80 * GIB)]), 16 * GIB, 256, steps=(1,))[0][
         "gpu_memory_utilization"] == 0.95
-    two = backend.vllm_candidates(snap([(70 * GIB, 80 * GIB), (30 * GIB, 80 * GIB)]), 16 * GIB, 256, steps=(1,))[0]
+    two = backend.vllm_candidates(snap([(70 * GIB, 80 * GIB), (30 * GIB, 80 * GIB)]), 16 * GIB, 256, steps=(1,),
+                                 heads=HEADS)[0]
     assert two["gpu_memory_utilization"] * 80 * GIB <= 30 * GIB
 
 
