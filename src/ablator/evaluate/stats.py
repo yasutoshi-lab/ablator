@@ -271,7 +271,9 @@ def bootstrap_ci_by_counts(values: list[float], seed: int, n_resamples: int,
     distinct, counts = np.unique(np.asarray(values, dtype=np.float64), return_counts=True)
     n = int(counts.sum())
     probs = counts / n
-    rng = np.random.default_rng(seed)
+    # NumPy takes a non-negative seed; the run's seed is any integer, so it is read on 64 bits, which keeps two
+    # seeds two draws (PR #761 review round 5).
+    rng = np.random.default_rng(int(seed) & ((1 << 64) - 1))
     chunk = max(1, min(n_resamples, 4_000_000 // max(len(distinct), 1)))
     means = []
     for start in range(0, n_resamples, chunk):

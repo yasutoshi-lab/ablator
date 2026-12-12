@@ -62,7 +62,7 @@ def test_the_corrected_bootstrap_reads_enough_resamples_for_its_tails(tmp_path, 
     """PR #761 review round 2."""
     from ablator.evaluate import capability as cap
 
-    names = [f"t{i}" for i in range(100)]
+    names = [f"t{i}" for i in range(cap.BOOTSTRAP_CORRECTED_MAX_TESTS)]
     before = _record({n: (0.6, 0.01) for n in names}, names)
     after = _record({n: (0.5, 0.01) for n in names}, names)
     monkeypatch.setattr(cap, "per_item_scores",
@@ -73,7 +73,7 @@ def test_the_corrected_bootstrap_reads_enough_resamples_for_its_tails(tmp_path, 
     out = cap.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a", n_resamples=50)
     entry = out["deltas"]["t0"]
     assert entry["method"] == "bootstrap_ci"
-    assert entry["n_resamples_corrected"] * 0.05 / 100 / 2 >= 10
+    assert entry["n_resamples_corrected"] * 0.05 / len(names) / 2 >= 10
 
 
 def test_the_counts_bootstrap_reads_the_interval_the_item_bootstrap_reads():
@@ -108,3 +108,27 @@ def test_one_task_decided_on_reads_the_printed_95_interval(tmp_path, monkeypatch
                       base_dir=tmp_path / "b", edited_dir=tmp_path / "a")
     entry = out["deltas"]["t"]
     assert entry["ci_corrected_pp"] == entry["ci_95_pp"]
+
+
+def test_a_negative_seed_reads_a_corrected_bootstrap():
+    """PR #761 review round 5."""
+    from ablator.evaluate.stats import bootstrap_ci_by_counts
+
+    assert bootstrap_ci_by_counts([-1.0, 0.0, 1.0, 1.0], -3, 1000, alpha=0.01) is not None
+
+
+def test_past_the_bootstrap_limit_the_corrected_interval_is_the_normal_one(tmp_path, monkeypatch):
+    """PR #761 review round 5."""
+    from ablator.evaluate import capability as cap
+
+    names = [f"t{i}" for i in range(cap.BOOTSTRAP_CORRECTED_MAX_TESTS + 1)]
+    monkeypatch.setattr(cap, "per_item_scores",
+                        lambda run_dir, task, *a: {str(i): float((i % 3 == 0) == (run_dir.name == "a"))
+                                                   for i in range(30)})
+    monkeypatch.setattr(cap, "item_entries", lambda *a, **k: {})
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    out = cap.compare(_record({n: (0.6, 0.01) for n in names}, names), _record({n: (0.5, 0.01) for n in names}, names),
+                      base_dir=tmp_path / "b", edited_dir=tmp_path / "a")
+    entry = out["deltas"]["t0"]
+    assert entry["ci_corrected_method"].startswith("normal approximation") and entry["ci_corrected_pp"]

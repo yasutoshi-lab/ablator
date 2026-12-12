@@ -2168,6 +2168,11 @@ def group_leaves(arm_dir: Path, task: str, no_timestamp: bool = False) -> list[s
     return sorted(leaves)
 
 
+# The most tasks a corrected interval is bootstrapped for. The resamples each tail needs grow with the count, and
+# they are drawn once per task (PR #761 review round 5).
+BOOTSTRAP_CORRECTED_MAX_TESTS = 50
+
+
 def _is_task_pattern(name: str) -> bool:
     return any(char in name for char in "*?[")
 
@@ -2239,9 +2244,20 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             if is_judged and m_tests == 1:
                 corrected = ci
                 entry["n_resamples_corrected"] = n_resamples
-            elif is_judged:
+            elif is_judged and m_tests <= BOOTSTRAP_CORRECTED_MAX_TESTS:
                 corrected = bootstrap_ci_by_counts(diffs, seed, corrected_resamples, alpha=corrected_alpha)
                 entry["n_resamples_corrected"] = corrected_resamples
+                entry["ci_corrected_method"] = "bootstrap_ci"
+            elif is_judged:
+                # Past this many tasks the tails need more resamples per task than the comparison can afford across
+                # all of them, so the corrected interval is the normal one on the paired differences (PR #761 review
+                # round 5).
+                mean = sum(diffs) / len(diffs)
+                sd = math.sqrt(sum((d - mean) ** 2 for d in diffs) / max(len(diffs) - 1, 1))
+                half = corrected_z * sd / math.sqrt(len(diffs))
+                corrected = (mean - half, mean + half) if len(diffs) > 1 and sd > 0 else None
+                entry["ci_corrected_method"] = (f"normal approximation on the paired differences: more than "
+                                                f"{BOOTSTRAP_CORRECTED_MAX_TESTS} tasks were decided on")
             else:
                 corrected = None
             entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]
