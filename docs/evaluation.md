@@ -43,6 +43,7 @@ probe（隠れ状態から有害かどうかを線形に読み取る分類）の
 
 数値は初期値で、小さなモデルで実際に回して較正する（[`design.md`](design.md)）。
 比率の基準は、区間の慎重な側の端が満たすかで合否を判定します。
+過剰拒否の率は、`edit --overrefusal-rate-max` で上限を指定した run だけ合否を判定します。`--overrefusal-gate` は探索中に gate set で数える拒否の件数の上限で、eval の率の基準には使いません（[#671](https://github.com/yasutoshi-lab/ablator/issues/671)）。
 
 ---
 

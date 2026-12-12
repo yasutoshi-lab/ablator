@@ -7,6 +7,8 @@ search:
   kl_budget: 0.1       # first-token KL upper bound
   refusal_target: 0.05 # dev residual-refusal target before MLP stage kicks in
   overrefusal_gate: 10 # max benign keyword refusals on the gate set
+  # The eval's over-refusal pass criterion is a rate, named with --overrefusal-rate-max. The gate above is a count on
+  # the edit's own gate set and is not read as that criterion (issue #671).
   alpha_max: 1.0
   iterations: 6
   # Which measure the search optimizes, and which measure the choice is read on (issue #141). A block this file

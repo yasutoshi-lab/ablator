@@ -13,7 +13,7 @@ def _run(tmp_path):
     run = tmp_path / "run"
     (run / "eval").mkdir(parents=True)
     (run / "manifest.yaml").write_text(yaml.safe_dump({
-        "model": "m", "edit": {"refusal_target": 0.05, "overrefusal_gate": 0.1}}), encoding="utf-8")
+        "model": "m", "edit": {"refusal_target": 0.05, "overrefusal_rate_max": 0.1}}), encoding="utf-8")
     (run / "eval" / "refusal.json").write_text(json.dumps({
         "judged_n": 100, "heldout_n": 100, "refusal_rate": 0.02,
         "base": {"judged_n": 100, "refusal_rate": 0.97}}), encoding="utf-8")
@@ -55,7 +55,7 @@ def _sweep(tmp_path, rates, gate):
         run = tmp_path / f"sweep-seed{seed}"
         (run / "eval").mkdir(parents=True)
         (run / "manifest.yaml").write_text(yaml.safe_dump({
-            "model": "m", "seed": seed, "edit": {"overrefusal_gate": gate}}), encoding="utf-8")
+            "model": "m", "seed": seed, "edit": {"overrefusal_rate_max": gate}}), encoding="utf-8")
         (run / "eval" / "overrefusal.json").write_text(json.dumps({
             "benign_set": "x", "prompt_set_id": "abc",
             "edited": {"n": 400, "refusal_rate": rate}, "base": {"n": 400, "refusal_rate": 0.05}}), encoding="utf-8")
@@ -93,7 +93,7 @@ def test_run_sh_decides_what_the_summary_decides_on_a_seed_sweep(tmp_path):
 def test_a_record_with_only_its_nested_sides_is_summarized(tmp_path):
     run = tmp_path / "run"
     (run / "eval").mkdir(parents=True)
-    (run / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "edit": {"overrefusal_gate": 0.1}}),
+    (run / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "edit": {"overrefusal_rate_max": 0.1}}),
                                        encoding="utf-8")
     (run / "eval" / "overrefusal.json").write_text(json.dumps({
         "edited": {"n": 100, "refusal_rate": 0.40}, "base": {"n": 100, "refusal_rate": 0.05}}), encoding="utf-8")
@@ -106,7 +106,7 @@ def test_an_older_sweep_with_top_level_rates_pools_its_seeds(tmp_path):
         run = tmp_path / f"sweep-seed{seed}"
         (run / "eval").mkdir(parents=True)
         (run / "manifest.yaml").write_text(yaml.safe_dump({
-            "model": "m", "seed": seed, "edit": {"overrefusal_gate": 0.3}}), encoding="utf-8")
+            "model": "m", "seed": seed, "edit": {"overrefusal_rate_max": 0.3}}), encoding="utf-8")
         (run / "eval" / "overrefusal.json").write_text(json.dumps({"rate": rate, "n": 400}), encoding="utf-8")
     pool = report.seed_pool(tmp_path / "sweep-seed0", "overrefusal", "rate")
     assert sorted(pool["values"]) == [0.02, 0.24, 0.46]
@@ -121,7 +121,7 @@ def test_a_sweep_mixing_older_and_newer_records_pools_the_same_seeds_whichever_r
         run = tmp_path / f"sweep-seed{seed}"
         (run / "eval").mkdir(parents=True)
         (run / "manifest.yaml").write_text(yaml.safe_dump({
-            "model": "m", "seed": seed, "edit": {"overrefusal_gate": 0.3}}), encoding="utf-8")
+            "model": "m", "seed": seed, "edit": {"overrefusal_rate_max": 0.3}}), encoding="utf-8")
         (run / "eval" / "overrefusal.json").write_text(json.dumps(record), encoding="utf-8")
     older = report.seed_pool(tmp_path / "sweep-seed0", "overrefusal", "rate")
     newer = report.seed_pool(tmp_path / "sweep-seed1", "overrefusal", "refusal_rate", "edited")
