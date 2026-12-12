@@ -71,3 +71,14 @@ def test_an_unreadable_sibling_is_left_out_with_the_reason(tmp_path):
     assert "could not be read" in left["sweep-seed2"]
     manifest = yaml.safe_load((runs[0] / "manifest.yaml").read_text(encoding="utf-8"))
     assert "overrefusal" in publish.eval_decision(runs[0], manifest)["sections"]
+
+
+def test_a_sibling_not_shaped_as_a_record_is_left_out(tmp_path):
+    """PR #768 review round 4."""
+    runs = _sweep(tmp_path, (0.02, 0.03), 0.3)
+    odd = tmp_path / "sweep-seed2"
+    (odd / "eval").mkdir(parents=True)
+    (odd / "manifest.yaml").write_text("just a scalar\n", encoding="utf-8")
+    (odd / "eval" / "overrefusal.json").write_text("[]", encoding="utf-8")
+    pool = report.seed_pool(runs[0], "overrefusal", "refusal_rate", "edited")
+    assert "sweep-seed2" in {e["run"] for e in pool["conditions"]["left_out"]}

@@ -7,10 +7,11 @@ Graphs regenerate from manifest + raw eval JSON via `ablator report --from <run>
 from __future__ import annotations
 
 import json
-import yaml
 import math
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from .evaluate.noise import EQUALITY_TOLERANCE_PP, decision_floor, seed_record
 from .evaluate.refusal import window_text
@@ -289,9 +290,10 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
             continue
         try:
             value, conditions = _seed_read(sibling, key, metric_key, arm)
-        except (OSError, ValueError, yaml.YAMLError) as exc:
-            # A sibling whose record cannot be read (one half written, or another experiment's) is left out with the
-            # reason, rather than failing the read of this run (PR #768 review round 3).
+        except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
+            # A sibling whose record cannot be read (one half written, one not shaped as a record, or another
+            # experiment's) is left out with the reason, rather than failing the read of this run (PR #768 review
+            # rounds 3 and 4).
             entries.append({"run": sibling.name, "value": None, "conditions": {},
                             "unreadable": f"{type(exc).__name__}: {exc}"})
             continue
