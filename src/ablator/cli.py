@@ -7965,10 +7965,15 @@ def cmd_heal(args: argparse.Namespace) -> int:
     if args.train and stopped:
         # A run that asked to train and was stopped by the rate it named did not produce the adapter the caller
         # asked for, so the record names the stop as an error rather than as a successful decision (issue #199).
-        print(f"heal: the mixing rate crossed the limit the run named ({policy['limit']}), so the training "
-              f"set was kept as counted and nothing trained (issue #199)", file=sys.stderr)
+        # The stop names its cause: a rate past the limit, or a rate nothing measured (issue #697).
+        cause = ("the mixing rate could not be judged against the limit the run named"
+                 + (f" ({policy['reason']})" if policy.get("reason") else "")
+                 if policy["policy"] == "stopped: the mixing rate could not be judged"
+                 else "the mixing rate crossed the limit the run named")
+        print(f"heal: {cause} ({policy['limit']}), so the training set was kept as counted and nothing trained "
+              f"(issue #199)", file=sys.stderr)
         manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t, pairs=len(pairs),
-                                  error="the mixing rate crossed the limit the run named", mixing=mixing,
+                                  error=cause, mixing=mixing,
                                   policy=policy, trained=False)
         return 1
     elif args.train:

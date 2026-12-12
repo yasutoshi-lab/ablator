@@ -130,6 +130,9 @@ def refusal_mixing(pairs: list[dict], judge, *, scope: str = "answer_segment") -
                 "refusal_rows": [], "rows_without_teacher_answer": [i for i in range(len(pairs))
                                                                     if i not in set(with_target)],
                 "answer_segment_missing": judged["answer_segment_missing"],
+                # The answers that wrote no answer text, apart from the ones the judge left unlabelled, so the
+                # stop names the cause it had (PR #769 review round 2).
+                "answers_absent": judged.get("answers_absent"),
                 "judge": getattr(judge, "name", "keyword"), "scope": scope,
                 "read_in_language": judged.get("read_in_language"),
                 "patterns_read_from": judged.get("patterns_read_from"),
@@ -157,9 +160,40 @@ def apply_mixing_policy(pairs: list[dict], mixing: dict, *, limit: float | None,
     run counted and trained as it decided, so the record says that instead of reading the count as a gate the run
     never set.
     """
-    if mixing["share"] is None:
+    if mixing["share"] is None and not mixing.get("pairs"):
         return list(pairs), {"policy": "nothing counted", "reason": "the training set put no pair", "kept": 0,
                              "removed": 0}
+    if mixing["share"] is None:
+        # The set put pairs, but the rule judged none of their teacher answers: none carried one, or none reached
+        # an answer segment. A limit the run named cannot be read on a rate nothing measured, so the run stops as
+        # it does past the limit; without a limit it trains the set as it decided, and the record says the count
+        # read nothing (issue #697).
+        # The reason is read on the counts the judge returned: an answer that wrote no answer text is named apart
+        # from one the judge left unlabelled on the scope the run named (PR #769 review rounds 1 and 2).
+        with_answer = mixing["pairs"] - len(mixing.get("rows_without_teacher_answer") or [])
+        absent = mixing.get("answers_absent")
+        if mixing.get("answer_segment_missing") is None or with_answer <= 0:
+            reason = "no pair carried a teacher answer"
+        elif mixing.get("scope") == "answer_segment" and isinstance(absent, int) and absent >= with_answer:
+            reason = "no teacher answer reached an answer segment the rule could label"
+        else:
+            reason = (f"the judge labelled none of the {with_answer} teacher answers on the {mixing.get('scope')} "
+                      f"scope" + (f" ({absent} of them wrote no answer text)" if isinstance(absent, int) else ""))
+        if limit is not None:
+            return list(pairs), {"policy": "stopped: the mixing rate could not be judged", "reason": reason,
+                                  "kept": 0, "removed": 0, "limit": limit,
+                                  "read_as": "a limit is not read as held on a rate nothing measured, so nothing "
+                                             "trained (issue #697)"}
+        # The set is kept as the run decided, whether or not the call trains on it, so the record says kept, not
+        # trained (PR #769 review round 2).
+        record = {"policy": "nothing judged; the set is kept as the run decided", "reason": reason,
+                  "kept": len(pairs), "removed": 0,
+                  "read_as": "the run named no limit, and the count judged no teacher answer (issue #697)"}
+        if exclude:
+            # The exclusion the run asked for is named, as on a set the rule judged (PR #769 review round 2).
+            record["exclusion"] = ("the run named the exclusion but no limit, and no teacher answer was judged, so "
+                                   "the choice had nothing to decide")
+        return list(pairs), record
     if limit is None:
         if exclude:
             return list(pairs), {"policy": "the run named the exclusion but no limit, so the choice had nothing "
