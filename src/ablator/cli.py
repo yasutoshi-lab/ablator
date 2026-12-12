@@ -6994,6 +6994,9 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     reproduced = reproduced_recorded_edit(
         edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
         manifest.get("events", []), path="reconstruction",
+        # A fused expert tensor the shard path could not name an axis on was copied as stored, so the write carries
+        # fewer targets than the scope the record named, as the whole-model export reads it (issue #676).
+        fused_not_written=info.get("fused_tensors_not_read") or None,
         # The biases this call wrote, not every bias it named: a bias on a layer the strengths do not reach is
         # left as stored (PR #330 review round 2).
         biases_reached=[n for names in (info.get("tensors_changed") or {}).values() for n in names
