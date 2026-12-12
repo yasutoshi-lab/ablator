@@ -40,3 +40,5 @@ def test_a_config_root_one_level_too_high_is_refused(tmp_path, no_harness, capsy
                  "--config-root", str(tmp_path)])
     assert code == 1 and no_harness == []
     assert "holds no eval/default.yaml" in capsys.readouterr().err
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["events"][-1]
+    assert event["status"] == "error" and "eval/default.yaml" in event["details"]["error"]

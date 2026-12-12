@@ -7460,8 +7460,13 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
     # defaults, which keep every benchmark off, and the stop would name a file the run never read (issue #669).
     if not (config_root / "eval" / "default.yaml").is_file():
-        print(f"--config-root {config_root} holds no eval/default.yaml; name the configs dir itself, the one that "
-              "holds eval/default.yaml (issue #669)", file=sys.stderr)
+        error = (f"--config-root {config_root} holds no eval/default.yaml; name the configs dir itself, the one that "
+                 "holds eval/default.yaml (issue #669)")
+        # The refusal is an attempt on a recorded run, so it is recorded as one: an earlier evaluation does not read
+        # as the latest (issue #669 review round 1).
+        manifest_mod.append_event(run_dir, manifest, "agentic", status="error", error=error, runner=args.runner,
+                                  config_root=str(config_root))
+        print(error, file=sys.stderr)
         return 1
     asked = [t.strip() for t in str(args.tasks).split(",") if t.strip()]
     # Only the benchmarks a toggle names are gated by it, so a run that asks for another evalscope benchmark is
