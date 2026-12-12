@@ -44,3 +44,37 @@ def test_a_relative_path_in_an_older_reading_stops_the_step():
     plan = r.resolve(_manifest(adapter={"applied": [], "adapter_read_from": "run/adapter"}), "eval", {},
                      {"adapter": None})
     assert "adapter" in plan["not_restorable"]
+
+
+def test_an_eval_that_read_an_adapter_is_not_replayed_where_an_artifact_would_be_read_first(tmp_path, monkeypatch):
+    """eval reads an artifact before the adapter flag, so a replay on a run dir that holds one would measure other
+    weights; the step is stopped (PR #752 review round 5)."""
+    from ablator import environment
+    from ablator import manifest as manifest_mod
+    from ablator.cli import main
+
+    original = tmp_path / "original"
+    manifest = manifest_mod.init_manifest(original, model="test-model", config="test-config", seed=7,
+                                          environment={"torch": "test-named"})
+    manifest_mod.append_event(original, manifest, "eval", weights_source="adapter", adapter=READING,
+                              adapter_path="/runs/x/adapter")
+    monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
+    second = tmp_path / "second"
+    ran: list[str] = []
+
+    def run(step):
+        def fn(ns):
+            ran.append(step)
+            if step == "edit":
+                (second / "artifacts").mkdir(exist_ok=True)
+                (second / "artifacts" / "model.safetensors").write_bytes(b"x")
+            return 0
+        return fn
+
+    for step in r.PIPELINE_STEPS:
+        monkeypatch.setattr(f"ablator.cli.cmd_{step}", run(step))
+    main(["reproduce", "--run-dir", str(original), "--into", str(second)])
+    assert "eval" not in ran
+    event = manifest_mod.load(second)["events"][-1]["details"]
+    eval_step = [s for s in event["steps"] if s["step"] == "eval"][0]
+    assert eval_step["status"] == "stopped" and "issue #683" in eval_step["reason"]

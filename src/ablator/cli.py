@@ -8719,6 +8719,19 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                                     + ", ".join(sorted(plan["not_restorable"]))})
             stopped = step
             break
+        # An eval that read an adapter is reproduced on that adapter only when the new run dir holds no artifact,
+        # because eval reads an artifact before the flag; otherwise it would measure other weights (PR #752 review
+        # round 5).
+        recorded_source = (reproduce_mod.last_event(original, "eval") or {}).get("weights_source") \
+            if step == "eval" else None
+        held = out_dir / "artifacts"
+        if recorded_source == "adapter" and held.is_dir() and any(held.iterdir()):
+            steps.append({**entry, "status": "stopped", "exit_code": 1,
+                          "reason": ("the recorded eval read its adapter, and this run dir holds an artifact, which "
+                                     "eval reads before the adapter, so the step would measure other weights "
+                                     "(issue #683)")})
+            stopped = step
+            break
         # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the
         # steps after it read its record, so the run stops there (issue #250, PR #317 review round 3).
         unreadable = reproduce_mod.rule_this_code_cannot_read(original, step)
