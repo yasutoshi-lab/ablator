@@ -47,3 +47,22 @@ def test_a_uniform_gain_is_the_plain_projection():
     uniform = edit_router(rows, None, "reflect", 3, 1.0, direction=r, layer=0, scale_record=_scale_record(3),
                           input_gain=torch.full((5,), 2.0), input_gain_read_from="the test")
     assert torch.allclose(plain["hook_rows"], uniform["hook_rows"], atol=1e-5)
+
+
+def test_a_zero_gain_coordinate_writes_no_huge_entry():
+    """PR #810 review round 1: a coordinate the router never reads is left as it was, and a half-precision router
+    reads finite logits."""
+    torch.manual_seed(2)
+    hidden = 6
+    rows = torch.randn(4, hidden).half()
+    gain = torch.rand(hidden) * 3 + 0.05
+    gain[2] = 0.0
+    r = torch.randn(hidden)
+    r /= r.norm()
+    arm = edit_router(rows, None, "reflect", 4, 1.0, direction=r, layer=0, scale_record=_scale_record(4),
+                      input_gain=gain, input_gain_read_from="the test")
+    edited = arm["hook_rows"]
+    assert torch.isfinite(edited).all()
+    assert torch.equal(edited[:, 2], rows[:, 2])
+    assert torch.isfinite(edited.float() @ (gain * torch.randn(hidden))).all()
+    assert arm["input_gain"]["coordinates_with_zero_gain"] == 1 and "zero_gain_read_as" in arm["input_gain"]

@@ -216,15 +216,31 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # orthogonal to r moves no logit. Read in the router's input space instead, the projection onto `g * r`
         # moved the logit of a residual orthogonal to r whenever the gain was not uniform.
         gain = None
+        put_back = None
+        singular = 0
         if input_gain is not None:
-            from .weights import safe_gain
+            from .weights import GAIN_FLOOR
 
             gain = input_gain.to(device=raw.device, dtype=torch.float32).reshape(-1)
+            # The router never reads an input coordinate whose gain is zero, so the row's entry there moves no
+            # logit and is left as it is: dividing by a floored gain would write a huge number there, which a half-
+            # precision router holds as infinity and turns into NaN logits (PR #810 review round 1).
+            observed = gain.abs() >= GAIN_FLOOR
+            singular = int((~observed).sum())
+            put_back = torch.where(observed, 1.0 / torch.where(observed, gain, torch.ones_like(gain)),
+                                   torch.zeros_like(gain))
         entry["input_gain"] = ({"read_from": input_gain_read_from, "applied": True,
                                 "read_as": "the rows take the residual-space projection through the gain of the "
                                            "norm the router reads through: the factor lands on the residual's "
                                            "component on the direction, and a residual orthogonal to it moves no "
-                                           "logit (issue #685)"}
+                                           "logit (issue #685)",
+                                # Coordinates the router cannot read: the residual's component on the direction
+                                # there is not seen, so a residual orthogonal to the direction that reaches them is
+                                # not held exactly (PR #810 review round 1).
+                                "coordinates_with_zero_gain": singular,
+                                **({"zero_gain_read_as": "the router reads no input on these coordinates, so the "
+                                                         "rows are left as they were there and the part of the "
+                                                         "direction on them is not read"} if singular else {})}
                                if input_gain is not None else
                                {"read_from": None, "applied": False,
                                 "read_as": input_gain_read_from or (
@@ -262,8 +278,7 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             else:
                 # The part of the row the residual's component on the span answers, put back through the gain
                 # (issue #685): `(row . (g * q)) (q / g)`, the router row's form of `W diag(g) R^T R diag(1/g)`.
-                divisor = safe_gain(gain)
-                inside = sum(float((gain * b) @ row) * (b / divisor) for b in basis)
+                inside = sum(float((gain * b) @ row) * (b * put_back) for b in basis)
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
