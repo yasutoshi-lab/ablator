@@ -2695,6 +2695,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
             manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
                                       reason=refusal, routing_statistics=statistics_base[attr])
             return 2
+    # The router arm picks the experts it writes on from the routing statistics, so a mode named without them picks
+    # nothing on any layer, and the run would save the projection alone while reading the router as written
+    # (issue #715).
+    if getattr(args, "router_mode", "none") != "none" and not getattr(args, "router_scale_record", None):
+        reason = (f"--router-mode {args.router_mode} picks the experts it writes on from the routing statistics, and "
+                  "the call names no --router-scale-record, so the arm would pick no expert on any layer "
+                  "(issue #715)")
+        print(f"REFUSED: {reason}")
+        manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
+                                  reason=reason, router_mode=args.router_mode, loaded_by_this_call=False)
+        return 2
 
     # A stage the call named that the extract estimated no row for is refused before the weights are read: the
     # taxonomy split otherwise ran as the plain edit with nothing said, and the disclaimer stage stopped only after
