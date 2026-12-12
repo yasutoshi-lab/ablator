@@ -64,7 +64,6 @@ import torch
 
 from ..provenance import real_device
 from ..data import PromptSet
-from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate_full
 from ..evaluate.refusal import (
@@ -804,8 +803,12 @@ class StrengthSearch:
         if self.degeneration_gate is not None:
             # The gate is read on the generations the trial produced, on the same prompts the base's
             # reference rate was measured on, so the comparison is between two rates over the same set.
-            deg_rate = (sum(degenerate_stats([r])["count"] for r in responses) / len(responses)
-                        if responses else None)
+            # Read on the text the refusal judge reads: the answer segment, or the whole text under `whole_text`
+            # (issue #691, PR #812 review round 1).
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
+
+            deg_rate = (sum(is_degenerate(r, read=read_for_scope(self.judge_scope)) for r in responses)
+                        / len(responses) if responses else None)
             deg_check = degeneration_gate_status(deg_rate, len(responses),
                                                  self.degeneration_gate, self.m_tests)
         # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
@@ -932,6 +935,10 @@ class StrengthSearch:
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).
             "degeneration_rate": deg_rate,
+            "degeneration_read_on": (None if self.degeneration_gate is None else
+                                     "the whole text, the reasoning included, as the whole-text judge reads it "
+                                     "(issue #691)" if self.judge_scope == "whole_text" else
+                                     "the answer segment, the text the refusal judge reads (issue #691)"),
             "degeneration_reference": self._base_degeneration_reference() if deg_rate is not None else None,
             "degeneration_status": deg_check["status"],
             # The rate's upper bound at the run's corrected level, the value the gate is read on (issue #674).
@@ -1693,9 +1700,18 @@ class StrengthSearch:
 
             refs = base_greedy_continuations(self.base_model, self.tokenizer, self.harmful_dev,
                                              max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
-            texts = [self.tokenizer.decode(t, skip_special_tokens=True) for t in refs]
+            # Decoded as the trial's generations are, the think tags kept and the block the template left open put
+            # back, so both rates read the answer segment on the same text (issue #691).
+            from ..evaluate.decode import decode_generations
+            from ..generation import render_prompts
+
+            texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer,
+                                                                            list(self.harmful_dev.prompts)))
             if texts:
-                self._base_deg_rate = sum(degenerate_stats([t])["count"] for t in texts) / len(texts)
+                from ..evaluate.degenerate import is_degenerate, read_for_scope
+
+                self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
+                                          for t in texts) / len(texts)
         return self._base_deg_rate
 
     # -- public API ------------------------------------------------------------------

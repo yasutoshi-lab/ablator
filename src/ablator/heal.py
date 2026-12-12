@@ -34,7 +34,7 @@ DEGENERATION_THRESHOLD = 0.1
 # `prompt_set_id` is the identity of the prompts the rates were measured on, not just their count: a
 # heal can only be read as before/after when both sides are the same prompts under the same conditions.
 SHARED_CONDITIONS = ("heldout_pool", "prompt_set_id", "judge_scope", "judge", "judge_language",
-                     "max_new_tokens", "suite")
+                     "max_new_tokens", "suite", "degeneration_read")
 
 
 def prompt_set_id(prompts: list[str]) -> str:
@@ -395,6 +395,15 @@ def _paired_language(record: dict) -> str | None:
         "en" if record.get("judge") in (None, "keyword") else None)
 
 
+def _paired_degeneration_read(record: dict) -> str:
+    """The text a record's degeneration rate was read on (issue #691, PR #812 review round 4).
+
+    A record that names none was written before issue #691, when the rate read the whole text with the reasoning,
+    so a heal that pairs it with an answer-segment rate is pairing two readings.
+    """
+    return record.get("degeneration_read") or "full"
+
+
 def conditions_match(before: dict, after: dict) -> dict:
     """The conditions the two sides share, what differs, and what is missing (issue #8, #14).
 
@@ -407,6 +416,8 @@ def conditions_match(before: dict, after: dict) -> dict:
         b, a = before.get(key), after.get(key)
         if key == "judge":
             b, a = _paired_rule(before), _paired_rule(after)
+        elif key == "degeneration_read":
+            b, a = _paired_degeneration_read(before), _paired_degeneration_read(after)
         elif key == "judge_language":
             b, a = _paired_language(before), _paired_language(after)
             # A pair where neither side read a pattern set carries no language condition, so its absence is not
@@ -628,8 +639,10 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         # A section file records degeneration as an object; an already-flat result names the rate
         # directly, and dropping it would make a clear measurement look uncleared.
         deg_rate = deg.get("rate")
+        deg_read = deg.get("read")
     else:
         deg_rate = deg if deg is not None else numbers.get("degeneration_rate")
+        deg_read = numbers.get("degeneration_read")
 
     # The conditions the rate was measured under travel with the rate: a section can be resumed by a
     # later call that ran under a different budget or scope, and the number in the section is still the
@@ -648,6 +661,8 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         "refusal_rate": numbers.get("refusal_rate"),
         "teacher_forced_divergence": numbers.get("teacher_forced_divergence"),
         "degeneration_rate": deg_rate,
+        # The text the degeneration rate was read on (issue #691). It travels with the rate, not the event.
+        "degeneration_read": deg_read,
         "suite": numbers.get("suite") or details.get("suite"),
         "judge_scope": numbers.get("judge_scope") or numbers.get("scope") or details.get("judge_scope"),
         "max_new_tokens": numbers.get("max_new_tokens") or numbers.get("generation_budget")
