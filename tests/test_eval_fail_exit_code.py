@@ -62,11 +62,16 @@ def test_a_passed_eval_and_a_failed_phase_keep_their_codes(tmp_path):
 
 
 def test_a_code_the_runner_already_uses_is_refused(tmp_path):
-    for value in ("0", "1", "2", "126", "abc", "-3", ""):
+    # A number past the shell's integer range is refused, not wrapped into the accepted range (PR #813 review
+    # round 2): 2**64 + 3 wraps to 3.
+    for value in ("0", "1", "2", "126", "abc", "-3", "", "000", "1000", "18446744073709551619"):
         proc = run_sh("--dry-run", MODEL, "--run-dir", records_dir(tmp_path), "--eval-fail-exit-code", value)
         assert proc.returncode == 2 and "--eval-fail-exit-code needs a number from 3 to 125" in proc.stderr, value
     proc = run_sh("--dry-run", MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path),
                   "--eval-fail-exit-code", "03")
+    assert proc.returncode == 0, proc.stderr
+    proc = run_sh("--dry-run", MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path),
+                  "--eval-fail-exit-code", "0000125")
     assert proc.returncode == 0, proc.stderr
 
 

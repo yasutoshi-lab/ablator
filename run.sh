@@ -164,6 +164,13 @@ if [ "$EVAL_FAIL_EXIT_CODE_GIVEN" = 1 ]; then
   case "$EVAL_FAIL_EXIT_CODE" in
     "" | *[!0-9]*) die "--eval-fail-exit-code needs a number from 3 to 125, got '${EVAL_FAIL_EXIT_CODE}'" ;;
   esac
+  # The leading zeros are taken off and the length is checked before the shell reads the digits as a number, so a
+  # number past its integer range does not wrap into the accepted range (PR #813 review round 2).
+  digits="$EVAL_FAIL_EXIT_CODE"
+  while [ "${digits#0}" != "$digits" ]; do digits="${digits#0}"; done
+  if [ "${#digits}" -gt 3 ]; then
+    die "--eval-fail-exit-code needs a number from 3 to 125 (0, 1 and 2 already mean a run, a failed phase and a wrong call), got '${EVAL_FAIL_EXIT_CODE}'"
+  fi
   if [ "$((10#$EVAL_FAIL_EXIT_CODE))" -lt 3 ] || [ "$((10#$EVAL_FAIL_EXIT_CODE))" -gt 125 ]; then
     die "--eval-fail-exit-code needs a number from 3 to 125 (0, 1 and 2 already mean a run, a failed phase and a wrong call), got '${EVAL_FAIL_EXIT_CODE}'"
   fi
