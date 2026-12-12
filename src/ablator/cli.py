@@ -491,6 +491,32 @@ def _artifact_producer(events: list[dict]) -> dict:
                  and (event.get("details") or {}).get("format") != "adapter"), None) or {}
 
 
+def heal_tokenizer_source(args: argparse.Namespace, manifest: dict,
+                          artifacts: Path) -> tuple[tuple[str, str | None], str | None]:
+    """Where heal reads the tokenizer the artifact's weights were written with, or why it cannot (issue #709).
+
+    A save writes the tokenizer beside the weights, so an artifact that holds one is read as it is. One that holds
+    none is read on the model and commit its producer recorded, as eval reads its base; a call that names another
+    model or another commit than that record would train with another tokenizer than the weights', so it is refused
+    (PR #782 review round 1).
+    """
+    if (artifacts / "tokenizer_config.json").is_file():
+        return (str(artifacts), None), None
+    record = _artifact_producer(manifest.get("events", [])) or manifest.get("edit", {})
+    recorded_model = record.get("model") or (manifest.get("provenance") or {}).get("source")
+    if recorded_model and recorded_model != args.model:
+        return (args.model, None), (f"the artifact was written from {recorded_model}, and the call names "
+                                    f"{args.model}; its tokenizer is not the artifact's (issue #709)")
+    pinned, revision = pinned_commit(record, manifest.get("provenance", {}), args.model, args.revision)
+    recorded = record.get("resolved_revision") if record.get("model") else (manifest.get("provenance") or {}).get(
+        "revision")
+    if args.revision is not None and recorded not in (None, "local") and pinned.get("resolved_revision") != recorded:
+        return (args.model, revision), (f"the artifact was written from commit {recorded}, and --revision "
+                                        f"{args.revision} names {pinned.get('resolved_revision')}; its tokenizer is "
+                                        "not the artifact's (issue #709)")
+    return (args.model, revision), None
+
+
 def device_index_of(device: str | None) -> int:
     """The card a trial's free-memory reading is read from (issue #125).
 
@@ -8138,11 +8164,13 @@ def cmd_heal(args: argparse.Namespace) -> int:
         # The artifact this call loaded is the model whose shard size the record can name (issue #154, PR #156
         # review round 2).
         heal_shard = largest_shard_file(artifacts)
-        # The tokenizer is read on the commit the edit was made from, as export reads its base, so a branch that moved
-        # after the edit does not hand the training another tokenizer than the artifact's (issue #709).
-        _, tokenizer_revision = pinned_commit(manifest.get("edit", {}), manifest.get("provenance", {}), args.model,
-                                              args.revision)
-        tokenizer = AutoTokenizer.from_pretrained(args.model, revision=tokenizer_revision)
+        tokenizer_source, tokenizer_refusal = heal_tokenizer_source(args, manifest, artifacts)
+        if tokenizer_refusal:
+            print(f"heal: {tokenizer_refusal}", file=sys.stderr)
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+                                      error=tokenizer_refusal, mixing=mixing, policy=policy, trained=False)
+            return 1
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_source[0], revision=tokenizer_source[1])
         ensure_pad_token(tokenizer)  # the training batches pad as every other step does (issue #185)
         # A training step's time is not the throughput the doubling search measures: it depends on the optimizer
         # and the adapter as much as on the batch shape, so the search's reading does not apply here. The run uses

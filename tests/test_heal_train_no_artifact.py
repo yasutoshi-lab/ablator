@@ -41,7 +41,7 @@ def test_a_run_with_no_artifact_is_refused_with_a_heal_event(tmp_path, monkeypat
     assert event["event"] == "heal" and event["status"] == "refused" and event["details"]["trained"] is False
 
 
-def test_the_tokenizer_is_read_on_the_commit_the_edit_was_made_from(tmp_path, monkeypatch):
+def test_the_tokenizer_is_read_on_the_commit_the_artifact_was_made_from(tmp_path, monkeypatch):
     import transformers
 
     run_dir = _run(tmp_path, monkeypatch, with_artifact=True)
@@ -57,3 +57,38 @@ def test_the_tokenizer_is_read_on_the_commit_the_edit_was_made_from(tmp_path, mo
     with pytest.raises(Stop):
         main(["heal", "--model", "test-model", "--run-dir", str(run_dir), "--train"])
     assert read_at == ["sha-edit"]
+
+
+def test_an_artifact_that_holds_a_tokenizer_is_read_as_it_is(tmp_path):
+    """PR #782 review round 1."""
+    import argparse
+
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    (artifacts / "tokenizer_config.json").write_text("{}")
+    args = argparse.Namespace(model="test-model", revision=None)
+    assert cli.heal_tokenizer_source(args, {"events": []}, artifacts) == ((str(artifacts), None), None)
+
+
+def test_a_call_on_another_commit_or_model_than_the_producer_is_refused(tmp_path, monkeypatch):
+    """PR #782 review round 1. The commit lookup is a stub, so no hub is asked."""
+    import argparse
+
+    from ablator import provenance
+
+    monkeypatch.setattr(provenance, "resolved_commit", lambda model, revision: revision)
+
+    manifest = {"events": [{"event": "export", "status": "ok",
+                            "details": {"model": "test-model", "resolved_revision": "sha-export"}}],
+                "edit": {"model": "test-model", "resolved_revision": "sha-edit"}}
+    artifacts = tmp_path / "artifacts"
+    artifacts.mkdir()
+    source, refusal = cli.heal_tokenizer_source(argparse.Namespace(model="test-model", revision=None), manifest,
+                                                artifacts)
+    assert source == ("test-model", "sha-export") and refusal is None
+    _, refusal = cli.heal_tokenizer_source(argparse.Namespace(model="other-model", revision=None), manifest,
+                                           artifacts)
+    assert refusal and "other-model" in refusal
+    _, refusal = cli.heal_tokenizer_source(argparse.Namespace(model="test-model", revision="sha-other"), manifest,
+                                           artifacts)
+    assert refusal and "sha-export" in refusal
