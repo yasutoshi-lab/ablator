@@ -22,8 +22,8 @@ NAME = "strata"
 PATCH_DIR = Path(__file__).parent / "patches"
 TARGETS = ("strata-q36",)
 STAMP = "ablator-strata.json"
-# The CPU expert pool on ggml's type traits: the Strata quant layer has no BF16 dot product (src/quant/types.cpp).
-CMAKE_FLAGS = ("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_OWN_CPU_QUANT=OFF")
+MARKER = ".ablator-strata"   # written before anything else: this directory is the plugin's
+CMAKE_FLAGS = ("-DCMAKE_BUILD_TYPE=Release", "-DSTRATA_ENABLE_CUDA=ON")
 # Raised when what a step does changes, so a build an older plugin made is made again.
 STEPS_VERSION = 1
 
@@ -98,15 +98,18 @@ def build(vendor_dir: Path, out: Path, *, archs: str | None = None, jobs: int | 
     if have == want and all(made.program(t).is_file() for t in TARGETS):
         echo(f"{out}: built from {commit[:12]} with these patches for sm_{archs}")
         return made
-    # A build made from anything else starts from a fresh clone; only a directory this plugin made is removed.
+    # A build made from anything else starts from a fresh clone. Only a directory this plugin made, the one holding
+    # its marker, is cleared: another directory that is not empty is refused, whatever it holds (review round 1).
     src = out / "src"
-    if out.exists():
-        if have is None and any(out.iterdir()) and not (src / ".git").exists():
+    if out.exists() and any(out.iterdir()):
+        if not (out / MARKER).is_file():
             raise RuntimeError(f"{out} holds files this plugin did not make; name another --out")
         (out / STAMP).unlink(missing_ok=True)
         for part in ("src", "build"):
             shutil.rmtree(out / part, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
+    (out / MARKER).write_text("made by ablator-strata build (issue #778); its src/ and build/ are cleared on a rebuild\n",
+                              encoding="utf-8")
     _run(run, ["git", "clone", "--quiet", "--shared", "--no-checkout", str((vendor_dir / NAME).resolve()), str(src)],
          echo)
     _run(run, ["git", "-C", str(src), "checkout", "--quiet", "--detach", commit], echo)

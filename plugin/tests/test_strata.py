@@ -42,7 +42,7 @@ def test_the_pin_is_cloned_patched_and_built_for_the_cards_named_and_a_second_ca
     assert seen[1][-1] == COMMIT
     assert seen[2][3] == "apply" and seen[2][-1] == str((pd / "0001.patch").resolve())
     configure = next(c for c in seen if c[:2] == ["cmake", "-S"])
-    assert "-DSTRATA_OWN_CPU_QUANT=OFF" in configure and "-DCMAKE_CUDA_ARCHITECTURES=86" in configure
+    assert "-DSTRATA_ENABLE_CUDA=ON" in configure and "-DCMAKE_CUDA_ARCHITECTURES=86" in configure
     assert made.describe() == {"engine": "strata", "commit": COMMIT, "patches": build_mod.patches_digest([pd / "0001.patch"]),
                                "gpu_archs": "86"}
     stamp = json.loads((out / build_mod.STAMP).read_text())
@@ -76,10 +76,14 @@ def test_no_card_to_build_for_and_a_directory_of_other_files_are_refused(tmp_pat
     other = tmp_path / "mine"
     other.mkdir()
     (other / "notes.txt").write_text("keep me")
+    # a checkout of the user's own where the build's clone would go is not read as an earlier build
+    (other / "src" / ".git").mkdir(parents=True)
+    (other / "src" / "work.c").write_text("keep me too")
     with pytest.raises(RuntimeError, match="did not make"):
         build_mod.build(tmp_path / "vendor", other, archs="86", patch_dir=pd, run=fake_run(other, []),
                         echo=lambda s: None)
     assert (other / "notes.txt").read_text() == "keep me"
+    assert (other / "src" / "work.c").read_text() == "keep me too"
 
 
 def test_a_failed_step_leaves_no_stamp(tmp_path, pinned):
