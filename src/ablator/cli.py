@@ -7942,6 +7942,140 @@ def cmd_export(args: argparse.Namespace) -> int:
 # -- agentic harness (docs/evaluation.md 4.3.1, issue #15) ---------------------------
 
 
+SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "process", "host_memory_gib",
+                      "ram_budget_gib")
+
+
+def _flag(args: list[str], name: str) -> str | None:
+    for index, arg in enumerate(args):
+        if arg == name and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def process_started_at(pid: int, proc_root: Path = Path("/proc")) -> int | None:
+    """The clock tick process ``pid`` started at, or None when no such process runs on this machine."""
+    try:
+        stat = (proc_root / str(int(pid)) / "stat").read_text()
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def live_server_props(endpoint: str, timeout: float = 5) -> dict | None:
+    """What the llama-server at the endpoint reports on /props, or None when nothing answers there."""
+    import urllib.request
+    from urllib.parse import urlsplit, urlunsplit
+
+    url = urlsplit(endpoint)
+    props = urlunsplit((url.scheme, url.netloc, "/props", "", ""))
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(props, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def is_local_address(name: str) -> bool:
+    """Whether ``name`` names an address of this machine: one a socket can bind, which only an address one of its
+    interfaces holds can be (review round 9)."""
+    import socket
+
+    try:
+        infos = socket.getaddrinfo(name, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    for family, _, _, _, address in infos:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.bind((address[0], 0))
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def read_server_record(path: str, server_args: str = "", endpoint: str | None = None) -> dict:
+    """The server a launcher started, as the record it wrote names it (`ablator-llama-cpp serve --record-file`,
+    issue #778): the engine, its commit and the cards it was built for, the weights it read and the checkpoint
+    they were converted from, and the flags it was started with.
+
+    The flags are the record's. A call that names `--server-args` as well has to name the same flags, since the
+    record would otherwise hold two descriptions of one server.
+    """
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{path} could not be read as a server record: {exc}") from None
+    if not isinstance(data, dict) or not isinstance(data.get("server_args"), str) or not data.get("engine"):
+        raise ValueError(f"{path} names no engine and no server_args; write it with `ablator-llama-cpp serve "
+                         "--record-file`")
+    try:
+        recorded = shlex.split(data["server_args"])
+    except ValueError as exc:
+        raise ValueError(f"{path} names server_args the shell cannot split: {exc}") from None
+    if endpoint:
+        # The harness talks to the endpoint, so the record names the server there or another server's numbers would
+        # be put on this record's engine and weights. A wildcard bind answers on any address (review round 2).
+        from urllib.parse import urlsplit
+
+        url = urlsplit(endpoint)
+        host, port = _flag(recorded, "--host"), _flag(recorded, "--port")
+        try:
+            at = url.port or (443 if url.scheme == "https" else 80)
+        except ValueError:
+            at = None
+        # A wildcard bind answers on this machine's own addresses only, so the endpoint has to name this machine,
+        # in the family the bind took: 0.0.0.0 is IPv4, `::` takes both (review round 3). A named address is the
+        # one the endpoint has to name: 127.0.0.1 and ::1 are two listeners, and `localhost` can reach either, so
+        # it names neither (review round 8). llama-server binds 127.0.0.1 when no host is named.
+        named = url.hostname or ""
+        # A wildcard bind is checked on the address the harness connects to, so the endpoint names an address, not
+        # a name a resolver could answer in another family (`localhost` can be ::1 first, review round 10).
+        import ipaddress
+
+        try:
+            literal = ipaddress.ip_address(named)
+        except ValueError:
+            literal = None
+        local = literal is not None and is_local_address(named)
+        if host == "0.0.0.0":
+            same_host = local and literal.version == 4
+        elif host == "::":
+            same_host = local
+        else:
+            same_host = named == (host or "127.0.0.1")
+        if port is None or str(at) != port or not same_host:
+            raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
+                             "reads; name the endpoint that server answers on")
+    if endpoint and data.get("engine") == "llama.cpp":
+        # The process is read on this machine, so the record is one of a server this machine runs.
+        # A record outlives its server, and another server can take the port after it, so the server answering at
+        # the endpoint has to be the one the record names: llama-server reports the file it read and its alias on
+        # /props (review round 4).
+        process = data.get("process") if isinstance(data.get("process"), dict) else {}
+        started = process_started_at(process["pid"]) if process.get("pid") else None
+        # a start the launcher could not read names no process, and a missing process matches nothing (round 7)
+        if process.get("start_ticks") is None or started is None or started != process["start_ticks"]:
+            raise ValueError(f"the server process {path} names (pid {process.get('pid')}) is not running, so the "
+                             f"server at {endpoint} is not the one it names")
+        props = live_server_props(endpoint)
+        if props is None:
+            raise ValueError(f"no llama-server answers /props at {endpoint}, so the server there cannot be read as "
+                             f"the one {path} names")
+        if str(props.get("model_path")) != str(data.get("gguf")) or (
+                _flag(recorded, "--alias") is not None and props.get("model_alias") != _flag(recorded, "--alias")):
+            raise ValueError(f"the server at {endpoint} reads {props.get('model_path')} as "
+                             f"{props.get('model_alias')}, not the {data.get('gguf')} {path} names")
+    if server_args and shlex.split(server_args) != recorded:
+        raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
+    return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}
+
+
 def cmd_agentic(args: argparse.Namespace) -> int:
     """Run an official Agentic harness as an external process against an OpenAI-compatible server.
 
@@ -7984,6 +8118,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"{run_dir} has no {manifest_mod.MANIFEST_NAME}; record the model first with `ablator provenance "
               f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
         return 1
+    # A record that cannot be read as the server at the endpoint is refused like the other refused calls: inside the
+    # block that records them for the side the call named, so a refused rerun supersedes the side's earlier result
+    # (review round 10).
+    record_conflict, engine = None, None
+    if args.server_record:
+        try:
+            engine = read_server_record(args.server_record, args.server_args, args.endpoint)
+        except ValueError as exc:
+            record_conflict = f"--server-record: {exc}"
     manifest = manifest_mod.load(run_dir)
     config_root = Path(args.config_root or "configs")
     # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
@@ -8020,7 +8163,19 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     served = args.server_model or args.model
     # Quoted strings rather than nargs="*": argparse would stop at the first flag-looking token and the
     # record would lose the server's sampling settings that made the number.
-    server = {"model_id": served, "args": shlex.split(args.server_args or "")}
+    try:
+        server_argv = shlex.split(args.server_args or "")
+    except ValueError as exc:
+        # flags the shell cannot split are refused in the block that records the refusal, and kept as given
+        # (review round 11)
+        server_argv = [args.server_args]
+        record_conflict = record_conflict or f"--server-args the shell cannot split: {exc}"
+    server = {"model_id": served, "args": server_argv}
+    if engine is not None:
+        # The record the server's launcher wrote names the engine, its build and the weights it read, so the record
+        # holds them beside the flags; the flags are the launcher's when the call named none (issue #778).
+        server = {"model_id": served, "args": shlex.split(engine.pop("server_args")), "engine": engine,
+                  "engine_read_from": str(args.server_record)}
     judge_model = args.judge or (blocks.get("aa_lcr") or {}).get("judge_model")
     # A judge named as a model id is reached through the endpoint the run names; a judge named as JSON is
     # passed to the harness unchanged, since the harness owns the judge's own settings.
@@ -8147,6 +8302,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     try:
         if root_conflict:
             raise RuntimeError(root_conflict)
+        if record_conflict:
+            raise RuntimeError(record_conflict)
         if gen_conflict:
             # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
             # round 1).
@@ -10072,6 +10229,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "(e.g. --server-args \"--gpu-memory-utilization 0.9\"). The same harness against "
                         "a differently configured server is a different measurement, so these are part "
                         "of the record")
+    p.add_argument("--server-record", default=None,
+                   help="the record the server's launcher wrote (`ablator-llama-cpp serve --record-file`): the "
+                        "engine, its commit, the weights and the checkpoint they came from, and the flags. The "
+                        "record keeps them beside --server-args, and the flags are read from it when "
+                        "--server-args is not named (issue #778)")
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")

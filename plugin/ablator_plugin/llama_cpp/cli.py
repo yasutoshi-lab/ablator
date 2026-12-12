@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 from pathlib import Path
@@ -30,6 +31,9 @@ def _ram_budget(args) -> int:
 def _gguf(args, engine) -> Path:
     if args.gguf:
         return Path(args.gguf)
+    if args.model and Path(args.model).is_dir():
+        # a local checkpoint (an edited artifact): named by its path and its content, so no revision is asked for
+        return convert_mod.convert_local(engine, Path(args.model), Path(args.out_dir))
     if not (args.model and args.revision):
         raise ValueError("name the weights by --gguf, or by --model and --revision to convert them first")
     return convert_mod.convert(engine, args.model, args.revision, Path(args.out_dir))
@@ -39,7 +43,8 @@ def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
     p.add_argument("--vendor-dir", default="vendor", help="where `ablator vendor` built llama.cpp")
     if weights:
         p.add_argument("--gguf", default=None, help="a GGUF to read (default: convert --model at --revision)")
-        p.add_argument("--model", default=None, help="Hugging Face repository to convert")
+        p.add_argument("--model", default=None,
+                       help="Hugging Face repository to convert, or a local checkpoint directory (an edited artifact)")
         p.add_argument("--revision", default=None, help="the full 40-character commit of --model")
         p.add_argument("--out-dir", default="outputs/gguf", help="where converted GGUFs are kept")
 
@@ -70,12 +75,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--log", default=None, help="server log (default: logs/llama-server-<port>.log)")
     p.add_argument("--no-ram-cap", action="store_true", help="start without the systemd scope that caps the RAM")
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
+    p.add_argument("--record-file", default=None,
+                   help="write the server's record here once it answers, for `ablator agentic --server-record`")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    record = Path(args.record_file) if getattr(args, "record_file", None) else None
     try:
+        # A record left by an earlier launch is kept until this launch writes its own: it may name a server that
+        # still runs, and one whose server stopped is refused by `ablator agentic`, which checks the recorded
+        # process is still the one running (review rounds 2 and 6).
         engine = locate(Path(args.vendor_dir))
         gguf = _gguf(args, engine)
         if args.cmd == "convert":
@@ -89,9 +100,22 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         alias = args.alias or args.model or gguf.stem
         log = Path(args.log or f"logs/llama-server-{args.port}.log")
-        proc, _ = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
-                                  ram_budget=budget, log=log, threads=args.threads, host=args.host, port=args.port,
-                                  unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
+        proc, plan = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
+                                     ram_budget=budget, log=log, threads=args.threads, host=args.host,
+                                     port=args.port,
+                                     unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
+        if record is not None:
+            try:
+                record.parent.mkdir(parents=True, exist_ok=True)
+                # one temporary file per launch, so two launches naming one record do not write into each other's
+                partial = record.with_name(f"{record.name}.{os.getpid()}.partial")
+                partial.write_text(json.dumps(plan.record(engine, gguf, proc), indent=2, sort_keys=True) + "\n",
+                                   encoding="utf-8")
+                partial.rename(record)
+            except OSError:
+                # A server whose record could not be written is not one a run can name, so it is not left running
+                serve_mod.stop(proc)
+                raise
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"ablator-llama-cpp: {exc}", file=sys.stderr)
         return 1

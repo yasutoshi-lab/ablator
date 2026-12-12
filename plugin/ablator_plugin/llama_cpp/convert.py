@@ -3,7 +3,8 @@
 The weights stay BF16: the comparison between a base model and its edit holds only when both are served at the
 precision they were measured at, so the conversion never quantizes. The file is named by the repository and the
 revision it came from, and a sidecar records both and the llama.cpp commit that converted it, so a GGUF is never
-read as another revision's.
+read as another revision's. A local directory (an edited artifact) is named by its path and by the digest of its
+files' content hashes, the ones a save records, so a GGUF of it is tied to the save that wrote it.
 """
 from __future__ import annotations
 
@@ -29,6 +30,24 @@ def sidecar(gguf: Path) -> Path:
     return gguf.with_suffix(".json")
 
 
+def fingerprint(gguf: Path) -> dict | None:
+    """The file as the filesystem names it: its size, its inode and the time it was last written. A file written or
+    replaced after its conversion has another, so the sidecar's source is not read for it (review round 12)."""
+    try:
+        st = Path(gguf).stat()
+    except OSError:
+        return None
+    return {"size": st.st_size, "inode": st.st_ino, "device": st.st_dev, "mtime_ns": st.st_mtime_ns}
+
+
+def verified_source(gguf: Path) -> dict | None:
+    """The sidecar's source when the file is still the one the conversion wrote, else None."""
+    made_from = read_source(gguf)
+    if not made_from or made_from.get("file") is None or made_from.get("file") != fingerprint(gguf):
+        return None
+    return made_from
+
+
 def read_source(gguf: Path) -> dict | None:
     """The repository, revision and converter a GGUF was made from, as its sidecar names them."""
     try:
@@ -44,7 +63,43 @@ def convert(engine: LlamaCpp, repo: str, revision: str, out_dir: Path, *, run: C
     if not FULL_REVISION.fullmatch(revision):
         raise ValueError(f"revision {revision!r}: a GGUF is named by the full 40-character commit it was converted "
                          "from, since a branch or a tag can come to name other weights")
-    out = gguf_path(out_dir, repo, revision)
+
+    def source() -> Path:
+        fetch = snapshot
+        if fetch is None:
+            from huggingface_hub import snapshot_download as fetch
+        return Path(fetch(repo_id=repo, revision=revision))
+
+    return _convert(engine, gguf_path(out_dir, repo, revision), repo, revision, source, run=run, echo=echo)
+
+
+def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Callable = subprocess.run,
+                  echo: Callable[[str], None] = print) -> Path:
+    """The BF16 GGUF of a local checkpoint directory, named by its path and the digest of its content."""
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    directory = Path(directory).resolve()
+    if not (directory / "config.json").is_file():
+        raise ValueError(f"{directory} holds no config.json, so it is not a checkpoint to convert")
+    digest = content_digest(artifact_hashes(directory))
+    # The path is part of the key: two directories with one name and one content are two checkpoints, each named
+    # by its own path in its sidecar (review round 3).
+    import hashlib
+
+    key = f"local--{directory.name}-{hashlib.sha256(str(directory).encode()).hexdigest()[:12]}"
+    out = Path(out_dir) / key / f"{digest.split(':', 1)[1][:16]}-BF16.gguf"
+
+    def unchanged(partial: Path) -> None:
+        # The directory is read while the conversion runs; a save that wrote it meanwhile leaves a file of mixed
+        # content under the digest read before, so the content is read again after it (review round 4).
+        if content_digest(artifact_hashes(directory)) != digest:
+            raise RuntimeError(f"{directory} changed while it was converted; convert it again once it is written")
+
+    return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo, check=unchanged)
+
+
+def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Callable[[], Path], *,
+             run: Callable, echo: Callable[[str], None], check: Callable[[Path], None] | None = None) -> Path:
     want = {"repo": repo, "revision": revision, "outtype": OUTTYPE, "converter": engine.describe()}
     out.parent.mkdir(parents=True, exist_ok=True)
     # One conversion per output at a time: a second caller waits on the lock, then reads the file the first one
@@ -53,23 +108,47 @@ def convert(engine: LlamaCpp, repo: str, revision: str, out_dir: Path, *, run: C
         fcntl.flock(lock, fcntl.LOCK_EX)
         if out.exists():
             have = read_source(out)
-            if have == want:
+            if have is not None and {k: v for k, v in have.items() if k != "file"} == want:
+                if "file" not in have:
+                    # A sidecar from before the file was named in it: the file is still read, but nothing ties it to
+                    # the sidecar's checkpoint, so a server reading it records no source (review rounds 13 and 14).
+                    echo(f"{out}: converted before its sidecar named the file, so its source is not verified; "
+                         "remove it and convert again for a server record that names the checkpoint")
+                    return out
+                elif have.get("file") != fingerprint(out):
+                    raise RuntimeError(f"{out} was written after its conversion; remove it to convert again")
+                if check is not None:
+                    check(out)  # the content read before the lock is still the content (review round 6)
                 echo(f"{out}: already converted")
                 return out
             raise RuntimeError(f"{out} exists but its sidecar names {have}, not {want}; remove it to convert again")
-        if snapshot is None:
-            from huggingface_hub import snapshot_download as snapshot
-        source = Path(snapshot(repo_id=repo, revision=revision))
+        src = source()
         partial = out.with_name(f"{out.name}.{os.getpid()}.partial")
         partial.unlink(missing_ok=True)
-        cmd = [str(engine.python), str(engine.root / "convert_hf_to_gguf.py"), str(source),
+        cmd = [str(engine.python), str(engine.root / "convert_hf_to_gguf.py"), str(src),
                "--outtype", OUTTYPE, "--outfile", str(partial)]
-        echo(f"converting {repo}@{revision[:12]} to {out}")
+        echo(f"converting {repo}@{revision[:19]} to {out}")
         res = run(cmd)
         if res.returncode != 0 or not partial.exists():
             partial.unlink(missing_ok=True)
-            raise RuntimeError(f"convert_hf_to_gguf.py exited {res.returncode} on {source}")
+            raise RuntimeError(f"convert_hf_to_gguf.py exited {res.returncode} on {src}")
+        if check is not None:
+            try:
+                check(partial)
+            except Exception:
+                partial.unlink(missing_ok=True)
+                raise
         # The sidecar is written before the file takes its name, so a GGUF under its final name always has one.
         sidecar(out).write_text(json.dumps(want, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         partial.rename(out)
+        # The sidecar then names the file it describes, so a file written or replaced after it is not read as the
+        # conversion (review round 12).
+        _name_file(out, want)
         return out
+
+
+def _name_file(out: Path, want: dict) -> None:
+    named = sidecar(out).with_name(sidecar(out).name + ".partial")
+    named.write_text(json.dumps({**want, "file": fingerprint(out)}, indent=2, sort_keys=True) + "\n",
+                     encoding="utf-8")
+    named.rename(sidecar(out))

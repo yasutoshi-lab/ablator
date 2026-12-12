@@ -36,12 +36,44 @@ class Plan:
     server_args: list[str]
     fit: fit_mod.Fit
     ram_budget: int
+    # The file's verified source as read before the server started, so the record names the file the server loaded
+    # and not one put in its place while it loaded (review round 15). Unset, it is read when the record is made.
+    loaded_source: dict | None = None
+    source_read: bool = False
 
-    def record(self, engine: LlamaCpp, gguf: Path) -> dict:
-        """What a run names the server by (`ablator agentic --server-args` takes ``server_args``)."""
-        return {**engine.describe(), "gguf": str(gguf), "server_args": shlex.join(self.server_args),
+    def record(self, engine: LlamaCpp, gguf: Path, proc=None) -> dict:
+        """What a run names the server by (`ablator agentic --server-record` reads it; ``source`` is the checkpoint
+        the GGUF's sidecar names it was converted from, or None for a GGUF converted elsewhere)."""
+        from .convert import verified_source
+
+        # only a file the conversion wrote, unchanged since, is read as converted from the sidecar's checkpoint
+        made_from = (self.loaded_source if self.source_read else verified_source(gguf)) or {}
+        source = ({key: made_from.get(key) for key in ("repo", "revision", "outtype", "converter")}
+                  if made_from else None)
+        # The process the server runs as, named by its pid and the clock tick it started at, so a run can tell this
+        # server from another that took the port after it (review round 5).
+        pid = getattr(proc, "pid", None)
+        return {**engine.describe(), "gguf": str(gguf), "source": source,
+                "process": {"pid": pid, "start_ticks": process_start(pid)} if pid else None,
+                "server_args": shlex.join(self.server_args),
                 "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
                 "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+
+
+def process_start(pid: int | None, proc_root: Path = Path("/proc")) -> int | None:
+    """The clock tick a process started at (field 22 of /proc/<pid>/stat), or None when it is not running."""
+    if not pid:
+        return None
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    # the command name is in parentheses and can hold spaces, so the fields are counted after its closing one
+    fields = stat[stat.rindex(")") + 2:].split()
+    try:
+        return int(fields[19])
+    except (IndexError, ValueError):
+        return None
 
 
 def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int) -> list[str]:
@@ -185,7 +217,14 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
             p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                      threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run)
             echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
+            from .convert import verified_source
+
+            p.loaded_source, p.source_read = verified_source(gguf), True
             proc = start(p, host=host, port=port, log=log, popen=popen, is_healthy=is_healthy, sleep=sleep)
+            if proc is not None and verified_source(gguf) != p.loaded_source:
+                # the file or its sidecar changed while the server loaded, so which one it read cannot be named
+                stop(proc)
+                raise RuntimeError(f"{gguf} or its sidecar changed while llama-server loaded it; start it again")
             if proc is not None:
                 echo("server: " + json.dumps(p.record(engine, gguf), sort_keys=True))
                 return proc, p

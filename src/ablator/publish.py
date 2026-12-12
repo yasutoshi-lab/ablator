@@ -801,27 +801,76 @@ def reported(record: dict, key: str) -> Any:
 
 
 def served_revision(details: dict) -> str | None:
-    """The commit the server was started at, as its recorded `--revision` flag names it."""
-    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    """The commit the server was started at, as its recorded `--revision` flag names it, or for a server that read a
+    converted file (a GGUF), the commit its launcher's record names that file was converted from (issue #778)."""
+    server = details.get("server") or {}
+    args = [str(arg) for arg in server.get("args") or []]
     for index, arg in enumerate(args):
         if arg == "--revision" and index + 1 < len(args):
             return args[index + 1]
         if arg.startswith("--revision="):
             return arg.split("=", 1)[1]
+    source = (server.get("engine") or {}).get("source") if isinstance(server.get("engine"), dict) else None
+    revision = source.get("revision") if isinstance(source, dict) else None
+    return str(revision) if revision else None
+
+
+# The flags that name the weights a server reads rather than how it reads them. `--revision` is checked against the
+# artifact's commit. The others name a file and an alias, which are left out only when the launcher's record names
+# the checkpoint the file came from and that is checked against the side's own model (issue #778, review round 1).
+REVISION_FLAGS = ("--revision",)
+WEIGHT_FLAGS = ("--revision", "-m", "--model", "--alias")
+
+
+def served_engine(details: dict) -> dict | None:
+    """The engine block the launcher's record wrote for this side's server, or None."""
+    engine = (details.get("server") or {}).get("engine")
+    return engine if isinstance(engine, dict) else None
+
+
+def saved_digest(manifest: dict) -> str | None:
+    """The content digest of the artifacts the last successful save or export recorded (issue #778)."""
+    from .artifacts import content_digest
+
+    for event in reversed(manifest.get("events") or []):
+        details = event.get("details") or {}
+        if (event.get("event") in ("save", "export") and event.get("status") == "ok"
+                and details.get("format") != "adapter"):
+            # the latest write is the artifact; one that recorded no hashes names no digest (review round 5)
+            return content_digest(details["hashes"]) if details.get("hashes") else None
     return None
 
 
+def served_checkpoint(details: dict) -> str | None:
+    """The checkpoint the launcher's record names the served file was converted from: a repository id, or a path."""
+    source = (served_engine(details) or {}).get("source")
+    repo = source.get("repo") if isinstance(source, dict) else None
+    return str(repo) if repo else None
+
+
 def server_settings(details: dict) -> list[str]:
-    """The server's flags apart from the commit it loaded, which only the base side names."""
-    args = [str(arg) for arg in (details.get("server") or {}).get("args") or []]
+    """The server's flags apart from the weights it loaded, which differ between the sides by design, and the
+    engine that read them when the launcher's record names it: the same flags on another engine, another build of
+    it, or weights converted to another type are another measurement (issue #778)."""
+    server = details.get("server") or {}
+    args = [str(arg) for arg in server.get("args") or []]
+    engine = served_engine(details)
+    dropped = WEIGHT_FLAGS if engine and served_checkpoint(details) else REVISION_FLAGS
     kept, skip = [], False
     for arg in args:
         if skip:
             skip = False
-        elif arg == "--revision":
+        elif arg in dropped:
             skip = True
-        elif not arg.startswith("--revision="):
+        elif not any(arg.startswith(flag + "=") for flag in dropped):
             kept.append(arg)
+    if engine:
+        source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
+        converter = source.get("converter") if isinstance(source.get("converter"), dict) else {}
+        # the build that converted the file is part of what the server read, as the build that serves it is
+        kept.append(f"engine={engine.get('engine')}@{engine.get('commit')}/{engine.get('gpu_archs')}, "
+                    f"outtype={source.get('outtype')}, "
+                    f"converter={converter.get('engine')}@{converter.get('commit')}/{converter.get('gpu_archs')}")
     return kept
 
 
@@ -870,13 +919,28 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The server loads the hub's default branch unless it is told a commit, and the branch can have moved
             # since the artifact was made; the base side has to name the artifact's commit (PR #556 review round 21).
             read_as[runner] = "the base side's server did not name the commit the artifact was made from"
+        elif served_engine(b_details) and served_checkpoint(b_details) != base:
+            # A server the launcher's record names read the file converted from that checkpoint, whatever alias it
+            # answered to, so the checkpoint is the base the side names or the side is not the base (issue #778).
+            read_as[runner] = "the base side's server read weights converted from another checkpoint"
         elif not (e_details.get("model_path") or e_details.get("model")) or \
                 Path(str(e_details.get("model_path") or e_details["model"])).resolve() != artifacts:
             read_as[runner] = "the edited side did not score the run's artifacts"
+        elif served_engine(e_details) and (not served_checkpoint(e_details)
+                                           or Path(served_checkpoint(e_details)).resolve() != artifacts):
+            read_as[runner] = "the edited side's server read weights converted from another checkpoint"
+        elif served_engine(e_details) and (saved_digest(manifest) is None
+                                           or served_revision(e_details) != saved_digest(manifest)):
+            # The file was converted from the artifacts directory as it was then; a save after it wrote other
+            # weights there, so the digest of the content the save recorded names the file (issue #778).
+            read_as[runner] = "the edited side's server read a conversion of other content than the save recorded"
         elif written is None or e_at < written:
             read_as[runner] = "the edited side came before the save or export that wrote the artifact"
         elif any((details.get("server") or {}).get("model_id") != details.get("model")
+                 and not (served_engine(details) and served_checkpoint(details))
                  for details in (b_details, e_details)):
+            # A server whose launcher's record names its checkpoint was checked against the side's model above, so
+            # the alias it answers to is a name only (review round 15).
             # The harness asks the server for the served model, so a side that served another name than the
             # model it names cannot be read as that model (PR #556 review round 19).
             read_as[runner] = "a side asked the server for another model than the one it names"

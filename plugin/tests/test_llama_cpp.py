@@ -204,7 +204,8 @@ def test_a_checkpoint_is_converted_once_to_bf16_and_named_by_its_revision(tmp_pa
     assert out == tmp_path / "gguf" / "org--model" / f"{REVISION}-BF16.gguf"
     assert seen[0][0] == str(e.python) and seen[0][seen[0].index("--outtype") + 1] == "bf16"
     side = json.loads(convert_mod.sidecar(out).read_text())
-    assert side == {"repo": "org/model", "revision": REVISION, "outtype": "bf16", "converter": e.describe()}
+    assert side == {"repo": "org/model", "revision": REVISION, "outtype": "bf16", "converter": e.describe(),
+                    "file": convert_mod.fingerprint(out)}
     assert not list(out.parent.glob("*.partial"))
 
     seen.clear()
@@ -353,3 +354,230 @@ def test_a_port_lock_another_user_left_read_only_can_still_be_taken(tmp_path):
     with serve_mod._port_lock(fresh):
         pass
     assert fresh.stat().st_mode & 0o004
+
+
+def test_the_record_names_the_checkpoint_the_gguf_was_converted_from(tmp_path):
+    g = tmp_path / "m.gguf"
+    g.write_text("gguf")
+    p = serve_mod.Plan(argv=["llama-server"], server_args=["-c", "8"], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1),
+                       ram_budget=fit_mod.GIB)
+    assert p.record(engine(tmp_path), g)["source"] is None
+    made = {"repo": "org/m", "revision": REVISION, "outtype": "bf16", "converter": {}}
+    convert_mod.sidecar(g).write_text(json.dumps({**made, "file": convert_mod.fingerprint(g)}))
+    rec = p.record(engine(tmp_path), g)
+    assert rec["source"] == made
+    assert rec["server_args"] == "-c 8"
+    # a sidecar that names no file, or a file written after the conversion, is not read as the source
+    convert_mod.sidecar(g).write_text(json.dumps(made))
+    assert p.record(engine(tmp_path), g)["source"] is None
+    convert_mod.sidecar(g).write_text(json.dumps({**made, "file": convert_mod.fingerprint(g)}))
+    g.write_text("other bytes")
+    assert p.record(engine(tmp_path), g)["source"] is None
+
+
+def test_a_server_whose_record_cannot_be_written_is_stopped(tmp_path, monkeypatch):
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    proc = Proc(exits=False)
+    stopped = []
+    monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", lambda *a, **kw: (proc, serve_mod.Plan(
+        argv=[], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1), ram_budget=fit_mod.GIB)))
+    monkeypatch.setattr(cli_mod.serve_mod, "stop", lambda p, grace=60: stopped.append(p))
+    real_write = Path.write_text
+
+    def full_disk(self, *a, **kw):
+        if self.name.endswith(".partial"):
+            raise OSError(28, "No space left on device")
+        return real_write(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "write_text", full_disk)
+    code = cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
+                         "--record-file", str(tmp_path / "record.json"), "--background"])
+    assert code == 1 and stopped == [proc]
+    assert not (tmp_path / "record.json").exists()
+
+
+def test_a_local_checkpoint_is_converted_and_named_by_its_content(tmp_path):
+    from ablator.artifacts import artifact_hashes, content_digest
+
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+    seen = []
+
+    def run(cmd):
+        seen.append(cmd)
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    out = convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
+    source = convert_mod.read_source(out)
+    assert source["repo"] == str(art.resolve())
+    assert source["revision"] == content_digest(artifact_hashes(art))
+    assert seen[0][2] == str(art.resolve())
+    # the same content is read again; other content is another file
+    assert convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None) == out
+    (art / "model.safetensors").write_text("other weights")
+    assert convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None) != out
+    # another directory of the same name and content is another file, named by its own path
+    twin = tmp_path / "run2" / "artifacts"
+    twin.mkdir(parents=True)
+    for f in art.iterdir():
+        (twin / f.name).write_bytes(f.read_bytes())
+    other = convert_mod.convert_local(engine(tmp_path), twin, tmp_path / "gguf", run=run, echo=lambda s: None)
+    assert other.parent != out.parent and convert_mod.read_source(other)["repo"] == str(twin.resolve())
+    with pytest.raises(ValueError, match="no config.json"):
+        convert_mod.convert_local(engine(tmp_path), tmp_path, tmp_path / "gguf", run=run)
+
+
+def test_a_failed_launch_keeps_the_record_of_the_server_already_running(tmp_path, monkeypatch):
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    live = tmp_path / "record.json"
+    live.write_text('{"engine": "llama.cpp", "server_args": "-c 8"}')
+    monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
+
+    def taken(*a, **kw):
+        raise RuntimeError("127.0.0.1:8000 is already taken")
+
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", taken)
+    assert cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
+                         "--record-file", str(live)]) == 1
+    assert live.read_text() == '{"engine": "llama.cpp", "server_args": "-c 8"}'
+
+
+def test_a_checkpoint_written_while_it_was_converted_is_not_named_by_the_digest_read_before(tmp_path):
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+
+    def run_while_a_save_writes(cmd):
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        (art / "model.safetensors").write_text("newer weights")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with pytest.raises(RuntimeError, match="changed while it was converted"):
+        convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run_while_a_save_writes,
+                                  echo=lambda s: None)
+    assert not [p for p in (tmp_path / "gguf").rglob("*.gguf*") if not p.name.endswith(".lock")]
+
+
+def test_the_record_names_the_server_process_by_its_pid_and_start(tmp_path):
+    import os
+
+    p = serve_mod.Plan(argv=[], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1), ram_budget=fit_mod.GIB)
+
+    class Running:
+        pid = os.getpid()
+
+    rec = p.record(engine(tmp_path), tmp_path / "m.gguf", Running())
+    assert rec["process"]["pid"] == os.getpid()
+    assert rec["process"]["start_ticks"] == serve_mod.process_start(os.getpid()) is not None
+    fake = tmp_path / "proc" / "7"
+    fake.mkdir(parents=True)
+    (fake / "stat").write_text("7 (llama server) S " + " ".join(str(i) for i in range(4, 22)) + " 123456 rest\n")
+    assert serve_mod.process_start(7, tmp_path / "proc") == 123456
+    assert serve_mod.process_start(8, tmp_path / "proc") is None
+
+
+def test_a_cached_conversion_is_not_returned_for_content_that_changed_since_the_digest(tmp_path, monkeypatch):
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+
+    def run(cmd):
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
+    # a save writes the directory between the digest and the lock: the cached file is not returned for it
+    from ablator import artifacts
+
+    real = artifacts.artifact_hashes
+    calls = []
+
+    def hashes_then_a_save(path):
+        calls.append(path)
+        if len(calls) == 2:
+            (art / "model.safetensors").write_text("newer weights")
+        return real(path)
+
+    monkeypatch.setattr(artifacts, "artifact_hashes", hashes_then_a_save)
+    with pytest.raises(RuntimeError, match="changed while it was converted"):
+        convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
+
+
+def test_a_converted_file_written_after_its_conversion_is_not_returned(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    out = convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen),
+                              snapshot=snap, echo=lambda s: None)
+    out.write_text("bytes from elsewhere")
+    with pytest.raises(RuntimeError, match="written after its conversion"):
+        convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen),
+                            snapshot=snap, echo=lambda s: None)
+
+
+def test_a_sidecar_from_before_the_file_was_named_is_read_but_not_verified(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    out = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                              echo=lambda s: None)
+    legacy = {k: v for k, v in json.loads(convert_mod.sidecar(out).read_text()).items() if k != "file"}
+    convert_mod.sidecar(out).write_text(json.dumps(legacy))
+    seen.clear()
+    assert convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                               echo=lambda s: None) == out
+    assert seen == []  # not converted again
+    # the file may have been written since that sidecar, so the sidecar's checkpoint is not read as its source
+    assert convert_mod.verified_source(out) is None
+    assert "file" not in json.loads(convert_mod.sidecar(out).read_text())
+
+
+def test_a_gguf_replaced_while_the_server_loads_is_not_recorded_and_the_server_is_stopped(tmp_path):
+    g = tmp_path / "m.gguf"
+    g.write_text("gguf")
+    made = {"repo": "org/m", "revision": REVISION, "outtype": "bf16", "converter": {}}
+    convert_mod.sidecar(g).write_text(json.dumps({**made, "file": convert_mod.fingerprint(g)}))
+    proc = Proc(exits=False)
+
+    def popen(argv, **kw):
+        # another conversion lands in the file's place while the server loads the first
+        g.write_text("other weights")
+        convert_mod.sidecar(g).write_text(json.dumps({**made, "revision": "b" * 40,
+                                                      "file": convert_mod.fingerprint(g)}))
+        return proc
+
+    with pytest.raises(RuntimeError, match="changed while llama-server loaded"):
+        serve_mod.serve(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=40 * fit_mod.GIB,
+                        log=tmp_path / "s.log", unit=None, run=fit_run("-c 8 -ngl 99\n"), popen=popen,
+                        is_healthy=lambda h, port: True, sleep=lambda s: None,
+                        is_free=lambda h, port: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert proc.signals == ["term"]
+
+
+def test_the_record_is_written_through_a_file_of_this_launch_alone(tmp_path, monkeypatch):
+    import os
+
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", lambda *a, **kw: (Proc(exits=False), serve_mod.Plan(
+        argv=[], server_args=["-c", "8"], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1), ram_budget=fit_mod.GIB)))
+    written = []
+    real_write = Path.write_text
+    monkeypatch.setattr(Path, "write_text", lambda self, *a, **kw: (written.append(self.name),
+                                                                     real_write(self, *a, **kw))[1])
+    # another launch's temporary file is left alone
+    other = tmp_path / "record.json.999999.partial"
+    other.write_text("another launch, still writing")
+    assert cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
+                         "--record-file", str(tmp_path / "record.json"), "--background"]) == 0
+    assert f"record.json.{os.getpid()}.partial" in written
+    assert other.read_text() == "another launch, still writing"
+    assert json.loads((tmp_path / "record.json").read_text())["server_args"] == "-c 8"

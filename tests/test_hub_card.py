@@ -826,3 +826,49 @@ def test_a_special_token_closing_tag_is_not_read_as_a_local_path():
                                       "eos_token": "/home/alice/tok", "bos_token": "</hf_abcdefghijklmnopqrst>",
                                       "unk_token": "</home/alice>"})
     assert "/home/alice" not in str(masked) and "</models>" not in str(masked) and "hf_abc" not in str(masked)
+
+
+def test_a_launched_server_is_read_by_the_checkpoint_its_record_names(tmp_path):
+    """issue #778: a server that read a converted file names the checkpoint by its launcher's record, so the file
+    path and the alias are not compared, and the checkpoint is checked against each side's model."""
+    def engine(repo):
+        return {"engine": "llama.cpp", "commit": "b" * 40, "gpu_archs": "86", "gguf": "/g/x.gguf",
+                "source": {"repo": repo, "revision": "f" * 40, "outtype": "bf16"}}
+
+    def case(name, base_repo, edited_repo, digest=None, alias=None):
+        root = tmp_path / name
+        root.mkdir(parents=True)
+        artifacts = str(root / "artifacts")
+        events = recorded("edit", "save", "eval", "capability") + [
+            agentic_side(root, "base", "test/fixture-base", 0.40),
+            agentic_side(root, "edited", artifacts, 0.35)]
+        events[-2]["details"]["server"] = {"model_id": alias or "test/fixture-base", "engine": engine(base_repo),
+                                           "args": ["-m", "/g/base.gguf", "--alias", "test/fixture-base", "-c", "8"]}
+        edited_engine = engine(artifacts if edited_repo is None else edited_repo)
+        for event in events:
+            if event.get("event") == "save":
+                event["details"].setdefault("hashes", {"model.safetensors": "1" * 64})
+        edited_engine["source"]["revision"] = (None if digest is False else
+                                               digest or publish.saved_digest({"events": events}))
+        if digest is False:
+            for event in events:
+                if event.get("event") == "save":
+                    event["details"].pop("hashes", None)
+        events[-1]["details"]["server"] = {"model_id": artifacts, "engine": edited_engine,
+                                           "args": ["-m", "/g/edited.gguf", "--alias", artifacts, "-c", "8"]}
+        result, _, _ = run(root, events=events)
+        return result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
+
+    assert case("matched", "test/fixture-base", None) == "shown"
+    # the alias a recorded server answers to is a name only: its checkpoint is what the side is checked by
+    assert case("served_under_an_alias", "test/fixture-base", None, alias="base-alias") == "shown"
+    assert case("base_from_another", "other/model", None) == \
+        "the base side's server read weights converted from another checkpoint"
+    assert case("edited_reads_the_base", "test/fixture-base", "test/fixture-base") == \
+        "the edited side's server read weights converted from another checkpoint"
+    # a conversion that names no content, against a save that recorded none, is not tied to the save
+    assert case("no_digest_either_side", "test/fixture-base", None, digest=False) == \
+        "the edited side's server read a conversion of other content than the save recorded"
+    # a conversion of the artifacts as they were before the save that wrote them now
+    assert case("converted_before_the_save", "test/fixture-base", None, digest="sha256:" + "0" * 64) == \
+        "the edited side's server read a conversion of other content than the save recorded"
