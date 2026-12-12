@@ -8725,7 +8725,8 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
         recorded_source = (reproduce_mod.last_event(original, "eval") or {}).get("weights_source") \
             if step == "eval" else None
         held = out_dir / "artifacts"
-        if recorded_source == "adapter" and held.is_dir() and any(held.iterdir()):
+        # Read on the condition eval selects the artifact by: the path existing (PR #752 review round 6).
+        if recorded_source == "adapter" and held.exists():
             steps.append({**entry, "status": "stopped", "exit_code": 1,
                           "reason": ("the recorded eval read its adapter, and this run dir holds an artifact, which "
                                      "eval reads before the adapter, so the step would measure other weights "
