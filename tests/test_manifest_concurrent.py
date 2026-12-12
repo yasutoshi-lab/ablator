@@ -276,3 +276,28 @@ def test_a_plain_dict_appending_an_event_the_record_already_holds_keeps_its_own(
     m.append_event(tmp_path, {"events": []}, "eval")
     m.append_event(tmp_path, {"events": []}, "eval")
     assert len(m.load(tmp_path)["events"]) == 2
+
+
+def test_a_read_waits_for_a_write_in_place_to_finish(tmp_path):
+    """A read takes the record's lock shared, so a record held by a writer is not read half written (PR #748 review
+    round 8)."""
+    import fcntl
+    import os
+    import threading
+
+    m.init_manifest(tmp_path, model="x", config="c")
+    target = tmp_path / m.MANIFEST_NAME
+    fd = os.open(target, os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    target.write_text("", encoding="utf-8")
+    read = []
+    reader = threading.Thread(target=lambda: read.append(m.load(tmp_path)))
+    reader.start()
+    reader.join(0.5)
+    assert read == []
+    m_text = "model: x\nevents: []\n"
+    target.write_text(m_text, encoding="utf-8")
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+    reader.join(10)
+    assert read and read[0]["model"] == "x"

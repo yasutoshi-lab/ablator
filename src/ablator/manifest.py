@@ -105,6 +105,15 @@ def _reading_of(manifest: dict[str, Any]) -> dict[str, Any] | None:
 def load(run_dir: Path) -> dict[str, Any]:
     path = run_dir / MANIFEST_NAME
     with open(path, encoding="utf-8") as f:
+        # A record written in place (a hard-linked record, or one whose access a rename cannot carry) is truncated
+        # and written under the writer's lock, so the read takes the same lock shared and does not read it half
+        # written (PR #748 review round 8). A system with no `flock` reads as before.
+        try:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
+        except (ImportError, OSError):
+            pass
         manifest = yaml.safe_load(f)
     if isinstance(manifest, dict):
         manifest = RunManifest(manifest)
