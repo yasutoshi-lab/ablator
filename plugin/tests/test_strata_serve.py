@@ -212,6 +212,18 @@ def test_the_tokenizer_defaults_to_the_checkpoint_the_gguf_was_converted_from(tm
     with pytest.raises(RuntimeError, match="--tokenizer-dir"):
         cli_mod.tokenizer_dir(args, gguf, download=download)
     assert cli_mod.tokenizer_dir(argparse.Namespace(tokenizer_dir="x"), gguf) == Path("x")
+    # a local checkpoint's sidecar names its folder and a content digest: the folder is read, nothing downloaded
+    monkeypatch.setattr("ablator_plugin.llama_cpp.convert.verified_source",
+                        lambda g: {"repo": str(tmp_path / "ckpt"), "revision": "sha256:" + "f" * 64})
+    called.clear()
+    assert cli_mod.tokenizer_dir(args, gguf, download=download) == tmp_path / "ckpt" and called == []
+
+
+def test_a_port_the_system_would_pick_is_refused():
+    # the record names the port it was started on, so the port has to be one the caller named
+    for port in ("0", "65536"):
+        with pytest.raises(SystemExit):
+            cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--port", port])
 
 
 def test_the_venv_and_tokenizer_are_made_under_a_lock_the_build_shares(made, hf, tmp_path, monkeypatch):

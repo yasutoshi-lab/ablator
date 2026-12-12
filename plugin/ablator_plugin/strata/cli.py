@@ -75,9 +75,19 @@ def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
     if not source or not source.get("repo") or not source.get("revision"):
         raise RuntimeError(f"{gguf} has no sidecar naming the checkpoint it was converted from; name the "
                            "checkpoint's tokenizer folder with --tokenizer-dir")
+    if Path(source["repo"]).is_absolute():
+        # a local checkpoint (`ablator-llama-cpp convert --model <dir>`): the sidecar names its folder, not a Hub repo
+        return Path(source["repo"])
     if download is None:
         from huggingface_hub import snapshot_download as download
     return Path(download(source["repo"], revision=source["revision"], allow_patterns=list(TOKENIZER_FILES)))
+
+
+def _port(text: str) -> int:
+    value = int(text)
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError("must be a port from 1 to 65535")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -113,7 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--ctx", type=_positive, default=8192, help="context per request (default 8192)")
     s.add_argument("--parallel", type=_positive, default=1, help="requests decoded together (default 1)")
     s.add_argument("--host", default="127.0.0.1")
-    s.add_argument("--port", type=int, default=8000)
+    # a port the system picks (0) would be another than the one the record names
+    s.add_argument("--port", type=_port, default=8000)
     s.add_argument("--log", default=None, help="server log (default: logs/strata-server-<port>.log)")
     cap = s.add_mutually_exclusive_group()
     cap.add_argument("--ram-gib", type=float, default=48.0, help="RAM the server may take (default 48)")
