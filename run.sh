@@ -535,22 +535,23 @@ PY
 )
 }
 
-if [ "${SELECTED[0]}" != provenance ]; then
-  for i in "${!SELECTED[@]}"; do
-    phase="${SELECTED[$i]}"
-    needs="${REQUIRES[$phase]}"
-    [ -z "$needs" ] && continue
-    # A phase that runs earlier in this same run writes that record, so it is not a record the run has to find.
-    earlier=0
-    for j in $(seq 0 $((i - 1))); do
-      if [ "${PRODUCES[${SELECTED[$j]}]}" = "$needs" ]; then earlier=1; break; fi
-    done
-    if [ "$earlier" = 1 ]; then continue; fi
-    if ! record_present "$needs"; then
-      die "${phase} needs the record of ${needs}, and ${RUN_DIR} has none. Name the run that measured it with --run-dir."
-    fi
+# Every phase's record is checked whatever phase the call starts at: a call that starts at provenance and skips
+# the phases between runs the later ones on records nothing wrote (issue #704). A phase that runs earlier in
+# this call writes the record, which the loop reads as present.
+for i in "${!SELECTED[@]}"; do
+  phase="${SELECTED[$i]}"
+  needs="${REQUIRES[$phase]}"
+  [ -z "$needs" ] && continue
+  # A phase that runs earlier in this same run writes that record, so it is not a record the run has to find.
+  earlier=0
+  for j in $(seq 0 $((i - 1))); do
+    if [ "${PRODUCES[${SELECTED[$j]}]}" = "$needs" ]; then earlier=1; break; fi
   done
-fi
+  if [ "$earlier" = 1 ]; then continue; fi
+  if ! record_present "$needs"; then
+    die "${phase} needs the record of ${needs}, and ${RUN_DIR} has none. Name the run that measured it with --run-dir."
+  fi
+done
 # A second run on the same model and the same day writes into the same RUN (issue #20).
 if [ "${SELECTED[0]}" = provenance ] && record_present provenance; then
   die "${RUN_DIR} already has the provenance record, so this run would write over it. Give it another name with --run-dir."
