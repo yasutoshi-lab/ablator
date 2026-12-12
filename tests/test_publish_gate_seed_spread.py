@@ -140,3 +140,6 @@ def test_each_over_refusal_seed_is_read_on_its_own_shape(tmp_path):
     write(2, {"rate": 0.9, "refusal_rate": None, "n": 400})
     pool = report.seed_pool(tmp_path / "sweep-seed0", "overrefusal", "rate", report.EVALUATED_SIDE)
     assert sorted(pool["values"]) == [0.02, 0.03]
+    write(3, {"overrefusal_rate": 0.05, "refusal_rate": 0.9, "n": 400})
+    pool = report.seed_pool(tmp_path / "sweep-seed0", "overrefusal", "rate", report.EVALUATED_SIDE)
+    assert sorted(pool["values"]) == [0.02, 0.03, 0.05]

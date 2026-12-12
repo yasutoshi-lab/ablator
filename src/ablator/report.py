@@ -147,10 +147,11 @@ def _seed_read(run_dir: Path, key: str, metric_key: str, arm: str | None = None)
     side = side if isinstance(side, dict) else {}
     manifest = load_manifest(run_dir) if (run_dir / MANIFEST_NAME).exists() else {}
     if arm == EVALUATED_SIDE and key in EDITED_READING_KEY:
-        # The gate reads each over-refusal record on its own shape: its `refusal_rate` when it names one, a null
-        # there included, and the older `rate` otherwise, whichever key this run's record stored (PR #768 review
-        # round 8).
-        value = side.get("refusal_rate") if "refusal_rate" in side else side.get("rate")
+        # The gate reads each over-refusal record on its own shape, in the gate's order: the criterion's own
+        # `overrefusal_rate`, then the side's `refusal_rate` (a null there included), and the older `rate` last,
+        # whichever key this run's record stored (PR #768 review rounds 8 and 9).
+        field = next((k for k in ("overrefusal_rate", "refusal_rate", "rate") if k in side), None)
+        value = side.get(field) if field else None
     else:
         value = side.get(metric_key)
     if value is None and edited_side and key in EDITED_READING_KEY and side and arm != EVALUATED_SIDE:
