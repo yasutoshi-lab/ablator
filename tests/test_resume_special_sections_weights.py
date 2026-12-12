@@ -86,3 +86,31 @@ def test_the_clamp_conditions_name_the_base_and_not_the_edit(tmp_path):
                                        base={**base, "resolved_revision": "beef"}, judges=(None, None))
     assert cli._resume_conditions_disagree({"resume_conditions": conditions["clamp"]}, moved["clamp"]) == [
         "base_commit"]
+
+
+def test_a_clamp_record_without_conditions_is_read_again(tiny_model_and_tokenizer, tmp_path):
+    """The clamp record is read back again where the three sets are known, so the check has to hold there too: a
+    record without conditions was reused there and stamped with this call's (PR #736 review round 1)."""
+    model_dir = str(tiny_model_and_tokenizer)
+    run_dir = tmp_path / "run"
+    common = ["--model", model_dir, "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", "--b1-empty", "unfiltered", *common, "--n-contrast", "8", "--seed", "0", "--layer",
+                     "1", "--heldout-pool", "pool_seed40_en", "--no-probe-budget"]) == 0
+    assert cli.main(["edit", *common, "--n-harmless-kl", "8", "--max-new-tokens", "8", "--overrefusal-gate", "20",
+                     "--iterations", "2", "--target-miss", "save"]) == 0
+    flags = ["eval", *common, "--suite", "smoke", "--max-new-tokens", "8", "--n-harmless", "4", "--paired-n", "0",
+             "--clamp-percentile", "0.9"]
+    assert cli.main(flags) == 0
+    path = run_dir / "eval" / "clamp.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert "edited_side" not in record["resume_conditions"] and "base_commit" in record["resume_conditions"]
+
+    assert cli.main([*flags, "--resume"]) == 0
+    assert "clamp" in _last_eval(run_dir)["resumed_sections"]
+
+    record.pop("resume_conditions")
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert cli.main([*flags, "--resume"]) == 0
+    assert "clamp" not in _last_eval(run_dir)["resumed_sections"]
+    assert "resume_conditions" in json.loads(path.read_text(encoding="utf-8"))

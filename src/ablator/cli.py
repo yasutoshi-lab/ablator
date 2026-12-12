@@ -6138,6 +6138,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
             disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
                                               {name: prompt_set_id(items) for name, items in sets.items()},
                                               args.max_new_tokens, intervention, languages=clamp_languages)
+            # The base the hook read is checked here as well as where the section loop looked at the file: a record
+            # read on another base, or one that names no conditions, would otherwise be reused here and stamped with
+            # this call's conditions below (issue #672, PR #736 review round 1).
+            disagreed = [*disagreed, *_resume_conditions_disagree(stored, resume_conditions("clamp"))]
             if stored.get("status") != "unmeasured" and not disagreed:
                 # A record written before issue #481 ran the same firing; the reading of what it never changes is
                 # put on it here, so the reused record names it as a new one does (PR #526 review round 1).
