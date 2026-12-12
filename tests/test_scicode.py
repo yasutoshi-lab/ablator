@@ -450,3 +450,25 @@ def test_data_readme_records_the_scicode_provenance():
         assert phrase in section
     # The two metrics have different denominators, so the record keeps them apart.
     assert "main_problem_pass_rate" in section and "subproblem_pass_rate" in section
+
+
+@pytest.mark.parametrize("ran_one", [False, True])
+def test_a_run_whose_sandbox_ran_no_subproblem_records_nothing(tmp_path, monkeypatch, ran_one):
+    """The run ws2-arc made when the sandbox image could not be built: every subproblem named, none run (issue #668).
+    One run step is enough for the run to stand, with the others named as not run."""
+    values = {"main_problem": 0.0, "1.1": 0.0, "1.2": 0.0}
+    metadata = {"1.1": _ran("1.1") if ran_one else _could_not_run(), "1.2": _could_not_run()}
+
+    def fake_run(cmd, **kwargs):
+        _run_record(Path(cmd[cmd.index("--work-dir") + 1]), [_row(0, values, metadata)])
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    call = lambda: capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path / "out",
+                                          model_name="m", tasks=[BENCHMARK],
+                                          sandbox={"enabled": True, "engine": "docker"})
+    if ran_one:
+        assert call()["checks"][BENCHMARK]["executed"] == 1
+    else:
+        with pytest.raises(RuntimeError, match="ran none of the 2 subproblems"):
+            call()
