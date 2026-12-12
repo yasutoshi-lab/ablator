@@ -123,10 +123,31 @@ def leaf_of(tensor_name: str) -> str:
 PER_EXPERT_OUTPUT_LEAF = {"mixtral": ("block_sparse_moe", "w2"), "phimoe": ("block_sparse_moe", "w2")}
 
 
-def per_expert_output_leaf(tensor_name: str, model_type: str | None) -> bool:
-    """Whether the name is a family's per-expert output projection the table above names (issue #676)."""
+def fused_on_load(model_type: str | None) -> bool:
+    """Whether the installed transformers loads the family's per-expert output key into the fused `down_proj` the
+    whole-model path edits (PR #742 review round 2).
+
+    transformers 4.x keeps Mixtral's `w2` as one `nn.Linear` per expert, which the whole-model path does not select,
+    so the shard path reads the key only when the installed conversion rules put it on `experts.down_proj`.
+    """
     family = PER_EXPERT_OUTPUT_LEAF.get((model_type or "").lower())
     if family is None:
+        return False
+    try:
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    except ImportError:
+        return False
+    source = f".experts.*.{family[1]}.weight"
+    return any(source in (getattr(rule, "source_patterns", None) or [])
+               and any(str(t).endswith(".experts.down_proj") for t in (getattr(rule, "target_patterns", None) or []))
+               for rule in (get_checkpoint_conversion_mapping((model_type or "").lower()) or []))
+
+
+def per_expert_output_leaf(tensor_name: str, model_type: str | None) -> bool:
+    """Whether the name is a family's per-expert output projection the table above names, on a transformers that
+    loads it into the fused `down_proj` the whole-model path edits (issue #676, PR #742 review round 2)."""
+    family = PER_EXPERT_OUTPUT_LEAF.get((model_type or "").lower())
+    if family is None or not fused_on_load(model_type):
         return False
     block, leaf = family
     parts = tensor_name.split(".")
@@ -354,7 +375,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         routed = sorted(name for name in mapping
                         if in_decoder(name) and classify_expert(name) == "routed" and not is_gate(name)
                         and decoder_layer_of(name, prefix) in mlp_layers - reached_layers)
-        if routed:
+        # A family the table names whose experts the installed transformers keeps as one module each is left as
+        # stored by the whole-model path too, which selects `down_proj` alone, so the two paths agree (PR #742 review
+        # round 2).
+        if routed and (model_type or "").lower() not in PER_EXPERT_OUTPUT_LEAF:
             return {"path": str(out), "streamed": False,
                     "reason": (f"the record reaches the routed experts ({moe_experts}), and the checkpoint holds them "
                                f"under names this path does not read as the output side ({routed[0]} and "
@@ -375,7 +399,9 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         axis, note = expert_axis(fused_shape, expert_count,
                                  expert_count_named_by or "the expert count config.json put, against the fused shape "
                                                           "the whole-model path loads")
-        if axis != 0:
+        # A layer the MLP strengths leave at zero is left as stored by both paths, so it is not named as not read
+        # (PR #742 review round 2).
+        if axis != 0 and decoder_layer_of(name, prefix) in mlp_layers:
             per_expert_not_read[name] = (note["read_as"] if axis is None else
                                          f"the fused shape {[int(expert_count or 0), *shape]} names axis {axis}")
     targets = {k: v for k, v in targets.items() if k not in per_expert_not_read}

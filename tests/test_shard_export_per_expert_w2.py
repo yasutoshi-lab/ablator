@@ -166,3 +166,27 @@ def test_the_refusal_reads_only_the_layers_the_mlp_strengths_reach(tmp_path):
     rec = export_by_shard(art, tmp_path / "out2", _direction(), {0: 1.0, 1: 1.0}, {0: 1.0, 1: 0.0}, "none",
                           "someothermoe", moe_experts="all", layer_count=2, expert_count=2)
     assert rec["streamed"] is False and "issue #676" in rec["reason"]
+
+
+def test_a_transformers_that_keeps_w2_per_expert_leaves_it_as_the_whole_model_path_does(tmp_path, monkeypatch):
+    """transformers 4.x keeps Mixtral's `w2` as one module per expert, which the whole-model path does not select. The
+    shard path then leaves the key as stored too, and does not refuse the family it names (PR #742 review round 2)."""
+    import transformers.conversion_mapping as cm
+
+    monkeypatch.setattr(cm, "get_checkpoint_conversion_mapping", lambda model_type: None)
+    art, before = _checkpoint(tmp_path, "mixtral", _mixtral_experts())
+    rec = export_by_shard(art, tmp_path / "out", _direction(), {0: 1.0}, {0: 1.0}, "none", "mixtral",
+                          moe_experts="all", layer_count=1, expert_count=2)
+    assert rec["streamed"] is True, rec
+    after = load_file(str(tmp_path / "out" / "model.safetensors"))
+    w2 = "model.layers.0.block_sparse_moe.experts.0.w2.weight"
+    assert torch.equal(after[w2], before[w2]) and w2 not in rec["tensors_the_edit_lands_on"]
+
+
+def test_an_axis_the_shape_cannot_name_on_a_zero_strength_layer_is_not_named_as_not_read(tmp_path):
+    """Both paths leave a layer the MLP strengths put at zero as stored, so an ambiguous fused axis there does not
+    read as a target the export missed (PR #742 review round 2)."""
+    art, _ = _checkpoint(tmp_path, "mixtral", _mixtral_experts())
+    rec = export_by_shard(art, tmp_path / "out", _direction(), {0: 1.0}, {0: 0.0}, "none", "mixtral",
+                          moe_experts="all", layer_count=1, expert_count=16)
+    assert rec["streamed"] is True and rec["fused_tensors_not_read"] == {}
