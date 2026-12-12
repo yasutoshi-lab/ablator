@@ -1,7 +1,7 @@
 """Whether a gap between two candidates is a decision is read on both rates and both counts (issue #687). Run on the
 CPU, no model."""
 
-from test_scorer_objective import make_search, trial
+from tests.test_scorer_objective import make_search, trial
 
 
 def _decide(best, runner_up, m_tests=65):

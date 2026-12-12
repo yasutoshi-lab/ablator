@@ -6,7 +6,7 @@ from torch import nn
 
 from ablator.edit.transplant import apply_transplant, classify_experts
 
-from test_expert_transplant import model_with_experts
+from tests.test_expert_transplant import model_with_experts
 
 
 def test_the_gain_reorders_the_experts_the_static_reading_picks():

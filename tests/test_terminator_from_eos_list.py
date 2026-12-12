@@ -58,7 +58,7 @@ def test_heal_does_not_train_on_an_end_the_template_does_not_settle(tmp_path, mo
 
     from ablator import cli, heal
     from ablator import manifest as manifest_mod
-    from test_heal_train_no_artifact import _run
+    from tests.test_heal_train_no_artifact import _run
 
     run_dir = _run(tmp_path, monkeypatch, with_artifact=True)
     monkeypatch.setattr(cli, "load_artifact_model", lambda path, **k: (_model([1, 106]), k.get("max_memory")))

@@ -12,7 +12,7 @@ from torch import nn
 
 from ablator.edit.weights import apply_edit, find_edit_modules
 
-from test_bias_projection import Layer, Stub, _tiny_gpt_oss
+from tests.test_bias_projection import Layer, Stub, _tiny_gpt_oss
 
 
 def _stack(hidden):

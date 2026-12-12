@@ -4,7 +4,7 @@ import json
 
 import torch
 from safetensors.torch import save_file
-from test_publish_gate import FakeApi, handed, hub_for, manifest, write_manifest
+from tests.test_publish_gate import FakeApi, handed, hub_for, manifest, write_manifest
 
 from ablator import publish
 from ablator.shard_export import export_by_shard

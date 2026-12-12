@@ -109,7 +109,7 @@ def test_routing_reads_the_runs_commit_and_writes_it_into_the_artifact(tmp_path,
     has a commit to compare with (issue #680)."""
     from typing import ClassVar
 
-    from test_routing_statistics import FakeModel, FakeTokenizer
+    from tests.test_routing_statistics import FakeModel, FakeTokenizer
 
     run_dir = tmp_path / "run"
     manifest = manifest_mod.init_manifest(run_dir, model="org/B", config="routing", seed=0)

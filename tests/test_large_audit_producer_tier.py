@@ -3,7 +3,7 @@ large (issue #728). CPU only, on a manifest the test writes."""
 
 from ablator import publish
 
-from test_large_audit_edit import _edit, _eval, _run
+from tests.test_large_audit_edit import _edit, _eval, _run
 
 
 def test_a_section_a_smoke_call_rewrote_is_not_read_as_large(tmp_path):

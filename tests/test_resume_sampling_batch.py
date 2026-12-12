@@ -6,7 +6,7 @@ import json
 
 from ablator import cli
 
-from test_resume_special_sections_weights import _last_eval, _run
+from tests.test_resume_special_sections_weights import _last_eval, _run
 
 
 def _record_batch(run_dir, size):

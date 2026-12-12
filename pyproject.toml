@@ -57,3 +57,6 @@ addopts = "-n 4"
 # checkout that keeps other repositories in untracked directories would otherwise collect their tests, and their
 # `tests` package could shadow this one (issue #602).
 testpaths = ["tests", "plugin/tests"]
+# The repo root is on the path in every process, so a test that reads a helper of another test as `tests.<module>`
+# finds it whether it runs alone, in the whole suite or on any xdist worker (issue #739).
+pythonpath = ["."]
