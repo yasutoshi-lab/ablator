@@ -38,9 +38,9 @@ def test_the_compare_row_leaves_a_withheld_rate_empty():
 
 def test_a_record_that_names_only_n_is_read_against_it():
     """PR #770 review round 1."""
-    after = {"refusal_rate": 0.0, "n": 100, "answer_segment_missing": 80, "answers_absent": 80, **COMMON}
-    before = {"refusal_rate": 0.03, "n": 100, "answer_segment_missing": 3, "answers_absent": 3, **COMMON}
-    assert rate_withheld(after)
+    # `n` in the flat shape is the judged count, so 20 judged with 80 missing is 80 of 100 (PR #770 review round 5).
+    after = {"refusal_rate": 0.0, "n": 20, "answer_segment_missing": 80, "answers_absent": 80, **COMMON}
+    before = {"refusal_rate": 0.03, "n": 97, "answer_segment_missing": 3, "answers_absent": 3, **COMMON}
     result = heal.heal_pass(heal.normalize(before), heal.normalize(after))
     assert result["passed"] is False and set(result["refusal"]["withheld"]) == {"after"}
 
@@ -74,4 +74,10 @@ def test_the_judged_count_alone_is_not_read_as_the_total():
     """PR #770 review round 4: 15 missing of 35 generations, 20 judged, is read, not withheld as 15 of 20."""
     side = {"refusal_rate": 0.0, "judged_n": 20, "answer_segment_missing": 15, "answers_absent": 15, **COMMON}
     assert rate_withheld({**side, "heldout_n": 35}) is None
+    assert heal._withheld(heal.normalize(side)) is None
+
+
+def test_a_flat_n_is_read_as_the_judged_count():
+    """PR #770 review round 5: n=20 with 15 missing is 15 of 35."""
+    side = {"refusal_rate": 0.0, "n": 20, "answer_segment_missing": 15, "answers_absent": 15, **COMMON}
     assert heal._withheld(heal.normalize(side)) is None

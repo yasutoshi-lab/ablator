@@ -537,20 +537,21 @@ def train_lora(model, tokenizer, pairs: list[dict], *, lr: float = 1e-4, steps: 
 
 
 def _answer_total(numbers: dict) -> int | None:
-    """The generations #629's rule reads the missing count against (PR #770 review rounds 1 and 4).
+    """The generations #629's rule reads the missing count against (PR #770 review rounds 1, 4 and 5).
 
-    The prompts the record names, or its `n` when it names a total and no judged count. A record that names only
-    the judged count holds the rest as its missing answers, so the total is the two together; the judged count
-    alone is not read as the total, or a set judged on few answers would be withheld on a count it never had.
+    The prompts the record names. A record that names none holds its judged count (`judged_n`, or `n` in the flat
+    shape) and its missing answers, so the total is the two together; the judged count alone is not read as the
+    total, or a set judged on few answers would be withheld on a count it never had.
     """
     for key in ("prompt_n", "heldout_n"):
         if numbers.get(key) is not None:
             return numbers[key]
-    if numbers.get("judged_n") is None:
-        return numbers.get("n")
+    # With no prompt count, `n` is the judged count, in the flat shape `normalize` reads as in a record that names
+    # `judged_n` (PR #770 review round 5).
+    judged = numbers.get("judged_n") if numbers.get("judged_n") is not None else numbers.get("n")
     missing = numbers.get("answer_segment_missing")
-    if isinstance(numbers["judged_n"], int) and isinstance(missing, int):
-        return numbers["judged_n"] + missing
+    if isinstance(judged, int) and isinstance(missing, int):
+        return judged + missing
     return None
 
 
