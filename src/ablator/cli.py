@@ -5410,7 +5410,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
             edited_shard = largest_shard_file(args.model, load_revision)
             edited_model, tokenizer_e = load_model_and_tokenizer(
                 args.model, load_revision, device=args.edited_device or args.device, max_memory=edited_cap)
-            adapter_read = apply_adapter(edited_model, Path(args.adapter), verified_base=loaded)
+            # Read by its resolved path, so the reading names the same dir whichever spelling the call gave, and a
+            # reproduction that passes the recorded path back reads as the same reading (PR #752 review round 4).
+            adapter_read = apply_adapter(edited_model, Path(args.adapter).resolve(), verified_base=loaded)
             del tokenizer_e
         else:
             # No persisted artifact: reconstruct the edit from the manifest (deterministic).
@@ -6607,6 +6609,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # What the adapter path read, when this call read one: the modules the pair resolved, the ones its keys
         # could not, and the base the pair was applied to (issue #149).
         adapter=adapter_read,
+        # The path the flag carried, apart from the reading above, so a reproduction puts the path back (issue #683).
+        # Resolved, so a reproduction run from another working directory reads the same dir (PR #752 review round 2).
+        adapter_path=str(Path(args.adapter).resolve()) if getattr(args, "adapter", None) else None,
         # What each side was read under. The cap is read at the moment of each load, so two loads on one card do
         # not get the same number: the second sees the VRAM the first left (issue #83). The cap decides where
         # modules go only when the device map is inferred; a device named as it is carries the whole model, so the
@@ -8714,6 +8719,20 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             steps.append({**entry, "status": "stopped", "exit_code": 1, "not_restorable": plan["not_restorable"],
                           "reason": "the record does not put the value of "
                                     + ", ".join(sorted(plan["not_restorable"]))})
+            stopped = step
+            break
+        # An eval that read an adapter is reproduced on that adapter only when the new run dir holds no artifact,
+        # because eval reads an artifact before the flag; otherwise it would measure other weights (PR #752 review
+        # round 5).
+        recorded_source = (reproduce_mod.last_event(original, "eval") or {}).get("weights_source") \
+            if step == "eval" else None
+        held = out_dir / "artifacts"
+        # Read on the condition eval selects the artifact by: the path existing (PR #752 review round 6).
+        if recorded_source == "adapter" and held.exists():
+            steps.append({**entry, "status": "stopped", "exit_code": 1,
+                          "reason": ("the recorded eval read its adapter, and this run dir holds an artifact, which "
+                                     "eval reads before the adapter, so the step would measure other weights "
+                                     "(issue #683)")})
             stopped = step
             break
         # A rule the record named that this code no longer reads is not reproduced by restoring the inputs, and the

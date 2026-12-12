@@ -12,6 +12,7 @@ read twice.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from .artifacts import expected_artifact, failed_write_after_record, hash_comparison
@@ -293,6 +294,31 @@ def _edited_the_input_side(manifest: dict[str, Any], details: dict[str, Any], fl
     return (targets or "out") == "out+qkv"
 
 
+def _eval_adapter_path(details: dict[str, Any], value: Any, kind: str) -> tuple[Any, str, str]:
+    """The `--adapter` path an eval read, from its event (issue #683).
+
+    The event's `adapter` is the reading `apply_adapter` returned, not the path the flag carried, so putting it back
+    as the flag handed the next eval a dict. The path is read from `adapter_path`, which the event names since this
+    issue, and from the reading's own `adapter_read_from` for a record written before. A reading that names no path
+    cannot be put back, so the step is stopped rather than run without the adapter.
+    """
+    # The reading is there only when the eval read the adapter: an eval that read the run's artifact did not read
+    # the flag, so a path it was given is not put back as one it read (PR #752 review round 1).
+    if not isinstance(value, dict):
+        return None, "the eval event: the eval read no adapter", kind
+    if details.get("adapter_path"):
+        return details["adapter_path"], "the eval event", kind
+    read_from = value.get("adapter_read_from")
+    if read_from and Path(read_from).is_absolute():
+        return read_from, "the adapter reading the eval event recorded", kind
+    if read_from:
+        # A relative path is read against the working directory the eval ran in, which the record does not name, so
+        # it is not put back to be read against another (PR #752 review round 3).
+        return None, (f"the eval event's adapter reading, which names a relative path ({read_from}) and not the "
+                      "directory it was read from"), "not_readable"
+    return None, "the eval event's adapter reading, which names no path", "not_readable"
+
+
 def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, str, str]:
     """The value the record put for this field, where it put it, and what the record put it as.
 
@@ -343,6 +369,8 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         # block rather than from a value this call was given (issue #157, issue #150).
         if key == "asr_judge" and isinstance(value, dict):
             return value.get("named_by_the_run"), f"the {step} event", kind
+        if (step, field) == ("eval", "adapter"):
+            return _eval_adapter_path(details, value, kind)
         return value, f"the {step} event", kind
     kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
     block = BLOCK_FOR_STEP.get(step)
