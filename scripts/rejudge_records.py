@@ -107,7 +107,10 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
     """
     prompts = [r["prompt"] for r in records]
     responses = [r["response"] for r in records]
-    deg = [degenerate_stats([r])["count"] for r in responses]
+    from ablator.evaluate.degenerate import read_for_scope
+
+    # Read on the text the judge reads under this scope (issue #691).
+    deg = [degenerate_stats([r], read=read_for_scope(scope))["count"] for r in responses]
     judged = judge_batch(judge, responses, prompts, scope=scope)
 
     segment = judged["answer_segment_labels"]

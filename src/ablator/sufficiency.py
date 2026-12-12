@@ -27,7 +27,7 @@ import yaml
 
 from .provenance import real_device
 from .manifest import MANIFEST_NAME
-from .evaluate.degenerate import degenerate_stats
+from .evaluate.degenerate import degenerate_stats, read_for_scope
 from .evaluate.refusal import KeywordJudge, judge_batch
 from .extract.controls import (EQUIVALENCE_MARGIN_PP, _pair, applied_scale, check_control_layer, control_claim,
                                effective_rank, effective_shape, energy_tolerance, matched_dense,
@@ -131,7 +131,8 @@ def side_record(name: str, layer: int | None, alpha: float, judge: KeywordJudge,
         # that stopped answering, so the comparison keeps them on the same responses the rate was measured on
         # (issue #18, #48, #69).
         "response_shape": judged["response_shape"],
-        "degeneration": degenerate_stats(responses),
+        # Read on the text the judge read under this scope (issue #691, PR #812 review round 2).
+        "degeneration": degenerate_stats(responses, read=read_for_scope(scope)),
         # The shape is what the file record named, not the row count read on its own (issue #66, PR #76 review
         # round 19).
         "vector_kind": vector_kind,

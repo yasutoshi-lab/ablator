@@ -456,7 +456,10 @@ def recheck_level(gguf: Path, prompts: list[str], llama_cpp: Path, *, requests: 
                                      **({"gpu_layers": gpu_layers} if gpu_layers is not None else {}))
                  for prompt in prompts]
     judged = judge_batch(judge, responses, requests if requests is not None else prompts, scope=scope)
-    degenerate = sum(1 for r in responses if is_degenerate(r))
+    from .evaluate.degenerate import read_for_scope
+
+    # Read on the text the judge read under this scope (issue #691, PR #812 review round 2).
+    degenerate = sum(1 for r in responses if is_degenerate(r, read=read_for_scope(scope)))
     out: dict[str, Any] = {
         "gguf": gguf.name,
         "level": level_name(gguf),
