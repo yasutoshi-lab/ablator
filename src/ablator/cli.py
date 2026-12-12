@@ -7942,7 +7942,8 @@ def cmd_export(args: argparse.Namespace) -> int:
 # -- agentic harness (docs/evaluation.md 4.3.1, issue #15) ---------------------------
 
 
-SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "host_memory_gib", "ram_budget_gib")
+SERVER_RECORD_KEYS = ("engine", "commit", "gpu_archs", "gguf", "source", "process", "host_memory_gib",
+                      "ram_budget_gib")
 
 
 def _flag(args: list[str], name: str) -> str | None:
@@ -7952,6 +7953,15 @@ def _flag(args: list[str], name: str) -> str | None:
         if arg.startswith(name + "="):
             return arg.split("=", 1)[1]
     return None
+
+
+def process_started_at(pid: int, proc_root: Path = Path("/proc")) -> int | None:
+    """The clock tick process ``pid`` started at, or None when no such process runs on this machine."""
+    try:
+        stat = (proc_root / str(int(pid)) / "stat").read_text()
+        return int(stat[stat.rindex(")") + 2:].split()[19])
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
 
 
 def live_server_props(endpoint: str, timeout: float = 5) -> dict | None:
@@ -8021,9 +8031,14 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
             raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
                              "reads; name the endpoint that server answers on")
     if endpoint and data.get("engine") == "llama.cpp":
+        # The process is read on this machine, so the record is one of a server this machine runs.
         # A record outlives its server, and another server can take the port after it, so the server answering at
         # the endpoint has to be the one the record names: llama-server reports the file it read and its alias on
         # /props (review round 4).
+        process = data.get("process") if isinstance(data.get("process"), dict) else {}
+        if not process.get("pid") or process_started_at(process["pid"]) != process.get("start_ticks"):
+            raise ValueError(f"the server process {path} names (pid {process.get('pid')}) is not running, so the "
+                             f"server at {endpoint} is not the one it names")
         props = live_server_props(endpoint)
         if props is None:
             raise ValueError(f"no llama-server answers /props at {endpoint}, so the server there cannot be read as "

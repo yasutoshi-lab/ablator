@@ -456,3 +456,21 @@ def test_a_checkpoint_written_while_it_was_converted_is_not_named_by_the_digest_
         convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run_while_a_save_writes,
                                   echo=lambda s: None)
     assert not [p for p in (tmp_path / "gguf").rglob("*.gguf*") if not p.name.endswith(".lock")]
+
+
+def test_the_record_names_the_server_process_by_its_pid_and_start(tmp_path):
+    import os
+
+    p = serve_mod.Plan(argv=[], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1), ram_budget=fit_mod.GIB)
+
+    class Running:
+        pid = os.getpid()
+
+    rec = p.record(engine(tmp_path), tmp_path / "m.gguf", Running())
+    assert rec["process"]["pid"] == os.getpid()
+    assert rec["process"]["start_ticks"] == serve_mod.process_start(os.getpid()) is not None
+    fake = tmp_path / "proc" / "7"
+    fake.mkdir(parents=True)
+    (fake / "stat").write_text("7 (llama server) S " + " ".join(str(i) for i in range(4, 22)) + " 123456 rest\n")
+    assert serve_mod.process_start(7, tmp_path / "proc") == 123456
+    assert serve_mod.process_start(8, tmp_path / "proc") is None

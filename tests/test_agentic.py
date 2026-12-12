@@ -146,6 +146,7 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     rec.write_text(json.dumps({
         "engine": "llama.cpp", "commit": "b" * 40, "gpu_archs": "86", "gguf": "/g/m.gguf",
         "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16"},
+        "process": {"pid": 4242, "start_ticks": 777},
         "server_args": "-c 8 -ngl 42 --alias fixture --host 0.0.0.0 --port 8000", "host_memory_gib": 25.0, "ram_budget_gib": 48.0}))
     base = ["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
     import ablator.cli as cli_mod
@@ -153,6 +154,9 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     # the server at the endpoint is the one the record names: llama-server reports its file and alias on /props
     live = {"model_path": "/g/m.gguf", "model_alias": "fixture"}
     monkeypatch.setattr(cli_mod, "live_server_props", lambda endpoint: live)
+    # and it is the process the launcher started, still running: pid 4242, started at tick 777 on this machine
+    started = {4242: 777}
+    monkeypatch.setattr(cli_mod, "process_started_at", lambda pid: started.get(pid))
     assert main([*base, "--server-record", str(rec)]) == 0
     server = _yaml_load(run_dir / "manifest.yaml")["events"][-1]["details"]["server"]
     assert server["args"] == ["-c", "8", "-ngl", "42", "--alias", "fixture", "--host", "0.0.0.0", "--port", "8000"]
@@ -169,6 +173,10 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.7:8000/v1"]) == 1
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.5:8000/v1"]) == 0
     assert main([*base, "--server-record", str(rec), "--server-args", "-c 16"]) == 1
+    # the recorded process gone, or another process under its pid, is not the recorded server
+    started[4242] = 900
+    assert main([*base, "--server-record", str(rec)]) == 1
+    started[4242] = 777
     # a server that took the port after the recorded one, or nothing answering, is not the recorded server
     live.update(model_path="/g/other.gguf")
     assert main([*base, "--server-record", str(rec)]) == 1

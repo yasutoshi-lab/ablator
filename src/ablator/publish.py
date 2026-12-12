@@ -835,8 +835,9 @@ def saved_digest(manifest: dict) -> str | None:
     for event in reversed(manifest.get("events") or []):
         details = event.get("details") or {}
         if (event.get("event") in ("save", "export") and event.get("status") == "ok"
-                and details.get("format") != "adapter" and details.get("hashes")):
-            return content_digest(details["hashes"])
+                and details.get("format") != "adapter"):
+            # the latest write is the artifact; one that recorded no hashes names no digest (review round 5)
+            return content_digest(details["hashes"]) if details.get("hashes") else None
     return None
 
 

@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 record.parent.mkdir(parents=True, exist_ok=True)
                 partial = record.with_name(record.name + ".partial")
-                partial.write_text(json.dumps(plan.record(engine, gguf), indent=2, sort_keys=True) + "\n",
+                partial.write_text(json.dumps(plan.record(engine, gguf, proc), indent=2, sort_keys=True) + "\n",
                                    encoding="utf-8")
                 partial.rename(record)
             except OSError:

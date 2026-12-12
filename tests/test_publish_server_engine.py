@@ -38,3 +38,13 @@ def test_the_weight_flags_differ_by_design_and_the_engine_is_compared():
     # record cannot check stays a setting the sides are compared on
     assert publish.server_settings(side(["--revision", "a" * 40, "--max-model-len", "8"])) == ["--max-model-len", "8"]
     assert publish.server_settings(side(["--model", "x", "--alias", "a"])) == ["--model", "x", "--alias", "a"]
+
+
+def test_the_saved_digest_is_the_latest_writes_or_none():
+    from ablator.artifacts import content_digest
+
+    older = {"event": "save", "status": "ok", "details": {"hashes": {"a": "1"}}}
+    newer = {"event": "save", "status": "ok", "details": {"sizes": {"a": 1}}}
+    assert publish.saved_digest({"events": [older]}) == content_digest({"a": "1"})
+    # the latest write recorded no hashes: no digest, not the older write's
+    assert publish.saved_digest({"events": [older, newer]}) is None

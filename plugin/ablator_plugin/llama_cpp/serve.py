@@ -37,7 +37,7 @@ class Plan:
     fit: fit_mod.Fit
     ram_budget: int
 
-    def record(self, engine: LlamaCpp, gguf: Path) -> dict:
+    def record(self, engine: LlamaCpp, gguf: Path, proc=None) -> dict:
         """What a run names the server by (`ablator agentic --server-record` reads it; ``source`` is the checkpoint
         the GGUF's sidecar names it was converted from, or None for a GGUF converted elsewhere)."""
         from .convert import read_source
@@ -45,10 +45,30 @@ class Plan:
         made_from = read_source(gguf) or {}
         source = ({key: made_from.get(key) for key in ("repo", "revision", "outtype", "converter")}
                   if made_from else None)
+        # The process the server runs as, named by its pid and the clock tick it started at, so a run can tell this
+        # server from another that took the port after it (review round 5).
+        pid = getattr(proc, "pid", None)
         return {**engine.describe(), "gguf": str(gguf), "source": source,
+                "process": {"pid": pid, "start_ticks": process_start(pid)} if pid else None,
                 "server_args": shlex.join(self.server_args),
                 "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
                 "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+
+
+def process_start(pid: int | None, proc_root: Path = Path("/proc")) -> int | None:
+    """The clock tick a process started at (field 22 of /proc/<pid>/stat), or None when it is not running."""
+    if not pid:
+        return None
+    try:
+        stat = (proc_root / str(pid) / "stat").read_text()
+    except OSError:
+        return None
+    # the command name is in parentheses and can hold spaces, so the fields are counted after its closing one
+    fields = stat[stat.rindex(")") + 2:].split()
+    try:
+        return int(fields[19])
+    except (IndexError, ValueError):
+        return None
 
 
 def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int) -> list[str]:
