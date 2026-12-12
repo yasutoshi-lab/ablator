@@ -293,6 +293,23 @@ def _edited_the_input_side(manifest: dict[str, Any], details: dict[str, Any], fl
     return (targets or "out") == "out+qkv"
 
 
+def _eval_adapter_path(details: dict[str, Any], value: Any, kind: str) -> tuple[Any, str, str]:
+    """The `--adapter` path an eval read, from its event (issue #683).
+
+    The event's `adapter` is the reading `apply_adapter` returned, not the path the flag carried, so putting it back
+    as the flag handed the next eval a dict. The path is read from `adapter_path`, which the event names since this
+    issue, and from the reading's own `adapter_read_from` for a record written before. A reading that names no path
+    cannot be put back, so the step is stopped rather than run without the adapter.
+    """
+    if "adapter_path" in details:
+        return details["adapter_path"], "the eval event", kind
+    if not isinstance(value, dict):
+        return value, "the eval event", kind
+    if value.get("adapter_read_from"):
+        return value["adapter_read_from"], "the adapter reading the eval event recorded", kind
+    return None, "the eval event's adapter reading, which names no path", "not_readable"
+
+
 def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, str, str]:
     """The value the record put for this field, where it put it, and what the record put it as.
 
@@ -343,6 +360,8 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         # block rather than from a value this call was given (issue #157, issue #150).
         if key == "asr_judge" and isinstance(value, dict):
             return value.get("named_by_the_run"), f"the {step} event", kind
+        if (step, field) == ("eval", "adapter"):
+            return _eval_adapter_path(details, value, kind)
         return value, f"the {step} event", kind
     kind = "measurement" if key in MEASURED_NAMES else ("input" if field in INPUTS.get(step, set()) else "other")
     block = BLOCK_FOR_STEP.get(step)
