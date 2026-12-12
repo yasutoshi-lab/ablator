@@ -4595,7 +4595,8 @@ def _resumed_sampling_usable(record: dict, settings, scope: str, judge, identity
     # The draws are made batch by batch from one seed, so another batch size hands each prompt other draws. A size the
     # call named as a number is read before any load; `auto` is decided after it, so a record made at another size
     # is reused there and the event names the two sizes (issue #727).
-    named_size = int(batch_size) if str(batch_size).isdigit() else None
+    # `0` is the documented alias for `auto` (PR #800 review round 1).
+    named_size = int(batch_size) if str(batch_size).isdigit() and int(batch_size) > 0 else None
     recorded_size = record.get("generation_batch_size")
     if named_size is not None and isinstance(recorded_size, int) and recorded_size != named_size:
         disagreed.append(f"generation batch size ({recorded_size} in the record, {named_size} named)")
@@ -6883,12 +6884,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
     sampling_batch = None
     if isinstance(sampling_kept, dict):
         kept_size = sampling_kept.get("generation_batch_size")
+        # An `auto` size no search resolved is the fallback, not the size this call would draw at, so it is not
+        # compared (PR #800 review round 1).
+        this_size = gen_record["used"] if (gen_record.get("measured") or gen_record.get("fell_back_to") is None) \
+            else None
         sampling_batch = {
-            "record": kept_size, "this_call": gen_record["used"],
+            "record": kept_size, "this_call": this_size,
             "read_as": ("the record names no batch size, so whether its draws are the ones this call would make "
                         "is not known" if kept_size is None else
+                        "this call resolved no batch size (no search ran under auto), so whether the draws are the "
+                        "ones it would make is not known (issue #727)" if this_size is None else
                         "the same size, so the draws are the ones this call would make" if kept_size ==
-                        gen_record["used"] else
+                        this_size else
                         "a known difference: the batch size differs, so the draws are not the ones this call would "
                         "make from the same seed; they are draws from the same distribution (issue #727)")}
 

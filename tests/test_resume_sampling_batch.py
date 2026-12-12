@@ -20,11 +20,21 @@ def test_a_record_drawn_at_another_size_is_reused_and_named(tiny_model_and_token
     run_dir, _artifact, common = _run(tmp_path, str(tiny_model_and_tokenizer), mini_data)
     assert cli.main(["eval", *common, "--batch-size", "2"]) == 0
     _record_batch(run_dir, 7)
+    # Every section resumed: no generation runs, so no search resolves this call's size and none is compared
+    # (PR #800 review round 1).
     assert cli.main(["eval", *common, "--batch-size", "auto", "--resume"]) == 0
     event = _last_eval(run_dir)
     assert "sampling" in event["resumed_sections"]
     named = event["resumed_sampling_batch"]
-    assert named["record"] == 7 and named["this_call"] != 7 and "issue #727" in named["read_as"]
+    assert named["record"] == 7 and named["this_call"] is None and "resolved no batch size" in named["read_as"]
+    # A section read again runs the search, so this call's size is the one it resolved and the difference is named.
+    (run_dir / "eval" / "refusal.json").unlink()
+    assert cli.main(["eval", *common, "--batch-size", "auto", "--resume"]) == 0
+    event = _last_eval(run_dir)
+    assert "sampling" in event["resumed_sections"]
+    named = event["resumed_sampling_batch"]
+    assert named["record"] == 7 and isinstance(named["this_call"], int) and named["this_call"] != 7
+    assert "a known difference" in named["read_as"]
 
 
 def test_a_size_named_as_a_number_that_differs_is_not_reused(tiny_model_and_tokenizer, mini_data, tmp_path):
@@ -34,3 +44,20 @@ def test_a_size_named_as_a_number_that_differs_is_not_reused(tiny_model_and_toke
     assert "sampling" in _last_eval(run_dir)["resumed_sections"]
     assert cli.main(["eval", *common, "--batch-size", "3", "--resume"]) == 0
     assert "sampling" not in _last_eval(run_dir)["resumed_sections"]
+
+
+def test_zero_is_read_as_auto_and_an_unresolved_auto_size_is_not_compared():
+    """PR #800 review round 1."""
+    import argparse
+
+    from ablator.cli import _resumed_sampling_usable
+    from ablator.evaluate.sampling import SamplingSettings
+
+    settings = SamplingSettings(temperature=0.7, top_p=1.0, repeats=2, seed=0)
+    judge = argparse.Namespace(language="en")
+    record = {"sampling": settings.record(), "scope": "answer_segment", "read_in_language": "en",
+              "prompt_set_id": "p", "generation_budget": 8, "generation_batch_size": 4}
+    assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="0") == []
+    assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="auto") == []
+    assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="4") == []
+    assert _resumed_sampling_usable(record, settings, "answer_segment", judge, "p", 8, batch_size="5")
