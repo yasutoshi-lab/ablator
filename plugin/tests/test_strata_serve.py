@@ -1,0 +1,202 @@
+"""`ablator-strata serve`: Strata's server on the plugin's build, its Python, its tokenizer and its record (issue #778).
+
+No server, card or network runs here: the steps the plugin runs are recorded by a fake `run`, and the server is a fake
+process that writes the ready file Strata's server writes once its model is loaded.
+"""
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+from ablator_plugin.strata import build as build_mod
+from ablator_plugin.strata import cli as cli_mod
+from ablator_plugin.strata import serve as serve_mod
+
+COMMIT = "7db50583baa0cb355bcb156cd51651260c771546"
+
+
+@pytest.fixture(autouse=True)
+def no_signals(monkeypatch):
+    # the fake servers' pids are not processes of this test: a signal goes to the fake's terminate()/kill()
+    def killpg(pid, sig):
+        raise ProcessLookupError(pid)
+
+    monkeypatch.setattr(serve_mod.llama_serve.os, "killpg", killpg)
+
+
+@pytest.fixture
+def made(tmp_path, monkeypatch):
+    root = tmp_path / "plugin"
+    term = root / "src" / "terminal"
+    (term / "tools").mkdir(parents=True)
+    (term / "serve").mkdir()
+    (term / "requirements.txt").write_text("numpy==2.5.3\n")
+    m = build_mod.StrataBuild(root=root, commit=COMMIT, patches="sha256:p", gpu_archs="86")
+    monkeypatch.setattr(cli_mod.build_mod, "locate", lambda out, vendor_dir: m)
+    # uv and systemd-run are on this fake PATH
+    monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+    return m
+
+
+@pytest.fixture
+def hf(tmp_path):
+    d = tmp_path / "hf"
+    d.mkdir()
+    (d / "tokenizer.json").write_text('{"model": {}}')
+    (d / "chat_template.jinja").write_text("{{ messages }}")
+    return d
+
+
+def fake_run(seen, fail=None):
+    def run(cmd, **kw):
+        seen.append(cmd)
+        if fail and fail in " ".join(map(str, cmd)):
+            return subprocess.CompletedProcess(cmd, 1)
+        if cmd[:2] == ["/usr/bin/uv", "venv"]:
+            py = Path(cmd[-1]) / "bin" / "python"
+            py.parent.mkdir(parents=True)
+            py.write_text("")
+        if len(cmd) > 2 and cmd[1] == "-c":   # the tokenizer conversion writes <base>/tokenizer/vocab.json
+            out = Path(cmd[5]) / "tokenizer"
+            out.mkdir(parents=True)
+            (out / "vocab.json").write_text("{}")
+        return subprocess.CompletedProcess(cmd, 0)
+    return run
+
+
+class FakeServer:
+    """A server that writes Strata's ready file once polled, as itself (pid 4321)."""
+
+    def __init__(self, argv, ready_after=1, state="ready", pid=4321, ready_pid=None, **kw):
+        self.argv, self.kw, self.pid, self.code = argv, kw, pid, None
+        self.ready_pid = pid if ready_pid is None else ready_pid
+        self.ready = Path(argv[argv.index("--ready-file") + 1])
+        self.ready_after, self.state, self.signals = ready_after, state, []
+
+    def poll(self):
+        self.ready_after -= 1
+        if self.ready_after <= 0 and self.code is None:
+            self.ready.write_text(json.dumps({"pid": self.ready_pid, "model_state": self.state}))
+        return self.code
+
+    def wait(self, timeout=None):
+        self.code = 0 if self.code is None else self.code
+        return self.code
+
+    def terminate(self):
+        self.code = -15
+
+    def kill(self):
+        self.code = -9
+
+
+def test_serve_makes_its_python_and_tokenizer_once_and_records_the_server_it_started(made, hf, tmp_path, monkeypatch):
+    seen, started = [], []
+
+    def popen(argv, **kw):
+        started.append(FakeServer(argv, **kw))
+        return started[-1]
+
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    monkeypatch.setattr(serve_mod.llama_serve, "process_start", lambda pid: 99 if pid == 4321 else None)
+    proc, plan = serve_mod.serve(made, gguf, hf, alias="base", ctx=8192, slots=2, ram_budget=40 * serve_mod.GIB,
+                                 log=tmp_path / "log", port=8031, run=fake_run(seen), popen=popen,
+                                 sleep=lambda s: None, is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
+    # the venv holds Strata's pinned requirements, and the tokenizer is converted by Strata's own tool
+    assert seen[0][:2] == ["/usr/bin/uv", "venv"] and seen[1][-2:] == ["-r", str(made.root / "src/terminal/requirements.txt")]
+    assert seen[2][1] == "-c" and "extract_hf" in seen[2][2] and seen[2][-1] == "qwen35"
+    tok = Path(plan.config["tokenizer"])
+    assert (tok / "chat_template.jinja").read_text() == "{{ messages }}"
+    # the server starts the plugin's engine on the GGUF with the low-RAM placement, capped in RAM, in its own session
+    argv = started[0].argv
+    assert argv[:2] == ["systemd-run", "--user"] and f"-pMemoryMax={40 * serve_mod.GIB}" in argv
+    assert "--unit=ablator-strata-server" in argv and argv[argv.index("--port") + 1] == "8031"
+    assert started[0].kw["start_new_session"] and started[0].kw["cwd"] == str(made.root / "src/terminal")
+    cfg = json.loads(Path(argv[argv.index("--config") + 1]).read_text())
+    assert cfg["exe"] == str(made.program()) and cfg["args"] == ["--model", str(gguf), "--max-context", "8192"]
+    assert cfg["env"] == {"STRATA_Q36_LOW_RAM": "1"} and cfg["model_name"] == "base" and cfg["parallel"] == 2
+    rec = plan.record(made, gguf, proc.pid)
+    assert rec["engine"] == "strata" and rec["commit"] == COMMIT and rec["patches"] == "sha256:p"
+    assert rec["process"] == {"pid": 4321, "start_ticks": 99} and rec["tokenizer"] == serve_mod.tokenizer_digest(hf)
+    assert rec["server_args"] == "--alias base --host 127.0.0.1 --port 8031 --ctx 8192 --parallel 2"
+    assert rec["source"] is None   # a GGUF with no sidecar names no checkpoint
+
+    # a second start reads the venv and the tokenizer it made; a changed tokenizer is converted again
+    seen.clear()
+    serve_mod.serve(made, gguf, hf, alias="base", ctx=8192, slots=1, ram_budget=None, log=tmp_path / "log",
+                    port=8031, unit=None, run=fake_run(seen), popen=popen, sleep=lambda s: None,
+                    is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert seen == [] and started[1].argv[0] == str(made.root / "venv/bin/python")
+    (hf / "chat_template.jinja").write_text("{{ other }}")
+    serve_mod.serve(made, gguf, hf, alias="base", ctx=8192, slots=1, ram_budget=None, log=tmp_path / "log",
+                    port=8031, unit=None, run=fake_run(seen), popen=popen, sleep=lambda s: None,
+                    is_free=lambda h, p: True, lock_dir=tmp_path, echo=lambda s: None)
+    assert len(seen) == 1 and seen[0][1] == "-c"
+
+
+def test_a_server_that_does_not_come_up_or_a_taken_port_is_refused(made, hf, tmp_path):
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    common = {"alias": "base", "ctx": 4096, "slots": 1, "ram_budget": None, "log": tmp_path / "log", "unit": None,
+                  "run": fake_run([]), "sleep": lambda s: None, "lock_dir": tmp_path, "echo": lambda s: None}
+    with pytest.raises(RuntimeError, match="already taken"):
+        serve_mod.serve(made, gguf, hf, is_free=lambda h, p: False, popen=FakeServer, **common)
+    # a ready file another process wrote (a stale pid) or one whose model never loads is not this server's
+    servers = []
+
+    def popen(argv, **kw):
+        servers.append(FakeServer(argv, state="loading", **kw))
+        return servers[-1]
+
+    assert serve_mod.start(serve_mod.plan(made, Path("py"), gguf, Path("tok"), alias="b", ctx=1, slots=1, host="h",
+                                          port=1, ram_budget=None, unit=None, workdir=tmp_path / "w", tok_digest="x"),
+                           cwd=tmp_path, log=tmp_path / "log", timeout=6, popen=popen, sleep=lambda s: None) is None
+    assert servers[0].code == -15   # stopped, not left loading
+    servers.clear()
+
+    def popen_other(argv, **kw):
+        # the ready file names pid 1, another process than the one started
+        servers.append(FakeServer(argv, ready_pid=1, **kw))
+        return servers[-1]
+
+    assert serve_mod.start(serve_mod.plan(made, Path("py"), gguf, Path("tok"), alias="b", ctx=1, slots=1, host="h",
+                                          port=1, ram_budget=None, unit=None, workdir=tmp_path / "w", tok_digest="x"),
+                           cwd=tmp_path, log=tmp_path / "log", timeout=6, popen=popen_other,
+                           sleep=lambda s: None) is None
+
+
+def test_a_failed_venv_or_tokenizer_step_leaves_nothing_read_as_made(made, hf):
+    with pytest.raises(RuntimeError, match="Python environment"):
+        serve_mod.runtime(made, run=fake_run([], fail="pip install"), echo=lambda s: None)
+    assert not (made.root / "venv").exists()
+    py = serve_mod.runtime(made, run=fake_run([]), echo=lambda s: None)
+    with pytest.raises(RuntimeError, match="could not be converted"):
+        serve_mod.tokenizer(made, py, hf, run=fake_run([], fail="extract_hf"))
+    assert not any((made.root / "tokenizers").iterdir())
+    (hf / "chat_template.jinja").unlink()
+    with pytest.raises(RuntimeError, match="no chat_template.jinja"):
+        serve_mod.tokenizer(made, py, hf, run=fake_run([]))
+
+
+def test_the_tokenizer_defaults_to_the_checkpoint_the_gguf_was_converted_from(tmp_path, monkeypatch):
+    import argparse
+
+    gguf = tmp_path / "m.gguf"
+    called = []
+    monkeypatch.setattr("ablator_plugin.llama_cpp.convert.verified_source",
+                        lambda g: {"repo": "org/m", "revision": "a" * 40})
+
+    def download(repo, revision, allow_patterns):
+        called.append((repo, revision, allow_patterns))
+        return str(tmp_path / "snap")
+
+    args = argparse.Namespace(tokenizer_dir=None)
+    assert cli_mod.tokenizer_dir(args, gguf, download=download) == tmp_path / "snap"
+    assert called == [("org/m", "a" * 40, ["tokenizer.json", "chat_template.jinja"])]
+    # a GGUF with no verified sidecar names no checkpoint: the folder has to be named
+    monkeypatch.setattr("ablator_plugin.llama_cpp.convert.verified_source", lambda g: None)
+    with pytest.raises(RuntimeError, match="--tokenizer-dir"):
+        cli_mod.tokenizer_dir(args, gguf, download=download)
+    assert cli_mod.tokenizer_dir(argparse.Namespace(tokenizer_dir="x"), gguf) == Path("x")

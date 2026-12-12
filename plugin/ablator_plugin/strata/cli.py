@@ -2,6 +2,7 @@
 
     ablator-strata build
     ablator-strata bench --gguf <BF16 GGUF> --ctx 4096 --tg 64 --pp 512
+    ablator-strata serve --gguf <BF16 GGUF> --port 8000 --record-file server.json
 
 The engine reads a BF16 GGUF with neither the weights nor the activations quantized. Its host memory holds only the
 routed experts that are not in VRAM (STRATA_Q36_LOW_RAM), so a model whose BF16 experts exceed the host's RAM runs; the
@@ -10,10 +11,12 @@ run is capped at --ram-gib through a systemd scope, as the llama.cpp plugin's se
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from . import build as build_mod
@@ -60,6 +63,23 @@ def _positive(text: str) -> int:
     return value
 
 
+def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
+    """The checkpoint's tokenizer files: --tokenizer-dir, or the checkpoint the GGUF's sidecar names it was converted
+    from, read from the Hugging Face cache (downloaded there when missing)."""
+    from ..llama_cpp.convert import verified_source
+    from .serve import TOKENIZER_FILES
+
+    if args.tokenizer_dir:
+        return Path(args.tokenizer_dir)
+    source = verified_source(gguf)
+    if not source or not source.get("repo") or not source.get("revision"):
+        raise RuntimeError(f"{gguf} has no sidecar naming the checkpoint it was converted from; name the "
+                           "checkpoint's tokenizer folder with --tokenizer-dir")
+    if download is None:
+        from huggingface_hub import snapshot_download as download
+    return Path(download(source["repo"], revision=source["revision"], allow_patterns=list(TOKENIZER_FILES)))
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="ablator-strata", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -82,7 +102,61 @@ def build_parser() -> argparse.ArgumentParser:
     cap.add_argument("--ram-gib", type=float, default=48.0, help="RAM the run may take (default 48)")
     cap.add_argument("--no-ram-cap", action="store_true", help="run without a RAM cap")
     r.add_argument("--unit", default=None, help="systemd unit name of the capped run")
+    s = sub.add_parser("serve", help="start Strata's OpenAI-compatible server on the BF16 engine under the RAM cap")
+    s.add_argument("--vendor-dir", default="vendor")
+    s.add_argument("--out", default=DEFAULT_OUT)
+    s.add_argument("--gguf", required=True)
+    s.add_argument("--tokenizer-dir", default=None,
+                   help="the checkpoint's tokenizer.json and chat_template.jinja (default: the checkpoint the GGUF's "
+                        "sidecar names, from the Hugging Face cache)")
+    s.add_argument("--alias", default=None, help="the model id the server answers to (default: the GGUF's stem)")
+    s.add_argument("--ctx", type=_positive, default=8192, help="context per request (default 8192)")
+    s.add_argument("--parallel", type=_positive, default=1, help="requests decoded together (default 1)")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=8000)
+    s.add_argument("--log", default=None, help="server log (default: logs/strata-server-<port>.log)")
+    cap = s.add_mutually_exclusive_group()
+    cap.add_argument("--ram-gib", type=float, default=48.0, help="RAM the server may take (default 48)")
+    cap.add_argument("--no-ram-cap", action="store_true", help="start without the systemd scope that caps the RAM")
+    s.add_argument("--background", action="store_true", help="return once the server is ready, leaving it running")
+    s.add_argument("--record-file", default=None,
+                   help="write the server's record here once it is ready, for `ablator agentic --server-record`")
     return ap
+
+
+def _serve(args) -> int:
+    from ..llama_cpp import serve as llama_serve
+    from . import serve as serve_mod
+
+    engine = build_mod.locate(Path(args.out), Path(args.vendor_dir))
+    gguf = Path(args.gguf).resolve()
+    if not gguf.is_file():
+        raise RuntimeError(f"{gguf} is not a file")
+    hf_dir = tokenizer_dir(args, gguf)
+    proc, plan = serve_mod.serve(engine, gguf, hf_dir, alias=args.alias or gguf.stem, ctx=args.ctx,
+                                 slots=args.parallel,
+                                 ram_budget=None if args.no_ram_cap else int(args.ram_gib * GIB),
+                                 log=Path(args.log or f"logs/strata-server-{args.port}.log"), host=args.host,
+                                 port=args.port, unit=None if args.no_ram_cap else f"ablator-strata-server-{args.port}")
+    if args.record_file:
+        record = Path(args.record_file)
+        try:
+            record.parent.mkdir(parents=True, exist_ok=True)
+            partial = record.with_name(f"{record.name}.{os.getpid()}.partial")
+            partial.write_text(json.dumps(plan.record(engine, gguf, proc.pid), indent=2, sort_keys=True) + "\n",
+                               encoding="utf-8")
+            partial.rename(record)
+        except OSError:
+            # a server whose record could not be written is not one a run can name, so it is not left running
+            llama_serve.stop(proc)
+            raise
+    if args.background:
+        return 0
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        llama_serve.stop(proc)
+        return 130
 
 
 def main(argv: list[str] | None = None, *, run=subprocess.run) -> int:
@@ -92,6 +166,8 @@ def main(argv: list[str] | None = None, *, run=subprocess.run) -> int:
             made = build_mod.build(Path(args.vendor_dir), Path(args.out), archs=args.archs, jobs=args.jobs, run=run)
             print(f"built: {made.program()} ({made.commit[:12]}, sm_{made.gpu_archs})")
             return 0
+        if args.cmd == "serve":
+            return _serve(args)
         if args.tg < 0 or args.pp + args.tg > args.ctx:
             # the engine's bench loop does not stop at the context, so a run past it would write past its caches
             raise RuntimeError(f"--pp {args.pp} + --tg {args.tg} must fit --ctx {args.ctx} (and --tg be at least 0)")
@@ -100,7 +176,7 @@ def main(argv: list[str] | None = None, *, run=subprocess.run) -> int:
                                   cpu_threads=args.cpu_threads),
                        ram_gib=None if args.no_ram_cap else args.ram_gib, unit=args.unit)
         return run(argv2, env=engine_env(), check=False).returncode
-    except (RuntimeError, OSError) as exc:
+    except (RuntimeError, OSError, ValueError) as exc:
         print(f"ablator-strata: {exc}", file=sys.stderr)
         return 1
 

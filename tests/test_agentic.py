@@ -238,3 +238,39 @@ def test_flags_the_shell_cannot_split_are_recorded_as_a_refused_call(monkeypatch
         assert main([*base, *extra]) == 1
         last = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
         assert last["event"] == "agentic" and last["status"] != "ok"
+
+
+def test_a_strata_servers_record_is_read_as_the_server_at_the_endpoint(monkeypatch, tmp_path):
+    import json
+
+    import ablator.cli as cli_mod
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    monkeypatch.setattr(subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", ""))
+    rec = tmp_path / "server.json"
+    rec.write_text(json.dumps({
+        "engine": "strata", "commit": "c" * 40, "patches": "d" * 64, "gpu_archs": "86", "gguf": "/g/m.gguf",
+        "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16"}, "tokenizer": "e" * 64,
+        "process": {"pid": 4243, "start_ticks": 778},
+        "server_args": "--alias fixture --host 127.0.0.1 --port 8000 --ctx 8192 --parallel 1", "ram_budget_gib": 48.0}))
+    base = ["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
+    # Strata's server lists the model it answers to on /v1/models, and it is the process the launcher started
+    models = ["fixture"]
+    monkeypatch.setattr(cli_mod, "live_server_models", lambda endpoint: models)
+    started = {4243: 778}
+    monkeypatch.setattr(cli_mod, "process_started_at", lambda pid: started.get(pid))
+    # /props is llama-server's: a Strata record never asks for it
+    monkeypatch.setattr(cli_mod, "live_server_props", lambda endpoint: pytest.fail("/props read for Strata"))
+    assert main([*base, "--server-record", str(rec)]) == 0
+    server = _yaml_load(run_dir / "manifest.yaml")["events"][-1]["details"]["server"]
+    assert server["engine"]["engine"] == "strata" and server["engine"]["patches"] == "d" * 64
+    assert server["engine"]["tokenizer"] == "e" * 64
+    # another model at the endpoint, nothing answering, or the recorded process gone is not the recorded server
+    models[:] = ["other"]
+    assert main([*base, "--server-record", str(rec)]) == 1
+    monkeypatch.setattr(cli_mod, "live_server_models", lambda endpoint: None)
+    assert main([*base, "--server-record", str(rec)]) == 1
+    monkeypatch.setattr(cli_mod, "live_server_models", lambda endpoint: ["fixture"])
+    started[4243] = 900
+    assert main([*base, "--server-record", str(rec)]) == 1
