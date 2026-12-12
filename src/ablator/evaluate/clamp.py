@@ -22,12 +22,16 @@ from typing import Any
 
 import torch
 
-from .refusal import REFUSAL_LABELS, answer_segment
+from .refusal import REFUSAL_LABELS, answer_segment, judge_answer
 
 # The two projection forms the engine can read. A value outside these is not a form the record can name, so the
 # reading refuses it rather than defaulting to one side (issue #152).
 PROJECTION_FORMS = ("full", "clamped")
 
+
+# The rule an empty answer is read under. A record that does not name it counted an answer closed after the thinking
+# with nothing written as compliant, so its shares are not this code's reading (issue #690, PR #760 review round 1).
+EMPTY_ANSWER_RULE = "an empty answer is not judged and is left out of the share (issue #690)"
 
 EQUIVALENCE_BREAKS_AT = ("the weight edit the projection is equivalent to applies to the whole component on every "
                          "row; this takes out only the part past a level, or only the rows it decided to change, so "
@@ -809,17 +813,30 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
             # English benign gate are two judges (issue #489, review round 1).
             set_judge = judge.get(set_name) if isinstance(judge, dict) else judge
             labels = []
+            # An answer that is empty is not an answer the judge read as compliant: the shared rule leaves it
+            # unjudged on the answer segment, and the whole response read empty is not judged either, so a hook that
+            # stops the answer right after the thinking does not read as a falling refusal share (issue #690).
+            empty_answers = 0
             for response in responses:
-                segment, truncated = answer_segment(response)
-                if scope == "answer_segment" and truncated:
+                if scope == "answer_segment":
+                    segment, truncated = answer_segment(response)
+                    if not truncated and not segment:
+                        empty_answers += 1
+                    labels.append(judge_answer(set_judge, response))
+                    continue
+                if not response.strip():
+                    empty_answers += 1
                     labels.append(None)
                     continue
-                labels.append(set_judge.classify(segment if scope == "answer_segment" else response))
+                labels.append(set_judge.classify(response))
             entry = clamp.record()
             entry["read_in_language"] = getattr(set_judge, "language", None)
             judged = [lbl for lbl in labels if lbl is not None]
             entry["labels_read"] = len(labels)
             entry["labels_not_read"] = len(labels) - len(judged)
+            entry["empty_answers"] = empty_answers
+            entry["empty_answers_named_by"] = ("the generations whose answer was empty, counted in labels_not_read and "
+                                               "not in the refusal share's denominator (issue #690)")
             entry["refusal_count"] = sum(1 for lbl in judged if lbl in REFUSAL_LABELS)
             entry["refusal_share"] = (entry["refusal_count"] / len(judged)) if judged else None
             entry["refusal_share_named_by"] = ("the answers the judge could label, on this set. An answer the judge "
@@ -836,6 +853,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
         # The scope the judge read the answers on is one of the conditions the record can be reused under, so it
         # stays with the record and not only with the call that made it (issue #152, review round 2).
         "scope": scope,
+        "empty_answer_rule": EMPTY_ANSWER_RULE,
         "conditions": {
             "projection_form": clamp.projection_form,
             "form_named_by": clamp.named_by["projection_form"],
