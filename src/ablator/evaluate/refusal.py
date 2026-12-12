@@ -823,9 +823,43 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     return first
 
 
+def completed_reading_index(pieces: list[str], judge: KeywordJudge, *, starts_inside_think: bool = False) -> int | None:
+    """Token index from which every longer cut of a finished generation reads as the whole of it: an answer with no
+    refusal marker (issue #689, PR #759 review round 1).
+
+    A generation that ended without a marker still needs a budget: a cut before its answer starts reads as no
+    answer, and a cut at a prefix a later word rules out (`I don't have` before ` access`) reads as a refusal. The
+    index is the fewest pieces past which neither happens, counted as `first_marker_token_index` counts. None when
+    the whole generation does not read that way.
+    """
+    head = "<think>" if starts_inside_think else ""
+    text, ends, length = head + "".join(pieces), [], len(head)
+    for piece in pieces:
+        length += len(piece)
+        ends.append(length)
+    reads = getattr(judge, "refusal_marker_in", None) or judge.full_refusal_in
+
+    def reads_as_the_whole(end: int) -> bool:
+        segment, truncated = answer_segment(text[:end])
+        return bool(segment) and not truncated and not reads(segment)
+
+    first = None
+    for i in range(len(pieces) - 1, -1, -1):
+        if not reads_as_the_whole(ends[i]):
+            break
+        first = i
+    return first
+
+
+def _nearest_rank(values: list[int], percentile: float) -> int:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, math.ceil(percentile * len(ordered)) - 1)]
+
+
 def budget_from_positions(positions: list[int], *, percentile: float = 0.9, margin: int = 16,
                           n_prompts: int | None = None, probe_cap: int | None = None,
-                          min_sample: int = 10, unobserved: int | None = None) -> dict:
+                          min_sample: int = 10, unobserved: int | None = None,
+                          completed_positions: list[int] | None = None) -> dict:
     """p90 of the marker positions plus the margin, the budget a run should use (issue #8).
 
     A budget under p90 cuts off the answer before the model writes it, so the rate measures the
@@ -841,7 +875,9 @@ def budget_from_positions(positions: list[int], *, percentile: float = 0.9, marg
     cap without a marker in its answer (one that did not refuse, or put its marker inside the thinking block) is not
     one of them: the probe saw it end, so it does not raise the budget, and it is recorded as
     `completed_without_marker` (issue #689). A caller that names no count reads every prompt without a position as
-    unobserved, as before.
+    unobserved, as before. `completed_positions` are where those generations' readings settle
+    (`completed_reading_index`): the budget covers them on the same percentile, so a cut does not turn a finished
+    answer into no answer or into a refusal (PR #759 review round 1).
     """
     n = len(positions)
     total = n_prompts if n_prompts is not None else n
@@ -869,12 +905,15 @@ def budget_from_positions(positions: list[int], *, percentile: float = 0.9, marg
         reason += (f" ({completed} of {total} generations ended before the cap without a marker in the answer, "
                    "and do not raise the budget)")
     lower_bound = p90 + margin
+    completed_p90 = _nearest_rank(completed_positions, percentile) if completed_positions else None
+    if completed_p90 is not None:
+        lower_bound = max(lower_bound, completed_p90 + margin)
     if unobserved and probe_cap is not None:
         # An unobserved generation had to reach the cap before the probe stopped writing, so the
         # budget that covers it is at least the cap plus the margin.
         lower_bound = max(lower_bound, probe_cap + margin)
     return {"n_measured": n, "n_prompts": total, "unobserved": unobserved,
-            "completed_without_marker": completed, "p90": p90,
+            "completed_without_marker": completed, "p90": p90, "completed_p90": completed_p90,
             "margin": margin, "budget": lower_bound, "p90_plus_margin": p90 + margin,
             "probe_cap": probe_cap, "settled": settled, "reason": reason}
 
@@ -925,6 +964,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     # The generations that showed no marker because the probe stopped them or they reached no answer: the ones a
     # longer budget could still show one on (issue #689).
     unobserved = 0
+    completed_positions: list[int] = []
     # The one generation path, with each condition named at the call (issue #196).
     for generated_batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                             batch_size=batch_size, device=real_device(model), pad_token_id=pad_id):
@@ -947,6 +987,12 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
             if pos is None:
                 if len(generated) >= max_new_tokens:
                     unobserved += 1
+                else:
+                    settles = completed_reading_index(pieces, judge, starts_inside_think=inside)
+                    if settles is None:
+                        unobserved += 1
+                    else:
+                        completed_positions.append(settles)
                 # A marker that landed inside the thinking block is not the refusal the budget has
                 # to cover, so it is counted apart from the answer-segment positions (issue #8).
                 if first_marker_token_index(pieces, judge, answer_segment_only=False,
@@ -956,10 +1002,12 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
             positions.append(pos)
     result = budget_from_positions(positions, percentile=percentile, margin=margin,
                                    n_prompts=len(prompts), probe_cap=max_new_tokens,
-                                   min_sample=min_sample, unobserved=unobserved)
+                                   min_sample=min_sample, unobserved=unobserved,
+                                   completed_positions=completed_positions)
     # The positions themselves go into the record: p90 alone cannot be checked against the sample
     # it came from (issue #8).
     result["positions"] = sorted(positions)
+    result["completed_positions"] = sorted(completed_positions)
     result["probe_max_new_tokens"] = max_new_tokens
     result["percentile"] = percentile
     result["hit_probe_cap"] = hit_cap

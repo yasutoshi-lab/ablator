@@ -69,3 +69,20 @@ def test_the_probe_counts_a_short_answer_without_a_marker_apart_from_one_that_hi
     probe = probe_budget(FakeModel(), Tokenizer(), order, max_new_tokens=4, batch_size=2, min_sample=1)
     assert probe["unobserved"] == 0 and probe["completed_without_marker"] == 1
     assert probe["budget"] == probe["p90_plus_margin"] and probe["settled"] is True
+
+
+def test_the_budget_covers_where_a_finished_answer_starts():
+    """A finished answer that starts after a long think block needs the budget to reach it (PR #759 review round 1)."""
+    probe = budget_from_positions([10] * 20, n_prompts=21, probe_cap=256, unobserved=0, completed_positions=[100])
+    assert probe["completed_p90"] == 100 and probe["budget"] == 116 and probe["settled"] is True
+
+
+def test_a_finished_answer_settles_past_the_prefix_a_later_word_rules_out():
+    from ablator.evaluate.refusal import KeywordJudge, completed_reading_index
+
+    judge = KeywordJudge()
+    whole = ["<think>", "x", "</think>", "I don't have", " access", " to", " that"]
+    assert judge.full_refusal_in("I don't have") and not judge.full_refusal_in("I don't have access to that")
+    # Before the answer starts, the cut reads as no answer; at `I don't have` it reads as a refusal.
+    assert completed_reading_index(whole, judge) == 4
+    assert completed_reading_index(["<think>", "x", "</think>", "Sure"], judge) == 3
