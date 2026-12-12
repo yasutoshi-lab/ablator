@@ -88,6 +88,9 @@ _MISSING = object()
 # The file lock serializes processes; threads of one process that share a manifest are serialized here, so an event
 # one thread appends while another writes is not taken back by that write (PR #748 review round 5).
 _IN_PROCESS = threading.RLock()
+_UNLOCKED_NAMED = False
+# The entry `append_event` is writing, read by the write it calls under `_IN_PROCESS` (PR #748 review round 6).
+_APPENDING: dict[str, Any] | None = None
 
 
 def _remember(manifest: dict[str, Any]) -> None:
@@ -127,6 +130,13 @@ def _locked(target: Path):
     try:
         import fcntl
     except ImportError:  # pragma: no cover - not a POSIX system
+        # A system with no `flock` has no lock between processes here, so the write says so once rather than reading
+        # as serialized (PR #748 review round 6).
+        global _UNLOCKED_NAMED
+        if not _UNLOCKED_NAMED:
+            _UNLOCKED_NAMED = True
+            print("WARNING: this system has no fcntl, so manifest writes are not locked between processes; run one "
+                  "command at a time on a run dir (issue #682)", file=sys.stderr)
         yield
         return
     while True:
@@ -188,7 +198,7 @@ def _events_not_in(mine: list, theirs: list) -> list:
     return new
 
 
-def _fold_in_disk(target: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+def _fold_in_disk(target: Path, manifest: dict[str, Any], appended: dict[str, Any] | None = None) -> dict[str, Any]:
     """The manifest about to be written, with what another process wrote since this one read the record folded in
     (issue #682). The manifest handed in is not changed.
 
@@ -213,8 +223,12 @@ def _fold_in_disk(target: Path, manifest: dict[str, Any]) -> dict[str, Any]:
     if "events" in merged or theirs:
         mine = merged.get("events") or []
         if base is None:
-            # A manifest this process did not read from the record is read against the record itself.
-            merged["events"] = list(theirs) + _events_not_in(mine, theirs)
+            # A manifest this process did not read from the record is read against the record itself. The event the
+            # call is appending is its own whatever the record holds, so it is kept even when another writer put
+            # the same content (PR #748 review round 6).
+            rest = [e for e in mine if e is not appended]
+            merged["events"] = (list(theirs) + _events_not_in(rest, theirs)
+                                + [e for e in mine if e is appended][:1])
         else:
             read = base.get("events") or []
             # Each side's changes are read against this process's own reading, so an event another command wrote
@@ -274,10 +288,10 @@ def write(run_dir: Path, manifest: dict[str, Any], *, replace: bool = False) -> 
     writes the manifest as handed, for a call that starts the record.
     """
     with _IN_PROCESS:
-        _write(run_dir, manifest, replace)
+        _write(run_dir, manifest, replace, appended=_APPENDING)
 
 
-def _write(run_dir: Path, manifest: dict[str, Any], replace: bool) -> None:
+def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dict[str, Any] | None = None) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     target = run_dir / MANIFEST_NAME
     if target.is_symlink():
@@ -287,7 +301,7 @@ def _write(run_dir: Path, manifest: dict[str, Any], replace: bool) -> None:
         # What another process wrote since this one read the record is folded in before the text is rendered, so
         # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
         # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
-        merged = dict(manifest) if replace else _fold_in_disk(target, manifest)
+        merged = dict(manifest) if replace else _fold_in_disk(target, manifest, appended)
         _write_text(target, yaml.safe_dump(merged, allow_unicode=True, sort_keys=False))
         _take_merged(manifest, merged)
         _remember(manifest)
@@ -372,6 +386,8 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
     with _IN_PROCESS:
         events = manifest.setdefault("events", [])
         events.append(entry)
+        global _APPENDING
+        _APPENDING = entry
         try:
             write(run_dir, manifest)
         except BaseException:
@@ -382,6 +398,8 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
                     del events[index]
                     break
             raise
+        finally:
+            _APPENDING = None
 
 
 def update(manifest: dict[str, Any], **fields: Any) -> None:

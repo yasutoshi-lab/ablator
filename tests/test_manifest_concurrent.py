@@ -266,3 +266,13 @@ def test_threads_appending_to_one_manifest_lose_no_event(tmp_path):
         t.join(60)
     assert len(m.load(tmp_path)["events"]) == 75
     assert len(shared["events"]) == 75
+
+
+def test_a_plain_dict_appending_an_event_the_record_already_holds_keeps_its_own(tmp_path, monkeypatch):
+    """The event a call appends is its own, even from a manifest that was not read from the record (PR #748 review
+    round 6)."""
+    m.init_manifest(tmp_path, model="x", config="c")
+    monkeypatch.setattr(m, "_now", lambda: "fixed")
+    m.append_event(tmp_path, {"events": []}, "eval")
+    m.append_event(tmp_path, {"events": []}, "eval")
+    assert len(m.load(tmp_path)["events"]) == 2
