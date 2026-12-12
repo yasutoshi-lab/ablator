@@ -50,3 +50,27 @@ def test_the_report_prints_the_interval_the_decision_was_read_on():
                   _record({"a": (0.52, 0.02), "b": (0.6, 0.02)}, ["a", "b"]))
     text = capability_decision_text(out["deltas"]["a"], out["m_tests"])
     assert "alpha 0.05/2" in text and "decided False on the interval" in text
+
+
+def test_an_empty_task_list_decides_every_scored_row():
+    """PR #761 review round 2."""
+    out = compare(_record({"a": (0.60, 0.01)}, []), _record({"a": (0.40, 0.01)}, []))
+    assert out["decided_tasks"] == ["a"] and out["deltas"]["a"]["decidable"] is True
+
+
+def test_the_corrected_bootstrap_reads_enough_resamples_for_its_tails(tmp_path, monkeypatch):
+    """PR #761 review round 2."""
+    from ablator.evaluate import capability as cap
+
+    names = [f"t{i}" for i in range(100)]
+    before = _record({n: (0.6, 0.01) for n in names}, names)
+    after = _record({n: (0.5, 0.01) for n in names}, names)
+    monkeypatch.setattr(cap, "per_item_scores",
+                        lambda run_dir, task, *a: {str(i): (1.0 if run_dir.name == "a" else 0.0) for i in range(20)})
+    monkeypatch.setattr(cap, "item_entries", lambda *a, **k: {})
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    out = cap.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a", n_resamples=50)
+    entry = out["deltas"]["t0"]
+    assert entry["method"] == "bootstrap_ci"
+    assert entry["n_resamples_corrected"] * 0.05 / 100 / 2 >= 10

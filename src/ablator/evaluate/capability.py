@@ -2192,7 +2192,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     scored = [task for task in before.get("scores", {})
               if _primary_score(before["scores"].get(task, {})) is not None
               and _primary_score(after.get("scores", {}).get(task, {})) is not None]
-    if isinstance(requested, (list, tuple)):
+    if isinstance(requested, (list, tuple)) and requested:
         # A name the call gave as an lm-eval pattern (`mmlu_*`) is the tasks the harness expanded it to, so a row
         # it matches is a task the run asked for (PR #761 review round 1).
         names = [name for name in requested if isinstance(name, str)]
@@ -2204,6 +2204,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     m_tests = max(len(judged), 1)
     corrected_alpha = 0.05 / m_tests
     corrected_z = NormalDist().inv_cdf(1 - corrected_alpha / 2)
+    # Each tail of the corrected bootstrap interval is read on at least ten resamples: at the count the call named,
+    # a small alpha falls below one resample and the interval would be the sample's extremes (PR #761 review round
+    # 2).
+    corrected_resamples = max(n_resamples, math.ceil(20 / corrected_alpha)) if n_resamples > 0 else n_resamples
     for task in before.get("scores", {}):
         b = _primary_score(before["scores"].get(task, {}))
         a = _primary_score(after["scores"].get(task, {}))
@@ -2228,7 +2232,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["n_resamples"] = n_resamples
             entry["paired_delta_pp"] = sum(diffs) / len(diffs) * 100
             entry["ci_95_pp"] = [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None
-            corrected = bootstrap_ci(diffs, seed, n_resamples, alpha=corrected_alpha) if is_judged else None
+            corrected = bootstrap_ci(diffs, seed, corrected_resamples, alpha=corrected_alpha) if is_judged else None
+            if is_judged:
+                entry["n_resamples_corrected"] = corrected_resamples
             entry["ci_corrected_pp"] = ([round(corrected[0] * 100, 4), round(corrected[1] * 100, 4)]
                                         if corrected else None)
         else:
