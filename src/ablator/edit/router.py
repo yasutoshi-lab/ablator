@@ -150,9 +150,10 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     """Apply the router arm to one layer's rows and record what the arm wrote (issue #134).
 
     The router reads the residual through a norm that multiplies it by a gain, so the logit's response to the
-    residual's component on r is `row . (gain * r)`, not `row . r`. `reflect` reads the row against `gain * r`
-    when the caller hands the gain, so the factor lands on the component the router reads; without one the
-    rows are read against r and the record names that the input gain was not read (issue #394).
+    residual's component on r is `row . (gain * r)`, not `row . r` (issue #394). `reflect` is an operation in the
+    residual space: when the caller hands the gain, the row takes the oblique projection the input side's weights
+    take, so the factor lands on the residual's component on r and a residual orthogonal to r moves no logit
+    (issue #685). Without one the rows are read against r and the record names that the input gain was not read.
 
     `mode` is the arm the run named; `none` writes nothing and names the arm as not applied, which is not a row
     read as scaled by 1 or as projected with a strength of 0. The numbers the arm wrote are kept on the record so
@@ -208,14 +209,40 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         # counted once for each row. The basis is orthogonalized before the factor is applied, and the record says
         # which side decided the shape it read (issue #134, review round 10).
         raw = r if r.dim() == 2 else r.unsqueeze(0)
+        # The reflection is an operation in the residual space, the space the direction was read in, as the input
+        # side's projection is (issue #685). The basis is orthogonalized there, before any gain, and with a gain the
+        # row takes the oblique form `row - (1 - f) sum_k (row . (g * q_k)) (q_k / g)`: the factor lands on the
+        # residual's component on r, which the router reads as `row . (g * r)` (issue #394), and a residual
+        # orthogonal to r moves no logit. Read in the router's input space instead, the projection onto `g * r`
+        # moved the logit of a residual orthogonal to r whenever the gain was not uniform.
+        gain = None
+        put_back = None
+        singular = 0
         if input_gain is not None:
-            # The span the router reads is the gain times each basis row; it is orthogonalized after the gain is
-            # put on, so the factor lands on `row . (gain * r)` (issue #394).
-            raw = raw * input_gain.to(device=raw.device, dtype=torch.float32).reshape(1, -1)
+            # Read in double precision on the host: the reciprocal of a gain below ~3e-39 is past float32 even when
+            # the row it puts back is not, and MPS holds no float64. A router's rows are a few vectors of the hidden
+            # width, so the host reads them at no real cost (PR #810 review rounds 5 and 6).
+            gain = input_gain.detach().to(device="cpu", dtype=torch.float64).reshape(-1)
+            # The router never reads an input coordinate whose gain is zero, so the row's entry there moves no
+            # logit and is left as it is: dividing by a floored gain would write a huge number there, which a half-
+            # precision router holds as infinity and turns into NaN logits (PR #810 review round 1).
+            # Only a gain of exactly zero hides the coordinate; a small nonzero gain is still divided by, and the
+            # storage check below stops a row that comes out past what the router holds (PR #810 review round 4).
+            observed = gain != 0
+            singular = int((~observed).sum())
+            put_back = torch.where(observed, 1.0 / torch.where(observed, gain, torch.ones_like(gain)),
+                                   torch.zeros_like(gain))
         entry["input_gain"] = ({"read_from": input_gain_read_from, "applied": True,
-                                "read_as": "the rows are read against the direction times the gain of the norm the "
-                                           "router reads through, so the factor lands on the component the router "
-                                           "reads"}
+                                "read_as": "the rows take the residual-space projection through the gain of the "
+                                           "norm the router reads through: the factor lands on the residual's "
+                                           "component on the direction, and a residual orthogonal to it moves no "
+                                           "logit (issue #685)",
+                                # Coordinates the router cannot read; a direction that reaches one stops the arm
+                                # (PR #810 review rounds 1 and 3).
+                                "coordinates_with_zero_gain": singular,
+                                **({"zero_gain_read_as": "the router reads no input on these coordinates and the "
+                                                         "direction does not reach them, so the rows are left as "
+                                                         "they were there"} if singular else {})}
                                if input_gain is not None else
                                {"read_from": None, "applied": False,
                                 "read_as": input_gain_read_from or (
@@ -240,6 +267,17 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             entry["hook_bias"] = wrote_bias
             return entry
         basis = torch.stack(basis_rows)
+        host_basis = None
+        if gain is not None:
+            # The basis the gain path reads, made orthonormal again in double precision on the host. It spans the
+            # rows `_orthogonalized` kept, but float32 Gram-Schmidt leaves them orthogonal only to ~1e-7, and parts
+            # that cancel on a coordinate the gain zeroes would leave that much behind (PR #810 review round 10).
+            host_basis = []
+            for q in basis.detach().to(device="cpu", dtype=torch.float64):
+                for _ in range(2):
+                    for kept in host_basis:
+                        q = q - float(kept @ q) * kept
+                host_basis.append(q / q.norm())
         entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
                                        f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
@@ -248,11 +286,46 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                 entry.setdefault("out_of_range", []).append(j)
                 continue
             row = out[j].detach().to(torch.float32)
-            inside = sum(float(b @ row) * b for b in basis)
+            if factor == 1.0:
+                # A factor of 1 writes the row as it is (PR #810 review round 5).
+                continue
+            if gain is None:
+                inside = sum(float(b @ row) * b for b in basis)
+            else:
+                # The part of the row the residual's component on the span answers, put back through the gain
+                # (issue #685): `(row . (g * q)) (q / g)`, the router row's form of `W diag(g) R^T R diag(1/g)`.
+                row_wide = row.to(device="cpu", dtype=gain.dtype)
+                # The residual-space part the factor acts on, `v = sum_k (row . (g * q_k)) q_k`: the logit takes
+                # `-(1 - f) v . u`, and a row can put that only through the coordinates the router reads. A `v` that
+                # is not zero on a coordinate the gain zeroes asks for a response the router cannot see, so the arm
+                # stops; one that is zero there, a row that answers no basis row or basis rows whose parts cancel on
+                # it, is written (PR #810 review rounds 3, 7, 8 and 9). The tolerance is relative to `v` and sits at
+                # the rounding of the double-precision sum.
+                acted = sum(float((gain * q) @ row_wide) * q for q in host_basis)
+                if singular and bool((acted[~observed].abs() > 1e-9 * float(acted.abs().max())).any()):
+                    raise ValueError(
+                        f"reflect on layer {layer}, expert {j}: the direction reaches {singular} input "
+                        "coordinate(s) the router's gain zeroes, so the router cannot read the residual's component "
+                        "on it and no row puts the residual-space projection (issue #685)")
+                inside = acted * put_back
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
-            out[j] = row - inside + factor * inside
+            # The change is computed on its own and taken from the row once: a part inside the span put back through
+            # a small gain can be far larger than the row, and `row - inside + factor * inside` would lose the row to
+            # rounding even at a factor of 1 (PR #810 review round 3).
+            written = ((row.to(device=inside.device, dtype=inside.dtype) - (1.0 - factor) * inside)
+                       .to(device=row.device, dtype=torch.float32)) if torch.is_tensor(inside) else row
+            # The row is stored in the router's own dtype. Put back through a small gain, an entry can be past what
+            # that dtype holds (65504 in half precision), and the router would read an infinite weight: the arm stops
+            # instead of writing it (PR #810 review round 2).
+            if not bool(torch.isfinite(written.to(rows.dtype)).all()):
+                raise ValueError(
+                    f"reflect on layer {layer}, expert {j}: the row put back through the router's input gain holds "
+                    f"an entry {rows.dtype} cannot represent (largest {float(written.abs().max()):.3g}), so the row "
+                    "is not written. The gain has entries small enough that the residual-space projection needs "
+                    "weights this storage cannot hold (issue #685)")
+            out[j] = written
 
     entry["factor"] = factor
     # The rows are stored in the dtype the module carries. The hook reads the numbers as lists, so it has to put
@@ -744,6 +817,7 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
     hook_bias_by_layer: dict[int, torch.Tensor | None] = {}
     looked_at, skipped = [], []
     written_params: set[int] = set()
+    pending: list[tuple] = []
     count, count_named_by = expert_count_from(getattr(model, "config", None))
     # A run that named no intervention wrote no row, so it does not look at the routers at all. A model that puts its
     # chooser outside a `layers.<index>` path cannot be read for a layer number, and an ordinary edit that asked
@@ -876,11 +950,14 @@ def apply_router_arm(model, mode: str, n: int, strength: float, direction: torch
                                             "module carries" if count is not None else
                                             "the rows the module carries, with no expert count put by the config")})
         if write_weights and arm["applied"]:
-            # Written in place into the tensor the forward reads: the parameter, or the offload hook's entry
-            # (issue #395).
-            _write_in_place(rows, arm["hook_rows"])
-            if arm["hook_bias"] is not None and bias is not None:
-                _write_in_place(bias, arm["hook_bias"])
+            pending.append((rows, arm["hook_rows"], bias, arm["hook_bias"]))
+    # Written in place into the tensor the forward reads: the parameter, or the offload hook's entry (issue #395).
+    # The writes wait until every layer was computed, so a layer the arm refuses leaves no earlier layer edited
+    # (PR #810 review round 3).
+    for rows, wrote_rows, bias, wrote_bias in pending:
+        _write_in_place(rows, wrote_rows)
+        if wrote_bias is not None and bias is not None:
+            _write_in_place(bias, wrote_bias)
     return {"mode": mode, "path": ("the weight the run wrote" if write_weights else "the hook, with no weight "
                                   "written"), "layers": arms, "hook_modules": hook_modules,
             "hook_rows": hook_rows_by_layer, "hook_bias": hook_bias_by_layer,
