@@ -1403,14 +1403,17 @@ def _harbor_trials_with_source(arm_dir: Path, benchmark: str = "terminal_bench")
                 name = str(record.get("trial_name") or "")
                 if name and record.get("task_name"):
                     found.setdefault(name, record)
+    # The trials the job's own result names; any other trial was read from its own file (review round 3: the set is
+    # built once, not once per trial).
+    in_result: set[str] = set()
     for trial in harbor_result(arm_dir, benchmark).get("trial_results") or []:
         if isinstance(trial, dict):
             name = str(trial.get("trial_name") or "")
             if name:
+                in_result.add(name)
                 found.setdefault(name, trial)
-    from_files = bool(found) and any(name not in {str(t.get("trial_name") or "") for t in
-                                                  (harbor_result(arm_dir, benchmark).get("trial_results") or [])
-                                                  if isinstance(t, dict)} for name in found)
+    from_files = any(name not in in_result for name in found)
+
     return sorted(found.values(), key=lambda trial: (str(trial.get("started_at") or ""),
                                                       str(trial.get("trial_name") or ""))), from_files
 
