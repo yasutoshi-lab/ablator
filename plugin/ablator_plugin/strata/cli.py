@@ -94,6 +94,17 @@ def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
     return Path(download(source["repo"], revision=source["revision"], allow_patterns=[*TOKENIZER_FILES, *TOKENIZER_OPTIONAL]))
 
 
+# strata-q36 keeps at most this many sessions; a larger count would run with fewer slots than the record names
+MAX_SLOTS = 8
+
+
+def _slots(text: str) -> int:
+    value = int(text)
+    if not 1 <= value <= MAX_SLOTS:
+        raise argparse.ArgumentTypeError(f"must be from 1 to {MAX_SLOTS}, the engine's session limit")
+    return value
+
+
 def _port(text: str) -> int:
     value = int(text)
     if not 1 <= value <= 65535:
@@ -132,7 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "sidecar names, from the Hugging Face cache)")
     s.add_argument("--alias", default=None, help="the model id the server answers to (default: the GGUF's stem)")
     s.add_argument("--ctx", type=_positive, default=8192, help="context per request (default 8192)")
-    s.add_argument("--parallel", type=_positive, default=1, help="requests decoded together (default 1)")
+    s.add_argument("--parallel", type=_slots, default=1,
+                   help=f"requests decoded together, 1 to {MAX_SLOTS} (the engine's session limit; default 1)")
     s.add_argument("--host", default="127.0.0.1")
     # a port the system picks (0) would be another than the one the record names
     s.add_argument("--port", type=_port, default=8000)

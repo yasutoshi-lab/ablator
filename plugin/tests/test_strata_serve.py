@@ -279,3 +279,11 @@ def test_the_venv_and_tokenizer_are_made_under_a_lock_the_build_shares(made, hf,
                     run=fake_run([]), popen=FakeServer, sleep=lambda s: None, is_free=lambda h, p: True,
                     lock_dir=tmp_path, echo=lambda s: None)
     assert order == [("runtime", [fcntl.LOCK_EX]), ("tokenizer", [fcntl.LOCK_EX])]
+
+
+def test_more_slots_than_the_engine_keeps_are_refused():
+    # strata-q36 keeps at most 8 sessions, so a larger count would be recorded but not run
+    assert cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--parallel", "8"]).parallel == 8
+    for n in ("0", "9"):
+        with pytest.raises(SystemExit):
+            cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--parallel", n])
