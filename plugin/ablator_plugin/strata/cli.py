@@ -92,6 +92,9 @@ def main(argv: list[str] | None = None, *, run=subprocess.run) -> int:
             made = build_mod.build(Path(args.vendor_dir), Path(args.out), archs=args.archs, jobs=args.jobs, run=run)
             print(f"built: {made.program()} ({made.commit[:12]}, sm_{made.gpu_archs})")
             return 0
+        if args.tg < 0 or args.pp + args.tg > args.ctx:
+            # the engine's bench loop does not stop at the context, so a run past it would write past its caches
+            raise RuntimeError(f"--pp {args.pp} + --tg {args.tg} must fit --ctx {args.ctx} (and --tg be at least 0)")
         engine = build_mod.locate(Path(args.out), Path(args.vendor_dir))
         argv2 = capped(bench_argv(engine, Path(args.gguf), ctx=args.ctx, pp=args.pp, tg=args.tg,
                                   cpu_threads=args.cpu_threads),

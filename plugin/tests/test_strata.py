@@ -120,6 +120,10 @@ def test_the_bench_runs_the_low_ram_placement_under_the_ram_cap(tmp_path, monkey
     with pytest.raises(SystemExit):
         cli_mod.main(["bench", "--gguf", "m.gguf", "--pp", "0"], run=run)
     assert seen == []
+    # a prompt and a decode that do not fit the context are refused before the engine runs
+    assert cli_mod.main(["bench", "--gguf", "m.gguf", "--ctx", "512", "--pp", "512", "--tg", "1"], run=run) == 1
+    assert cli_mod.main(["bench", "--gguf", "m.gguf", "--tg", "-1"], run=run) == 1
+    assert seen == []
     assert cli_mod.main(["bench", "--gguf", "m.gguf", "--tg", "32", "--pp", "1", "--ram-gib", "40"], run=run) == 0
     cmd, env = seen[0]
     assert cmd[:2] == ["systemd-run", "--user"] and f"-pMemoryMax={40 * cli_mod.GIB}" in cmd
