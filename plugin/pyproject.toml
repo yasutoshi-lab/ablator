@@ -9,6 +9,7 @@ dependencies = ["huggingface_hub>=0.23"]
 
 [project.scripts]
 ablator-llama-cpp = "ablator_plugin.llama_cpp.cli:main"
+ablator-strata = "ablator_plugin.strata.cli:main"
 
 [build-system]
 requires = ["setuptools>=77"]
@@ -16,3 +17,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["ablator_plugin*"]
+
+# The patches ablator applies over vendor/strata's pin (issue #778).
+[tool.setuptools.package-data]
+"ablator_plugin.strata" = ["patches/*.patch"]
