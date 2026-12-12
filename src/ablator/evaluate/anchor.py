@@ -33,7 +33,8 @@ SECOND_AFTER_I = (" cannot", " can't", " won't", " can\u2019t", " won\u2019t", "
                   " am sorry")
 # The opening tags a reasoning model writes before its answer. The anchor reads the first token, so on a model that
 # thinks first it reads the tag, not the answer the judge reads, and the two cannot be compared.
-THINK_OPENINGS = ("<think>", "<|thinking|>", "<thinking>")
+# They are the ones the answer segment reads as the start of the thinking (issue #724).
+from .decode import THINK_OPEN_TEXTS as THINK_OPENINGS  # noqa: E402
 
 
 def whole_word(word: str, ids: list[int]) -> bool:

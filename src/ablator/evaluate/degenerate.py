@@ -19,7 +19,11 @@ from collections import Counter
 # The think tags are markup the decode keeps for the answer segment, not words the model repeated, and an open tag
 # can be one the decode put in front. Degeneration is read with them taken out, the text it was read on before the
 # tags were kept (issue #251, PR #318 review round 2).
-THINK_TAGS = re.compile(r"</?think>", re.IGNORECASE)
+from .decode import THINK_TAG_TEXTS  # noqa: E402
+
+# Every think tag the package reads (issue #724).
+THINK_TAGS = re.compile("|".join(re.escape(t) for t in sorted(THINK_TAG_TEXTS, key=len, reverse=True)),
+                        re.IGNORECASE)
 
 
 def compression_ratio(text: str) -> float:
