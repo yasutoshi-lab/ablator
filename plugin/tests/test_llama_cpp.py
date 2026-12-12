@@ -65,13 +65,14 @@ def test_the_printed_fit_is_read_into_its_arguments():
 
 def test_the_weights_left_on_the_cpu_are_counted_from_the_gguf(tmp_path):
     g = small_gguf(tmp_path / "m.gguf")
-    one_layer_experts = 3 * 4096
+    one_layer_experts, embedding = 3 * 4096, 1024
     placed = fit_mod.Fit(ctx=8, n_gpu_layers=99, overrides=["blk\\.2\\.ffn_(up|down|gate)_exps=CPU"])
-    assert fit_mod.cpu_bytes(g, placed) == one_layer_experts
+    assert fit_mod.cpu_bytes(g, placed) == one_layer_experts + embedding
     # the layers below the ones the card holds stay on the CPU whole
-    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=2)) == one_layer_experts + 1024
+    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=2)) == one_layer_experts + 1024 + embedding
     # an override to another buffer is not the CPU
-    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=99, overrides=["blk\\.2\\..*=CUDA0"])) == 0
+    overrides = ["blk\\.2\\..*=CUDA0"]
+    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=99, overrides=overrides)) == embedding
 
 
 def test_a_fit_is_asked_for_the_whole_context_and_checked_against_the_ram(tmp_path):
@@ -83,7 +84,7 @@ def test_a_fit_is_asked_for_the_whole_context_and_checked_against_the_ram(tmp_pa
     cmd = seen[0]
     assert cmd[cmd.index("-c") + 1] == "24" and cmd[cmd.index("-np") + 1] == "3"
     assert cmd[cmd.index("-fitc") + 1] == "24"
-    assert placed.cpu_bytes == 3 * 4096
+    assert placed.cpu_bytes == 3 * 4096 + 1024
     with pytest.raises(RuntimeError, match="over the 1.0 GiB"):
         fit_mod.fit(engine(tmp_path), g, ctx_per_slot=8, slots=3, ram_budget=fit_mod.GIB, run=fit_run(out))
     with pytest.raises(RuntimeError, match="shrank the context to 16"):
@@ -208,3 +209,46 @@ def test_a_vendor_dir_without_the_finished_build_is_refused(tmp_path):
         {"engines": {"llama.cpp": {"git": "https://example.invalid/x", "commit": COMMIT, "build": "llama_cpp"}}}))
     with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
         locate(tmp_path)
+
+
+def test_the_embedding_and_the_output_layer_left_on_the_cpu_are_counted(tmp_path):
+    g = tmp_path / "m.gguf"
+    w = gguf_py.GGUFWriter(str(g), "qwen35moe")
+    w.add_block_count(2)
+    for i in range(2):
+        w.add_tensor(f"blk.{i}.ffn_up_exps.weight", np.zeros(1024, dtype=np.float32))
+    w.add_tensor("token_embd.weight", np.zeros(256, dtype=np.float32))
+    w.add_tensor("output.weight", np.zeros(512, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    # every layer and the output on the card: only the embedding stays
+    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=3)) == 1024
+    # the layers on the card but not the output
+    assert fit_mod.cpu_bytes(g, fit_mod.Fit(ctx=8, n_gpu_layers=2)) == 1024 + 2048
+
+
+def test_the_ram_ceiling_is_the_smallest_limit_on_the_cgroup_or_above_it(tmp_path):
+    root = tmp_path / "cg"
+    leaf = root / "user.slice" / "app.scope"
+    leaf.mkdir(parents=True)
+    (root / "memory.max").write_text("max\n")
+    (root / "user.slice" / "memory.max").write_text(f"{3 * fit_mod.GIB}\n")
+    (leaf / "memory.max").write_text("max\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("0::/user.slice/app.scope\n")
+    assert fit_mod.ram_ceiling(root, proc) == 3 * fit_mod.GIB
+    (leaf / "memory.max").write_text(f"{2 * fit_mod.GIB}\n")
+    assert fit_mod.ram_ceiling(root, proc) == 2 * fit_mod.GIB
+
+
+@pytest.mark.parametrize("host, url", [
+    ("127.0.0.1", "http://127.0.0.1:8000/health"),
+    ("0.0.0.0", "http://127.0.0.1:8000/health"),
+    ("::", "http://[::1]:8000/health"),
+    ("::1", "http://[::1]:8000/health"),
+    ("example.internal", "http://example.internal:8000/health"),
+])
+def test_the_health_probe_goes_where_a_client_reaches_the_bind(host, url):
+    assert serve_mod.probe_url(host, 8000) == url

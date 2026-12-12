@@ -62,11 +62,26 @@ def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: 
     return Plan(argv=argv, server_args=args, fit=placed, ram_budget=ram_budget)
 
 
+def probe_url(host: str, port: int) -> str:
+    """Where a client reaches a server bound to ``host``: loopback for a wildcard bind, brackets for IPv6."""
+    if host in ("", "0.0.0.0"):
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{port}/health"
+
+
+# The probe goes straight to the server: a proxy named in the environment is not the way to a local process.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def healthy(host: str, port: int) -> bool:
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/health", timeout=5) as r:
+        with _DIRECT.open(probe_url(host, port), timeout=5) as r:
             return r.status == 200
-    except (urllib.error.URLError, OSError):
+    except (urllib.error.URLError, OSError, ValueError):
         return False
 
 

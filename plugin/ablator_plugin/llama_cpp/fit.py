@@ -72,8 +72,10 @@ def parse_fit(stdout: str) -> Fit:
 
 
 def cpu_bytes(gguf: Path, fit: Fit) -> int:
-    """The bytes of weights the fit leaves in host memory: the tensors an override sends to the CPU and the layers
-    below the ones the card holds. Tensors the model does not use are counted too, so the figure errs high."""
+    """The bytes of weights the fit leaves in host memory. Counted on the CPU: the tensors an override sends there,
+    the layers below the ones the card holds, the token embedding (llama.cpp keeps the input layer on the CPU), and
+    the other tensors outside the layers (the output layer) unless the card holds every layer and the output too.
+    Tensors the model does not use are counted as well, so the figure errs high."""
     import gguf as gguf_py
 
     reader = gguf_py.GGUFReader(str(gguf))
@@ -81,27 +83,38 @@ def cpu_bytes(gguf: Path, fit: Fit) -> int:
     n_layer = int(reader.fields[f"{arch}.block_count"].contents())
     on_cpu = [re.compile(o.rsplit("=", 1)[0]) for o in fit.overrides if o.rsplit("=", 1)[-1].upper() == "CPU"]
     first_gpu_layer = max(0, n_layer - fit.n_gpu_layers)
+    output_on_gpu = fit.n_gpu_layers > n_layer
     total = 0
     for t in reader.tensors:
         m = re.match(r"blk\.(\d+)\.", t.name)
-        below = m is not None and int(m.group(1)) < first_gpu_layer
-        if below or any(p.search(t.name) for p in on_cpu):
+        if m is not None:
+            here = int(m.group(1)) < first_gpu_layer
+        else:
+            here = t.name.startswith("token_embd") or not output_on_gpu
+        if here or any(p.search(t.name) for p in on_cpu):
             total += int(t.n_bytes)
     return total
 
 
-def ram_ceiling() -> int:
-    """The host memory this process may use: its cgroup's limit when one is set below the RAM, else the RAM."""
-    total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+def ram_ceiling(cgroup_root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")) -> int:
+    """The host memory this process may use: the smallest limit set on its cgroup or any cgroup above it, when one
+    is below the RAM, else the RAM."""
+    ceiling = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
     try:
-        cgroup = Path("/proc/self/cgroup").read_text().strip().split("::", 1)[-1]
-        limit = Path("/sys/fs/cgroup") / cgroup.lstrip("/") / "memory.max"
-        value = limit.read_text().strip()
-        if value != "max":
-            return min(total, int(value))
-    except (OSError, ValueError, IndexError):
-        pass
-    return total
+        rel = proc_cgroup.read_text().strip().split("::", 1)[-1].strip("/")
+    except OSError:
+        return ceiling
+    node = cgroup_root / rel if rel else cgroup_root
+    while True:
+        try:
+            value = (node / "memory.max").read_text().strip()
+            if value != "max":
+                ceiling = min(ceiling, int(value))
+        except (OSError, ValueError):
+            pass
+        if node == cgroup_root or cgroup_root not in node.parents:
+            return ceiling
+        node = node.parent
 
 
 def fit(engine: LlamaCpp, gguf: Path, *, ctx_per_slot: int, slots: int, ram_budget: int,
