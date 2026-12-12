@@ -35,7 +35,6 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
-    { name = "ablator-plugin" },
     { name = "pytest" },
     { name = "pytest-xdist" },
     { name = "ruff" },
@@ -53,9 +52,13 @@ train = [
     { name = "peft", version = "0.22.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "ablator-plugin" },
+]
+
 [package.metadata]
 requires-dist = [
-    { name = "ablator-plugin", marker = "extra == 'dev'", editable = "plugin" },
     { name = "accelerate", specifier = ">=0.30" },
     { name = "datasets", specifier = ">=2.19" },
     { name = "matplotlib", marker = "extra == 'report'", specifier = ">=3.8" },
@@ -72,6 +75,9 @@ requires-dist = [
     { name = "transformers", specifier = ">=4.44" },
 ]
 provides-extras = ["report", "train", "dev", "judge"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "ablator-plugin", editable = "plugin" }]
 
 [[package]]
 name = "ablator-plugin"

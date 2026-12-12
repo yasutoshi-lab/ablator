@@ -280,3 +280,15 @@ def test_stopping_signals_the_servers_process_group(tmp_path, monkeypatch):
 
     serve_mod.stop(Grouped(exits=False))
     assert sent == [(4242, serve_mod.signal.SIGTERM), (4242, serve_mod.signal.SIGKILL)]
+
+
+def test_the_ram_ceiling_reads_the_cgroup_v1_memory_controller(tmp_path):
+    root = tmp_path / "cg"
+    leaf = root / "memory" / "docker" / "abc"
+    leaf.mkdir(parents=True)
+    (root / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n")
+    (root / "memory" / "docker" / "memory.limit_in_bytes").write_text(f"{5 * fit_mod.GIB}\n")
+    (leaf / "memory.limit_in_bytes").write_text("9223372036854771712\n")
+    proc = tmp_path / "cgroup"
+    proc.write_text("12:cpu,cpuacct:/docker/abc\n9:memory:/docker/abc\n1:name=systemd:/docker/abc\n")
+    assert fit_mod.ram_ceiling(root, proc) == 5 * fit_mod.GIB

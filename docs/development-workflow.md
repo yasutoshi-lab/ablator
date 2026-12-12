@@ -22,7 +22,7 @@ venv の作成、torch のインストール、本体と dev・report extra の�
 uv run --no-sync python -m pytest tests/ plugin/tests/ -q
 ```
 
-- `plugin/tests/` は、`plugin/` のパッケージ（`ablator-plugin`）のテストです。dev extra が `plugin/` からこのパッケージを入れます。
+- `plugin/tests/` は、`plugin/` のパッケージ（`ablator-plugin`）のテストです。このパッケージは `uv sync` が dev グループとして `plugin/` から入れます。run.sh の dev セットアップでも入ります。
 
 - `pyproject.toml` の addopts で、`-n 4`（pytest-xdist）の並列実行が既定になっています。
 - `uv run` は lock に合わせて環境を同期し、run.sh が選んだ torch を入れ替えてしまいます。これを防ぐため `--no-sync` を付けて不一致を防止します。

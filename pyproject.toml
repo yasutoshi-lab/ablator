@@ -24,7 +24,7 @@ report = ["matplotlib>=3.8"]
 # issue #14). The decision and the record are ablator's, the loop is not.
 train = ["peft>=0.11"]
 # The suite runs in parallel so it stays inside the 10-minute rule (docs/evaluation.md 7-C-1, issues #94 and #128).
-dev = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.4", "ablator-plugin"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.6", "ruff>=0.4"]
 # Which tokenizer path a judge reads depends on the repository: a `tokenizer.json` is read by the fast backend, and
 # a `tokenizer.model` needs `tiktoken` or `sentencepiece`. A host with neither reads no tokenizer, so the record
 # names the check as failed instead of naming a rate (issue #159).
@@ -36,8 +36,13 @@ ablator = "ablator.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-# ablator's own scripts around the vendored engines live in plugin/ as a package of their own (issue #778). The dev
-# extra installs it from there, so its tests run with the suite.
+# ablator's own scripts around the vendored engines live in plugin/ as a package of their own (issue #778). It is a
+# dependency group rather than part of the dev extra: the path it is installed from is a uv source, which pip does
+# not read, so `pip install -e '.[dev]'` stays installable. `uv sync` installs the dev group by default, so the suite
+# (plugin/tests included) runs with it; run.sh installs it for its dev setup.
+[dependency-groups]
+dev = ["ablator-plugin"]
+
 [tool.uv.sources]
 ablator-plugin = { path = "plugin", editable = true }
 

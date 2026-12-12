@@ -73,25 +73,41 @@ def parse_fit(stdout: str) -> Fit:
     return fit
 
 
-def ram_ceiling(cgroup_root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")) -> int:
-    """The host memory this process may use: the smallest limit set on its cgroup or any cgroup above it, when one
-    is below the RAM, else the RAM."""
-    ceiling = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
-    try:
-        rel = proc_cgroup.read_text().strip().split("::", 1)[-1].strip("/")
-    except OSError:
-        return ceiling
-    node = cgroup_root / rel if rel else cgroup_root
+def _walk_limits(root: Path, rel: str, name: str, ceiling: int) -> int:
+    """The smallest ``name`` limit on the cgroup ``root/rel`` and the cgroups above it."""
+    node = root / rel.strip("/") if rel.strip("/") else root
     while True:
         try:
-            value = (node / "memory.max").read_text().strip()
+            value = (node / name).read_text().strip()
             if value != "max":
                 ceiling = min(ceiling, int(value))
         except (OSError, ValueError):
             pass
-        if node == cgroup_root or cgroup_root not in node.parents:
+        if node == root or root not in node.parents:
             return ceiling
         node = node.parent
+
+
+def ram_ceiling(cgroup_root: Path = Path("/sys/fs/cgroup"), proc_cgroup: Path = Path("/proc/self/cgroup")) -> int:
+    """The host memory this process may use: the smallest limit set on its cgroup or any cgroup above it, when one
+    is below the RAM, else the RAM. cgroup v2 names the limit ``memory.max`` on the unified hierarchy; cgroup v1
+    names it ``memory.limit_in_bytes`` on the memory controller's own hierarchy (an unset v1 limit is a number past
+    the RAM, which the comparison with the RAM drops)."""
+    ceiling = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    try:
+        lines = proc_cgroup.read_text().splitlines()
+    except OSError:
+        return ceiling
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, controllers, rel = parts
+        if controllers == "":
+            ceiling = _walk_limits(cgroup_root, rel, "memory.max", ceiling)
+        elif "memory" in controllers.split(","):
+            ceiling = _walk_limits(cgroup_root / "memory", rel, "memory.limit_in_bytes", ceiling)
+    return ceiling
 
 
 def fit(engine: LlamaCpp, gguf: Path, *, ctx_per_slot: int, slots: int, ram_budget: int,

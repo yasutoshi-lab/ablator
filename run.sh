@@ -309,7 +309,7 @@ if [ "$CHECK_ONLY" = 1 ]; then
 fi
 
 install_for_core="uv pip install --python .venv -e ."
-install_for_dev="uv pip install --python .venv -e \".[dev,report]\""
+install_for_dev="uv pip install --python .venv -e \".[dev,report]\" && uv pip install --python .venv -e plugin"
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
 # lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed the way torch is, not
 # as a locked extra: one resolution for every extra would move the pins the report and dev extras read. evalscope and
@@ -341,6 +341,7 @@ else
   (cd "$REPO_DIR" && uv pip install --python .venv torch --torch-backend "$TORCH_BACKEND") || die "setup failed: torch"
   if [ "$SETUP" = dev ]; then
     (cd "$REPO_DIR" && uv pip install --python .venv -e ".[dev,report]") || die "setup failed: dev + report extras"
+    (cd "$REPO_DIR" && uv pip install --python .venv -e plugin) || die "setup failed: the plugin package"
   else
     (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
   fi
