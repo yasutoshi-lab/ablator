@@ -219,7 +219,12 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
         put_back = None
         singular = 0
         if input_gain is not None:
-            gain = input_gain.to(device=raw.device, dtype=torch.float32).reshape(-1)
+            # Read at the widest float the device holds: the reciprocal of a gain below ~3e-39 is past float32 even
+            # when the row it puts back is not (PR #810 review round 5).
+            from .weights import wide_dtype
+
+            wide = wide_dtype(raw.device)
+            gain = input_gain.to(device=raw.device, dtype=wide).reshape(-1)
             # The router never reads an input coordinate whose gain is zero, so the row's entry there moves no
             # logit and is left as it is: dividing by a floored gain would write a huge number there, which a half-
             # precision router holds as infinity and turns into NaN logits (PR #810 review round 1).
@@ -283,19 +288,25 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                 entry.setdefault("out_of_range", []).append(j)
                 continue
             row = out[j].detach().to(torch.float32)
+            if factor == 1.0:
+                # A factor of 1 writes the row as it is (PR #810 review round 5).
+                continue
             if gain is None:
                 inside = sum(float(b @ row) * b for b in basis)
             else:
                 # The part of the row the residual's component on the span answers, put back through the gain
                 # (issue #685): `(row . (g * q)) (q / g)`, the router row's form of `W diag(g) R^T R diag(1/g)`.
-                inside = sum(float((gain * b) @ row) * (b * put_back) for b in basis)
+                row_wide = row.to(gain.dtype)
+                inside = sum(float((gain * b.to(gain.dtype)) @ row_wide) * (b.to(gain.dtype) * put_back)
+                             for b in basis)
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
             # The change is computed on its own and taken from the row once: a part inside the span put back through
             # a small gain can be far larger than the row, and `row - inside + factor * inside` would lose the row to
             # rounding even at a factor of 1 (PR #810 review round 3).
-            written = row - (1.0 - factor) * inside
+            written = (row.to(inside.dtype) - (1.0 - factor) * inside).to(torch.float32) \
+                if torch.is_tensor(inside) else row
             # The row is stored in the router's own dtype. Put back through a small gain, an entry can be past what
             # that dtype holds (65504 in half precision), and the router would read an infinite weight: the arm stops
             # instead of writing it (PR #810 review round 2).

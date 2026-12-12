@@ -141,3 +141,13 @@ def test_a_factor_of_one_or_a_small_nonzero_gain_is_not_refused():
                        input_gain=torch.full((2,), 1e-13), input_gain_read_from="the test")
     plain = edit_router(rows, None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2))
     assert torch.allclose(tiny["hook_rows"], plain["hook_rows"], atol=1e-5)
+
+
+def test_a_gain_whose_float32_reciprocal_overflows_reads_the_plain_projection():
+    """PR #810 review round 5."""
+    rows = torch.tensor([[1.0, 1.0], [1.0, -1.0]])
+    r = torch.tensor([1.0, 1.0]) / 2 ** 0.5
+    plain = edit_router(rows, None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2))
+    tiny = edit_router(rows, None, "reflect", 2, 1.0, direction=r, layer=0, scale_record=_scale_record(2),
+                       input_gain=torch.full((2,), 1e-40, dtype=torch.float64), input_gain_read_from="the test")
+    assert torch.allclose(tiny["hook_rows"], plain["hook_rows"], atol=1e-5)
