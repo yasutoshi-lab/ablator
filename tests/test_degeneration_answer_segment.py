@@ -104,3 +104,36 @@ def test_the_scripts_decode_with_the_think_tags_kept():
         source = (root / name).read_text(encoding="utf-8")
         assert "decode_generations(tokenizer, out[:, inputs[\"input_ids\"].shape[1]:], texts)" in source, name
         assert "skip_special_tokens=True" not in source, name
+
+
+def test_a_section_from_before_the_answer_reading_is_not_resumed():
+    """PR #812 review round 4: a refusal, harmfulness or paired section that names no degeneration reading read the
+    whole text, so its resume conditions do not match this call's."""
+    import argparse
+
+    from ablator import cli
+
+    conditions = cli.eval_resume_conditions(argparse.Namespace(judge_scope="answer_segment", model="m"),
+                                            __import__("pathlib").Path("/nonexistent-run"), {}, base={},
+                                            judges=(None, None))
+    assert conditions["refusal"]["degeneration_read"] == "answer"
+    assert conditions["harmfulness"]["degeneration_read"] == "answer"
+    assert conditions["paired"]["degeneration_read"] == "answer"
+    whole = cli.eval_resume_conditions(argparse.Namespace(judge_scope="whole_text", model="m"),
+                                       __import__("pathlib").Path("/nonexistent-run"), {}, base={},
+                                       judges=(None, None))
+    assert whole["refusal"]["degeneration_read"] == "full" and whole["paired"]["degeneration_read"] == "answer"
+    legacy = {k: v for k, v in conditions["refusal"].items() if k != "degeneration_read"}
+    assert "degeneration_read" in cli._resume_conditions_disagree({"resume_conditions": legacy},
+                                                                   conditions["refusal"])
+
+
+def test_a_heal_does_not_pair_a_whole_text_rate_with_an_answer_rate():
+    """PR #812 review round 4: a record written before issue #691 names no reading and read the whole text."""
+    from ablator.heal import conditions_match, normalize
+
+    new = normalize({"degeneration": degenerate_stats(["fine answer here"])})
+    old = normalize({"degeneration": {"rate": 0.0, "count": 0}})
+    assert new["degeneration_read"] == "answer" and old["degeneration_read"] is None
+    assert "degeneration_read" in conditions_match(old, new)["differs"]
+    assert "degeneration_read" not in conditions_match(new, dict(new))["differs"]

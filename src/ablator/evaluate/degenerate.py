@@ -314,6 +314,7 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
                     "not a degeneration (issue #300)"),
         # Which text the flags were read on (issue #691), and the generations that wrote no answer: those ran out
         # inside their thinking, which the judge counts as `answer_segment_missing`, so they are not flags.
+        "read": read,
         "read_on": ("the answer segment, the text the refusal judge reads (issue #691)" if read == "answer" else
                     "the whole text with the think tags taken out, the reasoning included (issue #691)"),
         "answer_segment_missing": missing,
@@ -324,5 +325,5 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
         full = degenerate_stats(responses, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
                                 repeat_threshold=repeat_threshold, read="full")
         out["thinking_degeneration"] = {key: full[key] for key in ("count", "rate", "flagged_indices",
-                                                                   "decided_by", "read_on")}
+                                                                   "decided_by", "read", "read_on")}
     return out

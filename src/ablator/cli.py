@@ -4907,6 +4907,14 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
                 getattr(args, "max_new_tokens", None), manifest, "eval")[0]
         if name in ("refusal", "harmfulness"):
             conditions["heldout_sha"] = heldout_sha
+        if name in ("refusal", "harmfulness", "paired"):
+            # The text the degeneration flags are read on. A section written before issue #691 read the whole text
+            # and names no reading, so it is recomputed rather than read as this call's measurement (PR #812 review
+            # round 4). The paired audit reads the answer segment whatever the judge's scope.
+            from .evaluate.degenerate import read_for_scope
+
+            conditions["degeneration_read"] = (read_for_scope(getattr(args, "judge_scope", None))
+                                               if name != "paired" else "answer")
         if name in languages:
             conditions["judge_language"] = languages[name]
         for kind in RESUME_PROMPT_SETS.get(name, ()):
