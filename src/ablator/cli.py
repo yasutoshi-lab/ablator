@@ -7954,6 +7954,22 @@ def _flag(args: list[str], name: str) -> str | None:
     return None
 
 
+def live_server_props(endpoint: str, timeout: float = 5) -> dict | None:
+    """What the llama-server at the endpoint reports on /props, or None when nothing answers there."""
+    import urllib.request
+    from urllib.parse import urlsplit, urlunsplit
+
+    url = urlsplit(endpoint)
+    props = urlunsplit((url.scheme, url.netloc, "/props", "", ""))
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(props, timeout=timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def this_hosts_addresses() -> set[str]:
     """The names and addresses this machine answers to, as the resolver reads them."""
     import socket
@@ -8004,6 +8020,18 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         if port is None or str(at) != port or not same_host:
             raise ValueError(f"{path} names a server on {host}:{port}, not the endpoint {endpoint} the harness "
                              "reads; name the endpoint that server answers on")
+    if endpoint and data.get("engine") == "llama.cpp":
+        # A record outlives its server, and another server can take the port after it, so the server answering at
+        # the endpoint has to be the one the record names: llama-server reports the file it read and its alias on
+        # /props (review round 4).
+        props = live_server_props(endpoint)
+        if props is None:
+            raise ValueError(f"no llama-server answers /props at {endpoint}, so the server there cannot be read as "
+                             f"the one {path} names")
+        if str(props.get("model_path")) != str(data.get("gguf")) or (
+                _flag(recorded, "--alias") is not None and props.get("model_alias") != _flag(recorded, "--alias")):
+            raise ValueError(f"the server at {endpoint} reads {props.get('model_path')} as "
+                             f"{props.get('model_alias')}, not the {data.get('gguf')} {path} names")
     if server_args and shlex.split(server_args) != recorded:
         raise ValueError(f"--server-args names other flags than {path} ({data['server_args']}); name one of the two")
     return {"server_args": data["server_args"], **{key: data.get(key) for key in SERVER_RECORD_KEYS}}

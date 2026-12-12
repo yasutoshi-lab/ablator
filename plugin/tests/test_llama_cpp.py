@@ -364,7 +364,7 @@ def test_the_record_names_the_checkpoint_the_gguf_was_converted_from(tmp_path):
     convert_mod.sidecar(g).write_text(json.dumps({"repo": "org/m", "revision": REVISION, "outtype": "bf16",
                                                   "converter": {}}))
     rec = p.record(engine(tmp_path), g)
-    assert rec["source"] == {"repo": "org/m", "revision": REVISION, "outtype": "bf16"}
+    assert rec["source"] == {"repo": "org/m", "revision": REVISION, "outtype": "bf16", "converter": {}}
     assert rec["server_args"] == "-c 8"
 
 
@@ -439,3 +439,20 @@ def test_a_record_from_an_earlier_launch_is_removed_before_this_one(tmp_path, mo
     assert cli_mod.main(["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1",
                          "--record-file", str(stale)]) == 1
     assert not stale.exists()
+
+
+def test_a_checkpoint_written_while_it_was_converted_is_not_named_by_the_digest_read_before(tmp_path):
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+
+    def run_while_a_save_writes(cmd):
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf")
+        (art / "model.safetensors").write_text("newer weights")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with pytest.raises(RuntimeError, match="changed while it was converted"):
+        convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run_while_a_save_writes,
+                                  echo=lambda s: None)
+    assert not [p for p in (tmp_path / "gguf").rglob("*.gguf*") if not p.name.endswith(".lock")]

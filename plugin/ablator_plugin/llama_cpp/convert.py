@@ -70,11 +70,18 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
 
     key = f"local--{directory.name}-{hashlib.sha256(str(directory).encode()).hexdigest()[:12]}"
     out = Path(out_dir) / key / f"{digest.split(':', 1)[1][:16]}-BF16.gguf"
-    return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo)
+
+    def unchanged(partial: Path) -> None:
+        # The directory is read while the conversion runs; a save that wrote it meanwhile leaves a file of mixed
+        # content under the digest read before, so the content is read again after it (review round 4).
+        if content_digest(artifact_hashes(directory)) != digest:
+            raise RuntimeError(f"{directory} changed while it was converted; convert it again once it is written")
+
+    return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo, check=unchanged)
 
 
 def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Callable[[], Path], *,
-             run: Callable, echo: Callable[[str], None]) -> Path:
+             run: Callable, echo: Callable[[str], None], check: Callable[[Path], None] | None = None) -> Path:
     want = {"repo": repo, "revision": revision, "outtype": OUTTYPE, "converter": engine.describe()}
     out.parent.mkdir(parents=True, exist_ok=True)
     # One conversion per output at a time: a second caller waits on the lock, then reads the file the first one
@@ -97,6 +104,12 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         if res.returncode != 0 or not partial.exists():
             partial.unlink(missing_ok=True)
             raise RuntimeError(f"convert_hf_to_gguf.py exited {res.returncode} on {src}")
+        if check is not None:
+            try:
+                check(partial)
+            except Exception:
+                partial.unlink(missing_ok=True)
+                raise
         # The sidecar is written before the file takes its name, so a GGUF under its final name always has one.
         sidecar(out).write_text(json.dumps(want, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         partial.rename(out)

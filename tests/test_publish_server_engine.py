@@ -4,7 +4,8 @@ from __future__ import annotations
 from ablator import publish
 
 ENGINE = {"engine": "llama.cpp", "commit": "b" * 40, "gpu_archs": "86", "gguf": "/g/base.gguf",
-          "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16"}}
+          "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16",
+                     "converter": {"engine": "llama.cpp", "commit": "b" * 40}}}
 
 
 def side(args, engine=None):
@@ -29,6 +30,10 @@ def test_the_weight_flags_differ_by_design_and_the_engine_is_compared():
     assert publish.server_settings(base) != publish.server_settings(rebuilt)
     other_type = side(["-m", "/g/edited.gguf", "-c", "8"], {**ENGINE, "source": {**ENGINE["source"], "outtype": "q8_0"}})
     assert publish.server_settings(base) != publish.server_settings(other_type)
+    reconverted = side(["-m", "/g/edited.gguf", "-c", "8"],
+                       {**ENGINE, "source": {**ENGINE["source"], "converter": {"engine": "llama.cpp",
+                                                                               "commit": "e" * 40}}})
+    assert publish.server_settings(base) != publish.server_settings(reconverted)
     # a server with no engine record reads as before: only the commit is left out, and a file or an alias the
     # record cannot check stays a setting the sides are compared on
     assert publish.server_settings(side(["--revision", "a" * 40, "--max-model-len", "8"])) == ["--max-model-len", "8"]

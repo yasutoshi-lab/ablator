@@ -148,6 +148,11 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
         "source": {"repo": "org/m", "revision": "a" * 40, "outtype": "bf16"},
         "server_args": "-c 8 -ngl 42 --alias fixture --host 0.0.0.0 --port 8000", "host_memory_gib": 25.0, "ram_budget_gib": 48.0}))
     base = ["agentic", "--model", "fixture", "--run-dir", str(run_dir), "--runner", "bfcl", "--tasks", "logic"]
+    import ablator.cli as cli_mod
+
+    # the server at the endpoint is the one the record names: llama-server reports its file and alias on /props
+    live = {"model_path": "/g/m.gguf", "model_alias": "fixture"}
+    monkeypatch.setattr(cli_mod, "live_server_props", lambda endpoint: live)
     assert main([*base, "--server-record", str(rec)]) == 0
     server = _yaml_load(run_dir / "manifest.yaml")["events"][-1]["details"]["server"]
     assert server["args"] == ["-c", "8", "-ngl", "42", "--alias", "fixture", "--host", "0.0.0.0", "--port", "8000"]
@@ -160,12 +165,15 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://127.0.0.1:8001/v1"]) == 1
     # a wildcard bind answers on this machine only: another machine's endpoint on the same port is refused, and
     # this machine's own address is read
-    import ablator.cli as cli_mod
-
     monkeypatch.setattr(cli_mod, "this_hosts_addresses", lambda: {"gpu-host", "192.0.2.5"})
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.7:8000/v1"]) == 1
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.5:8000/v1"]) == 0
     assert main([*base, "--server-record", str(rec), "--server-args", "-c 16"]) == 1
+    # a server that took the port after the recorded one, or nothing answering, is not the recorded server
+    live.update(model_path="/g/other.gguf")
+    assert main([*base, "--server-record", str(rec)]) == 1
+    monkeypatch.setattr(cli_mod, "live_server_props", lambda endpoint: None)
+    assert main([*base, "--server-record", str(rec)]) == 1
     rec.write_text("{}")
     assert main([*base, "--server-record", str(rec)]) == 1
 

@@ -43,7 +43,8 @@ class Plan:
         from .convert import read_source
 
         made_from = read_source(gguf) or {}
-        source = {key: made_from.get(key) for key in ("repo", "revision", "outtype")} if made_from else None
+        source = ({key: made_from.get(key) for key in ("repo", "revision", "outtype", "converter")}
+                  if made_from else None)
         return {**engine.describe(), "gguf": str(gguf), "source": source,
                 "server_args": shlex.join(self.server_args),
                 "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
