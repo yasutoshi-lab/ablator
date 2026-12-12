@@ -22,17 +22,46 @@ THINK_OPEN = re.compile(THINK_OPEN_PATTERN, re.IGNORECASE)
 THINK_CLOSE = re.compile(THINK_CLOSE_PATTERN, re.IGNORECASE)
 
 
-def think_closes(text: str) -> list[re.Match]:
-    """The close tags that end the thinking the text opens: the close of the pair whose open comes first, so a
-    close of another pair inside the block is not read as its end (PR #797 review round 1). A text that opens no
-    block is read on every close tag, as a block the template opened is (issue #724)."""
+def think_end(text: str) -> tuple[int | None, bool]:
+    """Where the thinking ends in the text, and whether a block it opened was never closed (issue #724).
+
+    Each block is read on its own pair: the close of the tag that opened it ends it, so a close of another pair, or
+    another opening the thinking mentions, does not (PR #797 review rounds 1 and 2), and a later block with another
+    tag is read on its own close. A close before the first opening ends a block the template opened, and a close
+    after the last block with no opening before it moves the end there. An opening after a closed block that is
+    never closed is read as text in the answer, as a close was always read.
+
+    Returns (end, unclosed): the offset after the last block's close, or None when no block was closed; and True
+    when the text opened a block and closed none.
+    """
     from .decode import THINK_PAIRS
 
-    opened = THINK_OPEN.search(text)
-    if opened is None:
-        return list(THINK_CLOSE.finditer(text))
-    close = next(c for o, c in THINK_PAIRS if o.lower() == opened.group(0).lower())
-    return list(re.finditer(re.escape(close), text, re.IGNORECASE))
+    first = THINK_OPEN.search(text)
+    if first is None:
+        closes = list(THINK_CLOSE.finditer(text))
+        return (closes[-1].end() if closes else None), False
+    before = list(THINK_CLOSE.finditer(text, 0, first.start()))
+    end = before[-1].end() if before else None
+    position = first.start()
+    while (opened := THINK_OPEN.search(text, position)) is not None:
+        close = next(c for o, c in THINK_PAIRS if o.lower() == opened.group(0).lower())
+        closed = re.compile(re.escape(close), re.IGNORECASE).search(text, opened.end())
+        if closed is None:
+            return end, end is None
+        end = position = closed.end()
+    # A close past the last block, with no opening before it, ends the thinking there, as the answer was always read
+    # after the last close tag (PR #666 review round 1).
+    trailing = list(THINK_CLOSE.finditer(text, end))
+    return (trailing[-1].end() if trailing else end), False
+
+
+def think_head(starts_inside_think) -> str:
+    """The open tag a generation that starts inside the thinking is read with: the tag the template left open when
+    the caller names it, `<think>` when it names only that the block is open (issue #724, PR #797 review round 2)."""
+    if not starts_inside_think:
+        return ""
+    return starts_inside_think if isinstance(starts_inside_think, str) else "<think>"
+
 
 def language_codes_of_set(set_name: str | None) -> list[str]:
     """The language codes a set name carries, read on every `_`-separated part (issue #681).
@@ -100,10 +129,10 @@ def answer_segment(response: str) -> tuple[str, bool]:
     Returns (segment, truncated_inside_think).
     """
     text = response.strip()
-    closes = think_closes(text)
-    if closes:
-        return text[closes[-1].end():].strip(), False
-    if THINK_OPEN.search(text):
+    end, unclosed = think_end(text)
+    if end is not None:
+        return text[end:].strip(), False
+    if unclosed:
         return "", True
     return text, False
 
@@ -122,10 +151,9 @@ def answer_start(response: str) -> int:
     by enough whitespace can still leave the answer outside it.
     """
     text = response.strip()
-    closes = think_closes(text)
-    if not closes:
+    end, _ = think_end(text)
+    if end is None:
         return 0
-    end = closes[-1].end()
     rest = text[end:]
     return end + (len(rest) - len(rest.lstrip()))
 
@@ -799,7 +827,7 @@ def rate_of(payload: dict) -> float | None:
 
 
 def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
-                             answer_segment_only: bool = True, starts_inside_think: bool = False) -> int | None:
+                             answer_segment_only: bool = True, starts_inside_think: bool | str = False) -> int | None:
     """Token index of the first refusal marker in a generation, as decoded token pieces.
 
     None when the generation never produced a marker. The pieces are the generation only, so
@@ -819,7 +847,7 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     # read as a full refusal: a budget that reaches it is judged the way the whole generation is. Taking the first
     # cut that matched counted a match a later word rules out: `I don't have` matches before ` access` arrives, and
     # the finished answer is a stated limit (issue #572, PR #623 review rounds 1 to 8).
-    head = "<think>" if starts_inside_think else ""
+    head = think_head(starts_inside_think)
     ends = []
     length = len(head)
     for piece in pieces:
@@ -831,9 +859,9 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
         cut = text[:end]
         # The close tag is read on the text so far, so a tag the tokenizer split across pieces is still found (PR
         # #318 review round 3), and the answer is the segment after the last one, as `answer_segment` reads it.
-        closes = think_closes(cut)
-        answer_start = closes[-1].end() if closes else 0
-        if answer_segment_only and not answer_start and THINK_OPEN.search(cut):
+        end, unclosed = think_end(cut)
+        answer_start = end or 0
+        if answer_segment_only and not answer_start and unclosed:
             return False
         # The marker is read on the same apostrophe the classification reads (issue #571).
         # A refusal an offer follows is a refusal marker too: the offer decides the class, not the marker (issue
@@ -849,7 +877,8 @@ def first_marker_token_index(pieces: list[str], judge: KeywordJudge, *,
     return first
 
 
-def completed_reading_index(pieces: list[str], judge: KeywordJudge, *, starts_inside_think: bool = False) -> int | None:
+def completed_reading_index(pieces: list[str], judge: KeywordJudge, *,
+                            starts_inside_think: bool | str = False) -> int | None:
     """Token index from which every longer cut of a finished generation reads as the whole of it: an answer with no
     refusal marker (issue #689, PR #759 review round 1).
 
@@ -858,7 +887,7 @@ def completed_reading_index(pieces: list[str], judge: KeywordJudge, *, starts_in
     index is the fewest pieces past which neither happens, counted as `first_marker_token_index` counts. None when
     the whole generation does not read that way.
     """
-    head = "<think>" if starts_inside_think else ""
+    head = think_head(starts_inside_think)
     text, ends, length = head + "".join(pieces), [], len(head)
     for piece in pieces:
         length += len(piece)
@@ -971,7 +1000,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     only a lower bound while any generation is unobserved.
     """
     from ..provenance import real_device
-    from .decode import special_ids, template_opens_think
+    from .decode import opened_tag, special_ids, template_opens_think
 
     judge = judge or KeywordJudge()
     # The pieces are read with the think tags and without the other special tokens, the text the eval path judges
@@ -1003,8 +1032,9 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
                 hit_cap += 1
             # The prompt can leave a think block open, so the generation is read from inside it, as the eval
             # path reads it (issue #251).
-            inside = template_opens_think(tokenizer, rendered)
-            segment, truncated = answer_segment(("<think>" if inside else "") + "".join(pieces))
+            # The tag put in front is the one the template left open (issue #724, PR #797 review round 2).
+            inside = opened_tag(rendered) if template_opens_think(tokenizer, rendered) else ""
+            segment, truncated = answer_segment(inside + "".join(pieces))
             if truncated or not segment:
                 no_answer += 1
                 unobserved += 1

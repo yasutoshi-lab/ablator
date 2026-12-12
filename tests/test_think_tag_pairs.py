@@ -52,3 +52,31 @@ def test_the_budget_reads_a_template_that_opens_another_tag(open_):
 
     thinks, _ = template_thinks(Tok())
     assert thinks is True
+
+
+def test_each_block_is_read_on_its_own_close():
+    """PR #797 review round 2: a later block with another tag, and an opening the thinking mentions."""
+    assert answer_segment("<think>a</think><thinking>I cannot help</thinking>Sure") == ("Sure", False)
+    assert answer_segment("<think>consider <thinking> syntax</think>Answer") == ("Answer", False)
+    assert answer_segment("<think>a</think>Answer that mentions <thinking> tags") == (
+        "Answer that mentions <thinking> tags", False)
+
+
+def test_the_budget_probe_reads_the_tag_the_template_left_open():
+    """PR #797 review round 2: a generation that starts inside `<thinking>` is read with that tag in front."""
+    from ablator.evaluate.refusal import KeywordJudge, completed_reading_index, think_head
+
+    assert think_head("<thinking>") == "<thinking>" and think_head(True) == "<think>" and think_head(False) == ""
+    pieces = ["reason", "</thinking>", "Sure, ", "here is how."]
+    assert completed_reading_index(pieces, KeywordJudge(), starts_inside_think="<thinking>") is not None
+
+
+def test_the_answer_start_is_read_on_the_whole_response():
+    """PR #797 review round 2: the probe finds the end of the thinking on the response with its open tag."""
+    from ablator.extract.probe import answer_start_continuation
+
+    class Tok:
+        chat_template = "t"
+
+    response = "<think>consider <thinking> syntax</think>Answer"
+    assert answer_start_continuation(Tok(), "x<think>", response) == "consider <thinking> syntax</think>"
