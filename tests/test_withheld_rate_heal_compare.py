@@ -34,3 +34,22 @@ def test_the_compare_row_leaves_a_withheld_rate_empty():
     assert row["residual_refusal_rate"] is None and row["nonrefusal_nondegenerate_rate"] is None
     assert row["refusal_rate_withheld"] == rate_withheld(AFTER)
     assert refusal_row(BEFORE)["residual_refusal_rate"] == 0.03
+
+
+def test_a_record_that_names_only_n_is_read_against_it():
+    """PR #770 review round 1."""
+    after = {"refusal_rate": 0.0, "n": 100, "answer_segment_missing": 80, "answers_absent": 80, **COMMON}
+    before = {"refusal_rate": 0.03, "n": 100, "answer_segment_missing": 3, "answers_absent": 3, **COMMON}
+    assert rate_withheld(after)
+    result = heal.heal_pass(heal.normalize(before), heal.normalize(after))
+    assert result["passed"] is False and set(result["refusal"]["withheld"]) == {"after"}
+
+
+def test_an_earlier_plot_is_taken_away_when_no_point_is_read(tmp_path):
+    """PR #770 review round 1."""
+    from ablator.compare import plot_cross_tradeoff
+
+    plot = tmp_path / "cross-x-tools.png"
+    plot.write_bytes(b"old")
+    row = {"tool": "t", "first_token_kl": 0.1, **refusal_row(AFTER)}
+    assert plot_cross_tradeoff([row], plot) is None and not plot.exists()

@@ -179,6 +179,9 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
            for r in rows
            if r.get("first_token_kl") is not None and r.get("residual_refusal_rate") is not None]
     if not pts:
+        # A plot an earlier call wrote under this name shows rates this call does not read (a rate now withheld,
+        # issue #698), so it is taken away rather than left beside the new table (PR #770 review round 1).
+        out_path.unlink(missing_ok=True)
         return None
     try:
         import matplotlib
@@ -186,6 +189,7 @@ def plot_cross_tradeoff(rows: list[dict[str, Any]], out_path: Path,
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
+        out_path.unlink(missing_ok=True)
         return None
 
     fig, ax = plt.subplots(figsize=(6, 4))

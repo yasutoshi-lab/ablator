@@ -542,7 +542,8 @@ def _withheld(side: dict) -> str | None:
     return rate_withheld({"answer_segment_missing": side.get("answer_segment_missing"),
                           "answers_absent": side.get("answers_absent"),
                           "judge_outputs_unreadable": side.get("judge_outputs_unreadable"),
-                          "heldout_n": side.get("prompt_n"), "scope": side.get("judge_scope")})
+                          "heldout_n": side.get("withheld_total", side.get("prompt_n")),
+                          "scope": side.get("judge_scope")})
 
 
 def normalize(numbers: dict, details: dict | None = None) -> dict:
@@ -606,6 +607,10 @@ def normalize(numbers: dict, details: dict | None = None) -> dict:
         "answer_segment_missing": numbers.get("answer_segment_missing"),
         "answers_absent": numbers.get("answers_absent"),
         "judge_outputs_unreadable": numbers.get("judge_outputs_unreadable"),
+        # The total #629's rule reads the missing count against, as `report.rate_withheld` reads it on the record:
+        # the prompts the side read, or the record's `n` when it names nothing else (PR #770 review round 1).
+        "withheld_total": next((numbers.get(key) for key in ("prompt_n", "heldout_n", "n")
+                                if numbers.get(key) is not None), None),
     }
 
 
