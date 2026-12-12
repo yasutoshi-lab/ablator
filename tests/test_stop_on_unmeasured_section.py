@@ -27,14 +27,14 @@ def _run(tmp_path, edit, sections):
 def test_a_missing_section_the_criteria_name_stops_the_run(tmp_path):
     proc = _run(tmp_path, {"refusal_target": 0.05, "kl_budget": 0.1},
                 {"divergence": {"first_token_kl": 0.01, "n": 32}})
-    assert proc.returncode == 1, proc.stderr
+    assert proc.returncode == 10, proc.stderr
     assert "refusal not decided: no record" in proc.stdout
 
 
 def test_an_unmeasured_section_the_criteria_name_stops_the_run(tmp_path):
     proc = _run(tmp_path, {"kl_budget": 0.1},
                 {"divergence": {"status": "unmeasured", "unmeasured_reason": "the harmless set is empty"}})
-    assert proc.returncode == 1, proc.stderr
+    assert proc.returncode == 10, proc.stderr
     assert "divergence not decided: unmeasured (the harmless set is empty)" in proc.stdout
 
 

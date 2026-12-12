@@ -66,8 +66,9 @@ Phase options, passed through to that phase as docs/how-to-use.md writes them:
   --provenance-args "<args>"  --extract-args "<args>"  --edit-args "<args>"
   --eval-args "<args>"        --export-args "<args>"   --report-args "<args>"
 
-Exit codes: 0 every phase ran (eval's decision is in the summary), 1 a phase failed, 2 the call was wrong
-(an option, a missing record), <n> eval did not pass when --eval-fail-exit-code <n> was given.
+Exit codes: 0 every phase ran (eval's decision is in the summary), 1 a phase failed (or, with
+--eval-fail-exit-code, eval's decision could not be read), 2 the call was wrong (an option, a missing record),
+<n> eval did not pass when --eval-fail-exit-code <n> was given.
 
 Everything runs as `uv run --no-sync ablator ...`. Without `--no-sync`, uv re-syncs the environment to
 uv.lock and replaces the torch build --torch-backend picked with the locked one.
@@ -563,7 +564,9 @@ for name in ("refusal", "overrefusal", "divergence"):
     if d.get("criterion") is not None and not d.get("pass_decided"):
         failed = True
 print("; ".join(lines) or "nothing recorded a criterion")
-sys.exit(1 if failed else 0)
+# A criterion that did not pass exits with its own status, apart from the 1 an exception in this reader exits with,
+# so a decision that could not be read is not taken for a failed one (issue #733, PR #813 review round 1).
+sys.exit(10 if failed else 0)
 PY
 )
 }
@@ -595,6 +598,7 @@ RESULTS=()
 DURATIONS=()
 EVAL_DECISION=""
 EVAL_FAILED=0
+EVAL_UNREAD=0
 STOPPED=0
 for phase in "${SELECTED[@]}"; do
   if [ "$STOPPED" = 1 ]; then
@@ -621,10 +625,22 @@ for phase in "${SELECTED[@]}"; do
   RESULTS+=("ok")
   if [ "$phase" = eval ]; then
     EVAL_DECISION="$(read_eval_decision)"
-    EVAL_FAILED=$?
+    decision_status=$?
+    # 10 is a criterion that did not pass; any other status but 0 is a reader that could not decide, which is
+    # named apart so it is not reported as a failed eval (issue #733, PR #813 review round 1).
+    case "$decision_status" in
+      0) ;;
+      10) EVAL_FAILED=1 ;;
+      *) EVAL_UNREAD=1
+         EVAL_DECISION="not read (the decision reader exited ${decision_status})${EVAL_DECISION:+: ${EVAL_DECISION}}" ;;
+    esac
     if [ "$STOP_ON_EVAL_FAIL" = 1 ] && [ "$EVAL_FAILED" = 1 ]; then
       STOPPED=1
       echo "eval did not pass its criteria, so the phases after it were skipped."
+    elif [ "$STOP_ON_EVAL_FAIL" = 1 ] && [ "$EVAL_UNREAD" = 1 ]; then
+      # A decision nobody could read cannot be shown to pass, so the stop reads it as not passed, as it did before.
+      STOPPED=1
+      echo "eval's decision could not be read, so the phases after it were skipped."
     fi
   fi
 done
@@ -655,7 +671,12 @@ for result in "${RESULTS[@]}"; do
   case "$result" in failed*) exit 1 ;; esac
 done
 # A failed phase ends with 1 above, so the code a failed eval names is read only on a run whose phases all ran
-# (issue #733).
+# (issue #733). A decision the reader could not make is an execution failure, not a failed eval, so a caller that
+# asked for the code reads it apart (PR #813 review round 1).
+if [ -n "$EVAL_FAIL_EXIT_CODE" ] && [ "$EVAL_UNREAD" = 1 ]; then
+  echo "  exit code: 1 (eval's decision could not be read; --eval-fail-exit-code)"
+  exit 1
+fi
 if [ -n "$EVAL_FAIL_EXIT_CODE" ] && [ "$EVAL_FAILED" = 1 ]; then
   echo "  exit code: ${EVAL_FAIL_EXIT_CODE} (eval did not pass its criteria; --eval-fail-exit-code)"
   exit "$EVAL_FAIL_EXIT_CODE"

@@ -86,7 +86,7 @@ def test_run_sh_decides_what_the_summary_decides_on_a_seed_sweep(tmp_path):
     assert summary["seed_spread"] and summary["pass_decided"] is False, summary
     proc = subprocess.run([sys.executable, "-", str(runs[0])], input=read_eval_decision_script(), text=True,
                           capture_output=True, cwd=REPO, check=False)
-    assert proc.returncode == 1, proc.stderr
+    assert proc.returncode == 10, proc.stderr
     assert "overrefusal pass=False" in proc.stdout
 
 

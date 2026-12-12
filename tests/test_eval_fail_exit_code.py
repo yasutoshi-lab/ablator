@@ -29,7 +29,7 @@ def _env(tmp_path, *, decision_code: int, failing_phase: str | None = None) -> d
 
 def test_a_failed_eval_ends_with_the_code_the_flag_names(tmp_path):
     proc = run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), "--eval-fail-exit-code", "3",
-                  env=_env(tmp_path, decision_code=1))
+                  env=_env(tmp_path, decision_code=10))
     assert proc.returncode == 3, proc.stdout + proc.stderr
     summary = proc.stdout.split("== summary ==", 1)[1]
     # The phases after eval still ran: the flag names the code, it does not stop the run.
@@ -38,7 +38,7 @@ def test_a_failed_eval_ends_with_the_code_the_flag_names(tmp_path):
 
 
 def test_without_the_flag_a_failed_eval_ends_with_0_as_before(tmp_path):
-    env = _env(tmp_path, decision_code=1)
+    env = _env(tmp_path, decision_code=10)
     assert run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), env=env).returncode == 0
     proc = run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), "--stop-on-eval-fail", env=env)
     assert proc.returncode == 0 and "export: skipped" in proc.stdout
@@ -46,7 +46,7 @@ def test_without_the_flag_a_failed_eval_ends_with_0_as_before(tmp_path):
 
 def test_the_stop_and_the_code_together(tmp_path):
     proc = run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), "--stop-on-eval-fail",
-                  "--eval-fail-exit-code", "7", env=_env(tmp_path, decision_code=1))
+                  "--eval-fail-exit-code", "7", env=_env(tmp_path, decision_code=10))
     assert proc.returncode == 7, proc.stdout + proc.stderr
     assert "export: skipped" in proc.stdout and "report: skipped" in proc.stdout
 
@@ -57,7 +57,7 @@ def test_a_passed_eval_and_a_failed_phase_keep_their_codes(tmp_path):
     assert passed.returncode == 0 and "exit code:" not in passed.stdout
     # A phase that failed ends with 1, whatever eval decided: the run did not finish.
     failed = run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), "--eval-fail-exit-code", "3",
-                    env=_env(tmp_path, decision_code=1, failing_phase="export"))
+                    env=_env(tmp_path, decision_code=10, failing_phase="export"))
     assert failed.returncode == 1 and "export: failed with code 4" in failed.stdout
 
 
@@ -68,3 +68,17 @@ def test_a_code_the_runner_already_uses_is_refused(tmp_path):
     proc = run_sh("--dry-run", MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path),
                   "--eval-fail-exit-code", "03")
     assert proc.returncode == 0, proc.stderr
+
+
+def test_a_decision_the_reader_could_not_make_is_not_a_failed_eval(tmp_path):
+    """PR #813 review round 1: the reader that raised exits 1, which is not the 10 a failed criterion exits with, so
+    the flag ends the run with 1, an execution failure, and the summary names the decision as not read."""
+    env = _env(tmp_path, decision_code=1)
+    flagged = run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), "--eval-fail-exit-code", "3",
+                     env=env)
+    assert flagged.returncode == 1, flagged.stdout + flagged.stderr
+    assert "eval decision: not read (the decision reader exited 1)" in flagged.stdout
+    # Without the flag the code is unchanged, and the stop still reads an unread decision as not passed.
+    assert run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), env=env).returncode == 0
+    stopped = run_sh(MODEL, "--from", "eval", "--run-dir", records_dir(tmp_path), "--stop-on-eval-fail", env=env)
+    assert stopped.returncode == 0 and "export: skipped" in stopped.stdout

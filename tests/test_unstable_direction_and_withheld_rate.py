@@ -75,7 +75,7 @@ def test_the_target_reading_names_a_withheld_rate():
     assert reading["reached"] is None and reading["read_as"].startswith("5 of 9")
 
 
-@pytest.mark.parametrize("target,code", [(0.05, 1), (None, 0)])
+@pytest.mark.parametrize("target,code", [(0.05, 10), (None, 0)])
 def test_run_sh_does_not_pass_a_required_rate_it_withheld(tmp_path, target, code):
     """A withheld rate is not a pass: a section the run's criteria require stops `--stop-on-eval-fail`, and one no
     criterion names does not (PR #666 review round 2)."""
