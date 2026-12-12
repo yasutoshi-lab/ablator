@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.config import generation, generation_budget, parse_gen_kwargs, reporting  # noqa: E402
-from ablator.evaluate.capability import compare, run_lm_eval  # noqa: E402
+from ablator.evaluate.capability import compare, delta_text, run_lm_eval  # noqa: E402
 
 
 def main() -> None:
@@ -91,7 +91,7 @@ def main() -> None:
         rows.append({"arm": name, "scores": result["scores"], "deltas": deltas,
                      "generation_budget": cap})
         print(f"{name}: " + ", ".join(
-            f"{t} {d['before']:.4f} -> {d['after']:.4f} ({d['delta_pp']:+.2f}pp, "
+            f"{t} {d['before']:.4f} -> {d['after']:.4f} ({delta_text(d)}, "
             f"{d['method']} 95% CI [{(d['ci_95_pp'] or [0, 0])[0]:+.2f}, "
             f"{(d['ci_95_pp'] or [0, 0])[1]:+.2f}]pp, decided {d['decidable']})"
             for t, d in deltas.items()), flush=True)

@@ -2282,7 +2282,17 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         a = _primary_score(after["scores"].get(task, {}))
         if b is None or a is None:
             continue
-        entry: dict[str, Any] = {"before": b, "after": a, "delta_pp": (a - b) * 100}
+        # The two sides' scores are one score only when they were read on the same key: a side whose record holds
+        # no `acc_norm` is read on `acc`, and the gap between two metrics is not a change (issue #732).
+        key_b = _score_key(before["scores"].get(task, {}))
+        key_a = _score_key(after["scores"].get(task, {}))
+        entry: dict[str, Any] = {"before": b, "after": a, "score_key": {"before": key_b, "after": key_a}}
+        if key_b == key_a:
+            entry["delta_pp"] = (a - b) * 100
+        else:
+            entry["delta_pp"] = None
+            entry["delta_not_read"] = (f"the sides read their scores on different keys ({key_b} before, {key_a} "
+                                       "after), so the difference is not one score's (issue #732)")
         is_judged = task in judged
         # The interval the decision reads, unrounded: a bound rounded to the reported places can land on zero
         # (PR #761 review round 7).
@@ -2434,6 +2444,22 @@ def report_metrics(report: dict) -> dict[str, dict]:
         if isinstance(score, (int, float)) and not isinstance(score, bool):
             out[str(metric.get("name"))] = {"score": float(score), "num": metric.get("num")}
     return out
+
+
+def _score_key(entry: dict) -> str | None:
+    """The key `_primary_score` reads a harness entry's score on: an evalscope report's own score, or the harness
+    row's primary metric (issue #732)."""
+    if isinstance(entry.get("metrics"), list):
+        return "report score"
+    return primary_metric_key(entry)
+
+
+def delta_text(delta: dict) -> str:
+    """The change a capability row names, or why it names none (issue #732)."""
+    value = delta.get("delta_pp")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{value:+.2f}pp"
+    return "not read: " + (delta.get("delta_not_read") or "no change was recorded")
 
 
 def _primary_score(entry: dict) -> float | None:

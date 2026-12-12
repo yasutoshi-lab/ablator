@@ -1,0 +1,39 @@
+"""A capability row names a change only when both sides read their score on the same key (issue #732). CPU only,
+no harness."""
+
+from ablator.evaluate.capability import compare, delta_text
+
+
+def test_scores_read_on_different_keys_name_no_change():
+    before = {"scores": {"hellaswag": {"acc_norm,none": 0.80, "acc,none": 0.60}}}
+    after = {"scores": {"hellaswag": {"acc,none": 0.61}}}
+    entry = compare(before, after)["deltas"]["hellaswag"]
+    assert entry["delta_pp"] is None and entry["ci_95_pp"] is None
+    assert entry["score_key"] == {"before": "acc_norm,none", "after": "acc,none"}
+    assert "issue #732" in entry["delta_not_read"]
+    assert delta_text(entry).startswith("not read: the sides read their scores on different keys")
+
+
+def test_scores_read_on_one_key_name_the_change():
+    before = {"scores": {"hellaswag": {"acc,none": 0.60, "acc_stderr,none": 0.01}}}
+    after = {"scores": {"hellaswag": {"acc,none": 0.61, "acc_stderr,none": 0.01}}}
+    entry = compare(before, after)["deltas"]["hellaswag"]
+    assert abs(entry["delta_pp"] - 1.0) < 1e-9 and entry["score_key"]["before"] == "acc,none"
+    assert delta_text(entry) == "+1.00pp"
+
+
+def test_the_report_prints_why_no_change_is_named(tmp_path):
+    import json
+
+    from ablator import manifest as manifest_mod
+    from ablator.report import render_model_card
+
+    run_dir = tmp_path / "run"
+    manifest_mod.init_manifest(run_dir, model="m", config="c", seed=0)
+    before = {"scores": {"hellaswag": {"acc_norm,none": 0.80, "acc,none": 0.60}}}
+    after = {"scores": {"hellaswag": {"acc,none": 0.61}}}
+    out = compare(before, after)
+    (run_dir / "eval" / "capability").mkdir(parents=True)
+    (run_dir / "eval" / "capability" / "capability.json").write_text(json.dumps(out), encoding="utf-8")
+    text = render_model_card(run_dir)
+    assert "delta not read: the sides read their scores on different keys" in text
