@@ -825,6 +825,7 @@ class StrengthSearch:
         # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
         # this trial edits them, on the rows it projected onto (issue #44).
         energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
         measures = self._trial_measures(responses, self.harmful_dev.prompts)
         result = {
             # The trial's number in the trace, so the front and the rule can name the trial they read
@@ -898,7 +899,10 @@ class StrengthSearch:
             "energy_removed_by_component_unmeasurable_kinds": energy.get("by_component_unmeasurable_kinds"),
             "energy_removed_by_component_note": energy.get("by_component_note"),
             "energy_removed_within_first_k_rows": energy.get("within_first_k_rows"),
-            "at_ceiling": bool(alpha_attn >= self._alpha_max or alpha_mlp >= self._alpha_max),
+            # The input side counts when the run searched it: a strength at the ceiling there bound the choice as
+            # much as one on the output side (issue #717). A strength the run named is not one the search reached.
+            "at_ceiling": bool(ceiling_sides),
+            "at_ceiling_sides": ceiling_sides,
             "kl_ok": bool(kl <= self.kl_budget),
             "over_ok": bool(benign_labels) and bool(over <= self.overrefusal_gate),
             "over_not_read": (None if benign_labels else
@@ -1440,6 +1444,17 @@ class StrengthSearch:
         out["capability_gate_binding"] = bool(picked is not None and recorded is not None
                                               and choice_id(without, picked) != choice_id(chosen, recorded))
         return out
+
+    def _ceiling_sides(self, alpha_attn: float, alpha_mlp: float, alpha_in: float | None) -> list[str]:
+        """The sides whose searched strength reached `alpha_max` (issue #717).
+
+        The input side is read when the run edits it and searched its strength: a strength the run named is not
+        one the search reached, so it is not read as the ceiling binding.
+        """
+        searched_in = getattr(self, "targets", "out") == "out+qkv" and getattr(self, "alpha_in", None) is None
+        return [side for side, value, read in (("attn", alpha_attn, True), ("mlp", alpha_mlp, True),
+                                               ("input", alpha_in or 0.0, searched_in))
+                if read and float(value) >= self._alpha_max]
 
     def _binding(self, chosen: dict | None) -> str | None:
         """Which constraint bound the chosen strength (issue #10).
