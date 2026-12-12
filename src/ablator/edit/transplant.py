@@ -529,8 +529,10 @@ def apply_transplant(model, blend: float, classification: str, direction: torch.
         if axis is None:
             continue
         moved = torch.moveaxis(weight, axis, 0)
-        if classification == "static_projection" and layer not in router_gain:
-            # The gain of the norm the router reads through, the one its reflect reads (issue #714).
+        if classification == "static_projection":
+            # The gain of the norm the router reads through, the one its reflect reads (issue #714). It is read with
+            # the rows it scores: a later chooser on the same layer puts the rows the layer is scored on, so it puts
+            # the gain too (PR #787 review round 1).
             from .router import router_input_gain
 
             router_gain[layer] = router_input_gain(model, mod_name, module, int(moved.shape[-1]))
