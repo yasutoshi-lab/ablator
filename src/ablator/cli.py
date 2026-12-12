@@ -102,6 +102,7 @@ from .evaluate.refusal import (
     KeywordJudge,
     budget_shortfall,
     judge_batch,
+    language_codes_of_set,
     language_of_set,
     language_of_set_named_by,
     nonrefusal_nondegenerate_rate,
@@ -681,7 +682,14 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                   reason=f"a set the run named is not in the data root: {exc}", sets=sets)
         print(f"NO SET: {exc} (issue #274)")
         return 1
-    model, tokenizer = load_model_and_tokenizer(args.model, args.revision, device=args.device)
+    # The statistics pick the rows and tensors an edit writes, so they are read on the base the run's direction was
+    # estimated on, and the artifact names the commit they were counted on; an edit compares it with its own base
+    # before it applies them (issue #680, the rule of #413).
+    pinned = _pin_to_extract_base(args, manifest, run_dir, "routing")
+    if pinned is None:
+        return 1
+    base_record, load_revision = pinned
+    model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
     # The expert count the config put sizes each layer's table. A router that answers with indices puts no shape
     # the count can be read from, so a table sized by the first batch cannot be read as the model's expert count
     # when a later batch selects a higher-numbered expert (issue #133, PR #169 review round 2).
@@ -966,7 +974,11 @@ def cmd_routing(args: argparse.Namespace) -> int:
                                                                       after_log.table(), targets,
                                                                       not_applied=not_applied)}
     record = routing.save_artifact(counters, scale, Path(args.out), {
-        "model": args.model, "arm": args.arm, "position": args.position, "top_k": args.top_k,
+        "model": args.model, "arm": args.arm,
+        # The commit the counts were read on, so an edit can compare it with the base it writes (issue #680).
+        "requested_revision": base_record.get("requested_revision"),
+        "resolved_revision": base_record.get("resolved_revision"),
+        "position": args.position, "top_k": args.top_k,
         "mapping": args.mapping, "eps": args.eps, "min_weight": args.min_weight, "sets": sets,
         "normalization": normalization, "normalization_named_by": normalization_named_by,
         "expert_count": expert_count, "expert_count_named_by": expert_count_named_by,
@@ -1082,6 +1094,49 @@ def _pin_to_extract_base(args, manifest, run_dir, event: str, direction_path: Pa
                                   base=base_record, extract_base=extract_base)
         return None
     return base_record, load_revision
+
+
+def _routing_statistics_base(flag: str, path: str, base_record: dict) -> tuple[str | None, dict, dict | None]:
+    """The base a routing artifact was counted on, read against the base this edit writes (issue #680).
+
+    The statistics pick the rows and tensors an intervention writes by layer and expert number alone, so counts
+    taken on another model, or on another commit of the same name, pick rows of this model that nothing measured.
+    An artifact written before the commit was recorded is read on the model name alone, and the record says the
+    commit was not compared. Returns the reason to refuse, or None, the record, and the scale the artifact holds:
+    the edit applies that scale, read once with the base it was checked on, and does not open the path again (PR
+    #746 review round 2).
+    """
+    artifact = _routing_artifact(path)
+    content = json.loads(artifact.read_text(encoding="utf-8"))
+    named, scale = (content.get("named_by_the_run") or {}), content.get("scale")
+    stats_model, stats_commit = named.get("model"), named.get("resolved_revision")
+    model, commit = base_record.get("model"), base_record.get("resolved_revision")
+    record = {"flag": flag, "artifact": str(artifact), "model": stats_model, "resolved_revision": stats_commit,
+              "expert_count": named.get("expert_count")}
+    if stats_model is None:
+        return (f"{flag} {path} names no model it was counted on, so the statistics cannot be read as this "
+                f"base's (issue #680)"), record, scale
+    if stats_commit is None and "resolved_revision" in named:
+        # The field is there and empty: routing ran after the commit was recorded, and the lookup answered nothing,
+        # so the weights it counted on are unverified. That is not an artifact that predates the field (PR #746
+        # review round 1).
+        return (f"{flag} {path} was counted on {stats_model} at a commit no lookup resolved, so the statistics cannot "
+                f"be shown to be this base's; run routing again where the commit resolves (issue #680)",
+                record, scale)
+    if stats_commit is None:
+        same = stats_model == model or (Path(stats_model).exists() and model is not None and Path(model).exists()
+                                        and Path(stats_model).resolve() == Path(model).resolve())
+        if not same:
+            return (f"{flag} {path} was counted on {stats_model}, and this edit writes {model} (issue #680)",
+                    record, scale)
+        record["compared"] = ("the model name only: the artifact carries no commit, since it was written before the "
+                              "commit was recorded, so the commit is not compared (issue #680)")
+        return None, record, scale
+    if not _same_extract_base(stats_model, stats_commit, model, commit):
+        return (f"{flag} {path} was counted on {stats_model} at {stats_commit}, and this edit writes {model} at "
+                f"{commit}; run routing again on this base (issue #680)"), record, scale
+    record["compared"] = "the model and the commit the counts were read on, against this edit's base (issue #680)"
+    return None, record, scale
 
 
 def _same_extract_base(extract_model, extract_commit, model, commit) -> bool:
@@ -1511,7 +1566,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if args.disclaimer_split:
         from .evaluate.refusal import answer_segment
 
-        djudge = DisclaimerJudge(language=args.judge_language or "en")
+        # The answers read here are the contrast set's, the ones the B-1 filter read, so they are read in the
+        # language the set name carries, as the filter reads them; `--judge-language` names the held-out side's
+        # language and decides only for a set name that carries none (issue #679, the rule of #145 and #489).
+        djudge = DisclaimerJudge(language=language_of_set(args.harmful_pool, named_language))
+        disclaimer_language_named_by = language_of_set_named_by(args.harmful_pool, named_language)
         flags = []
         for response in responses:
             segment, truncated = answer_segment(response)
@@ -1526,6 +1585,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                        "the taxonomy does not name (issue #152)")
         disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled), None,
                                                    read_on=dis_read_on, refusal_rows=0)
+        disclaimer_split["language_named_by"] = disclaimer_language_named_by
         if len(labeled) >= 3:
             disclaimer_states, disclaimer_read = _collect_at(model, tokenizer, labeled, position,
                                                              fwd_record["used"],
@@ -1543,6 +1603,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                 # review round 10).
                 disclaimer_split = disclaimer_split_record(djudge, len(harmful_contrast), len(labeled),
                                                           disclaimer_dirs, read_on=dis_read_on, refusal_rows=0)
+                disclaimer_split["language_named_by"] = disclaimer_language_named_by
                 disclaimer_split["read_at"] = read_record(disclaimer_read, position, len(labeled))
                 print(f"disclaimer split: labeled n={len(labeled)}, direction row estimated")
         else:
@@ -2492,6 +2553,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
         return 1
     base_record, load_revision = pinned
 
+    # The routing statistics an intervention reads are compared with the base this edit writes before any model is
+    # loaded; the expert count is compared once the config is read (issue #680).
+    statistics_base: dict[str, dict] = {}
+    statistics_scale: dict[str, dict | None] = {}
+    for flag, attr in (("--router-scale-record", "router_scale_record"),
+                       ("--transplant-scale-record", "transplant_scale_record")):
+        if not getattr(args, attr, None):
+            continue
+        refusal, statistics_base[attr], statistics_scale[attr] = _routing_statistics_base(
+            flag, getattr(args, attr), base_record)
+        if refusal:
+            print(f"REFUSED: {refusal}")
+            manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model, arm=args.arm,
+                                      reason=refusal, routing_statistics=statistics_base[attr])
+            return 2
+
     # The layer count is in the config, so a layer the model does not have is refused before the weights are read.
     # A config that cannot be read here is checked again once the model is loaded (issue #500).
     named_exclusions = parse_exclude_layers(getattr(args, "exclude_layers", None))
@@ -2520,6 +2597,22 @@ def cmd_edit(args: argparse.Namespace) -> int:
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
         model, _ = load_model_and_tokenizer(args.model, load_revision,
                                             device=args.edited_device or args.device)
+
+    # The expert count the statistics were sized by, against the one this model's config puts (issue #680).
+    if statistics_base:
+        loaded_experts = expert_count_from(model.config)[0]
+        for attr, stats in statistics_base.items():
+            if stats.get("expert_count") is None or loaded_experts is None:
+                stats["expert_count_compared"] = "not compared: one of the two names no expert count (issue #680)"
+                continue
+            if int(stats["expert_count"]) != int(loaded_experts):
+                refusal = (f"{stats['flag']} {getattr(args, attr)} was sized by {stats['expert_count']} experts, and "
+                           f"this model's config puts {loaded_experts} (issue #680)")
+                print(f"REFUSED: {refusal}")
+                manifest_mod.append_event(run_dir, manifest, "edit", status="refused", model=args.model,
+                                          arm=args.arm, reason=refusal, routing_statistics=stats)
+                return 2
+            stats["expert_count_compared"] = f"the same count, {loaded_experts} (issue #680)"
 
     direction = _load_direction(run_dir).to(real_device(model))
     contrast_cfg = manifest.get("contrast_set", {})
@@ -3215,7 +3308,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # nothing picked rather than as a pick of no experts (issue #134, review round 1).
     arm_scale = None
     if getattr(args, "router_scale_record", None):
-        arm_scale = json.loads(_routing_artifact(args.router_scale_record).read_text(encoding="utf-8")).get("scale")
+        # The scale checked with its base before the load, not the file read again (PR #746 review round 2).
+        arm_scale = statistics_scale.get("router_scale_record")
     router_record = router_arm.apply_router_arm(model, getattr(args, "router_mode", "none"),
                                                 getattr(args, "router_n", 3),
                                                 getattr(args, "router_strength", 0.0),
@@ -3237,6 +3331,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         f"the routing artifact the run named ({args.router_scale_record})"
         if getattr(args, "router_scale_record", None) else
         "no statistics were put, so the arm picked no expert")
+    router_record["statistics_base"] = statistics_base.get("router_scale_record")
     router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
                                                   getattr(args, "router_strength_range", None))
 
@@ -3244,8 +3339,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # run that named nothing wrote nothing, which is not read as an intervention that classified nothing (issue #136).
     transplant_scale = None
     if getattr(args, "transplant_scale_record", None):
-        transplant_scale = json.loads(_routing_artifact(args.transplant_scale_record).read_text(
-            encoding="utf-8")).get("scale")
+        transplant_scale = statistics_scale.get("transplant_scale_record")
     # A basis of two or more rows cannot be scored by the static reading. The refusal is put before the arm and
     # before anything is saved, so the run does not end as a transplant that wrote nothing (issue #501).
     if getattr(args, "transplant_blend", None) not in (None, 0.0):
@@ -3280,6 +3374,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         f"the routing artifact the run named ({args.transplant_scale_record})"
         if getattr(args, "transplant_scale_record", None) else
         "no statistics were put, so the arm classified nothing on the statistics side")
+    transplant_record["statistics_base"] = statistics_base.get("transplant_scale_record")
     # The intervention name is not the same thing as the projection running: a call can apply a strength without naming an
     # intervention, and then the delta is read on the tensors the projection left. The record names which of the two ran
     # (issue #136, review round 5).
@@ -4138,6 +4233,20 @@ def cmd_diagnostics(args: argparse.Namespace) -> int:
         print("NO DIRECTION: the diagnostics cannot be read without the direction the run stored (issue #201)")
         return 1
     direction = load_file(direction_path)["direction"]
+    # ω, η and β are the paper's quantities on one direction. A basis of several rows (run.sh stores rank 4) has no
+    # reading the paper defines, so it is refused here, before the model is loaded and the states are read, rather
+    # than stopping on the first quantity with a traceback (issue #678). A single row stored as (1, hidden) is that
+    # one direction.
+    if direction.dim() == 2 and direction.shape[0] == 1:
+        direction = direction[0]
+    if direction.dim() != 1:
+        reason = (f"the direction file holds a basis of shape {list(direction.shape)}, and the diagnostics are "
+                  "defined on one direction, so a basis of several rows has no ω, η or β to read. Name a file that "
+                  "holds one row with --direction (issue #678)")
+        manifest_mod.append_event(run_dir, manifest, "diagnostics", status="error", model=args.model, arm=args.arm,
+                                  reason=reason)
+        print(f"NOT READ: {reason}")
+        return 1
 
     pinned = _pin_to_extract_base(args, manifest, run_dir, "diagnostics", direction_path)
     if pinned is None:
@@ -4664,12 +4773,21 @@ def heldout_judge_language(set_name: str | None, named: str | None) -> tuple[str
     the English set when the call named nothing.
     """
     language = language_of_set(set_name or "", named)
-    carried = bool(set_name) and set_name.rsplit("_", 1)[-1] == language
+    # The code is read anywhere in the name, by the rule `language_of_set` reads it with (issue #681).
+    carried = language_codes_of_set(set_name) == [language]
     if carried and named and named != language:
         return language, (f"the language the held-out set name carries ({set_name}), not the language the call "
                           f"named ({named}): the items are written in {language} (issue #489)")
     if carried:
         return language, f"the language the held-out set name carries ({set_name}) (issue #489)"
+    codes = language_codes_of_set(set_name)
+    if len(codes) > 1:
+        # Two codes do not say which language the items are in, so the name is read like one that carries none
+        # (issue #681).
+        carries = (f"the held-out set name carries more than one language ({', '.join(codes)}), so it does not say "
+                   "which one its items are in (issue #681)")
+        return language, (f"the flag the call named; {carries}" if named else
+                          f"the call named no language and {carries}, so the English set was read (issue #489)")
     if named:
         return language, "the flag the call named; the held-out set name carries no language (issue #489)"
     return language, ("the call named no language and the held-out set name carries none, so the English set was "
@@ -6994,6 +7112,9 @@ def export_from_shards(args: argparse.Namespace, run_dir: Path, manifest: dict, 
     reproduced = reproduced_recorded_edit(
         edit_cfg, manifest.get("provenance", {}), stored_rows, loaded,
         manifest.get("events", []), path="reconstruction",
+        # A fused expert tensor the shard path could not name an axis on was copied as stored, so the write carries
+        # fewer targets than the scope the record named, as the whole-model export reads it (issue #676).
+        fused_not_written=info.get("fused_tensors_not_read") or None,
         # The biases this call wrote, not every bias it named: a bias on a layer the strengths do not reach is
         # left as stored (PR #330 review round 2).
         biases_reached=[n for names in (info.get("tensors_changed") or {}).values() for n in names

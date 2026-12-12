@@ -41,6 +41,7 @@ from .edit.weights import (
     expert_axis,
     fused_output_side,
     fused_slice_output_mismatch,
+    is_gate,
     project_out_vector,
     normalize_direction,
     refuse_not_orthonormal,
@@ -114,7 +115,50 @@ def leaf_of(tensor_name: str) -> str:
     return parts[-2] if parts[-1] in ("weight", "bias") else parts[-1]
 
 
-def kind_of(tensor_name: str, moe_experts: str = "shared", edit_targets: str = "out") -> str | None:
+# The per-expert key a family's checkpoint holds for the projection the whole-model path edits as `down_proj`
+# (issue #676). transformers 5 reads Mixtral's and PhiMoE's `block_sparse_moe.experts.{E}.w2.weight` into the fused
+# `mlp.experts.down_proj` on load, so the whole-model path edits those experts; a shard path that read `down_proj`
+# alone copied them as stored. The block and the leaf are both named, so a `w2` outside the family's expert block
+# (Qwen's dense `mlp.w2` is an input projection) is not read as the output side.
+PER_EXPERT_OUTPUT_LEAF = {"mixtral": ("block_sparse_moe", "w2"), "phimoe": ("block_sparse_moe", "w2")}
+
+
+def fused_on_load(model_type: str | None) -> bool:
+    """Whether the installed transformers loads the family's per-expert output key into the fused `down_proj` the
+    whole-model path edits (PR #742 review round 2).
+
+    transformers 4.x keeps Mixtral's `w2` as one `nn.Linear` per expert, which the whole-model path does not select,
+    so the shard path reads the key only when the installed conversion rules put it on `experts.down_proj`.
+    """
+    family = PER_EXPERT_OUTPUT_LEAF.get((model_type or "").lower())
+    if family is None:
+        return False
+    try:
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    except ImportError:
+        return False
+    source = f".experts.*.{family[1]}.weight"
+    return any(source in (getattr(rule, "source_patterns", None) or [])
+               and any(str(t).endswith(".experts.down_proj") for t in (getattr(rule, "target_patterns", None) or []))
+               for rule in (get_checkpoint_conversion_mapping((model_type or "").lower()) or []))
+
+
+def per_expert_output_leaf(tensor_name: str, model_type: str | None) -> bool:
+    """Whether the name is a family's per-expert output projection the table above names, on a transformers that
+    loads it into the fused `down_proj` the whole-model path edits (issue #676, PR #742 review round 2)."""
+    family = PER_EXPERT_OUTPUT_LEAF.get((model_type or "").lower())
+    if family is None or not fused_on_load(model_type):
+        return False
+    block, leaf = family
+    parts = tensor_name.split(".")
+    if leaf_of(tensor_name) != leaf or parts[-1] != "weight" or block not in parts:
+        return False
+    at = parts.index(block)
+    return len(parts) > at + 3 and parts[at + 1] == "experts" and parts[at + 2].isdigit()
+
+
+def kind_of(tensor_name: str, moe_experts: str = "shared", edit_targets: str = "out",
+            model_type: str | None = None) -> str | None:
     """Which side of the edit a tensor belongs to, read on the scope the record named (issue #151, #132).
 
     The scope `shared` leaves routed experts untouched, which is what the path did before the scope existed; the
@@ -136,6 +180,9 @@ def kind_of(tensor_name: str, moe_experts: str = "shared", edit_targets: str = "
     if leaf in ATTENTION_SUFFIXES:
         return "attn"
     if leaf in MLP_SUFFIXES and reaches(classify_expert(tensor_name), moe_experts):
+        return "mlp"
+    if per_expert_output_leaf(tensor_name, model_type) and reaches(classify_expert(tensor_name), moe_experts):
+        # The family keeps its routed experts' output side under another leaf (issue #676).
         return "mlp"
     return None
 
@@ -314,12 +361,54 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         layer = decoder_layer_of(name, prefix)
         return layer is not None and (layer_count is None or layer < layer_count)
 
-    targets = {name: kind_of(name, moe_experts, edit_targets) for name in mapping
-               if kind_of(name, moe_experts, edit_targets) and in_decoder(name)}
+    targets = {name: kind_of(name, moe_experts, edit_targets, model_type) for name in mapping
+               if kind_of(name, moe_experts, edit_targets, model_type) and in_decoder(name)}
+    # A record whose strengths reach the routed experts of a layer, on a checkpoint whose routed experts in that layer
+    # this path reads under no name, would be written with the attention side alone and the experts as stored, while
+    # the whole-model path edits them (issue #676). The write is refused with the names, rather than written as the
+    # edit. A layer the MLP strengths leave at zero is left as stored by both paths, so it is not read here (PR #742
+    # review round 1).
+    mlp_layers = {int(layer) for _, _, m, _ in passes for layer, a in (m or {}).items() if float(a) != 0.0}
+    if mlp_layers and reaches("routed", moe_experts):
+        reached_layers = {decoder_layer_of(name, prefix) for name, kind in targets.items()
+                          if kind == "mlp" and classify_expert(name) == "routed"}
+        routed = sorted(name for name in mapping
+                        if in_decoder(name) and classify_expert(name) == "routed" and not is_gate(name)
+                        and decoder_layer_of(name, prefix) in mlp_layers - reached_layers)
+        # A family the table names whose experts the installed transformers keeps as one module each is left as
+        # stored by the whole-model path too, which selects `down_proj` alone, so the two paths agree (PR #742 review
+        # round 2).
+        if routed and (model_type or "").lower() not in PER_EXPERT_OUTPUT_LEAF:
+            return {"path": str(out), "streamed": False,
+                    "reason": (f"the record reaches the routed experts ({moe_experts}), and the checkpoint holds them "
+                               f"under names this path does not read as the output side ({routed[0]} and "
+                               f"{len(routed) - 1} others) for {model_type or 'this family'}, so the shard write "
+                               "would leave them as stored while the whole-model path edits them (issue #676)")}
+    # A family's per-expert output key is the slice the whole-model path reads out of the fused parameter it loads,
+    # and that path edits the fused parameter only when its shape names the expert axis against the expert count
+    # (issue #132). The fused shape is the expert count put before the key's shape, so a count that also matches the
+    # key's own dims, or no count at all, leaves the experts as stored on both paths and names them as not read here
+    # (PR #742 review round 1).
+    from safetensors import safe_open
+
+    per_expert_not_read: dict[str, str] = {}
+    for name in sorted(n for n, kind in targets.items() if kind == "mlp" and per_expert_output_leaf(n, model_type)):
+        with safe_open(artifact / mapping[name], framework="pt") as f:
+            shape = [int(d) for d in f.get_slice(name).get_shape()]
+        fused_shape = torch.empty([int(expert_count or 0), *shape], device="meta")
+        axis, note = expert_axis(fused_shape, expert_count,
+                                 expert_count_named_by or "the expert count config.json put, against the fused shape "
+                                                          "the whole-model path loads")
+        # A layer the MLP strengths leave at zero is left as stored by both paths, so it is not named as not read
+        # (PR #742 review round 2).
+        if axis != 0 and decoder_layer_of(name, prefix) in mlp_layers:
+            per_expert_not_read[name] = (note["read_as"] if axis is None else
+                                         f"the fused shape {[int(expert_count or 0), *shape]} names axis {axis}")
+    targets = {k: v for k, v in targets.items() if k not in per_expert_not_read}
+
     # The input side is read only on projections that take the residual width, as the whole-model path reads them
     # (issue #485): a low-rank `q_b_proj` or `kv_b_proj` the checkpoint holds is named as not reached, so the path
     # does not put a shorter axis through the column multiplication (issue #508, review round 3).
-    from safetensors import safe_open
 
     input_not_reached: dict[str, str] = {}
     if edit_targets == "out+qkv":
@@ -350,7 +439,8 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                                f"family table this code puts names no path for {model_type or 'this family'}, so the "
                                "shard path cannot read which formula the run ran (issue #144, review round 3, issue "
                                "#508)")}
-    left_outside = sorted(name for name in mapping if kind_of(name, moe_experts) and not in_decoder(name))
+    left_outside = sorted(name for name in mapping if kind_of(name, moe_experts, model_type=model_type)
+                          and not in_decoder(name))
     post_norm = model_type in POSTNORM_ARCHS
     # The same refusals as the whole-model path: a post-norm the family table does not name, or a Gemma 4 MoE layer
     # whose MLP side passes a norm of a sum, would be written without the correction (issue #380).
@@ -489,7 +579,7 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     transplant_skipped: list[dict] = []
     copied: list[str] = []
     experts_read: dict[str, dict] = {}
-    experts_not_read: dict[str, str] = {}
+    experts_not_read: dict[str, str] = dict(per_expert_not_read)
     changed: dict[str, list[str]] = {}
     mixed: dict[str, dict] = {}
     # The input side is written on the path the classification read from the names the checkpoint holds, and a
