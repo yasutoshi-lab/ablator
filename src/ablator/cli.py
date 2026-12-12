@@ -3134,6 +3134,9 @@ def cmd_edit(args: argparse.Namespace) -> int:
         )
 
     edit_direction = direction
+    # The stored rows `edit_direction` holds, as [start, end) spans, once a stage chose them (issue #716). None while
+    # it is the direction as the call read it.
+    edit_direction_rows = None
     edit_stats: dict = {}
     stages = None
     stable_block: dict | None = None
@@ -3288,6 +3291,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
                       "post_norm_correction": bool(stage1_stats.get("post_norm_correction")),
                       "stages": stages}
         result = result2  # overall metrics: stage 2's KL/refusal vs the original base
+        # The router and the transplant read the rows the stages projected, not every row of the stored basis: a
+        # refusal row the cap left out, or a row no stage projected, is not part of the subspace the weights lost
+        # (issue #716).
+        edit_direction = torch.cat([direction[:refusal_rows], direction[defl_row:defl_row + 1]])
+        edit_direction_rows = [[0, refusal_rows], [defl_row, defl_row + 1]]
     elif direction.dim() == 2:
         search = _make_search()
         # Rank selection over the stored subspace basis (案A). The range is the rank extract
@@ -3324,6 +3332,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         if not result.get("edit_applied", True):
             return _no_choice(result)
         edit_direction = direction[: result["rank"]]
+        edit_direction_rows = [[0, int(result["rank"])]]
     elif args.shape_trials > 0:
         search = _make_search()
         # Extended search (phase 5): the shape is searched, seeded or by density depending on the sampler the call
@@ -3410,6 +3419,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         order = (f"the rows the run read, in the order the stages applied them: {named_before}, then "
                  f"{row}..{row + 1} (disclaimer stage). The disclaimer row is not one of the rows the K was "
                  "decided on, so the stage ran at its own searched strength (issue #152, review round 1)")
+        # The disclaimer row is projected too, so the router and the transplant read it with the rows above
+        # (issue #716).
+        if edit_direction.dim() == 2 and edit_direction_rows is not None:
+            edit_direction = torch.cat([edit_direction, direction[row:row + 1].to(edit_direction)])
+            edit_direction_rows = edit_direction_rows + [[row, row + 1]]
         dis_stage = {"role": "disclaimer", "rows": [row, row + 1], "stats": dis_stats,
                      "alpha_attn": dis_result["alpha_attn"], "alpha_mlp": dis_result["alpha_mlp"],
                      "alpha_in": dis_result.get("alpha_in"),
@@ -3480,6 +3494,11 @@ def cmd_edit(args: argparse.Namespace) -> int:
         if getattr(args, "router_scale_record", None) else
         "no statistics were put, so the arm picked no expert")
     router_record["statistics_base"] = statistics_base.get("router_scale_record")
+    # The stored rows the arm read the direction on: the rows the stages projected (issue #716).
+    router_record["direction_rows"] = edit_direction_rows
+    router_record["direction_rows_named_by"] = (
+        "the rows the stages projected, as [start, end) spans of the stored basis (issue #716)"
+        if edit_direction_rows is not None else "the direction as the call read it")
     router_space = router_arm.router_search_space(getattr(args, "router_n_range", None),
                                                   getattr(args, "router_strength_range", None))
 
@@ -3508,6 +3527,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The blended tensors are kept in the run's tensors file, not in the manifest: the record names each one by key,
     # shape, dtype and hash, and a reconstruction reads them back from the file (issue #469).
     transplant_record = transplant_arm.keep_tensors(transplant_record, run_dir)
+    # The stored rows the arm read the direction on: the rows the stages projected (issue #716).
+    transplant_record["direction_rows"] = edit_direction_rows
     transplant_record["classification_named_by"] = (
         f"the flag the run named ({args.transplant_classification})"
         if getattr(args, "transplant_classification", None) else "the run named no arm on the transplant")
