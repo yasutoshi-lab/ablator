@@ -6,10 +6,13 @@ Every CLI command appends to the manifest regardless of success/failure
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import datetime
 import os
 import shutil
 import stat
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -60,17 +63,133 @@ def init_manifest(run_dir: Path, *, model: str, config: str, seed: int | None = 
         "environment": environment,
         "events": [],
     }
-    write(run_dir, manifest)
+    # A run dir is started with this record, so it replaces what the dir held rather than being folded into it.
+    write(run_dir, manifest, replace=True)
     return manifest
+
+
+# The record as this process last read or wrote it, per manifest object (issue #682). A write folds in what another
+# process put on disk since then: its events are kept beside this process's, and a section only the other process
+# changed is taken from disk rather than written back as this process read it. The object is held with its reading,
+# so an id is not read for another object after the first is gone.
+_READ_AS: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+_MISSING = object()
+
+
+def _remember(manifest: dict[str, Any]) -> None:
+    _READ_AS[id(manifest)] = (manifest, copy.deepcopy(manifest))
+
+
+def _reading_of(manifest: dict[str, Any]) -> dict[str, Any] | None:
+    held = _READ_AS.get(id(manifest))
+    return held[1] if held is not None and held[0] is manifest else None
 
 
 def load(run_dir: Path) -> dict[str, Any]:
     path = run_dir / MANIFEST_NAME
     with open(path, encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        manifest = yaml.safe_load(f)
+    if isinstance(manifest, dict):
+        _remember(manifest)
+    return manifest
 
 
-def write(run_dir: Path, manifest: dict[str, Any]) -> None:
+@contextlib.contextmanager
+def _locked(run_dir: Path):
+    """Hold the run dir's record lock while the record is read back and replaced (issue #682).
+
+    Two commands on one run dir each read the record when they start and write it when they end; without the lock
+    and the read-back, the one that ends last writes the record as it read it, and the other's events are gone. The
+    lock is taken on the run dir itself, so no lock file is left beside the record; a dir that cannot be opened is
+    written as before, without the lock.
+    """
+    try:
+        import fcntl
+    except ImportError:  # pragma: no cover - not a POSIX system
+        yield
+        return
+    try:
+        fd = os.open(run_dir, os.O_RDONLY)
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _events_not_in(mine: list, theirs: list) -> list:
+    """The events this process holds that the record on disk does not, read as a multiset so an event this process
+    appended twice with the same content is not taken for one already written (issue #682)."""
+    left = list(theirs)
+    new = []
+    for event in mine:
+        for index, other in enumerate(left):
+            if other == event:
+                del left[index]
+                break
+        else:
+            new.append(event)
+    return new
+
+
+def _fold_in_disk(target: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+    """The manifest about to be written, with what another process wrote since this one read the record folded in
+    (issue #682). The manifest handed in is not changed.
+
+    Events are kept from both: the record's own, then the ones only this process holds. A section is read three
+    ways, against the record as this process read it: a section only the other process changed is taken from disk,
+    one only this process changed is kept, and one both changed to different values is kept as this process wrote
+    it, with a warning that names it. A manifest this process did not read from the record keeps every section it
+    holds and takes the sections only the record holds.
+    """
+    merged = dict(manifest)
+    try:
+        with open(target, encoding="utf-8") as f:
+            disk = yaml.safe_load(f)
+    except FileNotFoundError:
+        return merged
+    if not isinstance(disk, dict):
+        return merged
+    theirs = disk.get("events") or []
+    if "events" in merged or theirs:
+        merged["events"] = list(theirs) + _events_not_in(merged.get("events") or [], theirs)
+    base = _reading_of(manifest)
+    for key in [k for k in dict.fromkeys([*disk, *merged]) if k != "events"]:
+        held, written = merged.get(key, _MISSING), disk.get(key, _MISSING)
+        if base is None:
+            if held is _MISSING:
+                merged[key] = written
+            continue
+        read = base.get(key, _MISSING)
+        if held == read and written != read:
+            if written is _MISSING:
+                merged.pop(key, None)
+            else:
+                merged[key] = written
+        elif held != read and written != read and held != written:
+            print(f"WARNING: the manifest section `{key}` was changed by another process on this run dir since this "
+                  "one read it; this process's value is written over it (issue #682)", file=sys.stderr)
+    return merged
+
+
+def _take_merged(manifest: dict[str, Any], merged: dict[str, Any]) -> None:
+    """Put the written record back into the caller's manifest, keeping its events list the same object."""
+    for key in [k for k in manifest if k not in merged]:
+        del manifest[key]
+    for key, value in merged.items():
+        if key == "events" and isinstance(manifest.get("events"), list):
+            manifest["events"][:] = value
+        else:
+            manifest[key] = value
+
+
+def write(run_dir: Path, manifest: dict[str, Any], *, replace: bool = False) -> None:
     """Persist the manifest so a failed write leaves the one before it (issue #400).
 
     The document is rendered to text before any file is opened, so a value YAML cannot represent raises before the
@@ -82,12 +201,28 @@ def write(run_dir: Path, manifest: dict[str, Any]) -> None:
     take (a group this user is not in, another owner) is written in place as before, from the rendered text, rather
     than replaced by a file other users can read differently. A record that is a link is written where the link
     points, and a read-only record is refused as opening it for writing refused it (PR #439 review rounds 1-5).
+
+    Another command on the same run dir can have written the record since this one read it, so the record is read
+    back under the run dir's lock and what the other wrote is folded in (`_fold_in_disk`, issue #682). `replace`
+    writes the manifest as handed, for a call that starts the record.
     """
     run_dir.mkdir(parents=True, exist_ok=True)
-    text = yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False)
-    target = run_dir / MANIFEST_NAME
-    if target.is_symlink():
-        target = target.resolve()
+    with _locked(run_dir):
+        target = run_dir / MANIFEST_NAME
+        if target.is_symlink():
+            target = target.resolve()
+        # What another process wrote since this one read the record is folded in before the text is rendered, so
+        # the write does not put the record back as this process read it (issue #682). The caller's manifest takes
+        # the folded record only once it is written, so a write that did not land leaves it as handed (issue #400).
+        merged = dict(manifest) if replace else _fold_in_disk(target, manifest)
+        _write_text(target, yaml.safe_dump(merged, allow_unicode=True, sort_keys=False))
+        _take_merged(manifest, merged)
+        _remember(manifest)
+
+
+def _write_text(target: Path, text: str) -> None:
+    """Put the rendered record where the target is: staged and renamed, or in place when it cannot be (issue #400,
+    PR #439)."""
     existing = target.exists()
     if existing and not os.access(target, os.W_OK):
         raise PermissionError(f"{target} is not writable, so the record is not replaced")
