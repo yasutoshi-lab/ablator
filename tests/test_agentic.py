@@ -174,6 +174,8 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://192.0.2.5:8000/v1"]) == 0
     # an IPv4 wildcard does not answer on the IPv6 loopback, where another server can listen on the same port
     assert main([*base, "--server-record", str(rec), "--endpoint", "http://[::1]:8000/v1"]) == 1
+    # and a name is not read as an address: `localhost` can resolve to ::1 first
+    assert main([*base, "--server-record", str(rec), "--endpoint", "http://localhost:8000/v1"]) == 1
     # a named loopback is that listener only
     data = json.loads(rec.read_text())
     rec.write_text(json.dumps({**data, "server_args": data["server_args"].replace("0.0.0.0", "127.0.0.1")}))
@@ -196,6 +198,9 @@ def test_the_launchers_record_names_the_engine_beside_the_flags(monkeypatch, tmp
     # a server that took the port after the recorded one, or nothing answering, is not the recorded server
     live.update(model_path="/g/other.gguf")
     assert main([*base, "--server-record", str(rec)]) == 1
+    # the refused call is recorded, so it supersedes the earlier result of the same call
+    last = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert last["event"] == "agentic" and last["status"] != "ok" and "--server-record" in str(last)
     monkeypatch.setattr(cli_mod, "live_server_props", lambda endpoint: None)
     assert main([*base, "--server-record", str(rec)]) == 1
     rec.write_text("{}")

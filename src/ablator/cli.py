@@ -8034,9 +8034,17 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
         # one the endpoint has to name: 127.0.0.1 and ::1 are two listeners, and `localhost` can reach either, so
         # it names neither (review round 8). llama-server binds 127.0.0.1 when no host is named.
         named = url.hostname or ""
-        local = named in ("127.0.0.1", "::1") or is_local_address(named)
+        # A wildcard bind is checked on the address the harness connects to, so the endpoint names an address, not
+        # a name a resolver could answer in another family (`localhost` can be ::1 first, review round 10).
+        import ipaddress
+
+        try:
+            literal = ipaddress.ip_address(named)
+        except ValueError:
+            literal = None
+        local = literal is not None and is_local_address(named)
         if host == "0.0.0.0":
-            same_host = local and ":" not in named
+            same_host = local and literal.version == 4
         elif host == "::":
             same_host = local
         else:
@@ -8110,12 +8118,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"{run_dir} has no {manifest_mod.MANIFEST_NAME}; record the model first with `ablator provenance "
               f"--model <model> --run-dir {run_dir}` (issue #669)", file=sys.stderr)
         return 1
-    try:
-        engine = (read_server_record(args.server_record, args.server_args, args.endpoint) if args.server_record
-                  else None)
-    except ValueError as exc:
-        print(f"--server-record: {exc}", file=sys.stderr)
-        return 1
+    # A record that cannot be read as the server at the endpoint is refused like the other refused calls: inside the
+    # block that records them for the side the call named, so a refused rerun supersedes the side's earlier result
+    # (review round 10).
+    record_conflict, engine = None, None
+    if args.server_record:
+        try:
+            engine = read_server_record(args.server_record, args.server_args, args.endpoint)
+        except ValueError as exc:
+            record_conflict = f"--server-record: {exc}"
     manifest = manifest_mod.load(run_dir)
     config_root = Path(args.config_root or "configs")
     # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
@@ -8284,6 +8295,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     try:
         if root_conflict:
             raise RuntimeError(root_conflict)
+        if record_conflict:
+            raise RuntimeError(record_conflict)
         if gen_conflict:
             # Raised inside the block so the refused call is recorded as a failed agentic event (PR #626 review
             # round 1).
