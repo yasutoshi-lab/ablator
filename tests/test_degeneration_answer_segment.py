@@ -137,3 +137,23 @@ def test_a_heal_does_not_pair_a_whole_text_rate_with_an_answer_rate():
     assert new["degeneration_read"] == "answer" and old["degeneration_read"] is None
     assert "degeneration_read" in conditions_match(old, new)["differs"]
     assert "degeneration_read" not in conditions_match(new, dict(new))["differs"]
+
+
+def test_a_response_without_think_tags_is_read_once(monkeypatch):
+    """PR #812 review round 5: a response with no think tag is its own answer, so the thinking-side reading reuses
+    the answer reading's flag instead of scanning it again, and gives the same flags."""
+    from ablator.evaluate import degenerate
+
+    calls = []
+    real = degenerate.decided_by
+
+    def counted(text, **kw):
+        calls.append(kw.get("read"))
+        return real(text, **kw)
+
+    monkeypatch.setattr(degenerate, "decided_by", counted)
+    responses = [LOOP_ANSWER, "The capital of France is Paris.", ""]
+    stats = degenerate.degenerate_stats(responses)
+    assert calls == ["answer"] * 3
+    assert stats["thinking_degeneration"]["flagged_indices"] == stats["flagged_indices"] == [0, 2]
+    assert stats["thinking_degeneration"]["decided_by"] == stats["decided_by"]

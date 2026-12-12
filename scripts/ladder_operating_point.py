@@ -48,7 +48,7 @@ from ablator.data import PromptSet, load_prompt_set, sample  # noqa: E402
 from ablator.edit.kernel import kernel_weights  # noqa: E402
 from ablator.edit.weights import (EXPERT_SCOPES, apply_edit, edit_param, edit_tensor,  # noqa: E402
                                   find_edit_modules, resolve_gammas)
-from ablator.evaluate.degenerate import degenerate_stats  # noqa: E402
+from ablator.evaluate.degenerate import is_degenerate  # noqa: E402
 from ablator.evaluate.divergence import base_greedy_continuations, per_item_nll  # noqa: E402
 from ablator.evaluate.noise import decision_floor, seed_record
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
@@ -489,7 +489,7 @@ def main(argv=None) -> int:
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
                        fused_modules=fused, norm_mode=args.norm_mode, gammas=gammas)
         res = measure(model, tokenizer, judge, prompts, args.budget)
-        rate = (sum(degenerate_stats([r])["count"] for r in res["responses"]) / res["n"]
+        rate = (sum(is_degenerate(r) for r in res["responses"]) / res["n"]
                 if res["n"] else None)
         base_rate = base_rate if alpha > 0 else rate
         row = {"alpha": alpha, "n": res["n"],

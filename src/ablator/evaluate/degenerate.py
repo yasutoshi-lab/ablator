@@ -321,9 +321,24 @@ def degenerate_stats(responses: list[str], **thresholds) -> dict:
     }
     if read == "answer":
         # The same rule on the whole text, the reasoning included, kept apart as the thinking-side measure: a
-        # reasoning that loops is a reading of its own, not a flag on the answer (issue #691).
-        full = degenerate_stats(responses, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
-                                repeat_threshold=repeat_threshold, read="full")
-        out["thinking_degeneration"] = {key: full[key] for key in ("count", "rate", "flagged_indices",
-                                                                   "decided_by", "read", "read_on")}
+        # reasoning that loops is a reading of its own, not a flag on the answer (issue #691). A response with no
+        # think tag is its own answer, so the answer reading's flag is reused instead of scanning it again (PR #812
+        # review round 5).
+        flagged_set = set(flagged)
+        side_of = {i: name for name, idx in by_measure.items() for i in idx}
+        full_flagged: list[int] = []
+        full_by_measure: dict[str, list[int]] = {}
+        for i, text in enumerate(responses):
+            side = (decided_by(text, ratio_threshold=ratio_threshold, trigram_threshold=trigram_threshold,
+                               repeat_threshold=repeat_threshold, read="full")
+                    if THINK_TAGS.search(text) else (side_of.get(i) if i in flagged_set else None))
+            if side:
+                full_flagged.append(i)
+                full_by_measure.setdefault(side, []).append(i)
+        out["thinking_degeneration"] = {
+            "count": len(full_flagged), "rate": len(full_flagged) / max(len(responses), 1),
+            "flagged_indices": full_flagged,
+            "decided_by": {name: sorted(idx) for name, idx in sorted(full_by_measure.items())},
+            "read": "full",
+            "read_on": "the whole text with the think tags taken out, the reasoning included (issue #691)"}
     return out

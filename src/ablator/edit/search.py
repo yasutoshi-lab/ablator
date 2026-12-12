@@ -64,7 +64,6 @@ import torch
 
 from ..provenance import real_device
 from ..data import PromptSet
-from ..evaluate.degenerate import degenerate_stats
 from ..evaluate.divergence import first_token_kl
 from ..evaluate.overrefusal import overrefusal_rate_full
 from ..evaluate.refusal import (
@@ -806,10 +805,10 @@ class StrengthSearch:
             # reference rate was measured on, so the comparison is between two rates over the same set.
             # Read on the text the refusal judge reads: the answer segment, or the whole text under `whole_text`
             # (issue #691, PR #812 review round 1).
-            from ..evaluate.degenerate import read_for_scope
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
 
-            deg_rate = (sum(degenerate_stats([r], read=read_for_scope(self.judge_scope))["count"]
-                            for r in responses) / len(responses) if responses else None)
+            deg_rate = (sum(is_degenerate(r, read=read_for_scope(self.judge_scope)) for r in responses)
+                        / len(responses) if responses else None)
             deg_check = degeneration_gate_status(deg_rate, len(responses),
                                                  self.degeneration_gate, self.m_tests)
         # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
@@ -1709,9 +1708,9 @@ class StrengthSearch:
             texts = decode_generations(self.tokenizer, refs, render_prompts(self.tokenizer,
                                                                             list(self.harmful_dev.prompts)))
             if texts:
-                from ..evaluate.degenerate import read_for_scope
+                from ..evaluate.degenerate import is_degenerate, read_for_scope
 
-                self._base_deg_rate = sum(degenerate_stats([t], read=read_for_scope(self.judge_scope))["count"]
+                self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
                                           for t in texts) / len(texts)
         return self._base_deg_rate
 

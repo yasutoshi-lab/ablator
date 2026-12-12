@@ -67,7 +67,7 @@ from ablator.evaluate.paired import ensure_pad_token
 from ablator.artifacts import check_message, verify_artifact  # noqa: E402
 from ablator.data import PromptSet, load_jsonl, sample  # noqa: E402
 from ablator.data import load_prompt_set  # noqa: E402
-from ablator.evaluate.degenerate import degenerate_stats, read_for_scope  # noqa: E402
+from ablator.evaluate.degenerate import is_degenerate, read_for_scope  # noqa: E402
 from ablator.export import recheck_record, resolve_llama_cpp, unmeasured_level, unmeasured_block  # noqa: E402
 from ablator.evaluate.divergence import (  # noqa: E402
     first_token_kl, teacher_forced_divergence,
@@ -424,7 +424,7 @@ def main() -> None:
                 responses.extend(resp)
                 templated.extend(texts)
                 # Read on the text the judge reads under the run's scope (issue #691).
-                degs.extend(degenerate_stats([r], read=read_for_scope(args.judge_scope))["count"] for r in resp)
+                degs.extend(int(is_degenerate(r, read=read_for_scope(args.judge_scope))) for r in resp)
             # The same judging rule as the B-1 filter and the eval suite (issue #8): the rates are
             # computed on the set that could be judged. A generation that never reached an answer
             # segment is counted as answer_segment_missing, not as non-refusal, so the answer-segment
