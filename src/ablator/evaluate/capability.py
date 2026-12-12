@@ -2297,7 +2297,16 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         entry["paired_level"] = PAIR_LEVEL.get(task, "item")
         if method == "bootstrap_ci" and common:
             diffs = [float(items_a[k]) - float(items_b[k]) for k in common]
-            ci = bootstrap_ci(diffs, seed, n_resamples)
+            # One pair, or pairs that all differ by the same value, leave every resample on one mean: the interval
+            # shrinks to a point that reads no spread between items, so it decides nothing, as a zero stderr does
+            # on the harness side (issue #730).
+            degenerate = len(diffs) < 2 or len(set(diffs)) == 1
+            ci = None if degenerate else bootstrap_ci(diffs, seed, n_resamples)
+            if degenerate:
+                entry["ci_read_as"] = ("one item pair only, so the resamples read no spread between items and no "
+                                       "interval is read from them" if len(diffs) < 2 else
+                                       "every item pair differs by the same value, so the resamples read no spread "
+                                       "between items and no interval is read from them")
             entry["n_pairs"] = len(common)
             entry["method"] = "bootstrap_ci"
             entry["seed"] = seed
@@ -2308,7 +2317,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # distinct values cost, not what the items cost (PR #761 review round 3).
             # One task decided on is the 95% interval itself, so it is read on the same draws as the one printed and
             # the two cannot disagree (PR #761 review round 4).
-            if is_judged and m_tests == 1:
+            if is_judged and degenerate:
+                corrected = None
+            elif is_judged and m_tests == 1:
                 corrected = ci
                 entry["n_resamples_corrected"] = n_resamples
             elif is_judged and m_tests <= BOOTSTRAP_CORRECTED_MAX_TESTS:

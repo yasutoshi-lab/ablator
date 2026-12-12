@@ -65,13 +65,16 @@ def test_the_corrected_bootstrap_reads_enough_resamples_for_its_tails(tmp_path, 
     names = [f"t{i}" for i in range(cap.BOOTSTRAP_CORRECTED_MAX_TESTS)]
     before = _record({n: (0.6, 0.01) for n in names}, names)
     after = _record({n: (0.5, 0.01) for n in names}, names)
+    # The pairs differ by more than one value, so the bootstrap reads a spread (issue #730).
     monkeypatch.setattr(cap, "per_item_scores",
-                        lambda run_dir, task, *a: {str(i): (1.0 if run_dir.name == "a" else 0.0) for i in range(20)})
+                        lambda run_dir, task, *a: {str(i): (float(i % 4 != 0) if run_dir.name == "a" else 0.0)
+                                                   for i in range(20)})
     monkeypatch.setattr(cap, "item_entries", lambda *a, **k: {})
     (tmp_path / "a").mkdir()
     (tmp_path / "b").mkdir()
     out = cap.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a", n_resamples=50)
     entry = out["deltas"]["t0"]
+    assert entry["ci_corrected_pp"]
     assert entry["method"] == "bootstrap_ci"
     assert entry["n_resamples_corrected"] * 0.05 / len(names) / 2 >= 10
 
