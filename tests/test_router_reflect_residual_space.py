@@ -169,3 +169,14 @@ def test_a_row_that_needs_no_change_is_not_refused_on_a_zero_gain():
                       scale_record={"per_layer": {0: {"scale": [1.0, 0.0], "excluded": []}}},
                       input_gain=torch.tensor([0.0, 1.0]), input_gain_read_from="the test")
     assert torch.equal(arm["hook_rows"], rows)
+
+
+def test_basis_rows_whose_parts_cancel_on_a_zero_gain_are_written():
+    """PR #810 review round 9: a basis spanning both coordinates is the identity on them, which a row can put
+    through the coordinate the router reads."""
+    rows = torch.tensor([[1.0, 2.0], [3.0, -1.0]])
+    gain = torch.tensor([0.0, 1.0])
+    arm = edit_router(rows, None, "reflect", 2, 1.0, direction=torch.eye(2), layer=0, scale_record=_scale_record(2),
+                      input_gain=gain, input_gain_read_from="the test")
+    # Factor 0 on the whole space: every logit the router reads goes to 0.
+    assert torch.allclose(arm["hook_rows"] @ (gain * torch.randn(2)), torch.zeros(2), atol=1e-6)

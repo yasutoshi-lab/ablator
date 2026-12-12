@@ -267,12 +267,6 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
             entry["hook_bias"] = wrote_bias
             return entry
         basis = torch.stack(basis_rows)
-        # The basis rows that reach a coordinate the gain zeroes: the router reads nothing there, so the residual's
-        # component on such a row cannot be read from what the router sees (PR #810 review round 3). Any component
-        # counts, however small: the orthogonalization keeps an exact zero a zero, and a small part is amplified by
-        # the row and the residual (PR #810 review round 7).
-        unreadable = ([bool(x) for x in (basis.detach().to("cpu")[:, ~observed] != 0).any(dim=1)]
-                      if gain is not None and singular else [False] * int(basis.shape[0]))
         entry["direction_read_as"] = ((f"the basis rows the run put, orthogonalized on the span they span "
                                        f"({basis_named_by})") if raw.shape[0] > 1 else "the one row the run put")
         factor, decided_by = reflect_factor(strength)
@@ -291,16 +285,19 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
                 # (issue #685): `(row . (g * q)) (q / g)`, the router row's form of `W diag(g) R^T R diag(1/g)`.
                 row_wide = row.to(device="cpu", dtype=gain.dtype)
                 host_basis = basis.detach().to(device="cpu", dtype=gain.dtype)
-                coefficients = [float((gain * q) @ row_wide) for q in host_basis]
-                # A row that answers an unreadable basis row needs a change no row can put; a row that answers it
-                # with 0 already has the response the factor names and is written as it is (PR #810 review
-                # rounds 3 and 8).
-                if any(c != 0.0 and hidden for c, hidden in zip(coefficients, unreadable)):
+                # The residual-space part the factor acts on, `v = sum_k (row . (g * q_k)) q_k`: the logit takes
+                # `-(1 - f) v . u`, and a row can put that only through the coordinates the router reads. A `v` that
+                # is not zero on a coordinate the gain zeroes asks for a response the router cannot see, so the arm
+                # stops; one that is zero there, a row that answers no basis row or basis rows whose parts cancel on
+                # it, is written (PR #810 review rounds 3, 7, 8 and 9). The tolerance is relative to `v` and sits at
+                # the rounding of the double-precision sum.
+                acted = sum(float((gain * q) @ row_wide) * q for q in host_basis)
+                if singular and bool((acted[~observed].abs() > 1e-9 * float(acted.abs().max())).any()):
                     raise ValueError(
                         f"reflect on layer {layer}, expert {j}: the direction reaches {singular} input "
                         "coordinate(s) the router's gain zeroes, so the router cannot read the residual's component "
                         "on it and no row puts the residual-space projection (issue #685)")
-                inside = sum(c * (q * put_back) for c, q in zip(coefficients, host_basis))
+                inside = acted * put_back
             # The factor is the multiplier the run named for the component inside the span, so the row keeps its
             # part outside it and takes the factor on the part inside. A negative factor is the sign the
             # reflection puts on that part, not a weaker removal.
