@@ -212,3 +212,27 @@ def test_the_tokenizer_defaults_to_the_checkpoint_the_gguf_was_converted_from(tm
     with pytest.raises(RuntimeError, match="--tokenizer-dir"):
         cli_mod.tokenizer_dir(args, gguf, download=download)
     assert cli_mod.tokenizer_dir(argparse.Namespace(tokenizer_dir="x"), gguf) == Path("x")
+
+
+def test_the_venv_and_tokenizer_are_made_under_a_lock_the_build_shares(made, hf, tmp_path, monkeypatch):
+    # a start that finds the build's setup lock held waits for it before it reads or makes the venv
+    import fcntl
+
+    held = []
+    real = fcntl.flock
+
+    def flock(f, op):
+        if Path(f.name).name == ".serve-setup.lock":
+            held.append(op)
+        return real(f, op)
+
+    monkeypatch.setattr(serve_mod.fcntl, "flock", flock)
+    order = []
+    monkeypatch.setattr(serve_mod, "runtime", lambda engine, **kw: order.append(("runtime", list(held))) or Path("py"))
+    monkeypatch.setattr(serve_mod, "tokenizer", lambda *a, **kw: order.append(("tokenizer", list(held))) or Path("t"))
+    gguf = tmp_path / "m.gguf"
+    gguf.write_bytes(b"GGUF")
+    serve_mod.serve(made, gguf, hf, alias="b", ctx=8, slots=1, ram_budget=None, log=tmp_path / "log", unit=None,
+                    run=fake_run([]), popen=FakeServer, sleep=lambda s: None, is_free=lambda h, p: True,
+                    lock_dir=tmp_path, echo=lambda s: None)
+    assert order == [("runtime", [fcntl.LOCK_EX]), ("tokenizer", [fcntl.LOCK_EX])]

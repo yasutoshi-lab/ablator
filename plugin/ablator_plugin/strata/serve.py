@@ -179,9 +179,12 @@ def serve(engine: build_mod.StrataBuild, gguf: Path, hf_dir: Path, *, alias: str
     # the server runs in the clone's terminal/ folder, so every path it is handed is absolute
     engine = dataclasses.replace(engine, root=Path(engine.root).resolve())
     gguf, hf_dir, log = Path(gguf).resolve(), Path(hf_dir).resolve(), Path(log).resolve()
-    py = runtime(engine, run=run, echo=echo)
     tok_digest = tokenizer_digest(hf_dir)
-    tok = tokenizer(engine, py, hf_dir, run=run)
+    # the venv and the tokenizers are the build's, shared by every port: one start makes them at a time
+    with open(engine.root / ".serve-setup.lock", "a+b") as setup_lock:
+        fcntl.flock(setup_lock, fcntl.LOCK_EX)
+        py = runtime(engine, run=run, echo=echo)
+        tok = tokenizer(engine, py, hf_dir, run=run)
     lock_dir = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
     # one lock per port, shared with the llama.cpp plugin's server: a start cannot read another's server as its own
     with llama_serve._port_lock(lock_dir / f"ablator-llama-server-{port}.lock") as lock:
