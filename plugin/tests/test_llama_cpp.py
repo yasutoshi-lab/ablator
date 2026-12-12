@@ -522,7 +522,7 @@ def test_a_converted_file_written_after_its_conversion_is_not_returned(tmp_path)
                             snapshot=snap, echo=lambda s: None)
 
 
-def test_a_sidecar_from_before_the_file_was_named_is_kept_and_names_it_now(tmp_path):
+def test_a_sidecar_from_before_the_file_was_named_is_read_but_not_verified(tmp_path):
     seen = []
     snap = lambda repo_id, revision: str(tmp_path / "snap")
     e = engine(tmp_path)
@@ -534,4 +534,6 @@ def test_a_sidecar_from_before_the_file_was_named_is_kept_and_names_it_now(tmp_p
     assert convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
                                echo=lambda s: None) == out
     assert seen == []  # not converted again
-    assert convert_mod.verified_source(out)["file"] == convert_mod.fingerprint(out)
+    # the file may have been written since that sidecar, so the sidecar's checkpoint is not read as its source
+    assert convert_mod.verified_source(out) is None
+    assert "file" not in json.loads(convert_mod.sidecar(out).read_text())

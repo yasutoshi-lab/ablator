@@ -110,10 +110,11 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
             have = read_source(out)
             if have is not None and {k: v for k, v in have.items() if k != "file"} == want:
                 if "file" not in have:
-                    # A sidecar from before the file was named in it: the file is named now, as it is, so the
-                    # conversion is kept and a later write to it is caught (review round 13).
-                    _name_file(out, want)
-                    echo(f"{out}: its sidecar now names the file")
+                    # A sidecar from before the file was named in it: the file is still read, but nothing ties it to
+                    # the sidecar's checkpoint, so a server reading it records no source (review rounds 13 and 14).
+                    echo(f"{out}: converted before its sidecar named the file, so its source is not verified; "
+                         "remove it and convert again for a server record that names the checkpoint")
+                    return out
                 elif have.get("file") != fingerprint(out):
                     raise RuntimeError(f"{out} was written after its conversion; remove it to convert again")
                 if check is not None:
