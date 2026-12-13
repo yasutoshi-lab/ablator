@@ -86,6 +86,8 @@ def test_terminal_bench_runs_the_tasks_drawn_and_the_record_names_them(tmp_path,
     assert sample["drawn"] == {"terminal_bench": drawn} and sample["population"] == {"terminal_bench": len(TASKS)}
     assert sample["full_seconds_estimate"] is not None and "estimate" in sample["full_seconds_estimate_read_as"]
     assert details["sample_fraction"] == "0.1"
+    # the event names what the harness was handed apart from what the call was handed (issue #836)
+    assert "dataset_args_handed" in details
 
 
 def test_a_share_with_no_seed_is_refused_before_anything_runs(tmp_path, monkeypatch):
@@ -125,6 +127,9 @@ def test_evalscope_shuffles_with_the_seed_and_keeps_the_share(tmp_path, monkeypa
     assert cmd[cmd.index("--limit") + 1] == "0.2" and cmd[cmd.index("--seed") + 1] == "0"
     assert json.loads(cmd[cmd.index("--dataset-args") + 1])["scicode"]["shuffle"] is True
     assert result["sample"]["fractions"] == {"scicode": 0.2}
+    # the shuffle the share added is in what the result names as handed to the harness, which the event records
+    # as `dataset_args_handed` (issue #836)
+    assert result["dataset_args"]["scicode"]["shuffle"] is True
 
 
 def test_evalscope_benchmarks_at_different_shares_are_not_one_call(tmp_path, monkeypatch):

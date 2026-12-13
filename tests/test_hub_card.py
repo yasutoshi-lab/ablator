@@ -872,3 +872,84 @@ def test_a_launched_server_is_read_by_the_checkpoint_its_record_names(tmp_path):
     # a conversion of the artifacts as they were before the save that wrote them now
     assert case("converted_before_the_save", "test/fixture-base", None, digest="sha256:" + "0" * 64) == \
         "the edited side's server read a conversion of other content than the save recorded"
+
+
+HARBOR_SAMPLE = {"fractions": {"terminal_bench": 0.1}, "seed": 0, "population": {"terminal_bench": 89},
+                 "drawn": {"terminal_bench": [f"task-{i}" for i in range(9)]},
+                 "fractions_read": {"terminal_bench": 9 / 89}}
+
+
+def test_a_share_on_one_side_only_is_left_off(tmp_path):
+    """Issue #836: a share on the edited side against all of the benchmark on the base is another item set."""
+    result, _, ja = run_agentic(tmp_path, sample={**HARBOR_SAMPLE, "full_seconds_estimate": 100.0})
+    assert "| Terminal-Bench 2.1" not in ja
+    assert result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"] == \
+        "the two sides did not read the same items of the benchmark"
+
+
+def test_a_share_read_on_both_sides_is_named_on_the_card(tmp_path):
+    """Issue #836: the same share on both sides is shown, named as a share, and its timing is not compared."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40,
+                     sample={**HARBOR_SAMPLE, "full_seconds_estimate": 90.0}),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35,
+                     sample={**HARBOR_SAMPLE, "full_seconds_estimate": 120.0})]
+    result, _, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "| Terminal-Bench 2.1（一部） | 40.0% | 35.0% | -5.0 |" in ja
+    assert "全 89 タスクから seed 0 で無作為に選んだ 9 タスク" in ja
+    assert "| Terminal-Bench 2.1 (subset) | 40.0% | 35.0% | -5.0 |" in en
+    assert "9 of its 89 tasks, drawn at random with seed 0" in en
+
+
+def test_a_share_drawn_differently_is_left_off(tmp_path):
+    """Issue #836: the same share drawn with another seed is another item set."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40, sample=HARBOR_SAMPLE),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35, sample={**HARBOR_SAMPLE, "seed": 1})]
+    result, _, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"] == \
+        "the two sides did not read the same items of the benchmark"
+
+
+def test_an_evalscope_share_against_all_of_it_is_not_shown(tmp_path):
+    """Issue #836: evalscope's record carries no job settings, so the event's share is what tells the sides apart."""
+    (tmp_path / "artifacts").mkdir(parents=True)
+
+    def side(name, model, score, **extra):
+        folder = tmp_path / "agentic" / name
+        folder.mkdir(parents=True)
+        report = {"name": "aa_lcr", "primary_metric_identity": {"name": "acc"},
+                  "metrics": [{"name": "acc", "score": score}]}
+        (folder / "agentic_evalscope.json").write_text(json.dumps({"record_id": name, "scores": {"aa_lcr": report}}))
+        args = ["--max-model-len", "32768"] + (["--revision", "f" * 40] if name == "base" else [])
+        return {"event": "agentic", "status": "ok",
+                "details": {"runner": "evalscope", "side": name, "model": model, "record_id": name,
+                            "server": {"model_id": model, "args": args}, "tasks": ["aa_lcr"], "seed": 0, **extra}}
+
+    share = {"fractions": {"aa_lcr": 0.1}, "seed": 0}
+    edited = side("edited", str(tmp_path / "artifacts"), 0.70, sample_fraction="0.1", sample=share)
+    base = side("base", "org/base", 0.40)
+    events = [{"event": "save", "status": "ok", "details": {}}, base, edited]
+    evidence = publish.agentic_evidence(tmp_path, {"events": events}, "org/base", "f" * 40)
+    assert evidence["rows"] == [] and evidence["unattributed"] is True
+    assert evidence["read_as"] == {"evalscope": "the two sides did not read the same items of the benchmark"}
+
+    base["details"].update(sample_fraction="0.1", sample=share)
+    evidence = publish.agentic_evidence(tmp_path, {"events": events}, "org/base", "f" * 40)
+    assert evidence["rows"] == [("aa_lcr", 0.4, 0.7, {"fraction": 0.1, "seed": 0, "drawn": None,
+                                                      "population": None})]
+    ja = hub_card.render_parts("ja", title="t", metadata="", manifest={}, arm=None, refusal=None, capability=None,
+                               weights={}, records=[], license={}, base_card=None, agentic=evidence["rows"])[0]
+    assert "| AA-LCR（一部） | 40.0% | 70.0% | +30.0 |" in ja
+    assert "AA-LCR は、問題の 10% を seed 0 で無作為に選んで測りました" in ja
+
+
+def test_all_of_the_benchmark_on_both_sides_is_shown_as_before(tmp_path):
+    """Issue #836: two sides over all of the benchmark keep the row as it was, with no share named."""
+    _, _, ja = run_agentic(tmp_path)
+    assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in ja and "（一部）" not in ja
