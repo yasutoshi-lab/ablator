@@ -15,7 +15,9 @@ def _compare(tmp_path, monkeypatch, before_items, after_items):
     (tmp_path / "a").mkdir()
     monkeypatch.setattr(capability, "per_item_scores",
                         lambda arm, *a, **k: before_items if arm.name == "b" else after_items)
-    return capability.compare(_record(0.5), _record(0.6), base_dir=tmp_path / "b",
+    # the whole scores are the items' means, as a harness that logged every item writes them (issue #837)
+    mean = lambda items: sum(items.values()) / len(items)  # noqa: E731
+    return capability.compare(_record(mean(before_items)), _record(mean(after_items)), base_dir=tmp_path / "b",
                               edited_dir=tmp_path / "a")["deltas"]["mmlu"]
 
 

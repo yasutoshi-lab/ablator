@@ -45,3 +45,12 @@ def test_the_same_items_on_both_sides_keep_the_delta_and_the_decision(tmp_path, 
     entry = _compare(tmp_path, monkeypatch, 0.0, 0.75, before, after)
     assert round(entry["delta_pp"], 6) == round(entry["paired_delta_pp"], 6) == 75.0
     assert entry["decidable"] is True and "pairs_read_as" not in entry
+
+
+def test_logs_that_leave_out_the_same_items_still_check_the_delta(tmp_path, monkeypatch):
+    """Review round 1: both logs hold the same 10 items, the whole scores fall over items neither logged."""
+    before = {f"c{i}": 0.0 for i in range(10)}
+    after = {f"c{i}": float(i < 9) for i in range(10)}
+    entry = _compare(tmp_path, monkeypatch, 0.90, 0.09, before, after)
+    assert "pairs_read_as" not in entry
+    assert entry["decidable"] is None and "lies outside the interval" in entry["decided_on"]

@@ -2604,12 +2604,14 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 entry["pairs_read_as"] = (f"the interval reads the {len(common)} items both sides logged a score "
                                           f"for; the per-item logs hold {len(items_b)} before and {len(items_a)} "
                                           "after, so the delta and the interval are read on different items")
-                if decided_interval and not (decided_interval[0] * 100 <= entry["delta_pp"]
-                                             <= decided_interval[1] * 100):
-                    entry["not_decided_because"] = (
-                        f"the delta {entry['delta_pp']:+.2f}pp read from the whole scores lies outside the interval "
-                        f"read on the {len(common)} items both sides logged, so the two do not speak of one change "
-                        "(issue #837)")
+            # Checked whatever the logs hold: two logs that leave out the same items have one key set, while the
+            # whole scores can still count the items both left out (review round 1).
+            if decided_interval and not (decided_interval[0] * 100 <= entry["delta_pp"]
+                                         <= decided_interval[1] * 100):
+                entry["not_decided_because"] = (
+                    f"the delta {entry['delta_pp']:+.2f}pp read from the whole scores lies outside the interval "
+                    f"read on the {len(common)} items both sides logged, so the two do not speak of one change "
+                    "(issue #837)")
         else:
             # The interval is centred on the difference and read from both arms' standard errors on the key the
             # score was read on, so it can exclude zero; read around zero from one arm's first stderr, it never
