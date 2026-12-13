@@ -36,7 +36,35 @@ def test_an_editable_install_of_a_checkout_is_named_by_its_commit(monkeypatch, t
     _installed(monkeypatch, {"url": src.as_uri(), "dir_info": {"editable": True}})
     assert environment.package_source("pkg") == f"git {head}"
     (src / "a.py").write_text("x = 2\n")
-    assert environment.package_source("pkg") == f"git {head}+dirty"
+    one = environment.package_source("pkg")
+    (src / "a.py").write_text("x = 3\n")
+    other = environment.package_source("pkg")
+    # two changes on one commit are two codes
+    assert one.startswith(f"git {head}+dirty ") and other.startswith(f"git {head}+dirty ") and one != other
+
+
+def test_an_untracked_module_an_editable_install_imports_is_named(monkeypatch, tmp_path):
+    src, head = _checkout(tmp_path)
+    _installed(monkeypatch, {"url": src.as_uri(), "dir_info": {"editable": True}})
+    (src / "b.py").write_text("y = 1\n")
+    with_b = environment.package_source("pkg")
+    assert with_b.startswith(f"git {head}+dirty ")
+    (src / ".gitignore").write_text("b.py\n.gitignore\n")
+    assert environment.package_source("pkg") == f"git {head}"
+
+
+def test_a_directory_copied_at_install_is_not_named_by_the_checkout_now(monkeypatch, tmp_path):
+    src, _ = _checkout(tmp_path)
+    _installed(monkeypatch, {"url": src.as_uri(), "dir_info": {}})
+    assert environment.package_source("pkg") == "a local directory, copied when installed"
+
+
+def test_a_directory_inside_another_repository_names_no_commit(monkeypatch, tmp_path):
+    src, _ = _checkout(tmp_path)
+    inner = src / "inner"
+    inner.mkdir()
+    _installed(monkeypatch, {"url": inner.as_uri(), "dir_info": {"editable": True}})
+    assert environment.package_source("pkg") == "a local directory, not a git checkout"
 
 
 @pytest.mark.parametrize(("direct_url", "named"), [
@@ -51,7 +79,7 @@ def test_an_install_not_from_a_local_checkout_is_named_by_what_it_records(monkey
 
 def test_a_local_directory_that_is_not_a_checkout_names_no_commit(monkeypatch, tmp_path):
     _installed(monkeypatch, {"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
-    monkeypatch.setattr(environment, "_run", lambda argv: None)
+    monkeypatch.setattr(environment, "_run", lambda argv: None)  # git answers nothing here
     assert environment.package_source("pkg") == "a local directory, not a git checkout"
 
 

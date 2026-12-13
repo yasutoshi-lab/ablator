@@ -97,9 +97,9 @@ def _run(command: list[str]) -> str | None:
 def package_source(distribution: str) -> str:
     """Where an installed package came from (issue #817).
 
-    ``git <commit>`` for one installed from a checkout, with ``+dirty`` when the tracked files were changed after
-    it; ``index`` for a wheel or sdist from a package index, which the version names; ``not-installed``. An
-    editable install of a directory git cannot read is named as such: no commit names its code.
+    ``git <commit>`` for one installed from a checkout (``checkout_state`` names a changed one); ``index`` for a
+    wheel or sdist from a package index, which the version names; ``not-installed``. A directory copied when it was
+    installed, or one git does not hold as a checkout, is named as such: no commit names its code.
     """
     import json
     from importlib import metadata
@@ -124,16 +124,49 @@ def package_source(distribution: str) -> str:
     parsed = urlparse(str(url.get("url") or ""))
     if parsed.scheme != "file":
         return "unknown"
-    where = url2pathname(parsed.path)
-    head = _run(["git", "-C", where, "rev-parse", "HEAD"])
+    if not (url.get("dir_info") or {}).get("editable"):
+        # copied into the venv when it was installed: the directory now may hold other code than what was copied
+        return "a local directory, copied when installed"
+    return checkout_state(Path(url2pathname(parsed.path)))
+
+
+def checkout_state(where: Path) -> str:
+    """``git <commit>`` for the checkout at ``where``, with ``+dirty <digest>`` when its files differ from it.
+
+    The digest covers the change to the tracked files and the untracked files git does not ignore, which an
+    editable install imports as well, so two runs on one commit with different changes are named apart. A
+    directory that is not the top of a checkout (one inside another project's repository included) names no
+    commit.
+    """
+    import hashlib
+
+    where = Path(where)
+    top = _run(["git", "-C", str(where), "rev-parse", "--show-toplevel"])
+    if not top or Path(top).resolve() != where.resolve():
+        return "a local directory, not a git checkout"
+    head = _run(["git", "-C", str(where), "rev-parse", "HEAD"])
     if not head:
         return "a local directory, not a git checkout"
     try:
-        status = subprocess.run(["git", "-C", where, "status", "--porcelain", "--untracked-files=no"],
-                                capture_output=True, text=True, check=False, timeout=30)
+        change = subprocess.run(["git", "-C", str(where), "diff", "--binary", "HEAD"], capture_output=True,
+                                check=False, timeout=120)
+        others = subprocess.run(["git", "-C", str(where), "ls-files", "-z", "--others", "--exclude-standard"],
+                                capture_output=True, check=False, timeout=120)
     except Exception:  # noqa: BLE001
+        return f"git {head}+unread"
+    if change.returncode != 0 or others.returncode != 0:
+        return f"git {head}+unread"
+    untracked = sorted(name for name in others.stdout.decode("utf-8", "surrogateescape").split("\0") if name)
+    if not change.stdout and not untracked:
         return f"git {head}"
-    return f"git {head}+dirty" if status.returncode == 0 and status.stdout.strip() else f"git {head}"
+    digest = hashlib.sha256(change.stdout)
+    for name in untracked:
+        digest.update(b"\0" + name.encode("utf-8", "surrogateescape") + b"\0")
+        try:
+            digest.update((where / name).read_bytes())
+        except OSError:
+            digest.update(b"<unreadable>")
+    return f"git {head}+dirty {digest.hexdigest()[:16]}"
 
 
 def ablator_commit() -> str:
