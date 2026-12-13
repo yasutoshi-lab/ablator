@@ -887,3 +887,20 @@ def test_the_bounds_are_read(flags, field, value):
 
     args = cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--ctx", "8", *flags])
     assert getattr(args, field) == value
+
+
+def test_a_port_held_on_one_address_is_not_free_for_a_wildcard_server():
+    """Issue #862: a server that listens on 0.0.0.0 needs the port on every address, so the check binds the wildcard
+    itself, not loopback alone."""
+    held = socket.socket()
+    try:
+        held.bind(("127.0.0.2", 0))
+    except OSError:
+        held.close()
+        pytest.skip("127.0.0.2 cannot be bound on this host")
+    with held:
+        held.listen()
+        port = held.getsockname()[1]
+        assert serve_mod.port_free("127.0.0.1", port)
+        assert not serve_mod.port_free("0.0.0.0", port)
+        assert not serve_mod.port_free("", port)
