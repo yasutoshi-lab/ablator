@@ -904,7 +904,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
     artifacts = (run_dir / "artifacts").resolve()
     runners = sorted({(e.get("details") or {}).get("runner") for e in events
                       if e.get("event") == "agentic" and (e.get("details") or {}).get("side")} - {None})
-    rows: list[tuple[str, float | None, float | None, dict | None]] = []
+    rows: list[tuple[str, float | None, float | None, dict | None, dict | None]] = []
     read_as: dict[str, str] = {}
     for runner in runners:
         last = {}
@@ -991,15 +991,28 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             order = [task for task in order if task not in apart]
             # A share is named with its row, so the card does not read a subset's rate as the benchmark's (#836).
             sample = sample_identity(e_details)
+            # The engine and the type the servers read, checked above to be one on both sides, go with the row: the
+            # card's column names the published weights, and a score read on a converted file is not theirs (#846).
+            served = served_as(e_details)
             for task in order:
                 rows.append((task, report_score(before[task]), report_score(after[task]),
-                             sample_of(sample, task)))
+                             sample_of(sample, task), served))
             read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
             if apart:
                 read_as[runner] += ("; " if order else " and format; ") + (
                     f"{', '.join(apart)} left out: the two sides read it in different formats")
     return {"rows": rows, "read_as": read_as,
             "unattributed": bool(runners) and not rows}
+
+
+def served_as(details: dict) -> dict | None:
+    """The engine and the type a side's server read a converted file in, as its launcher's record names them, or None
+    for a server that read the weights as they were saved (issue #846)."""
+    engine = served_engine(details)
+    if not engine:
+        return None
+    source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
+    return {"engine": engine.get("engine"), "outtype": source.get("outtype")}
 
 
 def sample_of(sample: dict | None, task: str) -> dict | None:
