@@ -2596,6 +2596,20 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # Kept unrounded: the bound the decision read is the bound the record holds (PR #761 review round 9).
             entry["ci_corrected_pp"] = [corrected[0] * 100, corrected[1] * 100] if corrected else None
             decided_interval = corrected
+            # The delta above is read from each side's whole score and the interval from the items both sides logged.
+            # When those are not the same items the two speak of different item sets, and an interval that does not
+            # hold the delta printed beside it would decide a change the delta does not show (issue #837).
+            entry["n_items"] = {"before": len(items_b), "after": len(items_a)}
+            if not len(common) == len(items_b) == len(items_a):
+                entry["pairs_read_as"] = (f"the interval reads the {len(common)} items both sides logged a score "
+                                          f"for; the per-item logs hold {len(items_b)} before and {len(items_a)} "
+                                          "after, so the delta and the interval are read on different items")
+                if decided_interval and not (decided_interval[0] * 100 <= entry["delta_pp"]
+                                             <= decided_interval[1] * 100):
+                    entry["not_decided_because"] = (
+                        f"the delta {entry['delta_pp']:+.2f}pp read from the whole scores lies outside the interval "
+                        f"read on the {len(common)} items both sides logged, so the two do not speak of one change "
+                        "(issue #837)")
         else:
             # The interval is centred on the difference and read from both arms' standard errors on the key the
             # score was read on, so it can exclude zero; read around zero from one arm's first stderr, it never
