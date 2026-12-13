@@ -12,6 +12,8 @@ on, so a section can write the conditions its numbers came from.
 
 from __future__ import annotations
 
+import copy
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
 
@@ -59,9 +61,89 @@ class Generation:
     # than on its decoded text (PR #666 review round 1).
     generated_ids: list[list[int]] = field(default_factory=list)
 
+    # The values the model's generation config carried for the logits processing the greedy path pins to neutral
+    # (issue #844). Empty when the config carried none of them, so a record of such a model reads as it did.
+    pinned: dict[str, Any] = field(default_factory=dict)
+
     def record(self) -> dict[str, Any]:
-        return {"max_new_tokens": self.max_new_tokens, "device": self.device, "pad_token_id": self.pad_token_id,
-                "batch_size": self.batch_size}
+        out = {"max_new_tokens": self.max_new_tokens, "device": self.device, "pad_token_id": self.pad_token_id,
+               "batch_size": self.batch_size}
+        if self.pinned:
+            out["model_values_this_call_overrode"] = dict(self.pinned)
+            out["model_values_overrode_read_as"] = GREEDY_PINNED_READ_AS
+        return out
+
+
+# The logits processing `model.generate` takes from the model's generation config even with `do_sample=False`. The
+# greedy path pins each to the value that changes nothing, so every greedy reading is the argmax of the model's own
+# logits, as vLLM's `SamplingParams(temperature=0)` reads it, whatever config the model carries (issue #844).
+# The decoding mode is pinned with them: a config that names beams, beam groups, a contrastive penalty or DoLa layers
+# turns `do_sample=False` into another search, and one that names several sequences returns more rows than prompts
+# (review round 1).
+GREEDY_NEUTRAL: dict[str, Any] = {"repetition_penalty": 1.0, "encoder_repetition_penalty": 1.0,
+                                  "no_repeat_ngram_size": 0, "encoder_no_repeat_ngram_size": 0,
+                                  "bad_words_ids": None, "sequence_bias": None, "suppress_tokens": None,
+                                  "begin_suppress_tokens": None, "min_length": 0, "min_new_tokens": None,
+                                  "forced_bos_token_id": None, "forced_eos_token_id": None,
+                                  "exponential_decay_length_penalty": None, "watermarking_config": None,
+                                  "guidance_scale": None, "num_beams": 1, "num_beam_groups": 1,
+                                  "diversity_penalty": None, "penalty_alpha": None, "dola_layers": None,
+                                  "num_return_sequences": 1,
+                                  # constrained beam search is chosen from these whatever the beam count (round 2)
+                                  "force_words_ids": None, "constraints": None}
+GREEDY_PINNED_READ_AS = ("the model's generation config carried these values for logits processing that applies to "
+                         "greedy decoding too; this call pinned each to its neutral value, so the responses are the "
+                         "argmax of the model's own logits and not read under the model's values (issue #844)")
+
+
+def json_safe(value: Any) -> Any:
+    """A config value as a record can write it: a `sequence_bias` keyed by token tuples becomes a list of
+    `[tokens, bias]` pairs, and an object (a watermarking config) its dict or its text (review round 1)."""
+    if isinstance(value, dict):
+        if all(isinstance(key, str) for key in value):
+            return {key: json_safe(item) for key, item in value.items()}
+        return [[json_safe(key), json_safe(item)] for key, item in value.items()]
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if hasattr(value, "to_dict"):
+        return json_safe(value.to_dict())
+    return str(value)
+
+
+def greedy_config(model) -> tuple[Any, dict[str, Any]]:
+    """The model's generation config and the values the greedy path pins on it (issue #844).
+
+    A model that carries no `GenerationConfig` (a stand-in in a test) is left as it is.
+    """
+    config = getattr(model, "generation_config", None)
+    if config is None or not hasattr(config, "to_dict"):
+        return None, {}
+    pinned = {name: json_safe(getattr(config, name)) for name, neutral in GREEDY_NEUTRAL.items()
+              if getattr(config, name, None) is not None and getattr(config, name) != neutral}
+    return config, pinned
+
+
+@contextmanager
+def pinned_greedy(model):
+    """The model's generation config with the greedy path's values put on it for the call, and put back after.
+
+    The values are put on the model's own config: transformers reads a value a config handed to `generate` leaves at
+    None as unset and takes the model's, so a copy with None in it would not switch a processor off (review round 1).
+    """
+    config, _ = greedy_config(model)
+    if config is None:
+        yield None
+        return
+    saved = {name: getattr(config, name, None) for name in GREEDY_NEUTRAL}
+    try:
+        for name, neutral in GREEDY_NEUTRAL.items():
+            setattr(config, name, neutral)
+        yield config
+    finally:
+        for name, value in saved.items():
+            setattr(config, name, value)
 
 
 @torch.no_grad()
@@ -81,8 +163,17 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         chunk = texts[start:start + int(batch_size)]
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
-        out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
-                             pad_token_id=pad_token_id)
+        # the model's own logits processing is pinned for the call (issue #844)
+        with pinned_greedy(model) as config:
+            if config is None:
+                out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
+                                     pad_token_id=pad_token_id)
+            else:
+                # Handed as one config, so generate does not fall back to generation values a legacy model config
+                # carries, and the call's own values travel with the pinned ones (review round 2).
+                call = copy.deepcopy(config)
+                call.max_new_tokens, call.do_sample, call.pad_token_id = int(max_new_tokens), False, pad_token_id
+                out = model.generate(**inputs, generation_config=call)
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
 
 
@@ -175,4 +266,5 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         generated_ids.extend([int(t) for t in row.tolist()] for row in batch.generated)
     return Generation(responses=responses, max_new_tokens=int(max_new_tokens), device=str(device),
-                      pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids)
+                      pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids,
+                      pinned=greedy_config(model)[1])
