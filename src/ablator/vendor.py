@@ -40,7 +40,7 @@ STAMP_NAME = ".ablator-vendor.json"
 # so a stamp of either is read as their build.
 STEPS_VERSION = 4
 SAME_STEPS_AS = (3,)
-PACKAGE_STEPS_VERSION = 5
+PACKAGE_STEPS_VERSION = 6
 
 
 def steps_version(engine: Engine) -> int:
@@ -278,15 +278,28 @@ def torch_overrides(torch: dict[str, str | None]) -> str:
     """The uv overrides that hold a vLLM build to the venv's torch.
 
     vLLM pins torch, torchvision and torchaudio to one release; built against the torch the venv holds, it keeps
-    that torch. A companion the venv already holds is kept at its version, and one it does not hold is named without
-    a version, so the resolver picks a release that accepts the venv's torch instead of vLLM's pin, which would pull
-    its own torch back in. vLLM imports torchvision when its engine starts, so a companion cannot be left out. This
-    is the build vLLM documents as using an existing torch.
+    that torch. An override also replaces the torch a companion itself requires, so it cannot pick the companion: a
+    companion the venv does not hold is installed first, under a constraint that keeps the venv's torch and leaves
+    the companion's own torch requirement standing (``torch_constraint``). Here a companion is named at the version
+    the venv holds, or without one, which the copy installed just before satisfies. vLLM imports torchvision when
+    its engine starts, so a companion cannot be left out. This is the build vLLM documents as using an existing
+    torch.
     """
     if not torch.get("torch"):
         raise RuntimeError("the venv holds no torch: install torch first (run.sh does), and vLLM is compiled "
                            "against it")
     return "".join(f"{name}=={version}\n" if version else f"{name}\n" for name, version in torch.items())
+
+
+def torch_constraint(torch: dict[str, str | None]) -> str:
+    """The uv constraint the missing companions are installed under: the venv's torch, as a bound the resolver
+    checks against each companion's own torch requirement rather than replaces."""
+    return f"torch=={torch['torch']}\n"
+
+
+def missing_companions(torch: dict[str, str | None]) -> tuple[str, ...]:
+    """The torch companions vLLM needs that the venv does not hold."""
+    return tuple(name for name in TORCH_FAMILY if name != "torch" and not torch.get(name))
 
 
 def _cuda_arch_list(archs: str | None) -> str | None:
@@ -297,7 +310,8 @@ def _cuda_arch_list(archs: str | None) -> str | None:
 
 
 def steps(engine: Engine, dest: Path, archs: str | None, jobs: int, python: str | None = None,
-          overrides: Path | None = None) -> list[Step]:
+          overrides: Path | None = None, companions: tuple[str, ...] = (),
+          constraints: Path | None = None) -> list[Step]:
     """The commands that bring one engine to its pin under ``dest`` and build it, in order.
 
     ``python`` is the venv a package build installs into, and ``overrides`` the file holding a vLLM build to that
@@ -341,6 +355,9 @@ def steps(engine: Engine, dest: Path, archs: str | None, jobs: int, python: str 
     if engine.build == "vllm":
         py = venv_python(python)
         held = ("--override", str(overrides)) if overrides is not None else ()
+        if companions and constraints is not None:
+            out.append(Step(("uv", "pip", "install", "--python", py, *companions, "--constraint", str(constraints)),
+                            f"{', '.join(companions)} at a release that accepts the venv's torch"))
         out.append(Step(("uv", "pip", "install", "--python", py, "-r", str(dest / VLLM_BUILD_REQUIREMENTS), *held),
                         "vLLM's build requirements, with the venv's torch kept"))
         env = [("MAX_JOBS", str(jobs)), ("NVCC_THREADS", "1"), ("VLLM_TARGET_DEVICE", "cuda"),
@@ -604,11 +621,14 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             else:
                 echo(f"{name}: removing {dest}, the {earlier['pin']['pip']} install an earlier manifest made")
                 shutil.rmtree(dest)
+        constraints = vendor_dir / f".{name}-constraints.txt" if engine.build == "vllm" else None
+        companions = missing_companions(torch) if engine.build == "vllm" else ()
         plan = steps(engine, dest, archs, (named_jobs or VLLM_JOBS) if engine.build == "vllm" else jobs, py,
-                     overrides)
+                     overrides, companions, constraints)
         if dry_run:
             if overrides is not None:
                 echo(f"would write {overrides}: " + torch_overrides(torch).replace(chr(10), "; ").strip("; "))
+                echo(f"would write {constraints}: " + torch_constraint(torch).strip())
             for step in plan:
                 echo(f"would run: {' '.join(step.argv)}    # {step.why}")
             outcome[name] = "would build"
@@ -617,6 +637,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         (dest / STAMP_NAME).unlink(missing_ok=True)
         if overrides is not None:
             overrides.write_text(torch_overrides(torch), encoding="utf-8")
+            constraints.write_text(torch_constraint(torch), encoding="utf-8")
             (vendor_dir / BUILD_TMP_SUBDIR).mkdir(parents=True, exist_ok=True)
         for step in plan:
             echo(f"{name}: {step.why}")

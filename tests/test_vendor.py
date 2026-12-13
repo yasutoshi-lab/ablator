@@ -507,11 +507,15 @@ def test_vllm_is_compiled_against_the_venvs_torch_with_few_jobs(tmp_path):
     # the venv's torch is kept, and a companion it does not hold is named without vLLM's pin, to be resolved against it
     assert held == ["torch==2.15.0+cu132", "torchvision==0.30.0+cu132", "torchaudio"]
     uv = [c for c in rec.calls if c[0] == "uv"]
-    assert uv[0] == ["uv", "pip", "install", "--python", py, "-r", str(vdir / "vllm" / "requirements/build/cuda.txt"),
+    # a companion the venv lacks is installed first, under a constraint that keeps its own torch requirement
+    constraints = vdir / ".vllm-constraints.txt"
+    assert constraints.read_text() == "torch==2.15.0+cu132\n"
+    assert uv[0] == ["uv", "pip", "install", "--python", py, "torchaudio", "--constraint", str(constraints)]
+    assert uv[1] == ["uv", "pip", "install", "--python", py, "-r", str(vdir / "vllm" / "requirements/build/cuda.txt"),
                      "--override", str(overrides)]
-    assert uv[1] == ["uv", "pip", "install", "--python", py, "--no-build-isolation", "--reinstall-package", "vllm",
+    assert uv[2] == ["uv", "pip", "install", "--python", py, "--no-build-isolation", "--reinstall-package", "vllm",
                      "-e", str(vdir / "vllm"), "--override", str(overrides)]
-    env = rec.envs[1]
+    env = rec.envs[2]
     assert env["MAX_JOBS"] == str(vendor.VLLM_JOBS) and env["NVCC_THREADS"] == "1"
     assert env["TORCH_CUDA_ARCH_LIST"] == "8.6"
     # the compiler cache is the one a later build reads, kept under the vendor dir
@@ -527,7 +531,7 @@ def test_vllm_is_compiled_against_the_venvs_torch_with_few_jobs(tmp_path):
 
 def test_a_vllm_build_names_the_jobs_it_was_given(tmp_path):
     _, _, rec, _ = vendored_vllm(tmp_path, jobs=2)
-    assert rec.envs[1]["MAX_JOBS"] == "2"
+    assert rec.envs[-1]["MAX_JOBS"] == "2"
 
 
 def test_a_vllm_build_for_another_torch_or_other_cards_is_not_the_one_a_run_imports(tmp_path):
@@ -759,3 +763,10 @@ def test_a_change_to_the_package_steps_keeps_the_stamps_of_other_builds(tmp_path
     stamp["key"] = vendor.build_key(engine, "86", steps=2)
     (dest / vendor.STAMP_NAME).write_text(json.dumps(stamp))
     assert "another pin" in vendor.check(tmp_path / "vendor", "llama.cpp", archs="86")
+
+
+def test_a_venv_holding_every_companion_installs_none_first(tmp_path):
+    held = {"torch": "2.15.0", "torchvision": "0.29.2", "torchaudio": "2.11.1"}
+    _, _, rec, _ = vendored_vllm(tmp_path, torch=held)
+    uv = [c for c in rec.calls if c[0] == "uv"]
+    assert len(uv) == 2 and "--constraint" not in uv[0]
