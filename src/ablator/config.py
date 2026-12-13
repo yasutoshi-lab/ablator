@@ -375,6 +375,10 @@ CAPABILITY_BLOCKS = {
     # them. The dataset has three formats that are not one measurement, so the block names the one the run reads.
     "multimodal": {"enabled": False, "harness": "evalscope", "benchmark": "mmmu_pro",
                    "dataset_format": "standard (10 options)"},
+    # GPQA Diamond through a server (issue #821): the model writes its reasoning and a letter, scored by the harness.
+    # It needs no judge and no sandbox. lm-eval's `gpqa_diamond_zeroshot` reads the weights directly and scores the
+    # log-likelihood of each choice, so it is another measurement under another name.
+    "expert_reasoning": {"enabled": False, "harness": "evalscope", "benchmark": "gpqa_diamond"},
 }
 # Which block a benchmark is read under, so the run and the config cannot disagree about the toggle.
 BLOCK_FOR = {block["benchmark"]: name for name, block in CAPABILITY_BLOCKS.items()}

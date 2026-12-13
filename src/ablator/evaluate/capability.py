@@ -1059,6 +1059,29 @@ IFBENCH = {
     "revision": "ed7c12452594b7028b15807b86d3938150b663ae",
 }
 
+# GPQA Diamond through the official harness (issue #821), read from the adapter evalscope 1.15.1 ships
+# (`evalscope/benchmarks/gpqa/gpqa_adapter.py`) and the dataset listing on 2026-12-13. The model writes its reasoning
+# and then a letter, and the harness reads the letter: a generated answer scored on `acc`, not the log-likelihood of
+# each choice lm-eval's `gpqa_diamond_zeroshot` reads, so the two are not one measurement and keep two names. The
+# choices are shuffled by a hash of the question, so an item is read in the same order on every run.
+GPQA_DIAMOND = {
+    "harness": "evalscope",
+    "benchmark": "gpqa_diamond",
+    # The adapter declares none, so it carries the harness's default.
+    "evaluation_version": "v1.0",
+    # The harness reads ModelScope unless the run names another hub; the mirror there is the dataset it names. The
+    # original on the Hugging Face Hub is gated (config `gpqa_diamond`, CC BY 4.0).
+    "dataset": "AI-ModelScope/gpqa_diamond",
+    "hf_dataset": "Idavidrein/gpqa",
+    "split": "train",
+    "license": "cc-by-4.0",
+    "items": 198,
+    "primary_metric": "acc",
+    "scoring": "the letter the model wrote after its reasoning, 0-shot",
+    "source": "https://huggingface.co/datasets/Idavidrein/gpqa",
+    "paper": "arxiv:2311.12022",
+}
+
 # MMMU Pro (issue #559), read from the same kind of sources on 2026-12-09. Every question comes with images, so a
 # model that takes no image input has nothing to answer. The three formats ask the same 1,730 questions in
 # different shapes (4 or 10 options beside the images, or the question itself shown as an image), so a rate on one
@@ -1108,7 +1131,8 @@ SCORING_PATH = {AA_LCR["benchmark"]: "judge", SCICODE["benchmark"]: "sandbox",
 # record has no provenance for is named only as what the run asked for, so no other dataset's license or count is
 # written under its name (issue #90, issue #92).
 PROVENANCE = {AA_LCR["benchmark"]: AA_LCR, SCICODE["benchmark"]: SCICODE,
-              "terminal_bench": TERMINAL_BENCH, IFBENCH["benchmark"]: IFBENCH, MMMU_PRO["benchmark"]: MMMU_PRO}
+              "terminal_bench": TERMINAL_BENCH, IFBENCH["benchmark"]: IFBENCH, MMMU_PRO["benchmark"]: MMMU_PRO,
+              GPQA_DIAMOND["benchmark"]: GPQA_DIAMOND}
 
 
 def benchmark_record(benchmark: str) -> dict[str, Any]:
@@ -1145,6 +1169,10 @@ def benchmark_record(benchmark: str) -> dict[str, Any]:
             record["hf_dataset"] = facts["hf_dataset"]
             record["formats_named"] = list(facts["formats"])
             record["input_named"] = facts["input"]
+        if benchmark == GPQA_DIAMOND["benchmark"]:
+            # The scoring is named, so the record is not read as lm-eval's log-likelihood reading (issue #821).
+            record["hf_dataset"] = facts["hf_dataset"]
+            record["scoring"] = facts["scoring"]
     return record
 
 
@@ -1241,6 +1269,10 @@ def read_format(arm_dir: Path, benchmark: str, no_timestamp: bool = False) -> st
 # could not execute. The record keeps those apart from a test that failed: an item the sandbox could not run is
 # not read as the model answering wrong (issue #90, docs/evaluation.md 7-A-5, issue #8).
 EXECUTION_BENCHMARKS = ("scicode",)
+# Benchmarks the harness scores by a fixed rule on the answer the model wrote, with no judge: two reads of the same
+# generations can differ only in that rule's run, so a repeat that read the same generations measured the scoring,
+# not a judge (issue #821, PR #822 review round 1).
+RULE_SCORED_BENCHMARKS = ("gpqa_diamond",)
 EXECUTED_STATUSES = ("executed", "test_failed")
 
 
@@ -1778,7 +1810,8 @@ def item_pairing(task: str, first_dir: Path, second_dir: Path, first_no_timestam
         return None
     same = sum(1 for key in common
                if read_path(left[key]) is not None and read_path(left[key]) == read_path(right[key]))
-    side = ("agent" if task in AGENT_BENCHMARKS else "execution" if task in EXECUTION_BENCHMARKS else "judge")
+    side = ("agent" if task in AGENT_BENCHMARKS else "execution" if task in EXECUTION_BENCHMARKS
+            else "scoring" if task in RULE_SCORED_BENCHMARKS else "judge")
     return {"measured": side if same == len(common) else "generation",
             "generations_equal_count": same, "generations_matched": same == len(common),
             "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id")}
@@ -1916,6 +1949,8 @@ HARNESS_FIELDS = {
     # could not score is named and not read as wrong.
     "ifbench": ("prompt_level_strict", None),
     "mmmu_pro": ("acc", None),
+    # GPQA Diamond is scored by the harness on the letter the model wrote, one row per question (issue #821).
+    "gpqa_diamond": ("acc", None),
     # The other default lm-eval tasks, on the metric and filter their score is read on (`primary_metric_key`):
     # GSM8K CoT prints both filters and the score is read on `flexible-extract`, GPQA prints `acc_norm` before
     # `acc`, and MMLU-Pro scores under its own `custom-extract` filter (issue #576). MMLU and MMLU-Pro are groups,
@@ -1933,6 +1968,7 @@ HARNESS_FIELDS = {
 # random suffix the run drew, so two reads of the same task do not share it (issue #91).
 HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id", "scicode": "sample_id",
                     "terminal_bench": "task_name", "ifbench": "sample_id", "mmmu_pro": "sample_id",
+                    "gpqa_diamond": "sample_id",
                     "gsm8k_cot": "doc_id", "gpqa_diamond_zeroshot": "doc_id",
                     # A group's `doc_id` restarts in each subtask, so an item is named by its subtask and its id
                     # (issue #576).
