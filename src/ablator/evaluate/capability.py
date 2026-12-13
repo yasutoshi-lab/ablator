@@ -72,6 +72,11 @@ EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url")
 HARBOR_MODEL_FLAGS = ("-m", "--model", "--base-url", "--api-format", "--skip-model-parsing-and-provider-mapping",
                       "--sm", "-c", "--config")
 
+# The harness flags that set how many trials harbor runs and how many at once: one named again in --harness-args is read
+# after the run's own, so the estimate cannot take the values the run named (issue #866, review round 1). `-n` is
+# taken as harbor's short form of --n-concurrent (assumed, not read from harbor).
+HARBOR_ROUND_FLAGS = ("--n-concurrent", "-n", "-k", "--n-attempts", "--n-samples")
+
 
 def flags_named(args: list[str] | None, flags) -> list[str]:
     """The flags of `flags` an argument list names: `--flag`, `--flag=value`, or a short flag with its value attached
@@ -569,7 +574,7 @@ def draw_tasks(names: list[str], share: float, seed: int, benchmark: str) -> lis
 
 def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, population: dict, *, runner: str,
                        n_attempts: int | None = None, n_concurrent: int | None = None,
-                       eval_batch_size: int | None = None) -> dict:
+                       eval_batch_size: int | None = None, extra_args: list[str] | None = None) -> dict:
     """The full benchmark's time scaled from the share a call read: an estimate, named as one (issue #831).
 
     Harbor runs ``n_concurrent`` trials at once, so its wall time grows with the rounds of trials, not with the trials:
@@ -582,7 +587,8 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                 "full_seconds_estimate_read_as": "not estimated: the benchmarks of this call were read at different "
                                                  "shares"}
     name, share = next(iter(read.items()))
-    if runner == "harbor" and n_concurrent and population.get(name) and name in drawn:
+    named_again = flags_named(extra_args, HARBOR_ROUND_FLAGS) if runner == "harbor" else []
+    if runner == "harbor" and n_concurrent and population.get(name) and name in drawn and not named_again:
         # -k not named: taken as one attempt per task, which harbor runs by default (assumed, not read from harbor)
         attempts = n_attempts or 1
         rounds_read = math.ceil(len(drawn[name]) * attempts / n_concurrent)
@@ -593,7 +599,11 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                     f"{population[name]} tasks × {attempts} attempts, {n_concurrent} at a time, are {rounds_read} "
                     f"rounds here and {rounds_full} for all of it; the items drawn take their own time and the "
                     "harness's own start-up is scaled with them, so it is an estimate")}
-    if runner == "harbor":
+    if named_again:
+        how = (f"--harness-args names {', '.join(named_again)}, which sets the trials or the concurrency after the "
+               "run's own, so the time is scaled by the share; trials run at once make a small share take longer than "
+               "its share of the whole")
+    elif runner == "harbor":
         how = ("the concurrency was not named to the run, so the time is scaled by the share; trials run at once "
                "make a small share take longer than its share of the whole")
     elif runner == "evalscope" and eval_batch_size and eval_batch_size > 1:
@@ -846,7 +856,8 @@ def run_agentic(
                 for name, share in sample["fractions"].items()}
         sample["fractions_read"] = read
         sample.update(full_time_estimate(elapsed, read, drawn, population, runner=runner, n_attempts=n_attempts,
-                                         n_concurrent=n_concurrent, eval_batch_size=eval_batch_size))
+                                         n_concurrent=n_concurrent, eval_batch_size=eval_batch_size,
+                                         extra_args=extra_args))
         result["sample"] = sample
     if runner in ("evalscope", "harbor"):
         benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])

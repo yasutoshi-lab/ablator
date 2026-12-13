@@ -346,6 +346,12 @@ def test_a_concurrent_harbor_run_is_scaled_by_its_rounds_of_trials():
     assert est["full_seconds_estimate"] == 2000.0 and "4 at a time" in est["full_seconds_estimate_read_as"]
     est = capability.full_time_estimate(200.0, {"a": 0.1, "b": 0.2}, {}, {}, runner="evalscope")
     assert est["full_seconds_estimate"] is None
+    # review round 1: a concurrency or trial count named again in the harness arguments is not the one read
+    for again in (["--n-concurrent", "1"], ["--n-concurrent=1"], ["-k", "3"], ["-k3"], ["--n-samples", "3"]):
+        est = capability.full_time_estimate(200.0, read, drawn, population, runner="harbor", n_concurrent=8,
+                                            extra_args=["--debug", *again])
+        assert est["full_seconds_estimate"] == 2000.0
+        assert "--harness-args names" in est["full_seconds_estimate_read_as"]
 
 
 def test_the_cli_run_scales_the_estimate_by_the_concurrency_it_handed_harbor(tmp_path, monkeypatch):
