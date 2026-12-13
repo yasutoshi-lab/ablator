@@ -35,15 +35,29 @@ import yaml
 MANIFEST_NAME = "manifest.yaml"
 STAMP_NAME = ".ablator-vendor.json"
 # Raised when what a step does changes, so a build an older ablator made is made again. It is kept per kind of
-# build, so a change to one kind's steps does not take away the stamps of the others: the llama.cpp, plain git and
-# pip steps are still the ones version 3 named.
-STEPS_VERSION = 3
+# build, so a change to one kind's steps does not take away the stamps of the others. The llama.cpp, plain git and
+# pip steps have not changed since version 3; version 4 was written for them while one number covered every kind,
+# so a stamp of either is read as their build.
+STEPS_VERSION = 4
+SAME_STEPS_AS = (3,)
 PACKAGE_STEPS_VERSION = 5
 
 
 def steps_version(engine: Engine) -> int:
-    """The version of the steps that build ``engine``."""
+    """The version of the steps that build ``engine``, the one a new stamp is written with."""
     return PACKAGE_STEPS_VERSION if engine.build in PACKAGE_BUILDS else STEPS_VERSION
+
+
+def _steps_read_as_current(engine: Engine) -> tuple[int, ...]:
+    if engine.build in PACKAGE_BUILDS:
+        return (PACKAGE_STEPS_VERSION,)
+    return (STEPS_VERSION, *SAME_STEPS_AS)
+
+
+def stamp_is_for(stamp_key: object, engine: Engine, archs: str | None, python: str | None = None,
+                 torch: dict[str, str | None] | None = None) -> bool:
+    """Whether a stamp's key names this build, under the steps version it was written with."""
+    return any(stamp_key == build_key(engine, archs, python, torch, steps=v) for v in _steps_read_as_current(engine))
 BUILDS = ("llama_cpp", "python", "vllm")
 # The builds that install the checkout as a Python package into the venv ablator runs in (issue #817).
 PACKAGE_BUILDS = ("python", "vllm")
@@ -204,12 +218,12 @@ def _gpu_name(archs: str | None) -> str:
 
 
 def build_key(engine: Engine, archs: str | None, python: str | None = None,
-              torch: dict[str, str | None] | None = None) -> str:
+              torch: dict[str, str | None] | None = None, steps: int | None = None) -> str:
     """What one build is: the pin, the cards a CUDA build is for, and the steps' own version.
 
     A package build is also the venv it was installed in, and a vLLM build the torch it was compiled against.
     """
-    body: dict = {"pin": engine.pin(), "steps": steps_version(engine)}
+    body: dict = {"pin": engine.pin(), "steps": steps_version(engine) if steps is None else steps}
     if engine.build in ("llama_cpp", "vllm"):
         body["gpu_archs"] = archs
     if engine.build in PACKAGE_BUILDS:
@@ -482,7 +496,7 @@ def check(vendor_dir: Path, name: str, run: Callable | None = None,
         if torch != stamp.get("torch"):
             return (f"it was compiled against {stamp.get('torch')}, and the venv holds {torch} "
                     "(run `ablator vendor`)")
-    if stamp.get("key") != build_key(engine, stamp.get("gpu_archs"), py, torch):
+    if not stamp_is_for(stamp.get("key"), engine, stamp.get("gpu_archs"), py, torch):
         return "its stamp names another pin than the manifest's (run `ablator vendor`)"
     if engine.build in ("llama_cpp", "vllm"):
         # A build is for the cards it was compiled for: one made for other cards may hold no code for these
@@ -563,7 +577,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
                                "where ablator's own changes go)")
         stamp = read_stamp(dest)
         at_pin = engine.git is None or head == engine.commit
-        if (not force and stamp is not None and stamp.get("key") == key and at_pin
+        if (not force and stamp is not None and stamp_is_for(stamp.get("key"), engine, archs, py, torch) and at_pin
                 and not _finished(engine, dest, run, py)):
             echo(f"{name}: up to date ({_describe(engine, archs)})")
             outcome[name] = "up to date"

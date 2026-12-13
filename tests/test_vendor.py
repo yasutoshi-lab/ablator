@@ -745,8 +745,17 @@ def test_a_directory_ablator_did_not_make_is_not_removed(tmp_path):
     assert (vdir / "pkg" / "notes.txt").read_text() == "mine"
 
 
-def test_a_change_to_the_package_steps_keeps_the_stamps_of_other_builds():
-    llama = vendor.Engine("llama.cpp", git="u", commit="a" * 40, build="llama_cpp")
-    pkg = vendor.Engine("pkg", git="u", commit="a" * 40, build="python", package="pkg")
-    assert vendor.steps_version(llama) == vendor.STEPS_VERSION == 3
-    assert vendor.steps_version(pkg) == vendor.PACKAGE_STEPS_VERSION
+@pytest.mark.parametrize("written_with", [3, 4])
+def test_a_change_to_the_package_steps_keeps_the_stamps_of_other_builds(tmp_path, written_with):
+    # a llama.cpp build stamped before the package steps came in, under either number one version covered
+    dest = vendored_llama_cpp(tmp_path)
+    stamp = vendor.read_stamp(dest)
+    engine = vendor.read_manifest(tmp_path / "vendor" / "manifest.yaml")["llama.cpp"]
+    stamp["key"] = vendor.build_key(engine, "86", steps=written_with)
+    (dest / vendor.STAMP_NAME).write_text(json.dumps(stamp))
+    assert vendor.check(tmp_path / "vendor", "llama.cpp", archs="86") is None
+    assert vendor.setup(tmp_path / "vendor", run=FakeBuild(dest), archs="86",
+                        echo=lambda s: None) == {"llama.cpp": "up to date"}
+    stamp["key"] = vendor.build_key(engine, "86", steps=2)
+    (dest / vendor.STAMP_NAME).write_text(json.dumps(stamp))
+    assert "another pin" in vendor.check(tmp_path / "vendor", "llama.cpp", archs="86")
