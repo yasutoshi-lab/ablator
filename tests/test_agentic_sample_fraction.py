@@ -192,3 +192,16 @@ def test_paired_compare_hands_the_lookup_the_share_the_run_read(tmp_path, monkey
     monkeypatch.setattr(module, "run_identity", lambda *a, **k: {"sample": sample})
     conditions = module.run_conditions(argparse.Namespace(), None, ["terminal_bench"], arm_dir=tmp_path)
     assert conditions["sample"] == sample
+
+
+def test_a_null_repeat_is_not_made_from_two_runs_over_different_shares():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("null_repeat", Path(__file__).parents[1] / "scripts" /
+                                                  "null_repeat.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    first = {"seed": 0, "sample": {"tasks": ["a", "b"]}}
+    assert module.identity_mismatch(first, {"seed": 0, "sample": {"tasks": ["a", "c"]}})
+    assert module.identity_mismatch(first, {"seed": 0})
+    assert module.identity_mismatch(first, dict(first)) == []

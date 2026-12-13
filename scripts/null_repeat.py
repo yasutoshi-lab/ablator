@@ -76,7 +76,10 @@ LABEL_FIELDS = {"answer_segment": "label_answer_segment", "whole_text": "label_w
 # row for the same reason (issue #578).
 IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generation_budget",
                    "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
-                   "environment", "n_attempts", "dataset", "dataset_ref")
+                   "environment", "n_attempts", "dataset", "dataset_ref",
+                   # a share of the benchmark and the subset it drew: two shares are one condition only when they
+                   # read the same items (issue #831)
+                   "sample")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:
