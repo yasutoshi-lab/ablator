@@ -8259,9 +8259,20 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # A judge named as a model id is reached through the endpoint the run names; a judge named as JSON is
     # passed to the harness unchanged, since the harness owns the judge's own settings.
     judge = None
-    if judge_model:
-        judge = (json.loads(judge_model) if str(judge_model).strip().startswith("{")
-                 else {"models": [{"model_id": judge_model, "api_url": args.judge_api_url or args.endpoint}]})
+    if judge_model and str(judge_model).strip().startswith("{"):
+        # A judge that cannot be read as the JSON object it starts as is refused in the block that records the refusal,
+        # naming where it came from and the value given, as `--server-args` is (issue #851).
+        named = "--judge" if args.judge else "the aa_lcr block's judge_model"
+        try:
+            judge = json.loads(judge_model)
+        except json.JSONDecodeError as exc:
+            record_conflict = record_conflict or f"{named} {judge_model!r} is not JSON: {exc} (issue #851)"
+        else:
+            if not isinstance(judge, dict):
+                record_conflict = record_conflict or f"{named} {judge_model!r} is not a JSON object (issue #851)"
+                judge = None
+    elif judge_model:
+        judge = {"models": [{"model_id": judge_model, "api_url": args.judge_api_url or args.endpoint}]}
     engine = args.sandbox or (blocks.get("scicode") or {}).get("sandbox")
     sandbox = {"enabled": True, "engine": engine} if engine else None
     # Terminal-Bench is read through the agent inside the environment the run names (issue #91). Both are part of
@@ -8275,7 +8286,23 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                        else (blocks.get("terminal_bench") or {}).get("trials_per_task"))
     n_concurrent = (args.n_concurrent if args.n_concurrent is not None
                     else (blocks.get("terminal_bench") or {}).get("n_concurrent_trials"))
-    agent_kwargs = dict(pair.split("=", 1) for pair in (args.agent_kwarg or [])) or None
+    # Each `--agent-kwarg` is key=value with a key; one that is not is refused in the block that records the refusal,
+    # with the value given, not left to a traceback before any event is written (issue #851).
+    agent_kwargs = {}
+    for pair in args.agent_kwarg or []:
+        key, sep, value = pair.partition("=")
+        if not sep or not key.strip():
+            record_conflict = record_conflict or (f"--agent-kwarg {pair!r} is not key=value with a key (issue #851)")
+            continue
+        agent_kwargs[key] = value
+    agent_kwargs = agent_kwargs or None
+    # The harness flags are split once: the record names the split the harness is handed, and flags the shell cannot
+    # split are kept as given and refused like `--server-args` (issue #851).
+    try:
+        harness_argv = shlex.split(args.harness_args or "")
+    except ValueError as exc:
+        harness_argv = [args.harness_args]
+        record_conflict = record_conflict or f"--harness-args the shell cannot split: {exc} (issue #851)"
     # The harness takes a benchmark's own options under `extra_params`: a key at the top level names a field of the
     # benchmark's metadata, and one it has no field for is dropped without a word (issue #559). Only the
     # benchmarks the run submits hand theirs over, so a block left off adds nothing to the command.
@@ -8360,7 +8387,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "model_path": str(Path(args.model).resolve()) if Path(args.model).exists() else None,
               # The harness's own flags can change what it scores, so a paired comparison reads them too (PR #556
               # review round 19).
-              "harness_args": shlex.split(args.harness_args or "")}
+              "harness_args": harness_argv}
     side = getattr(args, "side", None)
     if side and args.runner not in ("evalscope", "harbor"):
         # The card compares the scores a side's record carries, and only these runners read their scores into the
@@ -8437,7 +8464,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
             raise RuntimeError(str(exc)) from None
         record["sample_fraction"] = args.sample_fraction
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
-                             extra_args=shlex.split(args.harness_args or ""), model_name=served, judge=judge,
+                             extra_args=harness_argv, model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
                              eval_batch_size=args.eval_batch_size, max_context=max_context,
                              agent=agent, environment=environment, n_attempts=trials_per_task,
