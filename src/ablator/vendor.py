@@ -42,6 +42,14 @@ STEPS_VERSION = 4
 SAME_STEPS_AS = (3,)
 PACKAGE_STEPS_VERSION = 6
 
+# The most compile jobs a build runs when the call names none: a CUDA compile can take several GiB of RAM each, so the
+# host's CPU count alone is not a safe default (issue #859). Shared by the vendored builds and the plugin's.
+BUILD_JOBS_CAP = 16
+
+
+def default_jobs() -> int:
+    """The compile jobs a build runs when the call names none: the CPU count, at most `BUILD_JOBS_CAP`."""
+    return max(1, min(os.cpu_count() or 1, BUILD_JOBS_CAP))
 
 def steps_version(engine: Engine) -> int:
     """The version of the steps that build ``engine``, the one a new stamp is written with."""
@@ -579,7 +587,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
     if archs is False:
         archs = gpu_archs(run) if any(engines[n].build in ("llama_cpp", "vllm") for n in chosen) else None
     named_jobs = jobs
-    jobs = jobs or max(1, min(os.cpu_count() or 1, 16))
+    jobs = jobs or default_jobs()
     outcome = {}
     held_before = {} if dry_run else _venv_holds(engines, vendor_dir, python, run)
     for name in chosen:

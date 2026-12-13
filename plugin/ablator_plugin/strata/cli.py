@@ -120,7 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--vendor-dir", default="vendor")
     b.add_argument("--out", default=DEFAULT_OUT, help=f"where the clone and the build go (default {DEFAULT_OUT})")
     b.add_argument("--archs", default=None, help="CUDA compute capabilities (default: the cards on this host)")
-    b.add_argument("--jobs", type=int, default=None)
+    b.add_argument("--jobs", type=_positive, default=None,
+                   help="parallel compile jobs (default: the CPU count, at most 16, as the vendored builds read it)")
     r = sub.add_parser("bench", help="prompt and decode speed of the BF16 engine on a GGUF")
     r.add_argument("--vendor-dir", default="vendor")
     r.add_argument("--out", default=DEFAULT_OUT)
