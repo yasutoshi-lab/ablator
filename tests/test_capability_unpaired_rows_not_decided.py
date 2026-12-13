@@ -47,3 +47,11 @@ def test_a_row_read_on_different_keys_is_not_decided():
     entry = out["deltas"]["arc"]
     assert entry["decidable"] is None and "different keys" in entry["decided_on"]
     assert entry["method"] is None and out["not_decided_tasks"] == ["arc"]
+
+
+def test_evalscope_rows_on_different_metrics_name_no_method():
+    """Review round 1: the method is read on the score keys, which differ, not on the stderr keys, which both lack."""
+    before = {"scores": {"scicode": {"metrics": [{"name": "main_problem_pass_rate", "score": 0.4}]}}}
+    after = {"scores": {"scicode": {"metrics": [{"name": "subproblem_pass_rate", "score": 0.6}]}}}
+    entry = capability.compare(before, after)["deltas"]["scicode"]
+    assert entry["method"] is None and entry["decidable"] is None

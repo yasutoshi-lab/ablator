@@ -2765,7 +2765,11 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             key_b, se_b = primary_stderr(before["scores"].get(task, {}))
             key_a, se_a = primary_stderr(after["scores"].get(task, {}))
             # A row that reads no interval names no method it read one with (issue #852).
-            entry["method"] = None if mismatched_sample or key_b != key_a else "harness_stderr"
+            # Read on the score keys, not the stderr keys: an evalscope report names no stderr key on either side,
+            # so those would match on two different metrics (review round 1).
+            score_keys = entry["score_key"]
+            entry["method"] = (None if mismatched_sample or score_keys["before"] != score_keys["after"]
+                               else "harness_stderr")
             entry["stderr_key"] = {"before": key_b, "after": key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
             if mismatched_sample:

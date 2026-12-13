@@ -8960,6 +8960,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "deltas": comparison["deltas"],
         # The rows a decision was read on and the count it was corrected for (issue #692).
         "decided_tasks": comparison.get("decided_tasks"),
+        # the rows the run asked for that had no difference to decide (issue #852)
+        "not_decided_tasks": comparison.get("not_decided_tasks", []),
         "m_tests": comparison.get("m_tests"),
     }
     (eval_dir / "capability.json").write_text(
