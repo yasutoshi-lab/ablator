@@ -1931,11 +1931,19 @@ def harbor_job_problem(arm_dir: Path, benchmark: str, drawn: list[str] | None,
                                                   f"not drawn: {', '.join(extra)}" if extra else "") if part)
                     + ", so the rate would not read the subset the record names and nothing is recorded "
                     "(issue #841)")
-    if n_attempts is not None:
-        short = {task: len(held) for task, held in sorted(trials.items()) if len(held) != int(n_attempts)}
+    # The count the run named, else the one the job's own config names it ran under (harbor writes its default
+    # there when the call named none); a job that names neither still has to read every task alike (review round 1).
+    config = harbor_config(arm_dir)
+    asked = n_attempts if n_attempts is not None else config.get("n_samples", config.get("n_attempts"))
+    counts = {task: len(held) for task, held in sorted(trials.items())}
+    if asked is not None:
+        short = {task: count for task, count in counts.items() if count != int(asked)}
         if short:
-            return (f"the run asked for {n_attempts} trials per task and the {benchmark} job holds {short}, so the "
+            return (f"the run was to read {asked} trials per task and the {benchmark} job holds {short}, so the "
                     "tasks were not read alike and nothing is recorded (issue #841)")
+    elif len(set(counts.values())) > 1:
+        return (f"the {benchmark} job names no trial count and holds {counts}, so the tasks were not read alike and "
+                "nothing is recorded (issue #841)")
     return None
 
 

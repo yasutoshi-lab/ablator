@@ -73,3 +73,13 @@ def test_a_task_read_fewer_times_than_asked_stops(tmp_path, monkeypatch):
 def test_a_job_with_no_trial_stops(tmp_path, monkeypatch):
     code, event, _ = _call(tmp_path, monkeypatch, lambda out, named: _job(out, []))
     assert code == 1 and "ran no trial" in event["details"]["error"]
+
+
+def test_with_no_count_named_the_jobs_own_count_is_the_one_read(tmp_path):
+    """Review round 1: the count the job's config names stands in for one the call did not name."""
+    _job(tmp_path, _trials(["a"], 1) + _trials(["b"], 3), config={"job_name": "j", "n_samples": 1})
+    out = tmp_path.parent / (tmp_path.name + "-none")
+    assert "read 1 trials per task" in capability.harbor_job_problem(
+        next(tmp_path.iterdir()), "terminal_bench", None, None)
+    _job(out, _trials(["a"], 1) + _trials(["b"], 3), config={"job_name": "j"})
+    assert "names no trial count" in capability.harbor_job_problem(next(out.iterdir()), "terminal_bench", None, None)
