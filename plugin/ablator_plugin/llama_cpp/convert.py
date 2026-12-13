@@ -165,7 +165,9 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
                                    "and its sidecar to convert again")
             # The BF16 file is named in the sidecar with its own fingerprint, so the 4-bit file is tied to the BF16
             # weights it was rounded from (issue #826).
-            made_from = {"quantized_from": {"gguf": bf16.name, "file": fingerprint(bf16)}}
+            # The fingerprint is the one its sidecar was verified against, not one read again after it, so a file
+            # replaced in between fails the check after quantization (review round 3).
+            made_from = {"quantized_from": {"gguf": bf16.name, "file": have["file"]}}
             src = bf16
             cmd = [str(engine.program("llama-quantize")), str(bf16), str(partial), QUANTIZED[outtype]]
             echo(f"quantizing {bf16} to {out}")

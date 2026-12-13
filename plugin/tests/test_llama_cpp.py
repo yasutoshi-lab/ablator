@@ -770,3 +770,28 @@ def test_a_bf16_file_written_while_it_is_quantized_leaves_no_q4_k_m_file(tmp_pat
                             echo=lambda s: None, outtype="q4_k_m")
     folder = tmp_path / "gguf" / "org--model"
     assert not (folder / f"{REVISION}-Q4_K_M.gguf").exists() and not list(folder.glob("*.partial"))
+
+
+def test_a_bf16_file_replaced_right_after_its_sidecar_is_verified_is_not_quantized(tmp_path, monkeypatch):
+    """Review round 3: the 4-bit file names the BF16 file its sidecar verified, so one replaced between that check
+    and llama-quantize is caught, even when it stays unchanged while it is read."""
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    seen = []
+    e = engine(tmp_path)
+    bf16 = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                               echo=lambda s: None)
+    verified = convert_mod.verified_source
+
+    def then_replaced(gguf):
+        have = verified(gguf)
+        if gguf == bf16:
+            replacement = gguf.with_name("replacement")
+            replacement.write_text("unrelated weights")
+            replacement.rename(gguf)
+        return have
+
+    monkeypatch.setattr(convert_mod, "verified_source", then_replaced)
+    with pytest.raises(RuntimeError, match="changed while it was quantized"):
+        convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                            echo=lambda s: None, outtype="q4_k_m")
+    assert not (bf16.parent / f"{REVISION}-Q4_K_M.gguf").exists()
