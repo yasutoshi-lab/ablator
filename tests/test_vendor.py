@@ -400,9 +400,9 @@ class FakeVenv(Recorder):
     checkout it was made from, which is what the venv's python answers when asked where the package comes from.
     """
 
-    def __init__(self, python, torch=None, source=None):
+    def __init__(self, python, torch=None, source=None, provides=None):
         super().__init__()
-        self.python, self.torch, self.source = python, torch or {}, source
+        self.python, self.torch, self.source, self.provides = python, torch or {}, source, provides
         self.envs = []
 
     def __call__(self, argv, **kw):
@@ -414,7 +414,7 @@ class FakeVenv(Recorder):
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[0] == self.python:
             if "direct_url.json" in argv[2]:
-                if self.source is None:
+                if self.source is None or (self.provides is not None and argv[3] != self.provides):
                     return subprocess.CompletedProcess(argv, 3, "", "")
                 url = {"url": Path(self.source).resolve().as_uri(), "dir_info": {"editable": True}}
                 return subprocess.CompletedProcess(argv, 0, json.dumps(url) + "\n", "")
@@ -517,3 +517,24 @@ def test_a_vllm_build_for_another_torch_or_other_cards_is_not_the_one_a_run_impo
 def test_vllm_is_not_built_into_a_venv_without_torch(tmp_path):
     with pytest.raises(RuntimeError, match="holds no torch"):
         vendored_vllm(tmp_path, torch={"torch": None, "torchvision": None, "torchaudio": None})
+
+
+def test_a_checkout_under_a_path_that_needs_escaping_is_read_as_installed(tmp_path):
+    root = tmp_path / "with space ü"
+    root.mkdir()
+    src, commit = package_source(root)
+    vdir = root / "vendor"
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    assert vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py) == {"pkg": "built"}
+    assert vendor.check(vdir, "pkg", run=FakeVenv(py, source=str(vdir / "pkg")), python=py) is None
+
+
+def test_a_package_the_checkout_does_not_provide_is_not_stamped(tmp_path):
+    src, commit = package_source(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "other"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    with pytest.raises(RuntimeError, match="names the distribution the checkout provides"):
+        vendor.setup(vdir, run=FakeVenv(py, provides="pkg"), archs=None, echo=lambda s: None, python=py)
+    assert vendor.read_stamp(vdir / "pkg") is None

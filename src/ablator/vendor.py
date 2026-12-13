@@ -27,6 +27,8 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 import yaml
 
@@ -380,8 +382,11 @@ def installed_from(python: str, package: str, run: Callable = subprocess.run) ->
         return None
     if not isinstance(url, dict) or not (url.get("dir_info") or {}).get("editable"):
         return None
-    where = str(url.get("url") or "")
-    return where[len("file://"):] if where.startswith("file://") else None
+    # The URL is percent-encoded: a checkout under a path with a space or a non-ASCII name is named escaped
+    parsed = urlparse(str(url.get("url") or ""))
+    if parsed.scheme != "file":
+        return None
+    return url2pathname(unquote(parsed.path))
 
 
 def _finished(engine: Engine, dest: Path, run: Callable, python: str | None = None) -> list[str]:
@@ -521,6 +526,13 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         if engine.git is not None and (head != engine.commit or dirty):
             raise RuntimeError(f"vendor/{name}: after the checkout HEAD is {head} "
                                f"({'with changed files' if dirty else 'clean'}), not the pinned {engine.commit}")
+        # An install that exited 0 is not yet the package the manifest names: a `package` the checkout does not
+        # provide would be stamped as finished and then refused by every check
+        if engine.build in PACKAGE_BUILDS:
+            missing = _finished(engine, dest, run, py)
+            if missing:
+                raise RuntimeError(f"vendor/{name}: the install finished, and the venv does not hold {missing}; "
+                                   "check that `package` names the distribution the checkout provides")
         built = engine.build is not None or engine.pip is not None
         stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": STEPS_VERSION, "built": built}
         if engine.build in ("llama_cpp", "vllm"):
