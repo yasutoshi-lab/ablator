@@ -241,7 +241,9 @@ def max_memory_parts() -> tuple[dict[Any, Any] | None, dict[str, Any]]:
             entry["activation_headroom_read_from_the_card_total"] = int(headroom)
             entry["weight_budget_used"] = int(min(_memory_bytes(v), max(free - headroom, 0)))
         else:
-            entry["weight_budget_used"] = v
+            # Read by the same rule as a card's key: accelerate refuses a number in text, so the load would fail on
+            # the `cpu` cap the GPU keys read as bytes (issue #853). The value as written stays in the record.
+            entry["weight_budget_used"] = _memory_bytes(v)
             entry["activation_headroom_read_from_the_card_total"] = None
         parts["per_device"][str(key)] = entry
         parsed[key] = entry["weight_budget_used"]
