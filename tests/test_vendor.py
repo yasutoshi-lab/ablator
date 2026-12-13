@@ -876,7 +876,7 @@ def test_the_export_finds_the_checkouts_from_the_root_whatever_the_working_direc
     with pytest.raises(RuntimeError, match="not the pinned build") as err:
         export_mod.resolve_llama_cpp(None)
     # the command is read as the shell reads it, so a temporary directory that needs quoting is still matched
-    assert shlex.split(str(err.value).split("`")[1]) == ["ablator", "vendor", "--vendor-dir", str(root / "vendor"),
+    assert shlex.split(str(err.value).split("`")[-2]) == ["ablator", "vendor", "--vendor-dir", str(root / "vendor"),
                                                          "--only", "llama.cpp"]
     # a vendored checkout without its converter is not passed over either (review round 1)
     (root / "vendor" / "llama.cpp" / "convert_hf_to_gguf.py").unlink()
@@ -928,5 +928,5 @@ def test_the_vendor_command_shown_quotes_a_root_with_a_space(tmp_path, monkeypat
     (root / "vendor" / "llama.cpp").mkdir(parents=True)
     with pytest.raises(RuntimeError) as err:
         export_mod.resolve_llama_cpp(None)
-    command = str(err.value).split("`")[1]
+    command = str(err.value).split("`")[-2]
     assert shlex.split(command) == ["ablator", "vendor", "--vendor-dir", str(root / "vendor"), "--only", "llama.cpp"]
