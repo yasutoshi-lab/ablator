@@ -557,6 +557,11 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     router = nn.Module()
     router.deep = nn.Module()
     router.deep.proj = nn.Linear(HIDDEN, EXPERTS).to(torch.bfloat16)
+    # The weights are named here, not drawn: a drawn row puts the logit where bf16's step is wider than any fixed
+    # tolerance, and which draw a test gets depends on the tests that ran before it (issue #824).
+    with torch.no_grad():
+        router.deep.proj.weight.copy_(torch.linspace(-0.5, 0.5, EXPERTS * HIDDEN).reshape(EXPERTS, HIDDEN))
+        router.deep.proj.bias.copy_(torch.linspace(-0.25, 0.25, EXPERTS))
     model.layers[0].router = router
 
     record = apply_router_arm(model, "suppress", 1, -10.0, scale_record=scale_record([]), write_weights=False)
@@ -578,7 +583,8 @@ def test_the_arm_writes_the_module_that_owns_the_parameter_and_the_hook_keeps_th
     row_in = torch.tensor([1.0, 2.0, 3.0])
     for j in others:
         expected = float(router.deep.proj.weight[j].to(torch.float32) @ row_in) + float(router.deep.proj.bias[j])
-        assert abs(float(logits[0][j]) - expected) < 1e-2
+        # bf16 keeps 8 significant bits: the logit is the expected value up to one rounding of it
+        assert abs(float(logits[0][j]) - expected) <= abs(expected) * 2 ** -8 + 1e-6
 
 
 def test_the_hook_reads_nothing_on_a_router_that_answers_with_a_tuple():
