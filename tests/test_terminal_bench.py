@@ -577,6 +577,8 @@ def test_a_model_string_with_a_slash_is_passed_unchanged_too(tmp_path, monkeypat
 
     def fake_run(cmd, **kwargs):
         calls.append(list(cmd))
+        if cmd[:2] == ["harbor", "run"]:
+            _ran(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
