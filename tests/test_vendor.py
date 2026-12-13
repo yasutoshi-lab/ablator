@@ -160,6 +160,10 @@ def test_the_cards_are_read_from_nvidia_smi(monkeypatch):
     ({"pip": "x==1", "build": "llama_cpp"}, "a pip engine has none"),
     ({"git": "u", "commit": "a" * 40, "build": "make"}, "is not one of"),
     ({"git": "u", "commit": "a" * 40, "branch": "main"}, "unknown keys"),
+    ({"git": "u", "commit": "a" * 40, "build": "python"}, "`package` names the distribution"),
+    ({"git": "u", "commit": "a" * 40, "build": "vllm"}, "`package` names the distribution"),
+    ({"git": "u", "commit": "a" * 40, "package": "x"}, "`package` names the distribution"),
+    ({"git": "u", "commit": "a" * 40, "build": "python", "package": "a/b"}, "not a distribution name"),
 ])
 def test_an_engine_that_is_not_pinned_is_refused(tmp_path, spec, message):
     write_manifest(tmp_path, {"eng": spec})
@@ -387,3 +391,266 @@ def test_every_backend_is_named_so_a_rebuild_for_other_cards_drops_the_last_one(
     for backend in ("CUDA", "HIP"):
         flags = [a for a in conf if a.startswith(f"-DGGML_{backend}=")]
         assert flags == [on if on and backend in on else f"-DGGML_{backend}=OFF"]
+
+
+class FakeVenv(Recorder):
+    """Runs git for real; stands in for uv and for the venv's python.
+
+    The venv is named by the test (``python``), and so is the torch it holds. An editable install records the
+    checkout it was made from under the package the checkout's directory is named for, which is what the venv's
+    python answers when asked where a package comes from; ``replaces`` names the packages an install of one
+    package replaces with a registry copy.
+    """
+
+    def __init__(self, python, torch=None, source=None, replaces=None, moves_torch=None):
+        super().__init__()
+        self.python, self.torch, self.moves_torch = python, torch or {}, moves_torch or {}
+        self.sources = {} if source is None else {Path(source).name: source}
+        self.replaces = replaces or {}
+        self.envs = []
+
+    def __call__(self, argv, **kw):
+        if argv[0] == "uv":
+            self.calls.append(list(argv))
+            self.envs.append(kw.get("env"))
+            if "-e" in argv:
+                checkout = argv[argv.index("-e") + 1]
+                self.sources[Path(checkout).name] = checkout
+                if "--no-build-isolation" in argv:  # vLLM's in-place build leaves its extension in the checkout
+                    (Path(checkout) / "vllm").mkdir(exist_ok=True)
+                    (Path(checkout) / "vllm" / "_C.abi3.so").write_text("")
+                for gone in self.replaces.get(Path(checkout).name, ()):
+                    self.sources.pop(gone, None)
+                self.torch.update(self.moves_torch.get(Path(checkout).name, {}))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[0] == self.python:
+            if "direct_url.json" in argv[2]:
+                source = self.sources.get(argv[3])
+                if source is None:
+                    return subprocess.CompletedProcess(argv, 3, "", "")
+                url = {"url": Path(source).resolve().as_uri(), "dir_info": {"editable": True}}
+                return subprocess.CompletedProcess(argv, 0, json.dumps(url) + "\n", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.torch) + "\n", "")
+        return super().__call__(argv, **kw)
+
+
+def package_source(tmp_path, files=None, name="pkg-src"):
+    src = tmp_path / name
+    src.mkdir()
+    git(src, "init", "-q", "-b", "main")
+    git(src, "config", "user.email", "t@example.invalid")
+    git(src, "config", "user.name", "t")
+    for rel, text in (files or {"pyproject.toml": "[project]\nname = 'pkg'\n"}).items():
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(text)
+    git(src, "add", ".")
+    git(src, "commit", "-q", "-m", "one")
+    return src, git(src, "rev-parse", "HEAD")
+
+
+def test_a_python_build_installs_the_checkout_into_the_venv_ablator_runs_in(tmp_path):
+    src, commit = package_source(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py)
+    assert vendor.setup(vdir, run=rec, archs=None, echo=lambda s: None, python=py) == {"pkg": "built"}
+    assert ["uv", "pip", "install", "--python", py, "--reinstall-package", "pkg", "-e", str(vdir / "pkg")] in rec.calls
+    assert vendor.check(vdir, "pkg", run=FakeVenv(py, source=str(vdir / "pkg")), python=py) is None
+    assert vendor.setup(vdir, run=FakeVenv(py, source=str(vdir / "pkg")), archs=None, echo=lambda s: None,
+                        python=py) == {"pkg": "up to date"}
+
+    # the venv now imports the package from elsewhere (a later `pip install pkg` replaced the checkout's)
+    assert "installed from" in vendor.check(vdir, "pkg", run=FakeVenv(py, source=str(tmp_path)), python=py)
+    assert "installed from" in vendor.check(vdir, "pkg", run=FakeVenv(py, source=None), python=py)
+    rec = FakeVenv(py, source=str(tmp_path))
+    assert vendor.setup(vdir, run=rec, archs=None, echo=lambda s: None, python=py) == {"pkg": "built"}
+    assert any("-e" in c for c in rec.calls)
+
+    # another venv was never given the package
+    other = str(tmp_path / "other" / "bin" / "python")
+    assert "ablator runs in" in vendor.check(vdir, "pkg", run=FakeVenv(other, source=str(vdir / "pkg")),
+                                             python=other)
+
+
+TORCH_HERE = {"torch": "2.15.0+cu132", "torchvision": "0.30.0+cu132", "torchaudio": None}
+
+
+def vendored_vllm(tmp_path, torch=TORCH_HERE, jobs=None):
+    src, commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n",
+                                            "pyproject.toml": "[project]\nname = 'vllm'\n"})
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(src), "commit": commit, "build": "vllm", "package": "vllm"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, torch=dict(torch))
+    outcome = vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py, jobs=jobs)
+    return vdir, py, rec, outcome
+
+
+def test_vllm_is_compiled_against_the_venvs_torch_with_few_jobs(tmp_path):
+    vdir, py, rec, outcome = vendored_vllm(tmp_path)
+    assert outcome == {"vllm": "built"}
+    overrides = vdir / ".vllm-overrides.txt"
+    held = overrides.read_text().splitlines()
+    # the venv's torch is kept, and a companion it does not hold is left out instead of pulled in at vLLM's pin
+    assert held == ["torch==2.15.0+cu132", "torchvision==0.30.0+cu132", "torchaudio ; sys_platform == 'never'"]
+    uv = [c for c in rec.calls if c[0] == "uv"]
+    assert uv[0] == ["uv", "pip", "install", "--python", py, "-r", str(vdir / "vllm" / "requirements/build/cuda.txt"),
+                     "--override", str(overrides)]
+    assert uv[1] == ["uv", "pip", "install", "--python", py, "--no-build-isolation", "--reinstall-package", "vllm",
+                     "-e", str(vdir / "vllm"), "--override", str(overrides)]
+    env = rec.envs[1]
+    assert env["MAX_JOBS"] == str(vendor.VLLM_JOBS) and env["NVCC_THREADS"] == "1"
+    assert env["TORCH_CUDA_ARCH_LIST"] == "8.6"
+    assert any(c[:3] == ["git", "-C", str(vdir / "vllm")] and "--tags" in c for c in rec.calls)
+    stamp = vendor.read_stamp(vdir / "vllm")
+    assert stamp["torch"] == TORCH_HERE and stamp["python"] == py and stamp["gpu_archs"] == "86"
+    assert vendor.check(vdir, "vllm", run=FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm")), python=py) is None
+
+
+def test_a_vllm_build_names_the_jobs_it_was_given(tmp_path):
+    _, _, rec, _ = vendored_vllm(tmp_path, jobs=2)
+    assert rec.envs[1]["MAX_JOBS"] == "2"
+
+
+def test_a_vllm_build_for_another_torch_or_other_cards_is_not_the_one_a_run_imports(tmp_path):
+    vdir, py, _, _ = vendored_vllm(tmp_path)
+    moved = {**TORCH_HERE, "torch": "2.16.0"}
+    assert "compiled against" in vendor.check(vdir, "vllm", run=FakeVenv(py, moved, str(vdir / "vllm")), python=py)
+    assert "built for" in vendor.check(vdir, "vllm", run=FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm")),
+                                       python=py, archs="89")
+    rec = FakeVenv(py, moved, str(vdir / "vllm"))
+    assert vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py) == {"vllm": "built"}
+    assert "torch==2.16.0" in (vdir / ".vllm-overrides.txt").read_text()
+    assert vendor.setup(vdir, run=FakeVenv(py, moved, str(vdir / "vllm")), archs="86", echo=lambda s: None,
+                        python=py) == {"vllm": "up to date"}
+
+
+def test_vllm_is_not_built_into_a_venv_without_torch(tmp_path):
+    with pytest.raises(RuntimeError, match="holds no torch"):
+        vendored_vllm(tmp_path, torch={"torch": None, "torchvision": None, "torchaudio": None})
+
+
+def test_a_checkout_under_a_path_that_needs_escaping_is_read_as_installed(tmp_path):
+    root = tmp_path / "with space ü"
+    root.mkdir()
+    src, commit = package_source(root)
+    vdir = root / "vendor"
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    assert vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py) == {"pkg": "built"}
+    assert vendor.check(vdir, "pkg", run=FakeVenv(py, source=str(vdir / "pkg")), python=py) is None
+
+
+def test_a_package_the_checkout_does_not_provide_is_not_stamped(tmp_path):
+    src, commit = package_source(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "other"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    with pytest.raises(RuntimeError, match="names the distribution the checkout provides"):
+        vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py)
+    assert vendor.read_stamp(vdir / "pkg") is None
+
+
+def test_an_install_that_replaces_an_earlier_vendored_package_is_not_reported_as_built(tmp_path):
+    a_src, a_commit = package_source(tmp_path, name="a-src")
+    b_src, b_commit = package_source(tmp_path, name="b-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"a": {"git": str(a_src), "commit": a_commit, "build": "python", "package": "a"},
+                          "b": {"git": str(b_src), "commit": b_commit, "build": "python", "package": "b"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    with pytest.raises(RuntimeError, match="later install changed what earlier engines installed"):
+        vendor.setup(vdir, run=FakeVenv(py, replaces={"b": ["a"]}), archs=None, echo=lambda s: None, python=py)
+    assert vendor.read_stamp(vdir / "a") is None and vendor.read_stamp(vdir / "b") is not None
+    assert vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py) == {
+        "a": "built", "b": "built"}
+
+
+def test_a_checkout_path_with_a_literal_percent_escape_is_read_as_installed(tmp_path):
+    root = tmp_path / "a%20b"
+    root.mkdir()
+    src, commit = package_source(root)
+    vdir = root / "vendor"
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    assert vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py) == {"pkg": "built"}
+
+
+def test_a_vllm_build_whose_extension_is_gone_is_built_again(tmp_path):
+    vdir, py, _, _ = vendored_vllm(tmp_path)
+    (vdir / "vllm" / "vllm" / "_C.abi3.so").unlink()
+    assert "_C.abi3.so" in vendor.check(vdir, "vllm", run=FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm")),
+                                        python=py)
+    rec = FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm"))
+    assert vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py) == {"vllm": "built"}
+    assert (vdir / "vllm" / "vllm" / "_C.abi3.so").exists()
+
+
+@pytest.mark.parametrize("archs", ["gfx1100", None])
+def test_vllm_is_not_built_where_there_is_no_cuda_card(tmp_path, archs):
+    src, commit = package_source(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(src), "commit": commit, "build": "vllm", "package": "vllm"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE))
+    with pytest.raises(RuntimeError, match="compiles for CUDA cards"):
+        vendor.setup(vdir, run=rec, archs=archs, echo=lambda s: None, python=py)
+    assert not any(c[0] == "uv" for c in rec.calls)
+
+
+def test_an_install_after_vllm_that_moves_torch_takes_vllms_stamp_away(tmp_path):
+    v_src, v_commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n"}, name="v-src")
+    p_src, p_commit = package_source(tmp_path, name="p-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(v_src), "commit": v_commit, "build": "vllm", "package": "vllm"},
+                          "pkg": {"git": str(p_src), "commit": p_commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE), moves_torch={"pkg": {"torch": "2.16.0"}})
+    with pytest.raises(RuntimeError, match="compiled against"):
+        vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py)
+    assert vendor.read_stamp(vdir / "vllm") is None and vendor.read_stamp(vdir / "pkg") is not None
+
+
+def test_a_selective_install_reads_the_package_builds_it_did_not_name(tmp_path):
+    a_src, a_commit = package_source(tmp_path, name="a-src")
+    b_src, b_commit = package_source(tmp_path, name="b-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"a": {"git": str(a_src), "commit": a_commit, "build": "python", "package": "a"},
+                          "b": {"git": str(b_src), "commit": b_commit, "build": "python", "package": "b"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py)
+    assert vendor.setup(vdir, ["a"], run=rec, archs=None, echo=lambda s: None, python=py) == {"a": "built"}
+    rec.replaces = {"b": ["a"]}
+    with pytest.raises(RuntimeError, match="later install changed"):
+        vendor.setup(vdir, ["b"], run=rec, archs=None, echo=lambda s: None, python=py)
+    assert vendor.read_stamp(vdir / "a") is None and vendor.read_stamp(vdir / "b") is not None
+
+
+def test_a_selective_python_install_keeps_a_vllm_build_it_did_not_touch(tmp_path, monkeypatch):
+    v_src, v_commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n"}, name="v-src")
+    p_src, p_commit = package_source(tmp_path, name="p-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(v_src), "commit": v_commit, "build": "vllm", "package": "vllm"},
+                          "pkg": {"git": str(p_src), "commit": p_commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE))
+    assert vendor.setup(vdir, ["vllm"], run=rec, archs="86", echo=lambda s: None, python=py) == {"vllm": "built"}
+    # the cards are not named by this call; the check reads them (CUDA 8.6, from the autouse stand-in)
+    assert vendor.setup(vdir, ["pkg"], run=rec, echo=lambda s: None, python=py) == {"pkg": "built"}
+    assert vendor.read_stamp(vdir / "vllm") is not None
+
+
+def test_a_selective_install_leaves_a_stamp_it_did_not_change(tmp_path, monkeypatch):
+    v_src, v_commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n"}, name="v-src")
+    p_src, p_commit = package_source(tmp_path, name="p-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(v_src), "commit": v_commit, "build": "vllm", "package": "vllm"},
+                          "pkg": {"git": str(p_src), "commit": p_commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE))
+    vendor.setup(vdir, ["vllm"], run=rec, archs="86", echo=lambda s: None, python=py)
+    # the card here is another one now: that is the check's to judge, not a change the package install made
+    monkeypatch.setattr(vendor, "gpu_archs", lambda run=None: "89")
+    assert vendor.setup(vdir, ["pkg"], run=rec, echo=lambda s: None, python=py) == {"pkg": "built"}
+    assert vendor.read_stamp(vdir / "vllm") is not None
+    assert "built for" in vendor.check(vdir, "vllm", run=rec, python=py)
