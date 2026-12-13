@@ -112,6 +112,8 @@ BENCHMARK_NAMES = {
     "mmlu_pro": "MMLU-Pro", "gsm8k": "GSM8K", "gsm8k_cot": "GSM8K (CoT)",
     "gpqa_diamond_zeroshot": "GPQA Diamond", "mmlu": "MMLU", "ifeval": "IFEval",
     "scicode": "SciCode", "aa_lcr": "AA-LCR", "ifbench": "IFBench", "mmmu_pro": "MMMU Pro",
+    # Read through a server with the reasoning written out, apart from lm-eval's log-likelihood reading (issue #821).
+    "gpqa_diamond": "GPQA Diamond (CoT, evalscope)",
     # Harbor reads the one dataset the run pins, so the version shown is the one it read.
     TERMINAL_BENCH["benchmark"]: f"Terminal-Bench {TERMINAL_BENCH['version']}",
 }

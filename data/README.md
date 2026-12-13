@@ -171,6 +171,16 @@ record は二つの count を区別して残す。held-out の size（sampling �
 - ハーネスは evalscope（`evalscope/benchmarks/ifbench/ifbench_adapter.py`、adapter が名で残す `evaluation_version` は `v1.5`）。主指標は adapter が primary と名で書く `prompt_level_strict`。`inst_level_strict`・`prompt_level_loose`・`inst_level_loose` も record に残す
 - 検査に `emoji`・`syllapy`・`nltk` を使う。evalscope の extra `ifbench` で入る
 
+### GPQA Diamond（server に対して測る、issue #821）
+
+| ベンチマーク | 件数 | 出典 | ライセンス | 確認日 | revision |
+|---|---|---|---|---|---|
+| GPQA Diamond（ハーネス名 `gpqa_diamond`） | 198（`train` split。分割はこの 1 つだけ） | [Idavidrein/gpqa](https://huggingface.co/datasets/Idavidrein/gpqa) の config `gpqa_diamond`（paper arxiv:2311.12022。Hub では gated）。ハーネスは ModelScope の mirror `AI-ModelScope/gpqa_diamond` を読む | `cc-by-4.0`（原典の dataset card） | 2026-12-13 | 固定しない（mirror の file ごとに commit が違うため） |
+
+- ハーネスは evalscope 1.15.1（`evalscope/benchmarks/gpqa/gpqa_adapter.py`。adapter は `evaluation_version` を書かないので既定の `v1.0`）。0-shot で推論を書かせ、最後に書いた記号を `acc` で採点する
+- 選択肢の並びは問題文の hash で決まるので、同じ問題は毎回同じ並びで読まれる
+- lm-eval の `gpqa_diamond_zeroshot` は重みを直接読み、選択肢ごとの対数尤度（`acc_norm`）で採点する。採点の仕方が違うので同じ measurement ではなく、カードでも名前を分ける（`GPQA Diamond` と `GPQA Diamond (CoT, evalscope)`）
+
 ### MMMU Pro（画像つきの多分野の問題、issue #559）
 
 | ベンチマーク | 件数 | 出典 | ライセンス | 確認日 | revision |

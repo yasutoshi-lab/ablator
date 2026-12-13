@@ -1059,6 +1059,29 @@ IFBENCH = {
     "revision": "ed7c12452594b7028b15807b86d3938150b663ae",
 }
 
+# GPQA Diamond through the official harness (issue #821), read from the adapter evalscope 1.15.1 ships
+# (`evalscope/benchmarks/gpqa/gpqa_adapter.py`) and the dataset listing on 2026-12-13. The model writes its reasoning
+# and then a letter, and the harness reads the letter: a generated answer scored on `acc`, not the log-likelihood of
+# each choice lm-eval's `gpqa_diamond_zeroshot` reads, so the two are not one measurement and keep two names. The
+# choices are shuffled by a hash of the question, so an item is read in the same order on every run.
+GPQA_DIAMOND = {
+    "harness": "evalscope",
+    "benchmark": "gpqa_diamond",
+    # The adapter declares none, so it carries the harness's default.
+    "evaluation_version": "v1.0",
+    # The harness reads ModelScope unless the run names another hub; the mirror there is the dataset it names. The
+    # original on the Hugging Face Hub is gated (config `gpqa_diamond`, CC BY 4.0).
+    "dataset": "AI-ModelScope/gpqa_diamond",
+    "hf_dataset": "Idavidrein/gpqa",
+    "split": "train",
+    "license": "cc-by-4.0",
+    "items": 198,
+    "primary_metric": "acc",
+    "scoring": "the letter the model wrote after its reasoning, 0-shot",
+    "source": "https://huggingface.co/datasets/Idavidrein/gpqa",
+    "paper": "arxiv:2311.12022",
+}
+
 # MMMU Pro (issue #559), read from the same kind of sources on 2026-12-09. Every question comes with images, so a
 # model that takes no image input has nothing to answer. The three formats ask the same 1,730 questions in
 # different shapes (4 or 10 options beside the images, or the question itself shown as an image), so a rate on one
@@ -1108,7 +1131,8 @@ SCORING_PATH = {AA_LCR["benchmark"]: "judge", SCICODE["benchmark"]: "sandbox",
 # record has no provenance for is named only as what the run asked for, so no other dataset's license or count is
 # written under its name (issue #90, issue #92).
 PROVENANCE = {AA_LCR["benchmark"]: AA_LCR, SCICODE["benchmark"]: SCICODE,
-              "terminal_bench": TERMINAL_BENCH, IFBENCH["benchmark"]: IFBENCH, MMMU_PRO["benchmark"]: MMMU_PRO}
+              "terminal_bench": TERMINAL_BENCH, IFBENCH["benchmark"]: IFBENCH, MMMU_PRO["benchmark"]: MMMU_PRO,
+              GPQA_DIAMOND["benchmark"]: GPQA_DIAMOND}
 
 
 def benchmark_record(benchmark: str) -> dict[str, Any]:
@@ -1145,6 +1169,10 @@ def benchmark_record(benchmark: str) -> dict[str, Any]:
             record["hf_dataset"] = facts["hf_dataset"]
             record["formats_named"] = list(facts["formats"])
             record["input_named"] = facts["input"]
+        if benchmark == GPQA_DIAMOND["benchmark"]:
+            # The scoring is named, so the record is not read as lm-eval's log-likelihood reading (issue #821).
+            record["hf_dataset"] = facts["hf_dataset"]
+            record["scoring"] = facts["scoring"]
     return record
 
 
@@ -1916,6 +1944,8 @@ HARNESS_FIELDS = {
     # could not score is named and not read as wrong.
     "ifbench": ("prompt_level_strict", None),
     "mmmu_pro": ("acc", None),
+    # GPQA Diamond is scored by the harness on the letter the model wrote, one row per question (issue #821).
+    "gpqa_diamond": ("acc", None),
     # The other default lm-eval tasks, on the metric and filter their score is read on (`primary_metric_key`):
     # GSM8K CoT prints both filters and the score is read on `flexible-extract`, GPQA prints `acc_norm` before
     # `acc`, and MMLU-Pro scores under its own `custom-extract` filter (issue #576). MMLU and MMLU-Pro are groups,
@@ -1933,6 +1963,7 @@ HARNESS_FIELDS = {
 # random suffix the run drew, so two reads of the same task do not share it (issue #91).
 HARNESS_ITEM_KEY = {"gsm8k": "doc_id", "ifeval": "doc_id", "aa_lcr": "sample_id", "scicode": "sample_id",
                     "terminal_bench": "task_name", "ifbench": "sample_id", "mmmu_pro": "sample_id",
+                    "gpqa_diamond": "sample_id",
                     "gsm8k_cot": "doc_id", "gpqa_diamond_zeroshot": "doc_id",
                     # A group's `doc_id` restarts in each subtask, so an item is named by its subtask and its id
                     # (issue #576).

@@ -108,6 +108,13 @@ capability:
     # `standard (4 options)`, `standard (10 options)` or `vision` (the question itself shown as an image). The
     # harness reads 4 options when none is named; 10 options is the standard setting the dataset was published for.
     dataset_format: "standard (10 options)"
+  # GPQA Diamond through a server (issue #821): 198 four-option questions the model answers with its reasoning and a
+  # letter, scored by the harness on `acc`. It needs no judge and no sandbox. lm-eval's `gpqa_diamond_zeroshot` above
+  # reads the weights and scores the log-likelihood of each choice, so the two are not one measurement.
+  expert_reasoning:
+    enabled: false
+    harness: evalscope
+    benchmark: gpqa_diamond
 reporting:
   ratios: wilson_interval
   benchmark_deltas: bootstrap_ci
