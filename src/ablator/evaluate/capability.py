@@ -725,14 +725,16 @@ def run_agentic(
                "--base-url", model_endpoint]
         if model_name:
             cmd += ["--model", model_name]
-            if "/" not in str(model_name):
-                # The harness maps a model string to a provider before it calls the endpoint. A local server's model
-                # id names no provider, so the string is passed unchanged instead of being mapped to a provider the
-                # run never used (issue #91).
-                # The harness hands the unchanged string to the agent's client only together with an API format;
-                # without one the client is handed a name with no provider and refuses it before any call. The run
-                # talks to an OpenAI-compatible server, so the format is its chat completions API (issue #755).
-                cmd += ["--skip-model-parsing-and-provider-mapping", "--api-format", HARBOR_API_FORMAT]
+            # The harness maps a model string to a provider before it calls the endpoint. The name is the one the
+            # local server answers to, so it is passed unchanged instead of being mapped to a provider the run never
+            # used (issue #91), whatever it holds: vLLM answers to the Hub id it loaded (`Qwen/Qwen3.6-35B-A3B`) by
+            # default, and an id can itself start with a provider's name (`openai/gpt-oss-20b`), so a "/" says
+            # nothing about a provider (issue #840).
+            # The harness hands the unchanged string to the agent's client only together with an API format;
+            # without one the client is handed a name with no provider and refuses it before any call. The run
+            # talks to an OpenAI-compatible server, so the format is its chat completions API (issue #755). harbor
+            # 0.28 then routes `openai/<the whole name>` through litellm, which asks the server for the whole name.
+            cmd += ["--skip-model-parsing-and-provider-mapping", "--api-format", HARBOR_API_FORMAT]
         if n_attempts is not None:
             # The long flag was renamed from --n-attempts to --n-samples in harbor 0.28; `-k` is the short flag for it
             # under both names, so the trial count reaches either version (issue #749).
@@ -820,6 +822,9 @@ def run_agentic(
             "harness_command": launched["command"],
             "harness_version_read_from": launched["read_from"],
             "model_id": model_name,
+            # What the harness was handed for the model and how it was told to read it (issue #840).
+            "model_handed": ({"model": model_name, "api_format": HARBOR_API_FORMAT, "provider_mapping": "skipped"}
+                             if runner == "harbor" and model_name else None),
             "judge": judge,
             "judge_version": judge_version(judge),
             "sandbox": sandbox,

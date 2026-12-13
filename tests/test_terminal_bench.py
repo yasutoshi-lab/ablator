@@ -552,6 +552,31 @@ def test_a_model_string_that_names_no_provider_is_passed_unchanged(tmp_path, mon
     assert calls[0][calls[0].index("--model") + 1] == "qwen3.5-4b"
 
 
+@pytest.mark.parametrize("name", ["Qwen/Qwen3.6-35B-A3B", "openai/gpt-oss-20b"])
+def test_a_model_string_with_a_slash_is_passed_unchanged_too(tmp_path, monkeypatch, name):
+    """Issue #840: vLLM answers to the Hub id it loaded, and an id can start with a provider's name, so the name the
+    server answers to is handed over unchanged with the API format whatever it holds."""
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": BENCHMARK}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    code = main(["agentic", "--model", name, "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker"])
+    assert code == 0
+    assert "--skip-model-parsing-and-provider-mapping" in calls[0]
+    assert calls[0][calls[0].index("--api-format") + 1] == "openai_chat_completions"
+    assert calls[0][calls[0].index("--model") + 1] == name
+    record = json.loads((run_dir / "agentic" / "agentic_harbor.json").read_text(encoding="utf-8"))
+    assert record["model_handed"] == {"model": name, "api_format": "openai_chat_completions",
+                                      "provider_mapping": "skipped"}
+
+
 @pytest.mark.parametrize("key", ["n_samples", "n_attempts"])
 def test_the_trial_count_is_read_under_either_name_harbor_wrote(tmp_path, key):
     """harbor 0.28 writes `n_samples`; earlier versions wrote `n_attempts` (issue #749)."""
