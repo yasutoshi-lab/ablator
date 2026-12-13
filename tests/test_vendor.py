@@ -6,6 +6,7 @@ stand-in nvidia-smi, so nothing reads the network or the host's cards.
 from __future__ import annotations
 
 import json
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -872,9 +873,11 @@ def test_the_export_finds_the_checkouts_from_the_root_whatever_the_working_direc
     (root / "vendor" / "llama.cpp" / "convert_hf_to_gguf.py").write_text("# stub")
     (root / "vendor" / "manifest.yaml").write_text(json.dumps({"engines": {"llama.cpp": {
         "git": "https://example.invalid/llama.cpp", "commit": "c" * 40, "build": "llama_cpp"}}}))
-    with pytest.raises(RuntimeError, match=f"not the pinned build: .*ablator vendor --vendor-dir {root / 'vendor'} "
-                                           "--only llama.cpp"):
+    with pytest.raises(RuntimeError, match="not the pinned build") as err:
         export_mod.resolve_llama_cpp(None)
+    # the command is read as the shell reads it, so a temporary directory that needs quoting is still matched
+    assert shlex.split(str(err.value).split("`")[1]) == ["ablator", "vendor", "--vendor-dir", str(root / "vendor"),
+                                                         "--only", "llama.cpp"]
     # a vendored checkout without its converter is not passed over either (review round 1)
     (root / "vendor" / "llama.cpp" / "convert_hf_to_gguf.py").unlink()
     with pytest.raises(RuntimeError, match="not the pinned build"):
@@ -918,8 +921,6 @@ def test_the_record_names_the_llama_cpp_checkout_it_converted_through(tmp_path, 
 
 def test_the_vendor_command_shown_quotes_a_root_with_a_space(tmp_path, monkeypatch):
     """Review round 2: the command the error shows is one the shell reads as written."""
-    import shlex
-
     from ablator import export as export_mod
 
     root = tmp_path / "a root"
