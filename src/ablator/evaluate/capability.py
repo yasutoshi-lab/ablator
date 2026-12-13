@@ -2627,7 +2627,23 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                           for name in names)]
     else:
         judged = scored
-    m_tests = max(len(judged), 1)
+    # A row whose sides did not read the same items, or read their scores on different keys, has no difference to
+    # decide, so it is named as not decided and is not one of the tests the others are corrected for (issue #852).
+    samples = {task: (run_sample(base_dir, task, no_timestamp) if base_dir else None,
+                      run_sample(edited_dir, task, no_timestamp) if edited_dir else None)
+               for task in scored}
+    unpaired: dict[str, str] = {}
+    for task in judged:
+        key_b, key_a = _score_key(before["scores"].get(task, {})), _score_key(after["scores"].get(task, {}))
+        sample_b, sample_a = samples[task]
+        if not same_sample(sample_b, sample_a):
+            unpaired[task] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
+                              f"{sample_a or 'all of it'} after, so they did not read the same items (issues #831 "
+                              "and #852)")
+        elif key_b != key_a:
+            unpaired[task] = (f"the sides read their scores on different keys ({key_b} before, {key_a} after), so "
+                              "there is no one score's difference to decide (issues #732 and #852)")
+    m_tests = max(len([task for task in judged if task not in unpaired]), 1)
     corrected_alpha = 0.05 / m_tests
     corrected_z = NormalDist().inv_cdf(1 - corrected_alpha / 2)
     # Each tail of the corrected bootstrap interval is read on at least ten resamples: at the count the call named,
@@ -2660,8 +2676,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # A share of a benchmark reads the items it drew, so the sides are one reading only when they read the same
         # share of the same items: a subset against all of it, or against another subset, is a changed condition,
         # not the edit (issue #831).
-        sample_b = run_sample(base_dir, task, no_timestamp) if base_dir else None
-        sample_a = run_sample(edited_dir, task, no_timestamp) if edited_dir else None
+        sample_b, sample_a = samples[task]
         mismatched_sample = not same_sample(sample_b, sample_a)
         if mismatched_sample:
             entry["delta_pp"] = None
@@ -2749,7 +2764,12 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # could (issue #264).
             key_b, se_b = primary_stderr(before["scores"].get(task, {}))
             key_a, se_a = primary_stderr(after["scores"].get(task, {}))
-            entry["method"] = "harness_stderr"
+            # A row that reads no interval names no method it read one with (issue #852).
+            # Read on the score keys, not the stderr keys: an evalscope report names no stderr key on either side,
+            # so those would match on two different metrics (review round 1).
+            score_keys = entry["score_key"]
+            entry["method"] = (None if mismatched_sample or score_keys["before"] != score_keys["after"]
+                               else "harness_stderr")
             entry["stderr_key"] = {"before": key_b, "after": key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
             if mismatched_sample:
@@ -2784,6 +2804,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                     decided_interval = (entry["delta_pp"] - wide, entry["delta_pp"] + wide)
                     entry["ci_corrected_pp"] = list(decided_interval)
             entry.setdefault("ci_corrected_pp", None)
+        if task in unpaired:
+            entry["not_decided_because"] = unpaired[task]
         if is_judged and entry.get("not_decided_because"):
             entry["decidable"] = None
             entry["decided_on"] = "not decided: " + entry.pop("not_decided_because")
@@ -2816,7 +2838,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                 entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples,
                                             no_timestamp, no_timestamp)
         deltas[task] = entry
-    return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests, "decided_tasks": judged}
+    # The rows the correction counted, and the rows the run asked for that had no difference to decide (issue #852).
+    return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
+            "decided_tasks": [task for task in judged if task not in unpaired],
+            **({"not_decided_tasks": sorted(unpaired)} if unpaired else {})}
 
 
 def report_score(report: dict, field: str | None = None) -> float | None:

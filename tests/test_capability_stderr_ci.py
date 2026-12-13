@@ -58,4 +58,5 @@ def test_arms_read_on_different_keys_decide_nothing():
     review round 2)."""
     after = {"scores": {"gsm8k": {"exact_match,strict-match": 0.2, "exact_match_stderr,strict-match": 0.02}}}
     entry = compare(_scores(0.80, 0.01), after)["deltas"]["gsm8k"]
-    assert entry["ci_95_pp"] is None and entry["decidable"] is False
+    # named as not decided, not as decided False (issue #852)
+    assert entry["ci_95_pp"] is None and entry["decidable"] is None

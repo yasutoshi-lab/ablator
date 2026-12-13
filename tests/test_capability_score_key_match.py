@@ -50,7 +50,9 @@ def test_paired_items_decide_nothing_when_the_keys_differ(tmp_path, monkeypatch)
     before = {"tasks": ["hellaswag"], "scores": {"hellaswag": {"acc_norm,none": 0.80, "acc,none": 0.0}}}
     after = {"tasks": ["hellaswag"], "scores": {"hellaswag": {"acc,none": 0.75}}}
     entry = capability.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a")["deltas"]["hellaswag"]
-    assert entry["delta_pp"] is None and entry["ci_95_pp"] is None and entry["decidable"] is False
+    # No difference to decide, so the row is named as not decided rather than decided False (issue #852).
+    assert entry["delta_pp"] is None and entry["ci_95_pp"] is None and entry["decidable"] is None
+    assert entry["decided_on"].startswith("not decided:")
     # The same items on one key decide.
     before["scores"]["hellaswag"].pop("acc_norm,none")
     entry = capability.compare(before, after, base_dir=tmp_path / "b", edited_dir=tmp_path / "a")["deltas"]["hellaswag"]
