@@ -750,3 +750,23 @@ def test_a_bf16_file_whose_sidecar_does_not_name_it_is_not_quantized(tmp_path):
         convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
                             echo=lambda s: None, outtype="q4_k_m")
     assert seen == [] and not (bf16.parent / f"{REVISION}-Q4_K_M.gguf").exists()
+
+
+def test_a_bf16_file_written_while_it_is_quantized_leaves_no_q4_k_m_file(tmp_path):
+    """Review round 2: the 4-bit file is tied to the BF16 file read before llama-quantize, so a BF16 file replaced
+    meanwhile leaves nothing under the Q4_K_M name."""
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    seen = []
+    inner = quantize_run(seen)
+
+    def run(cmd):
+        res = inner(cmd)
+        if Path(cmd[0]).name == "llama-quantize":
+            Path(cmd[1]).write_text("another save, written meanwhile")
+        return res
+
+    with pytest.raises(RuntimeError, match="changed while it was quantized"):
+        convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf", run=run, snapshot=snap,
+                            echo=lambda s: None, outtype="q4_k_m")
+    folder = tmp_path / "gguf" / "org--model"
+    assert not (folder / f"{REVISION}-Q4_K_M.gguf").exists() and not list(folder.glob("*.partial"))

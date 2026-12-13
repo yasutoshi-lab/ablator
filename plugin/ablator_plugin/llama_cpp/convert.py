@@ -179,6 +179,11 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
             partial.unlink(missing_ok=True)
             tool = "llama-quantize" if outtype in QUANTIZED else "convert_hf_to_gguf.py"
             raise RuntimeError(f"{tool} exited {res.returncode} on {src}")
+        if made_from and fingerprint(src) != made_from["quantized_from"]["file"]:
+            # The BF16 file was written or replaced while it was read, so the 4-bit file may hold other or mixed
+            # weights than the ones its sidecar would name (issue #826 review round 2).
+            partial.unlink(missing_ok=True)
+            raise RuntimeError(f"{src} changed while it was quantized; quantize it again once it is written")
         if check is not None:
             try:
                 check(partial)
