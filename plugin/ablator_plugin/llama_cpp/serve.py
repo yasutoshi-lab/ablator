@@ -53,11 +53,22 @@ class Plan:
         # The process the server runs as, named by its pid and the clock tick it started at, so a run can tell this
         # server from another that took the port after it (review round 5).
         pid = getattr(proc, "pid", None)
-        return {**engine.describe(), "gguf": str(gguf), "source": source,
+        return {**engine.describe(), "gguf": str(absolute(gguf)), "source": source,
                 "process": {"pid": pid, "start_ticks": process_start(pid)} if pid else None,
                 "server_args": shlex.join(self.server_args),
                 "host_memory_gib": round(self.fit.host_bytes / fit_mod.GIB, 2),
                 "ram_budget_gib": round(self.ram_budget / fit_mod.GIB, 2)}
+
+
+def absolute(path) -> Path:
+    """The path from the root, with the file kept as named rather than followed (issue #860, review round 1).
+
+    The directory part is resolved by the filesystem, so `link/../m.gguf` names the file the call meant; only the last
+    part, the file itself, is not followed, so a symlinked GGUF keeps its name and the sidecar beside it (review
+    round 2).
+    """
+    path = Path(path).absolute()
+    return path.parent.resolve() / path.name
 
 
 def process_start(pid: int | None, proc_root: Path = Path("/proc")) -> int | None:
@@ -88,7 +99,9 @@ def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: 
                          fit_target_mib=fit_target_mib, run=run)
     args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
                        port=port)
-    argv = [str(engine.program("llama-server")), "-m", str(gguf), *args]
+    # The path the server is handed is the one the record names, absolute, so the server's /props model_path and the
+    # record's gguf are one string (issue #860).
+    argv = [str(engine.program("llama-server")), "-m", str(absolute(gguf)), *args]
     if unit is not None:
         if shutil.which("systemd-run") is None:
             raise RuntimeError("systemd-run is not on PATH, so the RAM cap cannot be set; pass --no-ram-cap to "

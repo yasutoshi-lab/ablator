@@ -824,3 +824,46 @@ def test_a_rebuild_for_other_cards_reads_the_same_conversion(tmp_path):
     with pytest.raises(RuntimeError, match="remove it to convert again"):
         convert_mod.convert(other, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
                             echo=lambda s: None)
+
+
+def test_the_record_and_the_server_name_the_gguf_by_one_absolute_path(tmp_path, monkeypatch):
+    """Issue #860: a relative --gguf is named absolute in the record and handed absolute to llama-server, so the
+    server's model_path and the record's gguf are one string whatever directory reads them."""
+    from types import SimpleNamespace
+
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "outputs").mkdir()
+    relative = "outputs/m.gguf"
+    named = cli_mod._gguf(SimpleNamespace(gguf=relative), engine(tmp_path))
+    assert named == tmp_path / relative and named.is_absolute()
+    p = serve_mod.plan(engine(tmp_path), Path(relative), alias="m", ctx_per_slot=8, slots=1,
+                       ram_budget=40 * fit_mod.GIB, threads=4, run=fit_run("-c 8 -ngl 99\n"))
+    assert p.argv[p.argv.index("-m") + 1] == str(tmp_path / relative)
+    assert p.record(engine(tmp_path), Path(relative))["gguf"] == str(tmp_path / relative)
+
+
+def test_a_symlinked_gguf_keeps_its_name_and_its_sidecar(tmp_path, monkeypatch):
+    """Review round 1: the symlink is named absolute but not followed, so its stem stays the default alias and its
+    sidecar is read beside it."""
+    from types import SimpleNamespace
+
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "store").mkdir()
+    target = tmp_path / "store" / "abc123.gguf"
+    target.write_bytes(b"gguf")
+    (tmp_path / "friendly.gguf").symlink_to(target)
+    named = cli_mod._gguf(SimpleNamespace(gguf="friendly.gguf"), engine(tmp_path))
+    assert named == tmp_path / "friendly.gguf" and named.stem == "friendly"
+
+
+def test_a_parent_step_after_a_symlinked_directory_is_read_by_the_filesystem(tmp_path):
+    """Review round 2: `link/../m.gguf` is the file beside the link's target, not beside the link."""
+    (tmp_path / "real" / "inner").mkdir(parents=True)
+    (tmp_path / "real" / "m.gguf").write_bytes(b"gguf")
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "inner")
+    named = serve_mod.absolute(tmp_path / "link" / ".." / "m.gguf")
+    assert named == (tmp_path / "real" / "m.gguf").resolve() and named.is_file()
