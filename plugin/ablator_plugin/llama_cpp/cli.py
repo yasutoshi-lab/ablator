@@ -31,6 +31,12 @@ def _ram_budget(args) -> int:
 
 
 def _gguf(args, engine) -> Path:
+    """The GGUF to read, as an absolute path: the record names it, and a relative path says nothing of the directory it
+    was read from (issue #860)."""
+    return _weights(args, engine).resolve()
+
+
+def _weights(args, engine) -> Path:
     if args.gguf:
         return Path(args.gguf)
     if args.model and Path(args.model).is_dir():

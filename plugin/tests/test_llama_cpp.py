@@ -824,3 +824,21 @@ def test_a_rebuild_for_other_cards_reads_the_same_conversion(tmp_path):
     with pytest.raises(RuntimeError, match="remove it to convert again"):
         convert_mod.convert(other, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
                             echo=lambda s: None)
+
+
+def test_the_record_and_the_server_name_the_gguf_by_one_absolute_path(tmp_path, monkeypatch):
+    """Issue #860: a relative --gguf is named absolute in the record and handed absolute to llama-server, so the
+    server's model_path and the record's gguf are one string whatever directory reads them."""
+    from types import SimpleNamespace
+
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "outputs").mkdir()
+    relative = "outputs/m.gguf"
+    named = cli_mod._gguf(SimpleNamespace(gguf=relative), engine(tmp_path))
+    assert named == tmp_path / relative and named.is_absolute()
+    p = serve_mod.plan(engine(tmp_path), Path(relative), alias="m", ctx_per_slot=8, slots=1,
+                       ram_budget=40 * fit_mod.GIB, threads=4, run=fit_run("-c 8 -ngl 99\n"))
+    assert p.argv[p.argv.index("-m") + 1] == str(tmp_path / relative)
+    assert p.record(engine(tmp_path), Path(relative))["gguf"] == str(tmp_path / relative)
