@@ -117,8 +117,10 @@ def build(vendor_dir: Path, out: Path, *, archs: str | None = None, jobs: int | 
         _run(run, ["git", "-C", str(src), "apply", "--whitespace=nowarn", str(f.resolve())], echo)
     _run(run, ["cmake", "-S", str(src / "engine"), "-B", str(out / "build"), *CMAKE_FLAGS,
                f"-DCMAKE_CUDA_ARCHITECTURES={archs}"], echo)
-    _run(run, ["cmake", "--build", str(out / "build"), "-j", str(jobs or os.cpu_count() or 4), "--target", *TARGETS],
-         echo)
+    # The jobs the call named, or the cap the vendored builds read, not the CPU count alone (issue #859).
+    jobs = jobs or vendor.default_jobs()
+    echo(f"building {', '.join(TARGETS)} with {jobs} jobs")
+    _run(run, ["cmake", "--build", str(out / "build"), "-j", str(jobs), "--target", *TARGETS], echo)
     missing = [t for t in TARGETS if not made.program(t).is_file()]
     if missing:
         raise RuntimeError(f"the build left no {', '.join(missing)} in {out / 'build'}")

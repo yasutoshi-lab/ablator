@@ -148,3 +148,24 @@ def test_the_shipped_patch_names_the_files_it_changes():
     for path in ("engine/include/strata/core/family_layout.hpp", "engine/src/qwen35/q36_engine.cu",
                  "engine/src/qwen35/q36_bf16_experts.cuh"):
         assert f"diff --git a/{path} b/{path}" in text
+
+
+@pytest.mark.parametrize("cpus, named, expected", [(64, None, 16), (4, None, 4), (None, None, 1), (64, 3, 3)])
+def test_the_compile_jobs_are_capped_as_the_vendored_builds_cap_them(tmp_path, pinned, monkeypatch, cpus, named,
+                                                                       expected):
+    """Issue #859: with no --jobs the build runs the CPU count, at most 16, and says how many it ran."""
+    import os
+
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    out, seen, said = tmp_path / "out", [], []
+    build_mod.build(tmp_path / "vendor", out, archs="86", jobs=named, patch_dir=patch_dir(tmp_path),
+                    run=fake_run(out, seen), echo=said.append)
+    step = next(c for c in seen if c[:2] == ["cmake", "--build"])
+    assert step[3:5] == ["-j", str(expected)]
+    assert any(f"with {expected} jobs" in line for line in said)
+
+
+@pytest.mark.parametrize("jobs", ["0", "-2"])
+def test_jobs_below_one_are_refused(jobs):
+    with pytest.raises(SystemExit):
+        cli_mod.build_parser().parse_args(["build", "--jobs", jobs])
