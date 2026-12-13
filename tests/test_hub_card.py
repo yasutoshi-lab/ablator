@@ -948,7 +948,7 @@ def test_an_evalscope_share_against_all_of_it_is_not_shown(tmp_path):
     base["details"].update(sample_fraction="0.1", sample=share)
     evidence = publish.agentic_evidence(tmp_path, {"events": events}, "org/base", "f" * 40)
     assert evidence["rows"] == [("aa_lcr", 0.4, 0.7, {"fraction": 0.1, "seed": 0, "drawn": None,
-                                                      "population": None})]
+                                                      "population": None}, None)]
     ja = hub_card.render_parts("ja", title="t", metadata="", manifest={}, arm=None, refusal=None, capability=None,
                                weights={}, records=[], license={}, base_card=None, agentic=evidence["rows"])[0]
     assert "| AA-LCR（一部） | 40.0% | 70.0% | +30.0 |" in ja
@@ -959,3 +959,37 @@ def test_all_of_the_benchmark_on_both_sides_is_shown_as_before(tmp_path):
     """Issue #836: two sides over all of the benchmark keep the row as it was, with no share named."""
     _, _, ja = run_agentic(tmp_path)
     assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in ja and "（一部）" not in ja
+
+
+def test_a_score_read_on_a_converted_file_names_the_engine_and_the_type(tmp_path):
+    """Issue #846: both sides read a Q4_K_M GGUF, so the row names it and a note says it is not the weights'."""
+    def engine(repo, digest=None):
+        return {"engine": "llama.cpp", "commit": "b" * 40, "gpu_archs": "86", "gguf": "/g/x.gguf",
+                "source": {"repo": repo, "revision": digest or "f" * 40, "outtype": "Q4_K_M"}}
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    artifacts = str(tmp_path / "artifacts")
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40),
+        agentic_side(tmp_path, "edited", artifacts, 0.35)]
+    for event in events:
+        if event.get("event") == "save":
+            event["details"].setdefault("hashes", {"model.safetensors": "1" * 64})
+    events[-2]["details"]["server"] = {"model_id": "test/fixture-base", "engine": engine("test/fixture-base"),
+                                       "args": ["-m", "/g/base.gguf", "-c", "8"]}
+    events[-1]["details"]["server"] = {"model_id": artifacts,
+                                       "engine": engine(artifacts, publish.saved_digest({"events": events})),
+                                       "args": ["-m", "/g/edited.gguf", "-c", "8"]}
+    result, _, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "| Terminal-Bench 2.1（llama.cpp Q4_K_M） | 40.0% | 35.0% | -5.0 |" in ja
+    assert "llama.cpp Q4_K_M の形式に変換したファイルで測りました" in ja
+    assert "| Terminal-Bench 2.1 (llama.cpp Q4_K_M) | 40.0% | 35.0% | -5.0 |" in en
+
+
+def test_a_score_read_on_the_saved_weights_names_no_engine(tmp_path):
+    """Issue #846: a server with no launcher's record read the weights as saved, so nothing is noted."""
+    _, _, ja = run_agentic(tmp_path)
+    assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in ja and "変換したファイル" not in ja

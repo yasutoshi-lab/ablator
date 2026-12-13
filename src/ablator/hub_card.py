@@ -151,6 +151,9 @@ TEXT = {
         "bench_sample_tasks": ("{task} は、全 {population} タスクから seed {seed} で無作為に選んだ {drawn} タスクで"
                                "測りました（全問の値ではありません）。"),
         "subset": "（一部）",
+        "served_as_mark": "（{served}）",
+        "bench_served_as": ("{tasks} は、元モデルとこのモデルの両方を {served} の形式に変換したファイルで測りました（公開"
+                            "する重みそのものの値ではありません）。"),
         "benchmark": "ベンチマーク", "delta": "差（pt）",
         "no_bench": "このモデルではベンチマークを測っていません。",
         "agentic_unattributed": ("エージェント評価の記録はありますが、公開する重みと元モデルを同じ条件で測った記録だと"
@@ -210,6 +213,9 @@ TEXT = {
         "bench_sample_tasks": ("{task} was scored on {drawn} of its {population} tasks, drawn at random with seed "
                                "{seed} (not a score over all of it)."),
         "subset": " (subset)",
+        "served_as_mark": " ({served})",
+        "bench_served_as": ("Scored on files converted to {served} on both sides, not on the published weights "
+                            "themselves: {tasks}."),
         "benchmark": "Benchmark", "delta": "Delta (pt)",
         "no_bench": "No benchmark was run for this model.",
         "agentic_unattributed": ("An agentic evaluation record exists, but it could not be confirmed as a measurement "
@@ -486,6 +492,11 @@ def strip_front_matter(text: str) -> str:
     return text
 
 
+def served_label(served: dict) -> str:
+    """The engine and the type a converted file was served in, as the card names them: `llama.cpp Q4_K_M`."""
+    return " ".join(str(part) for part in (served.get("engine"), served.get("outtype")) if part) or "?"
+
+
 def sample_note(t: dict, name: str, sample: dict) -> str:
     """The note under the table for a benchmark read on a share: Harbor's tasks drawn out of all of them, else the
     share (issue #836)."""
@@ -539,12 +550,20 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     rows = bench_rows(capability)
     # A row the two sides read on a share of the benchmark carries the share (issue #836): its name says so in the
     # table and a note names the share and the seed, so the rate is not read as one over all of the benchmark.
-    agentic = [tuple(row) + (None,) * (4 - len(row)) for row in agentic]
+    # A row read on a converted file carries the engine and the type (issue #846), named beside the benchmark and in a
+    # note, so a score read on a quantized GGUF is not read as one of the published weights.
+    agentic = [tuple(row) + (None,) * (5 - len(row)) for row in agentic]
     agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
                      f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")
-                    for task, before, after, _ in agentic]
-    names = {task: benchmark_name(task) + (t["subset"] if sample else "") for task, _, _, sample in agentic}
-    sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample in agentic if sample]
+                    for task, before, after, _, _ in agentic]
+    names = {task: benchmark_name(task) + (t["subset"] if sample else "")
+             + (t["served_as_mark"].format(served=served_label(served)) if served else "")
+             for task, _, _, sample, served in agentic}
+    sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample, _ in agentic if sample]
+    for label in sorted({served_label(served) for *_, served in agentic if served}):
+        tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(task) for task, *_, served in agentic
+                                                      if served and served_label(served) == label)
+        sample_notes.append(t["bench_served_as"].format(tasks=tasks, served=label))
     left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
         ([t["agentic_unattributed"]] if agentic_unattributed and not agentic_rows else [])
     if not rows and not agentic_rows:
