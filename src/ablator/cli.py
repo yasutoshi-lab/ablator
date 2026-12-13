@@ -530,6 +530,15 @@ def heal_tokenizer_source(args: argparse.Namespace, manifest: dict,
     return (args.model, revision), None
 
 
+def logical_card_of(device: str | None) -> int | None:
+    """The card a backend plan and its child are kept to, or None for every card the host has (issue #845).
+
+    Automatic placement names no card: it spreads a model over the cards and the CPU, so the plan keeps every card,
+    as a model split across them needs (PR #348 review round 1). A device that names a card keeps that card.
+    """
+    return None if str(device) == "auto" else device_index_of(device)
+
+
 def device_index_of(device: str | None) -> int:
     """The card a trial's free-memory reading is read from (issue #125).
 
@@ -6284,7 +6293,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             # review round 11).
             return backend.run_trial_child(args.asr_judge_model, settings, tune_prompts,
                                            backend.JUDGE_ANSWER_TOKENS, warmup=args.tune_warmup,
-                                           timeout=args.tune_timeout, logical_card=device_index_of(args.device),
+                                           timeout=args.tune_timeout, logical_card=logical_card_of(args.device),
                                            revision=judge_rev)
 
         # The tuning sample is a seeded draw, so the record names the seed it was read on and the count,
@@ -6303,7 +6312,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                           run_trial, prompt_room=backend.JUDGE_PROMPT_ROOM,
                                           native_context=native_context, revision=judge_rev,
                                           trials_limit=args.tune_trials, warmup=args.tune_warmup,
-                                          logical_card=device_index_of(args.device),
+                                          logical_card=logical_card_of(args.device),
                                           size=judge_size[0], size_from=judge_size[1])
         chosen = decision.get("chosen")
         # The counter belongs to the path that measured, not to the branch that built the engine: a run that fell
@@ -6330,7 +6339,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 # from the snapshot the record names rather than from a reference that could move afterwards (issue
                 # #157, PR #158 review rounds 3 and 4).
                 answer = backend.run_labels_child(args.asr_judge_model, engine_settings, prompts,
-                                                  logical_card=device_index_of(args.device),
+                                                  logical_card=logical_card_of(args.device),
                                                   timeout=args.tune_timeout, revision=judge_rev)
                 labels_record.clear()
                 labels_record.update(answer)
@@ -8888,7 +8897,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
     # on the commit the base is pinned to (issue #281).
     # Automatic placement names no card, so the plan keeps every card the host has, as a model split across them
     # needs (PR #348 review round 1).
-    logical_card = None if str(args.device) == "auto" else device_index_of(args.device)
+    logical_card = logical_card_of(args.device)
     native_context, native_from = ((None, "not read: the HF path sizes no context") if args.backend == "hf" else
                                    backend.supported_context(args.model, load_revision))
     decision = backend.derive_settings(args.backend, args.model, budget, logical_card=logical_card,
