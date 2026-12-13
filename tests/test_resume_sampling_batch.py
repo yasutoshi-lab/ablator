@@ -4,9 +4,28 @@ random-weight Llama of `tests/conftest.py`."""
 
 import json
 
-from ablator import cli
+import pytest
 
+from ablator import batch, cli
 from tests.test_resume_special_sections_weights import _last_eval, _run
+
+
+@pytest.fixture(autouse=True)
+def _a_search_whose_rates_the_test_names(monkeypatch):
+    # The search adopts the size it measured fastest. Measured here, that depends on what else the host runs, and a
+    # later call can adopt another size (issue #829); the rates are named by the test instead: a larger batch is
+    # faster, so each search adopts the largest size it ran.
+    measure = batch.search
+
+    def search(run_trial, **kwargs):
+        def trial(size):
+            record = run_trial(size)
+            if record.get("status") == "measured":
+                record = {**record, "tokens_per_s": float(size)}
+            return record
+        return measure(trial, **kwargs)
+
+    monkeypatch.setattr(batch, "search", search)
 
 
 def _record_batch(run_dir, size):
