@@ -27,6 +27,8 @@ from ..config import (
     cap_keys,
     consumed_cap_keys,
     greedy_from,
+    harness_cap,
+    harness_gen_kwargs,
     hand_cap_to_backend,
     parse_gen_kwargs,
     read_cap,
@@ -193,7 +195,8 @@ def run_lm_eval(
             start = extra.index("--gen_kwargs") + 1
             end = next((i for i in range(start, len(extra)) if extra[i].startswith("--")), len(extra))
             extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
-            requested_cap = read_cap(parse_gen_kwargs(" ".join(extra[start:end])), model_backend or "hf")
+            # read as the harness reads it, through its own code when the plugin can ask it (issue #817)
+            requested_cap = harness_cap(harness_gen_kwargs(extra[start:end]), model_backend or "hf")
         cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
@@ -229,7 +232,9 @@ def run_lm_eval(
     # another cap is named here rather than read as a run under the one this call named (PR #628 review round 9).
     if requested_cap is not None:
         other = {task: cap for task, config in (raw.get("configs") or {}).items()
-                 if (cap := read_cap((config or {}).get("generation_kwargs") or {}, model_backend or "hf")) is not None
+                 # read the way the requested cap was, so `1e3` and `1000` are one cap (issue #817)
+                 if (cap := harness_cap((config or {}).get("generation_kwargs") or {}, model_backend or "hf"))
+                 is not None
                  and str(cap) != str(requested_cap)}
         if other:
             raise RuntimeError(f"the cap named for this run is {requested_cap!r}, but under the {model_backend or 'hf'} "
@@ -2652,7 +2657,9 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
         # whose merged config names none (it ran under the backend's own default, which the record does not name),
         # leave it unestablished. The per-task caps are kept in the decoding, so two records whose tasks ran under
         # different caps are not read as one condition through two missing budgets (PR #628 review rounds 5 to 7).
-        caps = {task: read_cap(config, rule) if config is not None else None for task, config in entries.items()}
+        # read the way the run's own check read them, so a cap named `"123"` and one named `123` are one budget
+        # (issue #817)
+        caps = {task: harness_cap(config, rule) if config is not None else None for task, config in entries.items()}
         one_cap = len({repr(value) for value in caps.values()}) == 1 and None not in caps.values()
         budget = next(iter(caps.values())) if one_cap else None
         reads = {task: greedy_from(config, rule, complete=True) if config is not None else None
@@ -2671,7 +2678,7 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
         # that key (ifeval names `max_gen_toks: 1280`) keeps it over a cap named under another (PR #628 review round
         # 22).
         keys = cap_keys(rule)
-        budget = read_cap(gen, rule) if keys and gen.get(keys[0]) is not None else None
+        budget = harness_cap(gen, rule) if keys and gen.get(keys[0]) is not None else None
         greedy = greedy_from(gen, rule)
         task_conditions = {}
     settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,

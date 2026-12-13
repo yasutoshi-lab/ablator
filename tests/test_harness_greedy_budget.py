@@ -294,3 +294,36 @@ def test_a_compared_group_is_read_over_its_subtasks():
 def test_a_record_with_no_merged_config_names_the_cli_cap_only_under_the_key_read_first(gen, budget):
     # A task's own `max_gen_toks` (ifeval names 1280) is kept over a cap the CLI named under another key.
     assert settings(gen)["generation_budget"] == budget
+
+
+def test_a_cap_the_harness_normalizes_is_compared_as_the_harness_reads_it(tmp_path, monkeypatch):
+    """A cap named `1e3` runs as 1000; the task's own config, read the same way, is the same cap (issue #817). The
+    harness is named here: a plugin that answers as lm-eval's `normalize_gen_kwargs` does."""
+    import json
+    import subprocess
+    from types import SimpleNamespace
+
+    from ablator import config
+    from ablator.evaluate import capability
+
+    def normalized(gen, backend):
+        value = next((gen[k] for k in config.BUDGET_KEYS if gen.get(k) is not None), None)
+        return None if value is None else int(float(value))
+
+    monkeypatch.setattr(config, "_lm_eval_plugin",
+                        lambda: SimpleNamespace(cli_gen_kwargs=lambda tokens: {"max_gen_toks": 1000.0},
+                                                cap=normalized))
+    out = tmp_path / "out"
+
+    def fake_run(cmd, **kwargs):
+        record = {"results": {"ifeval": {"acc,none": 0.5}},
+                  "configs": {"ifeval": {"generation_kwargs": {"max_gen_toks": 1000.0}}}}
+        (out / "m").mkdir(parents=True, exist_ok=True)
+        (out / "m" / "lm_eval_results_2026-12-11T00-00-00.json").write_text(json.dumps(record), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(capability.subprocess, "run", fake_run)
+    monkeypatch.setattr(capability, "_lm_eval_version", lambda: "0.4.13")
+    result = capability.run_lm_eval("m", out, tasks=["ifeval"], model_backend="hf", model_args="pretrained=m",
+                                    extra_args=["--gen_kwargs", "max_new_tokens=1e3"])
+    assert result["scores"] == {"ifeval": {"acc,none": 0.5}}
