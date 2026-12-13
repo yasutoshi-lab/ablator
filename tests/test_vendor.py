@@ -624,3 +624,17 @@ def test_a_selective_install_reads_the_package_builds_it_did_not_name(tmp_path):
     with pytest.raises(RuntimeError, match="later install changed"):
         vendor.setup(vdir, ["b"], run=rec, archs=None, echo=lambda s: None, python=py)
     assert vendor.read_stamp(vdir / "a") is None and vendor.read_stamp(vdir / "b") is not None
+
+
+def test_a_selective_python_install_keeps_a_vllm_build_it_did_not_touch(tmp_path, monkeypatch):
+    v_src, v_commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n"}, name="v-src")
+    p_src, p_commit = package_source(tmp_path, name="p-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(v_src), "commit": v_commit, "build": "vllm", "package": "vllm"},
+                          "pkg": {"git": str(p_src), "commit": p_commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE))
+    assert vendor.setup(vdir, ["vllm"], run=rec, archs="86", echo=lambda s: None, python=py) == {"vllm": "built"}
+    # the cards are not named by this call; the check reads them (CUDA 8.6, from the autouse stand-in)
+    assert vendor.setup(vdir, ["pkg"], run=rec, echo=lambda s: None, python=py) == {"pkg": "built"}
+    assert vendor.read_stamp(vdir / "vllm") is not None

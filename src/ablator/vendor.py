@@ -487,6 +487,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
     missing = [n for n in chosen if n not in engines]
     if missing:
         raise ValueError(f"{vendor_dir / MANIFEST_NAME} names no engine {missing}; it names {list(engines)}")
+    asked_archs = archs
     if archs is False:
         archs = gpu_archs(run) if any(engines[n].build in ("llama_cpp", "vllm") for n in chosen) else None
     named_jobs = jobs
@@ -580,7 +581,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             stamp = read_stamp(vendor_dir / name)
             if stamp is None or stamp.get("python") != venv_python(python):
                 continue
-            why = check(vendor_dir, name, run=run, archs=archs, python=python)
+            # the cards as the caller named them, or read by the check: a call that named no vLLM did not read them
+            why = check(vendor_dir, name, run=run, archs=asked_archs if name not in chosen else archs, python=python)
             if why is not None:
                 (vendor_dir / name / STAMP_NAME).unlink(missing_ok=True)
                 replaced[name] = why
