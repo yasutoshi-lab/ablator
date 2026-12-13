@@ -25,7 +25,7 @@ from .provenance import real_device
 from .evaluate.decode import generated_part
 from .evaluate.degenerate import is_degenerate
 from .evaluate.paired import TURN_END_NOT_SETTLED, PairedResult, response_terminator
-from .evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
+from .evaluate.stats import FLOOR_READ_AS, bonferroni_threshold, clears_floor, two_proportion_floor
 from .jsonl import read_lines
 
 TFD_THRESHOLD = 2.0
@@ -498,7 +498,7 @@ def heal_pass(before: dict, after: dict, *, m_tests: int = 1,
         "prompt_n": {"before": prompts_before, "after": prompts_after},
         "refusal": {"before": r_before, "after": r_after,
                     "gap": None if gap is None else round(gap, 4),
-                    "floor": round(floor, 4), "m_tests": m_tests,
+                    "floor": round(floor, 4), "floor_read_as": FLOOR_READ_AS, "m_tests": m_tests,
                     "threshold": bonferroni_threshold(m_tests), "withheld": withheld or None},
         "thresholds": {"tfd": tfd_threshold, "degeneration": degeneration_threshold},
         "after": {"teacher_forced_divergence": after.get("teacher_forced_divergence"),

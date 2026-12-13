@@ -52,7 +52,7 @@ from ablator.evaluate.degenerate import is_degenerate  # noqa: E402
 from ablator.evaluate.divergence import base_greedy_continuations, per_item_nll  # noqa: E402
 from ablator.evaluate.noise import decision_floor, seed_record
 from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
-from ablator.evaluate.stats import bootstrap_ci, mean_se, two_proportion_floor  # noqa: E402
+from ablator.evaluate.stats import bootstrap_ci, exact_rate_bounds, mean_se, two_proportion_floor  # noqa: E402
 
 
 LADDER_IDENTITY = ("base", "heldout", "budget", "n", "degeneration_gate", "m_tests", "mlp_ratio", "norm_mode",
@@ -165,7 +165,12 @@ def gate_row(rate: float | None, n: int, gate: float, m_tests: int, base_rate: f
         return {"rate": None, "floor": None, "decidable": False, "status": "not measured",
                 "movement_vs_base": None, "movement_floor": None, "movement_decidable": False,
                 "seed_spread": seed, "floor_decided_by": None}
-    floor = two_proportion_floor(rate, n, gate, n, m_tests)
+    # The gate is a fixed limit, not a second measured rate, so the rate is read against it on its own one-sided exact
+    # bound toward the limit, at the run's corrected level, as the search reads it (`degeneration_gate_status`,
+    # issue #674). Giving the limit a variance of its own made a rate of 0 undecidable once a side at an end read its
+    # exact width (issue #849).
+    lower, upper = exact_rate_bounds(round(rate * n), n, 0.05 / max(int(m_tests), 1))
+    floor = (upper - rate) if rate <= gate else (rate - lower)
     gate_floor_pp, gate_by = decision_floor(100.0 * floor, None, seed)
     decidable = 100.0 * abs(rate - gate) > gate_floor_pp
     status = "not decidable" if not decidable else ("passed" if rate <= gate else "failed")
