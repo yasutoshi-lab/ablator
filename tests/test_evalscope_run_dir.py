@@ -158,6 +158,12 @@ def test_the_flag_is_recorded_as_not_shaping_a_layout_it_does_not_shape(tmp_path
     (job / "config.json").write_text(json.dumps({"job_name": "20261201_120000", "agents": [{"name": "terminus-2"}],
                                                   "datasets": [{"name": "terminal-bench/terminal-bench-2-1"}]}),
                                      encoding="utf-8")
+    # one trial, as a job that ran writes it: a job with none measured nothing and is refused (issue #841)
+    (job / "result.json").write_text(json.dumps({"n_total_trials": 1}), encoding="utf-8")
+    (job / "task-a__1").mkdir()
+    (job / "task-a__1" / "result.json").write_text(json.dumps({
+        "task_name": "task-a", "trial_name": "task-a__1", "verifier_result": {"rewards": {"reward": 1}},
+        "reward_valid": True}), encoding="utf-8")
 
     def fake_run(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")

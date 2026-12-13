@@ -751,6 +751,12 @@ def run_agentic(
                 cmd += ["--include-task-name", name]
             sample.update({"population": {TERMINAL_BENCH["benchmark"]: len(population)},
                            "drawn": {TERMINAL_BENCH["benchmark"]: drawn}})
+            if len(population) != TERMINAL_BENCH["tasks"]:
+                # The listing is what the draw read; the count the benchmark's record names is kept beside it, so a
+                # gap between the two is named rather than left to two places that disagree (issue #841).
+                sample["population_read_as"] = (
+                    f"the dataset listing named {len(population)} tasks, while the benchmark's record names "
+                    f"{TERMINAL_BENCH['tasks']}; the draw read the listing")
     else:
         raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl', 'tau2', 'evalscope' or 'harbor')")
     if runner == "evalscope":
@@ -935,6 +941,10 @@ def run_agentic(
                 checks[benchmark] = trial_checks(read_from, benchmark)
                 items[benchmark]["read_trials_per_item"] = {key: len(trials) for key, trials in
                                                             readable_trials(read_from, benchmark).items()}
+                drawn_tasks = ((sample or {}).get("drawn") or {}).get(benchmark)
+                problem = harbor_job_problem(read_from, benchmark, drawn_tasks, n_attempts)
+                if problem:
+                    raise RuntimeError(problem)
         result["scores"] = scores
         result["items"] = items
         result["checks"] = checks
@@ -1899,6 +1909,34 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
                        for key, value in (("tasks", dataset.get("task_names")),
                                           ("excluded", dataset.get("exclude_task_names")),
                                           ("n_tasks", dataset.get("n_tasks"))) if value} or None}
+
+
+def harbor_job_problem(arm_dir: Path, benchmark: str, drawn: list[str] | None,
+                       n_attempts: int | None) -> str | None:
+    """Why a Harbor job cannot be read as the run it was asked to be, or None (issue #841).
+
+    A job that ran no trial measured nothing. A job handed the tasks a share drew has to have run those tasks and no
+    other, and each task the trials the run named: the rate is read over the tasks that ran, so a task left out
+    would leave the record naming a subset the rate was not read on.
+    """
+    trials = {task: entry["trials"] for task, entry in trial_results(arm_dir, benchmark).items()}
+    if not any(trials.values()):
+        return (f"the {benchmark} job ran no trial, so the run measured nothing and nothing is recorded; check the "
+                "job's own log (issue #841)")
+    if drawn is not None:
+        missing, extra = sorted(set(drawn) - set(trials)), sorted(set(trials) - set(drawn))
+        if missing or extra:
+            return (f"the {benchmark} job was handed {len(drawn)} drawn tasks and ran {len(trials)}: "
+                    + "; ".join(part for part in (f"not run: {', '.join(missing)}" if missing else "",
+                                                  f"not drawn: {', '.join(extra)}" if extra else "") if part)
+                    + ", so the rate would not read the subset the record names and nothing is recorded "
+                    "(issue #841)")
+    if n_attempts is not None:
+        short = {task: len(held) for task, held in sorted(trials.items()) if len(held) != int(n_attempts)}
+        if short:
+            return (f"the run asked for {n_attempts} trials per task and the {benchmark} job holds {short}, so the "
+                    "tasks were not read alike and nothing is recorded (issue #841)")
+    return None
 
 
 def trial_checks(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:
