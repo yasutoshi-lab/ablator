@@ -795,3 +795,32 @@ def test_a_bf16_file_replaced_right_after_its_sidecar_is_verified_is_not_quantiz
         convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
                             echo=lambda s: None, outtype="q4_k_m")
     assert not (bf16.parent / f"{REVISION}-Q4_K_M.gguf").exists()
+
+
+def test_a_rebuild_for_other_cards_reads_the_same_conversion(tmp_path):
+    """Issue #858: the cards a build was made for do not change what the converter or llama-quantize writes, so a
+    GGUF converted by the same pinned commit is read again after a rebuild for other cards. The sidecar keeps the
+    build that converted it; another commit is still refused."""
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    q4 = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                             echo=lambda s: None, outtype="q4_k_m")
+    bf16 = tmp_path / "gguf" / "org--model" / f"{REVISION}-BF16.gguf"
+    rebuilt = LlamaCpp(root=e.root, commit=COMMIT, gpu_archs="89")
+    seen.clear()
+    assert convert_mod.convert(rebuilt, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen),
+                               snapshot=snap, echo=lambda s: None) == bf16
+    assert convert_mod.convert(rebuilt, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen),
+                               snapshot=snap, echo=lambda s: None, outtype="q4_k_m") == q4
+    assert seen == [] and json.loads(convert_mod.sidecar(bf16).read_text())["converter"]["gpu_archs"] == "86"
+    # A 4-bit file quantized again by the rebuilt build, from the BF16 file the first build wrote.
+    q4.unlink()
+    convert_mod.sidecar(q4).unlink()
+    assert convert_mod.convert(rebuilt, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen),
+                               snapshot=snap, echo=lambda s: None, outtype="q4_k_m") == q4
+    assert json.loads(convert_mod.sidecar(q4).read_text())["converter"]["gpu_archs"] == "89"
+    other = LlamaCpp(root=e.root, commit="b" * 40, gpu_archs="89")
+    with pytest.raises(RuntimeError, match="remove it to convert again"):
+        convert_mod.convert(other, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                            echo=lambda s: None)

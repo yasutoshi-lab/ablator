@@ -125,6 +125,22 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
                     outtype=outtype, base=base)
 
 
+def converted_by(converter) -> dict | None:
+    """What decides a conversion's output: the engine and the pinned commit, not the cards the build was made for
+    (issue #858). The BF16 and Q8_0 files come from `convert_hf_to_gguf.py` and the 4-bit one from `llama-quantize`,
+    neither of which reads the CUDA kernels the cards select, so a rebuild for other cards converts the same file. The
+    sidecar still names the whole build, as a record of what converted it."""
+    if not isinstance(converter, dict):
+        return None
+    return {key: converter.get(key) for key in ("engine", "commit")}
+
+
+def same_conversion(have: dict, want: dict, keys) -> bool:
+    """Whether a sidecar names the conversion `want` asks for, on `keys`, the converter read by `converted_by`."""
+    return all((converted_by(have.get(k)) == converted_by(want.get(k))) if k == "converter" else have.get(k) == want.get(k)
+               for k in keys)
+
+
 def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Callable[[], Path], *,
              run: Callable, echo: Callable[[str], None], check: Callable[[Path], None] | None = None,
              outtype: str = OUTTYPE, base: Callable[[], Path] | None = None) -> Path:
@@ -137,7 +153,9 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         fcntl.flock(lock, fcntl.LOCK_EX)
         if out.exists():
             have = read_source(out)
-            if have is not None and {k: v for k, v in have.items() if k not in RECORDED} == want:
+            # The sidecar names the same conversion on the same keys: no key beyond what is recorded, and the
+            # converter read on what decides the output (issue #858).
+            if have is not None and set(have) - set(RECORDED) == set(want) and same_conversion(have, want, want):
                 if "file" not in have:
                     # A sidecar from before the file was named in it: the file is still read, but nothing ties it to
                     # the sidecar's checkpoint, so a server reading it records no source (review rounds 13 and 14).
@@ -157,8 +175,8 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         if outtype in QUANTIZED:
             bf16 = base()
             have = verified_source(bf16)
-            if not have or {k: have.get(k) for k in ("repo", "revision", "outtype", "converter")} != \
-                    dict(want, outtype=OUTTYPE):
+            if not have or not same_conversion(have, dict(want, outtype=OUTTYPE),
+                                               ("repo", "revision", "outtype", "converter")):
                 # A BF16 file whose sidecar does not name it, or names another checkpoint, is not one the 4-bit file
                 # can name as its source (issue #826 review round 1).
                 raise RuntimeError(f"{bf16} is not a verified BF16 conversion of {repo}@{revision[:19]}; remove it "
