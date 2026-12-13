@@ -164,6 +164,8 @@ def test_the_cards_are_read_from_nvidia_smi(monkeypatch):
     ({"git": "u", "commit": "a" * 40, "build": "vllm"}, "`package` names the distribution"),
     ({"git": "u", "commit": "a" * 40, "package": "x"}, "`package` names the distribution"),
     ({"git": "u", "commit": "a" * 40, "build": "python", "package": "a/b"}, "not a distribution name"),
+    ({"git": "u", "commit": "a" * 40, "python": ">=3.11"}, "a git source with no package build has none"),
+    ({"git": "u", "commit": "a" * 40, "build": "python", "package": "p", "python": "3.11"}, "as >=X.Y"),
 ])
 def test_an_engine_that_is_not_pinned_is_refused(tmp_path, spec, message):
     write_manifest(tmp_path, {"eng": spec})
@@ -406,10 +408,12 @@ class FakeVenv(Recorder):
     package replaces with a registry copy.
     """
 
-    def __init__(self, python, torch=None, source=None, replaces=None, moves_torch=None, adds=None):
+    def __init__(self, python, torch=None, source=None, replaces=None, moves_torch=None, adds=None,
+                 version="3.12"):
         super().__init__()
         self.python, self.torch, self.moves_torch = python, torch or {}, moves_torch or {}
         self.adds = adds or {}
+        self.version = version
         self.sources = {} if source is None else {Path(source).name: source}
         self.replaces = replaces or {}
         self.envs = []
@@ -430,6 +434,8 @@ class FakeVenv(Recorder):
                 self.torch.update(self.moves_torch.get(Path(checkout).name, {}))
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[0] == self.python:
+            if "version_info" in argv[2]:
+                return subprocess.CompletedProcess(argv, 0, f"{self.version}\n", "")
             if "direct_url.json" in argv[2]:
                 source = self.sources.get(argv[3])
                 if source is None:
@@ -599,14 +605,24 @@ def test_a_vllm_build_whose_extension_is_gone_is_built_again(tmp_path):
 
 @pytest.mark.parametrize("archs", ["gfx1100", None])
 def test_vllm_is_not_built_where_there_is_no_cuda_card(tmp_path, archs):
-    src, commit = package_source(tmp_path)
+    v_src, v_commit = package_source(tmp_path, name="v-src")
+    p_src, p_commit = package_source(tmp_path, name="p-src")
     vdir = tmp_path / "vendor"
-    write_manifest(vdir, {"vllm": {"git": str(src), "commit": commit, "build": "vllm", "package": "vllm"}})
+    write_manifest(vdir, {"pkg": {"git": str(p_src), "commit": p_commit, "build": "python", "package": "pkg"},
+                          "vllm": {"git": str(v_src), "commit": v_commit, "build": "vllm", "package": "vllm"}})
     py = str(tmp_path / "venv" / "bin" / "python")
+    # named: the call stops before anything in the venv is changed
     rec = FakeVenv(py, dict(TORCH_HERE))
     with pytest.raises(RuntimeError, match="compiles for CUDA cards"):
-        vendor.setup(vdir, run=rec, archs=archs, echo=lambda s: None, python=py)
+        vendor.setup(vdir, ["vllm"], run=rec, archs=archs, echo=lambda s: None, python=py)
     assert not any(c[0] == "uv" for c in rec.calls)
+    # every engine asked for: the others are built and vLLM is named as left out
+    said = []
+    rec = FakeVenv(py, dict(TORCH_HERE))
+    assert vendor.setup(vdir, run=rec, archs=archs, echo=said.append, python=py) == {
+        "pkg": "built", "vllm": "skipped"}
+    assert any("vllm: skipped" in line for line in said)
+    assert not any(str(vdir / "vllm") in c for c in rec.calls if c[0] == "uv")
 
 
 def test_an_install_after_vllm_that_moves_torch_takes_vllms_stamp_away(tmp_path):
@@ -680,3 +696,22 @@ def test_the_companions_vllm_brings_in_are_what_its_stamp_names(tmp_path):
     moved = FakeVenv(py, dict(TORCH_HERE), source=str(vdir / "vllm"), adds={"torch": "2.16.0"})
     with pytest.raises(RuntimeError, match="moved torch"):
         vendor.setup(vdir, run=moved, archs="86", echo=lambda s: None, python=py, force=True)
+
+
+def test_a_checkout_that_needs_a_newer_python_leaves_the_venvs_copy(tmp_path):
+    new_src, new_commit = package_source(tmp_path, name="new-src")
+    any_src, any_commit = package_source(tmp_path, name="any-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"new": {"git": str(new_src), "commit": new_commit, "build": "python", "package": "new",
+                                  "python": ">=3.11"},
+                          "any": {"git": str(any_src), "commit": any_commit, "build": "python", "package": "any"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    said = []
+    rec = FakeVenv(py, version="3.10")
+    assert vendor.setup(vdir, ["new", "any"], run=rec, archs=None, echo=said.append, python=py) == {
+        "new": "skipped", "any": "built"}
+    assert any("requires Python >=3.11" in line for line in said)
+    assert not any(str(vdir / "new") in c for c in rec.calls if c[0] == "uv")
+    assert vendor.read_stamp(vdir / "new") is None
+    assert vendor.setup(vdir, ["new"], run=FakeVenv(py, version="3.11"), archs=None, echo=lambda s: None,
+                        python=py) == {"new": "built"}

@@ -55,6 +55,8 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 # One requirement pinned to one version: a range or a bare name would let the engine move under the record.
 EXACT_PIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.+!-]+")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The Python a package build's checkout requires of the venv it is installed into, as its pyproject names it
+MIN_PYTHON = re.compile(r">=(\d+)\.(\d+)")
 # The llama.cpp programs ablator runs: the server answers the harnesses, the bench measures a placement, and the
 # GGUF export quantizes with llama-quantize and rechecks each level with llama-cli (export.py), and the plugin fits
 # the placement to the host's card with llama-fit-params (plugin/ablator_plugin/llama_cpp/fit.py).
@@ -115,8 +117,12 @@ def read_manifest(path: Path) -> dict[str, Engine]:
             if engine.commit is None or not FULL_COMMIT.fullmatch(engine.commit):
                 raise ValueError(f"{where}: a git source is pinned by its full 40-character commit, got "
                                  f"{engine.commit!r}; a branch, a tag or a short hash can come to name another tree")
-            if engine.python is not None:
-                raise ValueError(f"{where}: `python` names the venv of a pip engine, not of a git source")
+            if engine.python is not None and engine.build not in PACKAGE_BUILDS:
+                raise ValueError(f"{where}: `python` names the venv of a pip engine, or the Python a package "
+                                 "build requires; a git source with no package build has none")
+            if engine.python is not None and not MIN_PYTHON.fullmatch(engine.python):
+                raise ValueError(f"{where}: a package build names the Python it requires as >=X.Y, got "
+                                 f"{engine.python!r}")
         else:
             if engine.commit is not None:
                 raise ValueError(f"{where}: `commit` pins a git source; a pip engine is pinned in `pip`")
@@ -212,6 +218,17 @@ def venv_python(python: str | None = None) -> str:
     the link would read two venvs as one.
     """
     return python or str(Path(sys.prefix) / "bin" / "python")
+
+
+def python_version(python: str, run: Callable = subprocess.run) -> tuple[int, int] | None:
+    """The (major, minor) of the interpreter ``python``, or None when it cannot be asked."""
+    try:
+        res = run([python, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"], capture_output=True,
+                  text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.fullmatch(r"(\d+)\.(\d+)", res.stdout.strip()) if res.returncode == 0 else None
+    return (int(found.group(1)), int(found.group(2))) if found else None
 
 
 def torch_versions(python: str, run: Callable = subprocess.run) -> dict[str, str | None]:
@@ -486,7 +503,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
     """Bring the engines named (all of the manifest's when none are) to their pins and build them.
 
     Returns each engine's outcome: ``up to date``, ``built``, ``fetched`` (a source the manifest names no build
-    for) or, on a dry run, ``would build``.
+    for), ``skipped`` (a package build this venv's Python or this host's cards cannot take) or, on a dry run,
+    ``would build``.
 
     A pip engine is installed in a venv of its own under ``vendor/<name>/.venv`` and is run from there as a
     server; it is not the copy ablator's in-process backend imports, which stays the one in ablator's own venv.
@@ -511,6 +529,21 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         engine = engines[name]
         dest = vendor_dir / name
         py = venv_python(python) if engine.build in PACKAGE_BUILDS else None
+        # A checkout that requires a newer Python than the venv's cannot be installed into it. It is left out, and
+        # the copy the venv already holds stays (transformers 5.x and vLLM require 3.11, ablator runs on 3.10).
+        if py is not None and engine.python is not None:
+            need = tuple(int(x) for x in MIN_PYTHON.fullmatch(engine.python).groups())
+            have = python_version(py, run)
+            if have is None or have < need:
+                echo(f"{name}: skipped: the checkout requires Python {engine.python}, and {py} is "
+                     f"{'.'.join(map(str, have)) if have else 'not answering'}; the copy the venv holds stays")
+                outcome[name] = "skipped"
+                continue
+        if engine.build == "vllm" and (not archs or archs.startswith("gfx")) and names is None:
+            # every engine was asked for: a host with no CUDA card gets the others, and vLLM is named as left out
+            echo(f"{name}: skipped: the vLLM build compiles for CUDA cards, and the cards here are {_gpu_name(archs)}")
+            outcome[name] = "skipped"
+            continue
         torch = torch_versions(py, run) if engine.build == "vllm" else None
         key = build_key(engine, archs, py, torch)
         # A source changed by hand is not the pinned engine, and a checkout over it would throw the change away:

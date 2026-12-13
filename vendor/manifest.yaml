@@ -7,7 +7,9 @@
 # installed into the venv ablator runs in (`build: python` / `build: vllm`, issue #817). They are set up in this
 # order: transformers comes first, so lm-eval and vLLM find the pinned checkout already there. transformers is held
 # at 5.24.1 because vLLM 0.35.0 requires transformers >= 5.16.1, < 5.26.0 (its requirements/common.txt), and
-# uv.lock resolves 5.24.1. vLLM is compiled from the checkout against the torch the venv holds.
+# uv.lock resolves 5.24.1. vLLM is compiled from the checkout against the torch the venv holds. `python` is the
+# Python a checkout requires (its pyproject): a venv on an older one keeps the copy it holds, since ablator itself
+# runs on 3.10.
 engines:
   llama.cpp:
     git: https://github.com/ggml-org/llama.cpp
@@ -21,6 +23,7 @@ engines:
     commit: e68083bdf4035ba6d75976a3b7ce15c98a61f278  # v5.24.1
     build: python
     package: transformers
+    python: ">=3.11"
   lm-evaluation-harness:
     git: https://github.com/EleutherAI/lm-evaluation-harness
     commit: ddd67220430a2470529f25fd5c05a576ca1057a0  # v0.4.13
@@ -31,3 +34,4 @@ engines:
     commit: 4cc0dd4cb95e7cbe783e2532778520cfda95b914  # v0.35.0
     build: vllm
     package: vllm
+    python: ">=3.11"
