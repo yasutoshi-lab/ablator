@@ -733,15 +733,26 @@ def supported_context(model: str | Path, revision: str | None = None) -> tuple[i
     path, resolved_from = cache_dir(model, revision)
     if path is None:
         return None, f"no context named ({resolved_from})"
+    from .edit.weights import config_blocks
+
     config = json_loads(path / "config.json") or {}
-    for key in ("n_positions", "max_position_embeddings"):
-        value = config.get(key)
-        if isinstance(value, int) and value > 0:
-            return value, f"the config key {key}, read through {resolved_from}"
     tokenizer = json_loads(path / "tokenizer_config.json") or {}
-    value = tokenizer.get("model_max_length")
-    if isinstance(value, int) and value > 0:
-        return value, f"tokenizer_config model_max_length, read through {resolved_from}"
+    named = tokenizer.get("model_max_length")
+    named = named if isinstance(named, int) and not isinstance(named, bool) and named > 0 else None
+    # A wrapper config puts the language model's window on its text block, so every block the config can put it on is
+    # read, the top level first as `head_counts` reads it; the tokenizer's length is a tokenizer setting and is read
+    # only when no block names a window (issue #854).
+    for where, block in config_blocks(config):
+        if not isinstance(block, dict):
+            continue
+        for key in ("n_positions", "max_position_embeddings"):
+            value = block.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                apart = (f"; tokenizer_config model_max_length names {named}, which is not the window"
+                         if named is not None and named != value else "")
+                return value, f"the key {key} on {where}, read through {resolved_from}{apart}"
+    if named is not None:
+        return named, f"tokenizer_config model_max_length, read through {resolved_from}"
     return None, f"no context named ({resolved_from})"
 
 
