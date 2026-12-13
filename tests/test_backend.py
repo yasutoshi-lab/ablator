@@ -1467,3 +1467,21 @@ def test_a_vendored_vllm_whose_build_no_longer_fits_is_not_used(monkeypatch, tmp
 def test_a_vendored_vllm_whose_build_fits_is_used(monkeypatch, tmp_path):
     _editable_vllm(monkeypatch, tmp_path, None)
     assert backend.vllm_unusable() is None
+
+
+def test_a_vendored_vllm_whose_stamp_was_taken_back_is_not_used(monkeypatch, tmp_path):
+    # `ablator vendor` takes a stamp back when a later install moved torch, and the editable install stays
+    from ablator import vendor
+    src, seen = _editable_vllm(monkeypatch, tmp_path, "it has no stamp of a finished build (run `ablator vendor`)")
+    (src / vendor.STAMP_NAME).unlink()
+    (src.parent / vendor.MANIFEST_NAME).write_text(
+        json.dumps({"engines": {"vllm": {"git": "u", "commit": "a" * 40, "build": "vllm", "package": "vllm"}}}))
+    assert "no stamp" in backend.vllm_unusable()
+    assert seen == [(src.parent, "vllm")]
+
+
+def test_an_editable_vllm_ablator_did_not_build_is_used(monkeypatch, tmp_path):
+    from ablator import vendor
+    src, seen = _editable_vllm(monkeypatch, tmp_path, "never asked")
+    (src / vendor.STAMP_NAME).unlink()
+    assert backend.vllm_unusable() is None and seen == []

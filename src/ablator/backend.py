@@ -95,8 +95,16 @@ def vllm_unusable() -> str | None:
         return "vllm is not importable in this environment"
     from ablator import vendor
     source = vllm_checkout()
-    if source is None or not (source / vendor.STAMP_NAME).exists():
-        return None  # a wheel, or a checkout ablator did not build: nothing here says what it was built for
+    if source is None:
+        return None  # a wheel: nothing here says what it was built for
+    # A checkout under a vendor manifest that names it is one `ablator vendor` builds, stamped or not: a stamp it
+    # took back (torch moved by a later install) leaves the editable install in place, and that build does not fit.
+    try:
+        named = source.name in vendor.read_manifest(source.parent / vendor.MANIFEST_NAME)
+    except (OSError, ValueError):
+        named = False
+    if not named and not (source / vendor.STAMP_NAME).exists():
+        return None  # a checkout ablator did not build
     why = vendor.check(source.parent, source.name)
     return None if why is None else f"the vLLM compiled in {source} does not fit this environment: {why}"
 
