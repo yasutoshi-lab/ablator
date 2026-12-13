@@ -956,6 +956,12 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The harness asks the server for the served model, so a side that served another name than the
             # model it names cannot be read as that model (PR #556 review round 19).
             read_as[runner] = "a side asked the server for another model than the one it names"
+        elif any(isinstance((records[side] or {}).get("settings"), dict) and "model" in records[side]["settings"]
+                 and records[side]["settings"]["model"] != (details.get("server") or {}).get("model_id")
+                 for side, details in (("base", b_details), ("edited", e_details))):
+            # The model name is left out of the settings the sides share, as it differs by design; it is the one the
+            # harness wrote it asked, so it has to be the server's model the side names (issue #839).
+            read_as[runner] = "a side's harness asked for another model than the server's it names"
         elif sample_identity(b_details) != sample_identity(e_details) or (
                 sample_identity(b_details) and sample_identity(b_details).get("seed") is None):
             # evalscope's record carries no job settings, so a share read on one side and all of the benchmark, or
