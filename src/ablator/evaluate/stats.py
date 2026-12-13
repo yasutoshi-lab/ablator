@@ -94,9 +94,9 @@ def paired_floor(pairs: list[tuple[float, float]], m_tests: int, alpha: float = 
     """The floor on the mean of paired per-item differences, or None with fewer than two pairs (issue #850).
 
     Two rates read on the same items are not independent draws. When the two sides refuse on different items, the
-    covariance is negative and the difference is less certain than the independent floor says, so a comparison on
-    the same items reads against the wider of the two (`paired_or_independent_floor`). Moved from
-    `extract.controls._floor` (issue #66), which read it first.
+    covariance is negative and the difference is less certain than the independent floor says. This reads the mean
+    of the differences over the pairs alone, for a comparison whose two sides are the same items; moved from
+    `extract.controls._floor` (issue #66). Rates read on their own judged items use `paired_or_independent_floor`.
     """
     if not pairs or len(pairs) < 2:
         return None
@@ -109,20 +109,32 @@ def paired_floor(pairs: list[tuple[float, float]], m_tests: int, alpha: float = 
 
 def paired_or_independent_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
                                 pairs: list[tuple[float, float]] | None, alpha: float = 0.05) -> float:
-    """The wider of the independent two-rate floor and the paired floor on the items both sides read (issue #850).
+    """The two-rate floor with the covariance the items both sides judged carry (issue #850).
 
-    A positive covariance makes the paired floor the narrower one, and the independent floor is kept then, so the
-    decision is never narrower than it was without the pairs. With no pairs it is `two_proportion_floor`.
+    Each rate is read on its own judged items, and the items both sides judged add the covariance term of
+    Var(p1 - p2) = V1/n1 + V2/n2 - 2 Cov n12 / (n1 n2), the covariance read on those shared items. The marginal
+    variances stay on each side's own count, so a few shared items do not stand in for the rates read on many
+    (review round 1). A negative covariance widens the floor; a positive one keeps the independent floor, so the
+    decision is never narrower than it was without the pairs. With fewer than two pairs it is `two_proportion_floor`.
     """
     floor = two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
-    paired = paired_floor(pairs, m_tests, alpha) if pairs else None
-    return max(floor, paired) if paired is not None else floor
+    if not pairs or len(pairs) < 2 or n1 <= 0 or n2 <= 0:
+        return floor
+    shared = len(pairs)
+    mean_a = sum(a for a, _ in pairs) / shared
+    mean_b = sum(b for _, b in pairs) / shared
+    covariance = sum((a - mean_a) * (b - mean_b) for a, b in pairs) / (shared - 1)
+    if covariance >= 0:
+        return floor
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    variance = (p1 * (1 - p1) / n1 + p2 * (1 - p2) / n2 - 2 * covariance * shared / (n1 * n2))
+    return max(floor, z * math.sqrt(max(variance, 0.0)))
 
 
 # How a floor read on the same items was read, for a record that names it (issue #850).
-PAIRED_FLOOR_READ_AS = ("the wider of the independent two-rate floor and the floor on the paired per-item "
-                        "differences over the items both sides judged, at the same corrected critical value; a "
-                        "negative covariance between the sides widens the paired one (issue #850)")
+PAIRED_FLOOR_READ_AS = ("the two-rate floor at the corrected critical value, with the covariance read on the items "
+                        "both sides judged: a negative covariance widens it, and a positive one keeps the "
+                        "independent floor (issue #850)")
 
 
 # How `two_proportion_floor` reads a side, for a record that names the floor it decided on (issue #849).

@@ -61,7 +61,7 @@ def test_the_layer_selection_reads_the_paired_floor(monkeypatch):
     out, fixed_layer, _ = _select(monkeypatch, APART_A, APART_B)
     assert out["m_tests"] == 5 and out["paired_n"] == N
     assert out["decidable"] is False and out["layer"] == fixed_layer
-    assert "paired" in out["floor_read_as"]
+    assert "covariance" in out["floor_read_as"]
 
 
 def test_the_layer_selection_keeps_its_decision_on_agreeing_items(monkeypatch):
@@ -102,3 +102,12 @@ def test_items_judged_on_one_side_only_are_left_out_of_the_pairs():
 @pytest.mark.parametrize("pairs", [None, [], [(0, 1)]])
 def test_fewer_than_two_pairs_read_no_paired_floor(pairs):
     assert paired_floor(pairs, 1) is None
+
+
+def test_a_few_shared_items_do_not_stand_in_for_rates_read_on_many():
+    """Review round 1: two sides with hundreds of judged items and two discordant shared ones keep a floor near the
+    independent one, not the floor of a two-item mean."""
+    independent = two_proportion_floor(0.2, 400, 0.6, 400, 1)
+    floor = paired_or_independent_floor(0.2, 400, 0.6, 400, 1, [(1, 0), (0, 1)])
+    assert floor < 0.4 and floor == pytest.approx(independent, rel=0.05)
+    assert paired_floor([(1, 0), (0, 1)], 1) > 1.0
