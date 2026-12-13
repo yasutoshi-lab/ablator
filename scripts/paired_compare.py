@@ -56,6 +56,7 @@ from ablator.evaluate.capability import (
     item_log,
     per_item_scores,
     read_format,
+    same_sample,
     resolve_run_dir,
     run_identity,
     subproblem_pairs,
@@ -147,7 +148,10 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   # The parameters the run handed the dataset are part of the identity the record names
                   # (issue #578).
                   "dataset_params": identity.get("dataset_params"),
-                  "decoding": identity.get("decoding")}
+                  "decoding": identity.get("decoding"),
+                  # A share of the benchmark and the subset it drew, so a repeat over the same subset is read as
+                  # this run's noise and one over another is not (issue #831).
+                  "sample": identity.get("sample")}
     return {key: value for key, value in conditions.items() if value is not None}
 
 
@@ -480,6 +484,7 @@ def main() -> None:
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
                 row[task]["_format"] = read_format(read_from, task, no_timestamp)
+                row[task]["_sample"] = run_identity(read_from, task, no_timestamp, [task]).get("sample")
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 # The base row is not paired against itself, but its own second-level reading is still the input
@@ -507,6 +512,17 @@ def main() -> None:
             # formats are not one item read twice (PR #561 review round 2).
             # A side whose snapshot names no format could have read any of them, so it is not paired either
             # (PR #561 review round 3).
+            # A share of a benchmark is a reading of the items it drew, so the two sides are paired only when they
+            # read the same share of the same items: a subset against all of the benchmark, or against another
+            # subset, is a changed condition and not the edit (issue #831).
+            arm_sample = run_identity(read_from, task, no_timestamp, [task]).get("sample")
+            if not same_sample(base_cell.get("_sample"), arm_sample):
+                row[task] = {"error": f"the base read {task} as {base_cell.get('_sample') or 'all of it'} and this "
+                                      f"arm as {arm_sample or 'all of it'}, so the two did not read the same items "
+                                      "(issue #831)"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
+                continue
             arm_format = read_format(read_from, task, no_timestamp)
             if task == "mmmu_pro" and (arm_format is None or base_cell.get("_format") is None):
                 row[task] = {"error": f"a side wrote no snapshot naming the {task} format it read (base "
@@ -623,6 +639,7 @@ def main() -> None:
             if isinstance(cell, dict):
                 cell.pop("_items", None)
                 cell.pop("_format", None)
+                cell.pop("_sample", None)
                 cell.pop("_names", None)
         r.pop("_dir", None)
         r.pop("_names", None)

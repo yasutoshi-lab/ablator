@@ -211,6 +211,40 @@ evalscope の runner で `--no-timestamp` を付けると、`agentic` と `paire
 harbor の runner では、この flag は出力先を決めません。
 関連:（[#119](https://github.com/yasutoshi-lab/ablator/issues/119)）
 
+#### ベンチマークの一部だけを回す
+
+`--sample-fraction` で、ベンチマークの全問ではなく一部の割合だけを回せます。
+動きの確認や、全問を回したときの時間の見積もりに使います。
+指定のしかたは 2 通りあり、組み合わせることもできます。
+
+- `--sample-fraction 0.1`：その呼び出しで回すすべてのベンチマークを、それぞれ 1 割回します（全体指定）。
+- `--sample-fraction scicode=0.2`：名前を挙げたベンチマークだけを 2 割回し、ほかは全問回します（個別指定）。
+- `--sample-fraction 0.1,scicode=0.2`：scicode は 2 割、ほかは 1 割回します。
+
+```bash
+# Terminal-Bench 2.1 の 1 割の task を回す
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
+    --tasks terminal_bench --agent terminus-2 --environment docker --endpoint http://127.0.0.1:8000/v1 \
+    --trials-per-task 5 --seed 0 --sample-fraction 0.1
+```
+
+どの問題を回すかは、`--seed` で決まる無作為抽出です。
+そのため、`--seed` の指定が必須です。
+元モデル側と編集後の側で同じ `--seed` を指定すると、どちらも同じ問題を回します。
+
+- Terminal-Bench：ablator が dataset の task の一覧を取り、件数に割合を掛けて小数点以下を切り捨てた数（最低 1 件）を選んで、harbor に task の名前で渡します。
+- evalscope：evalscope 自身が問題を seed で並べ替え、割合の分だけ回します（`--limit`）。evalscope は 1 回の呼び出しに 1 つの割合しか持てないので、割合の違うベンチマークは `--tasks` で呼び出しを分けます。
+
+記録には次のものが残ります。
+
+- 割合、seed、選んだ task（Terminal-Bench のみ）
+- かかった時間
+- 全問を回した場合の時間の見積もり（かかった時間を割合で割った値）
+
+一部だけを回した結果は、その部分についての値です。
+全問を回した結果とは、別の条件として扱います。
+関連:（[#831](https://github.com/yasutoshi-lab/ablator/issues/831)）
+
 ### 編集の中身を調べる
 
 ```bash

@@ -8168,8 +8168,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         parse_gen_kwargs,
     )
     from .evaluate.capability import (
+        AA_LCR,
         MMMU_PRO,
+        TERMINAL_BENCH,
         evalscope_generation_config,
+        parse_sample_fraction,
         run_agentic,
         takes_image_input,
     )
@@ -8409,7 +8412,18 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                         f"{args.model} names no vision tower in its config, so it cannot read the images every "
                         "mmmu_pro question comes with; the benchmark is left out for this model (issue #559)."
                     )
-        result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks,
+        # The share of each benchmark the run reads, named for every benchmark at once or for one (issue #831)
+        if args.sample_fraction and args.runner not in ("evalscope", "harbor"):
+            raise RuntimeError(f"Runner '{args.runner}' has no way to read a share of its benchmark, so "
+                               "--sample-fraction is refused instead of running all of it (issue #831)")
+        submitted = tasks or ([TERMINAL_BENCH["benchmark"]] if args.runner == "harbor"
+                              else [AA_LCR["benchmark"]] if args.runner == "evalscope" else [])
+        try:
+            shares = parse_sample_fraction(args.sample_fraction, submitted)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
+        record["sample_fraction"] = args.sample_fraction
+        result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=shlex.split(args.harness_args or ""), model_name=served, judge=judge,
                              sandbox=sandbox, dataset_args=dataset_args, seed=args.seed, gen_kwargs=gen_kwargs,
                              eval_batch_size=args.eval_batch_size, max_context=max_context,
@@ -8441,7 +8455,15 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                               layout_flag_applied=result.get("layout_flag_applied"),
                               run_dir_resolved_from=result.get("run_dir_resolved_from"),
                               runs_in_the_dir_not_read=result.get("runs_in_the_dir_not_read"),
+                              # the share read, what it drew, and the full benchmark's time as an estimate (#831)
+                              sample=result.get("sample"), elapsed_seconds=result.get("elapsed_seconds"),
                               out=str(agentic_dir))
+    sample = result.get("sample")
+    if sample:
+        estimate = sample.get("full_seconds_estimate")
+        print(f"sample: {sample['fractions']} of the benchmark, drawn with seed {sample['seed']}; the rate reads the "
+              f"subset, not the benchmark. Took {result.get('elapsed_seconds')} s"
+              + (f"; all of it would take about {estimate / 3600:.1f} h (an estimate)" if estimate else ""))
     print(f"agentic: {args.runner} against {args.endpoint} "
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")
     print(f"server: {server['model_id']} {' '.join(server['args'])} (recorded, not started by ablator)")
@@ -10280,6 +10302,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "twice (issue #91)")
     p.add_argument("--n-concurrent", type=int, default=None,
                    help="how many trials run at once, as the harness names it (issue #91)")
+    p.add_argument("--sample-fraction", default=None,
+                   help="read a share of each benchmark instead of all of it: `0.1` for every benchmark the call "
+                        "submits, `scicode=0.2` for one, or both (`0.1,scicode=0.2`). The items are drawn with --seed, "
+                        "which the call has to name, so the other side reads the same subset. The rate is a reading "
+                        "of the subset and is not compared with a run over all of the benchmark; the record names "
+                        "the share, what was drawn and the time the full benchmark would take, as an estimate "
+                        "(issue #831)")
     p.add_argument("--agent-kwarg", action="append", default=[],
                    help="a setting the agent runs under, as key=value (repeatable). The harness reads these as the "
                         "agent's own settings, so they are recorded as the run read under them (issue #91)")

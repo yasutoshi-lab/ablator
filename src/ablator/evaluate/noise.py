@@ -37,7 +37,7 @@ from typing import Any
 
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import sample_sd, two_proportion_floor
-from .capability import AGENT_BENCHMARKS, HARNESS_ITEM_KEY
+from .capability import AGENT_BENCHMARKS, HARNESS_ITEM_KEY, same_sample
 
 # The same scope is named two ways across the repo: the judging rule calls it `answer_segment`, and
 # `scripts/paired_compare.py` names its rows `segment`. A noise record is read per harness, so the lookup takes
@@ -55,7 +55,9 @@ SCOPE_NAMES = {"segment": "answer_segment", "whole": "whole_text"}
 # under the same ids (PR #561 review round 6).
 CONDITION_FIELDS = ("model", "model_backend", "model_loading", "set", "tasks", "seed", "generation_budget",
                     "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
-                    "environment", "n_attempts", "dataset", "dataset_ref", "dataset_format", "dataset_params")
+                    "environment", "n_attempts", "dataset", "dataset_ref", "dataset_format", "dataset_params",
+                    # a share of the benchmark and the subset it drew (issue #831)
+                    "sample")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
 # its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.
@@ -212,6 +214,9 @@ def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str
             parts.append(f"{field} is named by the run but not by the record")
         elif running is None:
             parts.append(f"{field} is named by the record but not by the run, so the identity is not established")
+        elif field == "sample" and not same_sample(recorded, running):
+            # a shuffled share with no seed names no subset, so it matches nothing, not even itself (issue #831)
+            parts.append(f"{field} ({recorded} against {running}) does not name one subset")
         elif recorded != running:
             parts.append(f"{field} ({recorded} against {running})")
     return parts
