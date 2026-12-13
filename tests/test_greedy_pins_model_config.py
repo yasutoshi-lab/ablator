@@ -53,7 +53,7 @@ def test_the_pinned_values_are_named():
     assert greedy_config(model)[1] == {}
     model.generation_config.repetition_penalty = 1.3
     config, pinned = greedy_config(model)
-    assert pinned == {"repetition_penalty": 1.3} and config.repetition_penalty == 1.0
+    assert pinned == {"repetition_penalty": 1.3} and config.repetition_penalty == 1.3
 
 
 def test_the_record_names_the_pinned_values(monkeypatch):
@@ -64,3 +64,20 @@ def test_the_record_names_the_pinned_values(monkeypatch):
     pinned = Generation(responses=[], max_new_tokens=2, device="cpu", pad_token_id=0, batch_size=1,
                         pinned={"repetition_penalty": 1.3})
     assert pinned.record()["model_values_this_call_overrode"] == {"repetition_penalty": 1.3}
+
+
+def test_beams_forced_tokens_and_a_sequence_bias_are_pinned_and_written_as_json(monkeypatch):
+    """Review round 1: the decoding mode and the remaining processors are pinned too, and the record serializes."""
+    import json
+
+    model = _model()
+    plain = _greedy(model, monkeypatch)
+    model.generation_config.num_beams = 3
+    model.generation_config.forced_eos_token_id = 7
+    model.generation_config.sequence_bias = {(5, 4): -10.0}
+    assert _greedy(model, monkeypatch) == plain
+    # put back after the call
+    assert model.generation_config.num_beams == 3 and model.generation_config.forced_eos_token_id == 7
+    pinned = greedy_config(model)[1]
+    assert pinned == {"num_beams": 3, "forced_eos_token_id": 7, "sequence_bias": [[[5, 4], -10.0]]}
+    json.dumps(pinned)
