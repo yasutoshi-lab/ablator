@@ -19,6 +19,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from ..args import port, positive
 from . import build as build_mod
 
 GIB = 1 << 30
@@ -56,11 +57,8 @@ def engine_env(base: dict | None = None) -> dict:
     return {**(os.environ if base is None else base), "STRATA_Q36_LOW_RAM": "1"}
 
 
-def _positive(text: str) -> int:
-    value = int(text)
-    if value < 1:
-        raise argparse.ArgumentTypeError("must be at least 1")
-    return value
+# Shared with the llama.cpp plugin (issue #861).
+_positive = positive
 
 
 def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
@@ -105,11 +103,7 @@ def _slots(text: str) -> int:
     return value
 
 
-def _port(text: str) -> int:
-    value = int(text)
-    if not 1 <= value <= 65535:
-        raise argparse.ArgumentTypeError("must be a port from 1 to 65535")
-    return value
+_port = port
 
 
 def build_parser() -> argparse.ArgumentParser:

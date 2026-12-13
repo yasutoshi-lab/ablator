@@ -867,3 +867,23 @@ def test_a_parent_step_after_a_symlinked_directory_is_read_by_the_filesystem(tmp
     (tmp_path / "link").symlink_to(tmp_path / "real" / "inner")
     named = serve_mod.absolute(tmp_path / "link" / ".." / "m.gguf")
     assert named == (tmp_path / "real" / "m.gguf").resolve() and named.is_file()
+
+
+@pytest.mark.parametrize("flags", [["--ctx", "0"], ["--ctx", "-1"], ["--slots", "0"], ["--port", "0"],
+                                   ["--port", "70000"], ["--port", "-1"]])
+def test_a_value_out_of_range_is_refused_by_the_parser(flags):
+    """Issue #861: the flag is named in the parser, not left to a fit for a context 0 or a bind that overflows."""
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    args = ["serve", "--gguf", "m.gguf", "--ctx", "8", *flags]
+    with pytest.raises(SystemExit):
+        cli_mod.build_parser().parse_args(args)
+
+
+@pytest.mark.parametrize("flags, field, value", [(["--port", "1"], "port", 1), (["--port", "65535"], "port", 65535),
+                                                 (["--ctx", "1"], "ctx", 1), (["--slots", "32"], "slots", 32)])
+def test_the_bounds_are_read(flags, field, value):
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    args = cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--ctx", "8", *flags])
+    assert getattr(args, field) == value
