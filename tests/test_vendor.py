@@ -914,3 +914,18 @@ def test_the_record_names_the_llama_cpp_checkout_it_converted_through(tmp_path, 
     record = export_mod.recheck_record(None, tmp_path / "out", ["p"], ["p"], other, ["Q8_0"],
                                        reference={"arm": "a", "refusal_rate": 0.0, "n": 1}, m_tests=1)
     assert record["llama_cpp"]["path"] == str(other.resolve())
+
+
+def test_the_vendor_command_shown_quotes_a_root_with_a_space(tmp_path, monkeypatch):
+    """Review round 2: the command the error shows is one the shell reads as written."""
+    import shlex
+
+    from ablator import export as export_mod
+
+    root = tmp_path / "a root"
+    root_at(monkeypatch, root)
+    (root / "vendor" / "llama.cpp").mkdir(parents=True)
+    with pytest.raises(RuntimeError) as err:
+        export_mod.resolve_llama_cpp(None)
+    command = str(err.value).split("`")[1]
+    assert shlex.split(command) == ["ablator", "vendor", "--vendor-dir", str(root / "vendor"), "--only", "llama.cpp"]

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -104,7 +105,7 @@ def resolve_llama_cpp(path: str | None = None) -> Path:
     if why is not None:
         # the vendor command reads its directory from the working directory, so the one here is named
         raise RuntimeError(f"{vendored_llama_cpp()} is not the pinned build: {why}. Build it with `ablator vendor "
-                           f"--vendor-dir {vendored_llama_cpp().parent} --only llama.cpp`, or name the checkout to "
+                           f"--vendor-dir {shlex.quote(str(vendored_llama_cpp().parent))} --only llama.cpp`, or name the checkout to "
                            "convert with --llama-cpp or ABULATOR_LLAMA_CPP")
     for candidate in (vendored_llama_cpp(), llama_cpp_root() / "llama.cpp"):
         if (candidate / "convert_hf_to_gguf.py").exists():
