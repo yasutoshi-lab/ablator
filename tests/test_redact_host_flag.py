@@ -31,3 +31,9 @@ def test_the_flag_string_keeps_a_following_flag_and_reads_past_a_delimiter():
     out, count = redact_data({"a": "serve --host 10.1.2.3; echo done", "b": "--host=10.1.2.3&&run"})
     assert "10.1.2.3" not in str(out) and count == 2
     assert out["a"] == f"serve --host {HOST_MARK}; echo done"
+
+
+def test_a_value_after_the_equals_sign_is_read_whatever_it_starts_with():
+    """Review round 2."""
+    out, count = redact_data({"a": "--host=-worker --port 1"})
+    assert out["a"] == f"--host={HOST_MARK} --port 1" and count == 1
