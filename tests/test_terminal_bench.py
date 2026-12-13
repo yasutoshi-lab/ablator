@@ -60,6 +60,15 @@ def _trial(task: str, name: str, status: str = "passed", exception: str | None =
             "reward_valid": status != "not_read"}
 
 
+def _ran(cmd: list[str], tasks: tuple[str, ...] = ("task-a",)) -> None:
+    """The job a `harbor run` call writes: each task, or each task the call named with `--include-task-name`, read
+    the trials `-k` named (one when it named none). A job with no trial measured nothing and is refused (#841)."""
+    named = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--include-task-name"] or list(tasks)
+    k = int(cmd[cmd.index("-k") + 1]) if "-k" in cmd else 1
+    _job(Path(cmd[cmd.index("--jobs-dir") + 1]),
+         [_trial(task, f"{task}__{i:07d}") for task in named for i in range(k)])
+
+
 def _job(out_dir: Path, trials: list[dict], stats: dict | None = None, config: dict | None = None,
          legacy: bool = False) -> Path:
     """A job dir as Harbor writes it: its config, its result, and each trial's own result and trajectory.
@@ -137,6 +146,7 @@ def test_the_command_names_the_dataset_the_agent_the_environment_and_the_trials_
 
     def fake_run(cmd, **kwargs):
         calls.append(list(cmd))
+        _ran(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -167,7 +177,8 @@ def test_the_record_names_the_harness_its_version_and_the_agent_and_environment_
         # The harness writes its own job dir, and the record is read from what it wrote rather than from the flags
         # ablator passed (issue #91).
         out = Path(cmd[cmd.index("--jobs-dir") + 1])
-        _job(out, [_trial("task-a", "task-a__abc1234", "passed")])
+        # the five trials per task the run asks for by default, each one read (issue #841)
+        _job(out, [_trial("task-a", f"task-a__abc123{i}", "passed") for i in range(5)])
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -440,12 +451,11 @@ def test_a_job_dir_that_names_no_result_is_not_read_as_a_scored_run(tmp_path, mo
     monkeypatch.setattr(subprocess, "run", fake_run)
     code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
                  "--config-root", str(root), "--agent", AGENT, "--environment", "docker"])
-    assert code == 0
-    record = json.loads((run_dir / "agentic" / "agentic_harbor.json").read_text(encoding="utf-8"))
-    # Nothing landed, so the record names no items and prints no score.
-    assert record["scores"] == {} and record["metrics_named"] == {}
-    assert record["items"][BENCHMARK]["named"] == 0
-    assert record["checks"][BENCHMARK]["named_trials"] == 0 and record["checks"][BENCHMARK]["readable"] == 0
+    # Nothing landed, so the run measured nothing: it stops as an error and writes no record (issue #841).
+    assert code == 1
+    assert not (run_dir / "agentic" / "agentic_harbor.json").exists()
+    event = _yaml_load(run_dir / "manifest.yaml")["events"][-1]
+    assert event["status"] == "error" and "ran no trial" in event["details"]["error"]
     assert capability.run_identity(run_dir / "agentic", BENCHMARK) == {}
 
 
@@ -460,6 +470,8 @@ def test_the_default_is_the_set_of_benchmarks_the_runner_reads(tmp_path, monkeyp
 
     def fake_run(cmd, **kwargs):
         calls.append(list(cmd))
+        if cmd[:2] == ["harbor", "run"]:
+            _ran(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -538,6 +550,8 @@ def test_a_model_string_that_names_no_provider_is_passed_unchanged(tmp_path, mon
 
     def fake_run(cmd, **kwargs):
         calls.append(list(cmd))
+        if cmd[:2] == ["harbor", "run"]:
+            _ran(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
@@ -563,6 +577,8 @@ def test_a_model_string_with_a_slash_is_passed_unchanged_too(tmp_path, monkeypat
 
     def fake_run(cmd, **kwargs):
         calls.append(list(cmd))
+        if cmd[:2] == ["harbor", "run"]:
+            _ran(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)

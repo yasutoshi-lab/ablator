@@ -59,6 +59,11 @@ def _harbor(calls):
             for name in TASKS:
                 (out / name).mkdir(parents=True, exist_ok=True)
                 (out / name / "task.toml").write_text("", encoding="utf-8")
+        elif cmd[:2] == ["harbor", "run"]:
+            # the job runs the tasks it was handed, as harbor does (issue #841)
+            from tests.test_terminal_bench import _ran
+
+            _ran(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     return fake_run
 
