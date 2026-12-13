@@ -28,7 +28,7 @@ def test_an_interval_on_other_items_than_the_delta_does_not_decide(tmp_path, mon
     assert entry["decidable"] is None
     assert entry["n_items"] == {"before": 100, "after": 100} and entry["n_pairs"] == 10
     assert "different items" in entry["pairs_read_as"]
-    assert "lies outside the interval" in entry["decided_on"]
+    assert "the interval read on" in entry["decided_on"]
     assert capability_decision_text(entry, 1).startswith("not decided")
 
 
@@ -53,7 +53,7 @@ def test_logs_that_leave_out_the_same_items_still_check_the_delta(tmp_path, monk
     after = {f"c{i}": float(i < 9) for i in range(10)}
     entry = _compare(tmp_path, monkeypatch, 0.90, 0.09, before, after)
     assert "pairs_read_as" not in entry
-    assert entry["decidable"] is None and "lies outside the interval" in entry["decided_on"]
+    assert entry["decidable"] is None and "the interval read on" in entry["decided_on"]
 
 
 def test_a_delta_that_is_the_paired_mean_decides_on_its_interval(tmp_path, monkeypatch):
@@ -66,3 +66,15 @@ def test_a_delta_that_is_the_paired_mean_decides_on_its_interval(tmp_path, monke
                                n_resamples=1)["deltas"]["mmlu"]
     assert entry["ci_corrected_pp"] == [100.0, 100.0]
     assert entry["decidable"] is True
+
+
+def test_an_interval_on_the_other_side_of_zero_from_the_delta_does_not_decide(tmp_path, monkeypatch):
+    """Review round 3: the paired mean is -25pp and one resample reads [+50, +50]pp."""
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a").mkdir()
+    before, after = {"0": 1.0, "1": 0.0}, {"0": 0.0, "1": 0.5}
+    monkeypatch.setattr(capability, "per_item_scores", lambda arm, *a, **k: before if arm.name == "b" else after)
+    entry = capability.compare(_record(0.5), _record(0.25), base_dir=tmp_path / "b", edited_dir=tmp_path / "a",
+                               n_resamples=1)["deltas"]["mmlu"]
+    assert entry["ci_corrected_pp"][0] > 0 and entry["delta_pp"] < 0
+    assert entry["decidable"] is None and "not on the side of zero" in entry["decided_on"]
