@@ -401,6 +401,9 @@ def _finished(engine: Engine, dest: Path, run: Callable, python: str | None = No
     missing = [str(p) for p in artifacts(engine, dest) if not p.exists()]
     if engine.pip is not None and not missing and not pip_installed(engine, dest, run):
         missing.append(f"{engine.pip} in {dest / '.venv'}")
+    if engine.build == "vllm" and not any((dest / "vllm").glob("_C*.so")):
+        # the extension the in-place build compiled; without it the install imports and fails at the first kernel
+        missing.append(str(dest / "vllm" / "_C.abi3.so"))
     if engine.build in PACKAGE_BUILDS:
         py = venv_python(python)
         source = installed_from(py, engine.package, run)
@@ -509,6 +512,10 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             echo(f"{name}: up to date ({_describe(engine, archs)})")
             outcome[name] = "up to date"
             continue
+        if engine.build == "vllm" and (not archs or archs.startswith("gfx")):
+            # the build compiles vLLM's CUDA kernels; it is refused before anything in the venv is changed
+            raise RuntimeError(f"vendor/{name}: the vLLM build compiles for CUDA cards, and the cards here are "
+                               f"{_gpu_name(archs)}")
         overrides = vendor_dir / f".{name}-overrides.txt" if engine.build == "vllm" else None
         plan = steps(engine, dest, archs, (named_jobs or VLLM_JOBS) if engine.build == "vllm" else jobs, py,
                      overrides)

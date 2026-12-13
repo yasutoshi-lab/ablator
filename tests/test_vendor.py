@@ -416,6 +416,9 @@ class FakeVenv(Recorder):
             if "-e" in argv:
                 checkout = argv[argv.index("-e") + 1]
                 self.sources[Path(checkout).name] = checkout
+                if "--no-build-isolation" in argv:  # vLLM's in-place build leaves its extension in the checkout
+                    (Path(checkout) / "vllm").mkdir(exist_ok=True)
+                    (Path(checkout) / "vllm" / "_C.abi3.so").write_text("")
                 for gone in self.replaces.get(Path(checkout).name, ()):
                     self.sources.pop(gone, None)
             return subprocess.CompletedProcess(argv, 0, "", "")
@@ -570,3 +573,25 @@ def test_a_checkout_path_with_a_literal_percent_escape_is_read_as_installed(tmp_
     write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "pkg"}})
     py = str(tmp_path / "venv" / "bin" / "python")
     assert vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py) == {"pkg": "built"}
+
+
+def test_a_vllm_build_whose_extension_is_gone_is_built_again(tmp_path):
+    vdir, py, _, _ = vendored_vllm(tmp_path)
+    (vdir / "vllm" / "vllm" / "_C.abi3.so").unlink()
+    assert "_C.abi3.so" in vendor.check(vdir, "vllm", run=FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm")),
+                                        python=py)
+    rec = FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm"))
+    assert vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py) == {"vllm": "built"}
+    assert (vdir / "vllm" / "vllm" / "_C.abi3.so").exists()
+
+
+@pytest.mark.parametrize("archs", ["gfx1100", None])
+def test_vllm_is_not_built_where_there_is_no_cuda_card(tmp_path, archs):
+    src, commit = package_source(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(src), "commit": commit, "build": "vllm", "package": "vllm"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE))
+    with pytest.raises(RuntimeError, match="compiles for CUDA cards"):
+        vendor.setup(vdir, run=rec, archs=archs, echo=lambda s: None, python=py)
+    assert not any(c[0] == "uv" for c in rec.calls)
