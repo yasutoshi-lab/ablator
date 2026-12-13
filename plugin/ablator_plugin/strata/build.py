@@ -155,7 +155,12 @@ def locate(out: Path, vendor_dir: Path, patch_dir: Path = PATCH_DIR, *, archs: s
     if not here:
         raise RuntimeError(f"no CUDA card was found to read {out}'s build (made for sm_{have.get('gpu_archs')}) "
                            "against; name the cards with --archs")
-    if here != have.get("gpu_archs"):
+    # Every card here has to be one the build holds code for; a build for more cards than these also runs here
+    # (review round 1).
+    def cards(value) -> set[str]:
+        return {part.strip() for part in str(value or "").split(";") if part.strip()}
+
+    if not cards(here) <= cards(have.get("gpu_archs")):
         raise RuntimeError(f"{out} was built for sm_{have.get('gpu_archs')}, and the cards here are sm_{here}; build "
                            "it again with `ablator-strata build`, or name the cards it was built for with --archs")
     made = StrataBuild(root=out, commit=commit, patches=digest, gpu_archs=have["gpu_archs"])

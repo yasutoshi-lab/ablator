@@ -191,3 +191,12 @@ def test_a_build_made_with_other_cmake_flags_is_not_located(tmp_path, pinned):
     (out / build_mod.STAMP).write_text(json.dumps(dict(stamp, cmake=["-DOLD=ON"])))
     with pytest.raises(RuntimeError, match="other CMake flags"):
         build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: "86")
+
+
+def test_a_build_for_more_cards_than_these_is_located(tmp_path, pinned):
+    """Review round 1: a build for 80;89 holds code for an 89 card; one for 86 does not hold code for 86;89."""
+    out, pd = tmp_path / "out", patch_dir(tmp_path)
+    build_mod.build(tmp_path / "vendor", out, archs="80;89", patch_dir=pd, run=fake_run(out, []), echo=lambda s: None)
+    assert build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: "89").gpu_archs == "80;89"
+    with pytest.raises(RuntimeError, match="the cards here are sm_86;89"):
+        build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: "86;89")
