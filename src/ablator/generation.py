@@ -12,6 +12,7 @@ on, so a section can write the conditions its numbers came from.
 
 from __future__ import annotations
 
+import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterator
@@ -87,7 +88,9 @@ GREEDY_NEUTRAL: dict[str, Any] = {"repetition_penalty": 1.0, "encoder_repetition
                                   "exponential_decay_length_penalty": None, "watermarking_config": None,
                                   "guidance_scale": None, "num_beams": 1, "num_beam_groups": 1,
                                   "diversity_penalty": None, "penalty_alpha": None, "dola_layers": None,
-                                  "num_return_sequences": 1}
+                                  "num_return_sequences": 1,
+                                  # constrained beam search is chosen from these whatever the beam count (round 2)
+                                  "force_words_ids": None, "constraints": None}
 GREEDY_PINNED_READ_AS = ("the model's generation config carried these values for logits processing that applies to "
                          "greedy decoding too; this call pinned each to its neutral value, so the responses are the "
                          "argmax of the model's own logits and not read under the model's values (issue #844)")
@@ -131,13 +134,13 @@ def pinned_greedy(model):
     """
     config, _ = greedy_config(model)
     if config is None:
-        yield
+        yield None
         return
     saved = {name: getattr(config, name, None) for name in GREEDY_NEUTRAL}
     try:
         for name, neutral in GREEDY_NEUTRAL.items():
             setattr(config, name, neutral)
-        yield
+        yield config
     finally:
         for name, value in saved.items():
             setattr(config, name, value)
@@ -161,9 +164,16 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
         # the model's own logits processing is pinned for the call (issue #844)
-        with pinned_greedy(model):
-            out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
-                                 pad_token_id=pad_token_id)
+        with pinned_greedy(model) as config:
+            if config is None:
+                out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
+                                     pad_token_id=pad_token_id)
+            else:
+                # Handed as one config, so generate does not fall back to generation values a legacy model config
+                # carries, and the call's own values travel with the pinned ones (review round 2).
+                call = copy.deepcopy(config)
+                call.max_new_tokens, call.do_sample, call.pad_token_id = int(max_new_tokens), False, pad_token_id
+                out = model.generate(**inputs, generation_config=call)
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
 
 

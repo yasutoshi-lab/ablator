@@ -81,3 +81,12 @@ def test_beams_forced_tokens_and_a_sequence_bias_are_pinned_and_written_as_json(
     pinned = greedy_config(model)[1]
     assert pinned == {"num_beams": 3, "forced_eos_token_id": 7, "sequence_bias": [[[5, 4], -10.0]]}
     json.dumps(pinned)
+
+
+def test_constrained_search_settings_are_pinned(monkeypatch):
+    """Review round 2: a config naming forced words would choose constrained beam search."""
+    model = _model()
+    plain = _greedy(model, monkeypatch)
+    model.generation_config.force_words_ids = [[6]]
+    assert _greedy(model, monkeypatch) == plain
+    assert greedy_config(model)[1] == {"force_words_ids": [[6]]}

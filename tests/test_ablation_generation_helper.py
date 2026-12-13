@@ -38,7 +38,9 @@ def _spy(model):
     original = model.generate
 
     def spy(**kw):
-        seen.append({"pad_token_id": kw.get("pad_token_id"), "rows": kw["input_ids"].shape[0]})
+        # a real model is handed its pad id inside the generation config the greedy path pins (issue #844)
+        pad = kw["pad_token_id"] if "pad_token_id" in kw else getattr(kw.get("generation_config"), "pad_token_id", None)
+        seen.append({"pad_token_id": pad, "rows": kw["input_ids"].shape[0]})
         return original(**kw)
 
     model.generate = spy
