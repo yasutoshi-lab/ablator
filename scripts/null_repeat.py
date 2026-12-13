@@ -56,6 +56,7 @@ from ablator.evaluate.capability import (  # noqa: E402
     resolve_run_dir,
     run_identity,
     read_format,
+    same_sample,
     MMMU_PRO,
 )
 from ablator.evaluate.noise import null_repeat, task_repeat  # noqa: E402
@@ -96,6 +97,9 @@ def identity_mismatch(first: dict, second: dict) -> list[str]:
             continue
         if left is None or right is None:
             parts.append(f"{field} is named by only one of the two records")
+        elif field == "sample" and not same_sample(left, right):
+            # a shuffled share with no seed names no subset, so two of them are not one (issue #831)
+            parts.append(f"{field} ({left} against {right}) does not name one subset")
         elif left != right:
             parts.append(f"{field} ({left} against {right})")
     return parts

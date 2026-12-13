@@ -1858,10 +1858,12 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
             "n_attempts": config.get("n_samples", config.get("n_attempts")),
             "dataset": dataset.get("name"),
             "dataset_ref": dataset.get("ref"),
-            # The tasks the job was narrowed to: a run over a share of the benchmark is not one over all of it, and
-            # two shares are one condition only when they ran the same tasks (issue #831).
-            "sample": ({"tasks": sorted(dataset["task_names"])} if dataset.get("task_names") else
-                       {"n_tasks": dataset["n_tasks"]} if dataset.get("n_tasks") else None)}
+            # The filters the job narrowed the tasks with: a run over a share of the benchmark is not one over all of
+            # it, and two shares are one condition only when they ran the same tasks (issue #831).
+            "sample": {key: (sorted(value) if isinstance(value, list) else value)
+                       for key, value in (("tasks", dataset.get("task_names")),
+                                          ("excluded", dataset.get("exclude_task_names")),
+                                          ("n_tasks", dataset.get("n_tasks"))) if value} or None}
 
 
 def trial_checks(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:

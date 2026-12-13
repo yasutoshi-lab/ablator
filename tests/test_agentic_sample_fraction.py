@@ -285,3 +285,30 @@ def test_a_comparison_over_different_shares_reads_no_interval_from_the_harness_s
                                seed=0, n_resamples=50)["deltas"]["hellaswag"]
     assert entry["delta_pp"] is None and entry.get("ci_95_pp") is None
     assert "same items" in entry["delta_not_read"]
+
+
+def test_a_shuffled_share_with_no_seed_makes_no_repeat_and_matches_no_record():
+    import importlib.util
+
+    from ablator.evaluate.noise import conditions_mismatch
+
+    spec = importlib.util.spec_from_file_location("null_repeat", Path(__file__).parents[1] / "scripts" /
+                                                  "null_repeat.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    unseeded = {"limit": 0.2, "shuffle": {"scicode": True}, "seed": None}
+    assert module.identity_mismatch({"sample": unseeded}, {"sample": dict(unseeded)})
+    assert conditions_mismatch({"conditions": {"sample": unseeded}}, {"sample": dict(unseeded)})
+    seeded = dict(unseeded, seed=0)
+    assert conditions_mismatch({"conditions": {"sample": seeded}}, {"sample": dict(seeded)}) == []
+
+
+def test_the_tasks_a_job_left_out_are_part_of_its_share(tmp_path):
+    from tests.test_terminal_bench import REF, STAMP
+
+    out = tmp_path / "job"
+    (out / STAMP).mkdir(parents=True)
+    config = {"job_name": STAMP, "n_samples": 5, "agents": [{"name": AGENT}], "environment": {"type": "docker"},
+              "datasets": [{"name": DATASET, "ref": REF, "exclude_task_names": ["b", "a"]}]}
+    (out / STAMP / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    assert capability.harbor_settings(out, "terminal_bench")["sample"] == {"excluded": ["a", "b"]}

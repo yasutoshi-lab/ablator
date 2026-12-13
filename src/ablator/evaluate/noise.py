@@ -37,7 +37,7 @@ from typing import Any
 
 from ..evaluate.refusal import REFUSAL_LABELS
 from ..evaluate.stats import sample_sd, two_proportion_floor
-from .capability import AGENT_BENCHMARKS, HARNESS_ITEM_KEY
+from .capability import AGENT_BENCHMARKS, HARNESS_ITEM_KEY, same_sample
 
 # The same scope is named two ways across the repo: the judging rule calls it `answer_segment`, and
 # `scripts/paired_compare.py` names its rows `segment`. A noise record is read per harness, so the lookup takes
@@ -214,6 +214,9 @@ def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str
             parts.append(f"{field} is named by the run but not by the record")
         elif running is None:
             parts.append(f"{field} is named by the record but not by the run, so the identity is not established")
+        elif field == "sample" and not same_sample(recorded, running):
+            # a shuffled share with no seed names no subset, so it matches nothing, not even itself (issue #831)
+            parts.append(f"{field} ({recorded} against {running}) does not name one subset")
         elif recorded != running:
             parts.append(f"{field} ({recorded} against {running})")
     return parts
