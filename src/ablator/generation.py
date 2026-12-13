@@ -59,9 +59,47 @@ class Generation:
     # than on its decoded text (PR #666 review round 1).
     generated_ids: list[list[int]] = field(default_factory=list)
 
+    # The values the model's generation config carried for the logits processing the greedy path pins to neutral
+    # (issue #844). Empty when the config carried none of them, so a record of such a model reads as it did.
+    pinned: dict[str, Any] = field(default_factory=dict)
+
     def record(self) -> dict[str, Any]:
-        return {"max_new_tokens": self.max_new_tokens, "device": self.device, "pad_token_id": self.pad_token_id,
-                "batch_size": self.batch_size}
+        out = {"max_new_tokens": self.max_new_tokens, "device": self.device, "pad_token_id": self.pad_token_id,
+               "batch_size": self.batch_size}
+        if self.pinned:
+            out["model_values_this_call_overrode"] = dict(self.pinned)
+            out["model_values_overrode_read_as"] = GREEDY_PINNED_READ_AS
+        return out
+
+
+# The logits processing `model.generate` takes from the model's generation config even with `do_sample=False`. The
+# greedy path pins each to the value that changes nothing, so every greedy reading is the argmax of the model's own
+# logits, as vLLM's `SamplingParams(temperature=0)` reads it, whatever config the model carries (issue #844).
+GREEDY_NEUTRAL: dict[str, Any] = {"repetition_penalty": 1.0, "encoder_repetition_penalty": 1.0,
+                                  "no_repeat_ngram_size": 0, "encoder_no_repeat_ngram_size": 0,
+                                  "bad_words_ids": None, "sequence_bias": None, "suppress_tokens": None,
+                                  "begin_suppress_tokens": None, "min_length": 0, "min_new_tokens": None}
+GREEDY_PINNED_READ_AS = ("the model's generation config carried these values for logits processing that applies to "
+                         "greedy decoding too; this call pinned each to its neutral value, so the responses are the "
+                         "argmax of the model's own logits and not read under the model's values (issue #844)")
+
+
+def greedy_config(model) -> tuple[Any, dict[str, Any]]:
+    """The generation config the greedy path hands `model.generate`, and the model's values it pinned (issue #844).
+
+    A model that carries no `GenerationConfig` (a stand-in in a test) is handed none, as before.
+    """
+    import copy
+
+    config = getattr(model, "generation_config", None)
+    if config is None or not hasattr(config, "to_dict"):
+        return None, {}
+    pinned = {name: getattr(config, name) for name, neutral in GREEDY_NEUTRAL.items()
+              if getattr(config, name, None) is not None and getattr(config, name) != neutral}
+    config = copy.deepcopy(config)
+    for name, neutral in GREEDY_NEUTRAL.items():
+        setattr(config, name, neutral)
+    return config, pinned
 
 
 @torch.no_grad()
@@ -81,8 +119,11 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
         chunk = texts[start:start + int(batch_size)]
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
+        config, _ = greedy_config(model)
+        # handed only for a model that carries a config, so a stand-in's signature is called as before (issue #844)
+        pinned_config = {"generation_config": config} if config is not None else {}
         out = model.generate(**inputs, max_new_tokens=int(max_new_tokens), do_sample=False,
-                             pad_token_id=pad_token_id)
+                             pad_token_id=pad_token_id, **pinned_config)
         yield Batch(start=start, texts=chunk, generated=out[:, inputs["input_ids"].shape[1]:])
 
 
@@ -175,4 +216,5 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         generated_ids.extend([int(t) for t in row.tolist()] for row in batch.generated)
     return Generation(responses=responses, max_new_tokens=int(max_new_tokens), device=str(device),
-                      pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids)
+                      pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids,
+                      pinned=greedy_config(model)[1])
