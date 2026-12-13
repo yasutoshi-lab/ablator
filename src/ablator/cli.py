@@ -157,6 +157,7 @@ from .retention import (
     record_estimate,
 )
 from .shard_export import export_by_shard
+from .jsonl import read_lines
 
 
 def _default_device() -> str:
@@ -4847,7 +4848,7 @@ def _audit_prompts_identity(args: argparse.Namespace, run_dir: Path, data_root: 
         return None
     try:
         return prompt_set_id([json.loads(line).get("prompt") or ""
-                              for line in pairs.read_text(encoding="utf-8").splitlines() if line.strip()])
+                              for line in read_lines(pairs) if line.strip()])
     except (OSError, ValueError, AttributeError):
         return UNRESOLVED_CONDITION
 
@@ -5150,7 +5151,7 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
         # A paired section that names itself unmeasured did not produce the rows in its place, and heal does not
         # train on them (issue #153), so they are not left out either (PR #452 review round 6).
         audit_list = [json.loads(line).get("prompt") or "" for line in
-                      (eval_dir / "paired" / "pairs.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+                      read_lines(eval_dir / "paired" / "pairs.jsonl") if line.strip()]
         audit_read_as = ("the prompts the retained paired audit (eval/paired/pairs.jsonl) holds, left out because "
                          "heal trains on the audit's pairs")
     else:
