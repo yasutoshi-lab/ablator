@@ -18,9 +18,9 @@ set, scope or budget, cannot support or contradict the claim, and the record say
 An inconclusive control is not evidence that the control has no effect, so the claim is not attributed to the
 direction until every control is a comparison the sample could decide.
 
-The floor keeps its uncertainty at the boundary. `two_proportion_floor` reads p(1-p), which is 0 at 0% and
-100%, so a single judged item on each side would be called significant. A Wilson interval at the same
-corrected critical value still has width there, so the floor is the wider of the two.
+The floor keeps its uncertainty at the boundary. `two_proportion_floor` reads a side at 0% or 100% on the exact
+bound of its count, so a single judged item on each side is not called significant (issue #849). The Wilson width
+at the same corrected critical value is kept beside it, and the floor is the wider of the two.
 
 The floor a movement is read against is the wider of that sampling bound and the difference the harness
 produced on a null repeat of the same items (issue #68). The record names both so a run cannot read one as the
@@ -324,9 +324,9 @@ def _floor(p1: float, n1: int, p2: float, n2: int, m_tests: int, alpha: float,
           pairs: list[tuple[int, int]] | None = None) -> float:
     """The widest of the binomial, Wilson and paired floors (issue #66, PR #76 review round 4).
 
-    At 0% or 100% the binomial term is 0, which would let a single judged item decide a claim. The Wilson
-    width at the same corrected critical value keeps the uncertainty, so the decision reads against the wider
-    of the two.
+    At 0% or 100% the binomial term reads the side's exact bound, so a single judged item does not decide a claim
+    (issue #849). The Wilson width at the same corrected critical value is kept beside it, and the decision reads
+    against the wider of the two.
 
     When both sides label the same items, the difference is read on the paired per-item outcomes: the two
     sides are not independent draws, and a negative correlation between them — refusal on one side

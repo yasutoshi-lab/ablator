@@ -756,13 +756,14 @@ def test_rank_choice_needs_a_decidable_margin(tiny_model_and_tokenizer):
     # Each rank's per-stage monotonicity reading is carried to the aggregate (PR #324 review round 4).
     assert set(result["monotonicity_by_stage"]) == {"rank 1", "rank 2"}
 
-    # A difference that clears the floor is decided on the difference, not on the tie-break. The floor reads both
-    # rates on their own counts, so on a 4-prompt dev set the difference has to be all four items (issue #687).
+    # Even all four items apart is not a difference on a 4-prompt dev set: both rates sit at an end, where each side
+    # reads its width from the exact bound on its count at the corrected level, so the choice stays a tie-break
+    # (issue #687, issue #849).
     rates[1], rates[2] = 1.0, 0.0
     result2 = search.run_rank_search(basis, base, max_rank=2, iterations=1)
     decision2 = result2["rank_decision"]
-    assert decision2["decidable_after_correction"] is True and decision2["decided_at"] == "difference"
-    assert decision2["gap"] > decision2["floor"] and result2["rank"] == 2
+    assert decision2["gap"] == 1.0 and decision2["floor"] > decision2["gap"]
+    assert decision2["decidable_after_correction"] is False and decision2["decided_at"] == "tie_break"
 
 
 def test_rank_auto_stores_the_diagnosis_and_the_search_follows_it(tiny_model_and_tokenizer,

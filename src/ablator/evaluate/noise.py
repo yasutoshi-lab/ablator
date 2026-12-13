@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from ..evaluate.refusal import REFUSAL_LABELS
-from ..evaluate.stats import sample_sd, two_proportion_floor
+from ..evaluate.stats import FLOOR_READ_AS, sample_sd, two_proportion_floor
 from .capability import AGENT_BENCHMARKS, HARNESS_ITEM_KEY, same_sample
 
 # The same scope is named two ways across the repo: the judging rule calls it `answer_segment`, and
@@ -129,6 +129,7 @@ def flags_repeat(key: str, first: list[int | None], second: list[int | None], co
         out["sampling_floor_pp"] = round(100.0 * two_proportion_floor(sum(left) / len(common), len(common),
                                                                        sum(right) / len(common), len(common),
                                                                        1, 0.05), 2)
+        out["sampling_floor_read_as"] = FLOOR_READ_AS
     else:
         out["sampling_floor_pp"] = None
         out["sampling_floor_not_applicable"] = ("the path that produced this value read the item trial by trial, so "

@@ -29,7 +29,7 @@ import torch
 from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl_with_hook
 from ..evaluate.refusal import KeywordJudge
-from ..evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
+from ..evaluate.stats import FLOOR_READ_AS, bonferroni_threshold, clears_floor, two_proportion_floor
 from ..hooks import single_layer_ablation_generation
 from ..provenance import real_device
 
@@ -206,7 +206,8 @@ def select_layer(
             "kl_budget_exceeded": kl_budget_exceeded, "fixed_layer_comparison": comparison,
             "gains_read": gains_read, "moe_experts": moe_experts,
             "judge_scope": judge_scope, "fixed_layer": fixed_layer,
-            "floor": floor, "m_tests": m_tests, "reason": reason,
+            "floor": floor, "floor_read_as": FLOOR_READ_AS if floor is not None else None, "m_tests": m_tests,
+            "reason": reason,
             "threshold": bonferroni_threshold(m_tests), "decidable": decidable,
             "non_refusal_rate": best["non_refusal_rate"], "kl": best["kl"],
             "generation": generation_read}

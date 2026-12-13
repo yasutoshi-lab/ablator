@@ -74,7 +74,8 @@ from ..evaluate.refusal import (
     judge_batch,
     language_of_set,
 )
-from ..evaluate.stats import bonferroni_threshold, clears_floor, corrected_floor, two_proportion_floor, exact_rate_bounds
+from ..evaluate.stats import (FLOOR_READ_AS, bonferroni_threshold, clears_floor, corrected_floor, exact_rate_bounds,
+                               two_proportion_floor)
 from . import scorers
 from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .acquire import acquire
@@ -1256,6 +1257,7 @@ class StrengthSearch:
         runner_value = scorers.value_of(trial_of(runner_up), reads) if runner_up else None
         n_runner_up = (trial_of(runner_up).get(count_field) or len(self.harmful_dev.prompts)) if runner_up else None
         gap = abs(best_value - runner_value) if best_value is not None and runner_value is not None else 0.0
+        floor_read_as = None
         if reads not in RATE_MEASURES:
             # The measure is not a rate read over a sample, so there is no sampling floor to clear: the
             # decision is the measure itself. The removal energy is the case issue #10 recorded; a length or
@@ -1271,12 +1273,14 @@ class StrengthSearch:
             # `two_proportion_floor` reads it for issue #19). A candidate with no runner-up has nothing to compare.
             if runner_value is not None:
                 floor = two_proportion_floor(best_value, n, runner_value, n_runner_up, m_tests)
+                floor_read_as = FLOOR_READ_AS
             else:
                 floor = corrected_floor(best_value, n, m_tests)
             decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
         return {
             "n": n, "n_runner_up": n_runner_up, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
+            **({"floor_read_as": floor_read_as} if floor_read_as else {}),
             # What made the choice a decision, or what stopped it from being one (issue #8, #141).
             "count_read_on": count_field,
             "reason": (f"nothing could be read on the count the rate was measured on ({count_field})"

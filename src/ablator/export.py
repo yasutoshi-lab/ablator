@@ -41,7 +41,7 @@ from typing import Any
 
 from .evaluate.degenerate import is_degenerate
 from .evaluate.refusal import KeywordJudge, REFUSAL_LABELS, judge_batch
-from .evaluate.stats import clears_floor, two_proportion_floor
+from .evaluate.stats import FLOOR_READ_AS, clears_floor, two_proportion_floor
 from .heal import prompt_set_id
 from .retention import SECTION_FILES
 
@@ -334,6 +334,7 @@ def path_change_decision(source_entry: dict, arm_reference: dict | None, m_tests
     floor = 100.0 * two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
     out["movement_pp"] = round(movement, 2)
     out["floor_pp"] = round(floor, 2)
+    out["floor_read_as"] = FLOOR_READ_AS
     if movement == 0:
         out["decidable"] = False
         out["reason"] = "the path reads the same as the arm did, so there is no path change to report"
@@ -362,8 +363,9 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
 
     The two sides also have to be the same reading. A level read on a sample of a set, on another scope or
     on another budget is not the measurement the reference is (`reference_conditions`). A movement of exactly
-    0 is recorded as no movement, not as a difference, and the reason names the floor the sample resolves to,
-    including the boundary case where two equal rates give a floor of 0 (issue #50, PR #75 review).
+    0 is recorded as no movement, not as a difference, and the reason names the floor the sample resolves to
+    (issue #50, PR #75 review). Two rates at 0% or 100% read the exact bound on their counts, so that floor is not
+    0 at the ends either (issue #849).
     """
     out = {"reference": reference, "m_tests": m_tests, "alpha": alpha,
            "movement_pp": None, "floor_pp": None, "decidable": None}
@@ -386,6 +388,7 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
     floor = 100.0 * two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
     out["movement_pp"] = round(movement, 2)
     out["floor_pp"] = round(floor, 2)
+    out["floor_read_as"] = FLOOR_READ_AS
     if movement == 0:
         out["decidable"] = False
         # Equality on a paired read is not the same evidence as equality of two aggregate judged rates: the
@@ -393,10 +396,8 @@ def quant_decision(level: dict, reference: dict | None, m_tests: int, alpha: flo
         # PR #75 review round 3).
         basis = (f"on the {out['joint_n']} items both sides could read" if out["joint_n"] is not None
                  else "on each side's own judged set, which can hold different items")
-        boundary = (", which is the boundary case where two equal rates give a floor of 0"
-                    if not floor else "")
         out["reason"] = (f"the observed rates came out equal {basis}, so there is no movement to call a "
-                         f"difference. The floor the sample resolves to is {round(floor, 2)} pp{boundary}.")
+                         f"difference. The floor the sample resolves to is {round(floor, 2)} pp.")
         return out
     out["decidable"] = clears_floor(abs(movement), floor)
     if out["decidable"]:

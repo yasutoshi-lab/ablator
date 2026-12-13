@@ -77,11 +77,34 @@ def two_proportion_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
     `corrected_floor` puts the critical value on a single rate's SE, which collapses to 0 when
     that rate is 0.0 or 1.0: a run where one arm scored 8/8 would then call any difference
     decidable. Comparing two rates needs both SEs (issue #19).
+
+    A rate at 0 or 1 has p(1-p) = 0, so with both rates at the ends the normal floor was 0 at any count and one item a
+    side decided a gap (issue #849). A side at an end therefore reads its width from the exact (Clopper-Pearson) bound
+    on its count, at the same corrected level, toward the other end: 0 of 1 has the bound 0.975 at m = 1, 0 of 32 has
+    0.109. The two widths add in quadrature as the SEs do, so a side inside (0, 1) reads as before (`FLOOR_READ_AS`).
     """
     if n1 <= 0 or n2 <= 0:
         return 0.0
-    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
-    return z * math.sqrt(max(p1 * (1 - p1), 0.0) / n1 + max(p2 * (1 - p2), 0.0) / n2)
+    level = alpha / 2 / max(m_tests, 1)
+    z = NormalDist().inv_cdf(1 - level)
+    return math.sqrt(_side_width(p1, n1, z, level) ** 2 + _side_width(p2, n2, z, level) ** 2)
+
+
+# How `two_proportion_floor` reads a side, for a record that names the floor it decided on (issue #849).
+FLOOR_READ_AS = ("the normal two-proportion floor at the Bonferroni-corrected critical value; a side at 0% or 100%, "
+                 "whose normal SE is 0, reads its width from the exact (Clopper-Pearson) bound on its count at the "
+                 "same corrected level (issue #849)")
+
+
+def _side_width(p: float, n: int, z: float, level: float) -> float:
+    """One side's width in the two-proportion floor: z times its SE, or at an end the exact bound's distance."""
+    k = round(p * n)
+    if k <= 0 or k >= n:
+        # The exact bound at an end has a closed form: 0 of n has the upper bound 1 - level ** (1/n), and n of n the
+        # lower bound level ** (1/n), so the distance to the end is the same on both (review round 1).
+        bound = level ** (1.0 / n)
+        return (1.0 - bound) - p if k <= 0 else p - bound
+    return z * math.sqrt(max(p * (1 - p), 0.0) / n)
 
 
 def _binomial_cdf(k: int, n: int, p: float) -> float:

@@ -328,8 +328,8 @@ def test_a_level_read_on_a_sample_is_not_the_reading_the_reference_was():
 
 
 def test_equal_rates_are_not_a_difference():
-    """On two equal rates the floor is 0 as well, so `>=` would call a level that came out level a
-    difference (issue #50, the PR #65 review)."""
+    """Two equal rates are no movement, whatever the floor: a level that came out level is not a difference
+    (issue #50, the PR #65 review). At 0% the floor reads the exact bound on the count, so it is not 0 (issue #849)."""
     from ablator import export as export_mod
 
     level = {"status": "measured", "refusal_rate": 0.0, "judged_n": 32, "n": 32,
@@ -337,7 +337,7 @@ def test_equal_rates_are_not_a_difference():
     ref = {"arm": "ours", "rate": 0.0, "judged_n": 32, "prompt_n": 32, "scope": "answer_segment",
           "generation_budget": 256, "prompt_set": "heldout", "same_items": True}
     out = export_mod.quant_decision(level, ref, m_tests=1)
-    assert out["floor_pp"] == 0.0 and out["movement_pp"] == 0.0
+    assert out["floor_pp"] > 0.0 and out["movement_pp"] == 0.0
     assert out["decidable"] is False and "no movement to call a difference" in out["reason"]
 
 

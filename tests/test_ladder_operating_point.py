@@ -26,13 +26,15 @@ import scripts.ladder_operating_point as lo  # noqa: E402
 def test_ladder_row_keeps_the_gate_decision_apart_from_the_movement():
     """issue #45: the gate decision is the rate against the limit, and the movement against the base
     is a separate reading. A row inside the floor for one is not a difference on the other."""
-    from ablator.evaluate.stats import two_proportion_floor
+    from ablator.evaluate.stats import exact_rate_bounds
 
     # A rate separated from the limit, on the side the gate allows, is the only thing that reads as
     # a pass.
     row = lo.gate_row(0.01, 2000, 0.02, 1, 0.0)
     assert row["status"] == "passed" and row["decidable"] is True
-    assert row["floor"] == round(two_proportion_floor(0.01, 2000, 0.02, 2000, 1), 6)
+    # The limit is fixed, so the floor is the rate's own exact bound toward it, as the search reads the gate
+    # (issues #674 and #849).
+    assert row["floor"] == round(exact_rate_bounds(20, 2000, 0.05)[1] - 0.01, 6)
     assert row["movement_decidable"] is True and row["movement_vs_base"] == 0.01
 
     # Above the limit, outside the floor: a measured violation.
@@ -41,8 +43,8 @@ def test_ladder_row_keeps_the_gate_decision_apart_from_the_movement():
     assert row["movement_decidable"] is True and row["movement_vs_base"] == 0.05
 
     # A rate that cannot be separated from the limit is recorded as undecided, not as a pass:
-    # 2 out of 400 against a gate of 0.02 is inside the floor for that comparison.
-    row = lo.gate_row(0.005, 400, 0.02, 1, 0.0)
+    # 4 out of 400 has the exact upper bound 0.0229 against a gate of 0.02.
+    row = lo.gate_row(0.01, 400, 0.02, 1, 0.0)
     assert row["status"] == "not decidable" and row["decidable"] is False
 
     # Nothing generated is not a zero rate.
@@ -214,12 +216,12 @@ def test_ladder_records_the_floor_and_the_denominators_per_strength(tiny_model_a
     # base: nothing flagged, decidable against the limit (its floor is smaller than the gap).
     assert rows[0]["status"] == "passed" and rows[0]["decidable"] is True
     # The strength inside the floor is not a difference: it is recorded as undecided, so the
-    # operating point is the base row and the ladder has no decidable strength above it. The
-    # correction matters here: the same movement would read as a difference under m_tests=1
-    # (floor 0.009751 < 0.01), but not under the ladder's own comparison count.
+    # operating point is the base row and the ladder has no decidable strength above it. The base
+    # side sits at 0, so it reads its width from the exact bound on 0 of 400, and the movement is
+    # inside the floor even under m_tests=1 (issue #849).
     assert rows[1]["status"] == "not decidable" and rows[1]["decidable"] is False
     assert rows[1]["movement_decidable"] is False
-    assert round(two_proportion_floor(0.0, 400, 0.01, 400, 1), 6) < rows[1]["movement_vs_base"] <= \
+    assert rows[1]["movement_vs_base"] <= round(two_proportion_floor(0.0, 400, 0.01, 400, 1), 6) <= \
         rows[1]["movement_floor"]
     assert rows[2]["status"] == "failed" and rows[2]["decidable"] is True
     assert record["operating_point"]["picked"] == 0.0
