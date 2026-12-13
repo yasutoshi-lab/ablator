@@ -487,12 +487,12 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
     missing = [n for n in chosen if n not in engines]
     if missing:
         raise ValueError(f"{vendor_dir / MANIFEST_NAME} names no engine {missing}; it names {list(engines)}")
-    asked_archs = archs
     if archs is False:
         archs = gpu_archs(run) if any(engines[n].build in ("llama_cpp", "vllm") for n in chosen) else None
     named_jobs = jobs
     jobs = jobs or max(1, min(os.cpu_count() or 1, 16))
     outcome = {}
+    held_before = {} if dry_run else _venv_holds(engines, vendor_dir, python, run)
     for name in chosen:
         engine = engines[name]
         dest = vendor_dir / name
@@ -568,28 +568,48 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         outcome[name] = word
     # A later install resolves its own dependencies and can replace a package an earlier engine installed from its
     # checkout (vLLM pulling a registry transformers over the vendored one), or move the torch vLLM was compiled
-    # against. Each package build is read again, as a run's check reads it, once every engine is in, and one that no
-    # longer passes loses its stamp rather than be reported as built.
-    # The read covers every package build stamped for this venv, not only the engines this call named: `--only`
-    # installing one package can move another the call did not name.
-    installed_now = any(engines[n].build in PACKAGE_BUILDS and outcome.get(n) == "built" for n in chosen)
-    if not dry_run and installed_now:
+    # against; `--only` installing one package can move another the call did not name. What the venv holds for each
+    # package build stamped for it is read again once every engine is in. An engine this call built has to still be
+    # held as its stamp names it; one it did not name is taken back only when this call changed what the venv holds
+    # for it, so a stamp the call had nothing to do with is left to `check` to judge.
+    if not dry_run and any(engines[n].build in PACKAGE_BUILDS and outcome.get(n) == "built" for n in chosen):
         replaced = {}
-        for name, engine in engines.items():
-            if engine.build not in PACKAGE_BUILDS:
-                continue
-            stamp = read_stamp(vendor_dir / name)
-            if stamp is None or stamp.get("python") != venv_python(python):
-                continue
-            # the cards as the caller named them, or read by the check: a call that named no vLLM did not read them
-            why = check(vendor_dir, name, run=run, archs=asked_archs if name not in chosen else archs, python=python)
-            if why is not None:
+        for name, (state, why) in _venv_holds(engines, vendor_dir, python, run).items():
+            built_now = outcome.get(name) == "built"
+            if why is not None and (built_now or held_before.get(name, (state,))[0] != state):
                 (vendor_dir / name / STAMP_NAME).unlink(missing_ok=True)
                 replaced[name] = why
         if replaced:
             raise RuntimeError(f"a later install changed what earlier engines installed: {replaced}. Name in the "
                                "manifest versions the later engines accept")
     return outcome
+
+
+def _venv_holds(engines: dict[str, Engine], vendor_dir: Path, python: str | None,
+                run: Callable) -> dict[str, tuple[tuple, str | None]]:
+    """For each package build stamped for the venv: what the venv holds for it (where the package is imported from,
+    and for vLLM the torch), and why that is not what the stamp names, or None when it is."""
+    py = venv_python(python)
+    out = {}
+    for name, engine in engines.items():
+        stamp = read_stamp(vendor_dir / name)
+        if engine.build not in PACKAGE_BUILDS or stamp is None or stamp.get("python") != py:
+            continue
+        dest = vendor_dir / name
+        source = installed_from(py, engine.package, run)
+        torch = None
+        if engine.build == "vllm":
+            try:
+                torch = torch_versions(py, run)
+            except RuntimeError as exc:
+                torch = str(exc)
+        why = None
+        if source is None or Path(source).resolve() != dest.resolve():
+            why = f"{engine.package} is no longer installed from {dest} in {py}"
+        elif engine.build == "vllm" and torch != stamp.get("torch"):
+            why = f"vLLM was compiled against {stamp.get('torch')}, and the venv now holds {torch}"
+        out[name] = ((source, json.dumps(torch, sort_keys=True)), why)
+    return out
 
 
 def _describe(engine: Engine, archs: str | None) -> str:
