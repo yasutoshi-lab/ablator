@@ -176,6 +176,23 @@ def stale_artifact_reason(manifest: dict[str, Any]) -> str | None:
             "directory is not the edit the record describes")
 
 
+def write_failed(event: dict[str, Any]) -> bool:
+    """Whether a save or export event is a write that failed and left files in the state the failure did (issue #857).
+
+    A call that stopped before it wrote (a refusal, a record it could not read) left the directory as it was, so only
+    a failed event that measured what it left, sizes or hashes (empty or not), is a failed write (PR #321 review
+    round 1). One that
+    names it touched no file is none either (PR #777 review round 1). The card's attribution and the readers that
+    check the directory read this one rule, so they give one answer on one record.
+    """
+    details = event.get("details") or {}
+    if event.get("status") == "ok" or details.get("artifact_touched") is False:
+        return False
+    # Measured is what decides, not what the measure found: a write that failed halfway and found no file still ran
+    # in the directory (issue #70, PR #95 review round 9).
+    return details.get("sizes") is not None or details.get("hashes") is not None
+
+
 def failed_write_after_record(manifest: dict[str, Any]) -> dict[str, Any]:
     """The failed save or export that came after the last successful one, or {} (issue #254).
 
@@ -190,7 +207,7 @@ def failed_write_after_record(manifest: dict[str, Any]) -> dict[str, Any]:
             continue
         if event.get("status") == "ok":
             return {}
-        if details.get("sizes") or details.get("hashes"):
+        if write_failed(event):
             return event
     return {}
 

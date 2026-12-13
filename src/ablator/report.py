@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from .artifacts import write_failed
 from .evaluate.noise import EQUALITY_TOLERANCE_PP, decision_floor, seed_record
 from .evaluate.refusal import window_text
 from .evaluate.stats import two_se_floor, wilson
@@ -808,7 +809,9 @@ def _behavioural_reading(manifest: dict, evals: dict, arm_name: str | None,
         # PR #95 review round 3).
         if artifacts_before:
             artifact_event = artifact = artifacts_before[-1]
-            if any(events.index(event) > events.index(artifact) and event.get("status") != "ok"
+            # A failed write is one that left files behind, read by the rule the directory checks read: a refusal
+            # that stopped before it wrote leaves the artifact as it was (issue #857).
+            if any(events.index(event) > events.index(artifact) and write_failed(event)
                    for event in writes_before):
                 return None, ("a write failed after the last successful write, so the artifact the evaluation "
                               "read cannot be traced to the edit that produced it")
