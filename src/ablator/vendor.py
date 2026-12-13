@@ -27,7 +27,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 from urllib.request import url2pathname
 
 import yaml
@@ -286,7 +286,10 @@ def steps(engine: Engine, dest: Path, archs: str | None, jobs: int, python: str 
         out.append(Step(("uv", "pip", "install", "--python", f"{venv}/bin/python", "-r",
                          str(dest / CONVERT_REQUIREMENTS)), "the converter's requirements"))
     if engine.build == "python":
-        out.append(Step(("uv", "pip", "install", "--python", venv_python(python), "-e", d),
+        # Reinstalled every time: a step runs only when the build is not the stamped one, and uv would otherwise
+        # read the editable install already there as satisfied
+        out.append(Step(("uv", "pip", "install", "--python", venv_python(python), "--reinstall-package",
+                         engine.package, "-e", d),
                         f"install {engine.package} from the checkout into the venv ablator runs in"))
     if engine.build == "vllm":
         py = venv_python(python)
@@ -299,7 +302,10 @@ def steps(engine: Engine, dest: Path, archs: str | None, jobs: int, python: str 
             env.append(("TORCH_CUDA_ARCH_LIST", arch_list))
         # Built in place: the compiled extension and CMake's build tree stay in the checkout, so a later build of
         # the same commit (another venv, --force) reuses what is already compiled
-        out.append(Step(("uv", "pip", "install", "--python", py, "--no-build-isolation", "-e", d, *held),
+        # --reinstall-package: a rebuild for another torch or other cards has to compile, not find the install of the
+        # same checkout satisfied and keep the extension compiled for the old ones
+        out.append(Step(("uv", "pip", "install", "--python", py, "--no-build-isolation", "--reinstall-package",
+                         engine.package, "-e", d, *held),
                         f"compile vLLM against the venv's torch for {_gpu_name(archs)} ({jobs} jobs) and install it",
                         tuple(env)))
     if engine.pip is not None:
@@ -386,7 +392,7 @@ def installed_from(python: str, package: str, run: Callable = subprocess.run) ->
     parsed = urlparse(str(url.get("url") or ""))
     if parsed.scheme != "file":
         return None
-    return url2pathname(unquote(parsed.path))
+    return url2pathname(parsed.path)
 
 
 def _finished(engine: Engine, dest: Path, run: Callable, python: str | None = None) -> list[str]:
@@ -552,6 +558,22 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             echo(f"{name}: installed in {dest / '.venv'}; it serves from there (`{dest / '.venv' / 'bin'}/...`), "
                  "apart from the venv ablator itself runs in")
         outcome[name] = word
+    # A later install resolves its own dependencies and can replace a package an earlier engine installed from its
+    # checkout (vLLM pulling a registry transformers over the vendored one). Each package build is read again once
+    # every engine is in, and one that was replaced loses its stamp rather than be reported as built.
+    if not dry_run:
+        replaced = {}
+        for name in chosen:
+            engine = engines[name]
+            if engine.build not in PACKAGE_BUILDS:
+                continue
+            missing = _finished(engine, vendor_dir / name, run, venv_python(python))
+            if missing:
+                (vendor_dir / name / STAMP_NAME).unlink(missing_ok=True)
+                replaced[name] = missing
+        if replaced:
+            raise RuntimeError(f"a later install replaced what earlier engines installed from their checkouts: "
+                               f"{replaced}. Name in the manifest a version the later engine accepts")
     return outcome
 
 
