@@ -180,7 +180,11 @@ def test_an_engine_name_that_is_not_a_plain_directory_is_refused(tmp_path, name)
 
 def test_the_repository_manifest_pins_every_engine():
     engines = vendor.read_manifest(REPO / "vendor" / "manifest.yaml")
-    assert {"llama.cpp", "strata", "vllm"} <= set(engines)
+    assert {"llama.cpp", "strata", "vllm", "transformers", "lm-evaluation-harness"} <= set(engines)
+    # the packages ablator imports are installed from their checkouts, transformers ahead of those that need it
+    order = list(engines)
+    assert all(engines[n].build in vendor.PACKAGE_BUILDS for n in ("transformers", "lm-evaluation-harness", "vllm"))
+    assert order.index("transformers") < min(order.index("lm-evaluation-harness"), order.index("vllm"))
 
 
 def test_the_command_names_an_engine_the_manifest_does_not(tmp_path, capsys):
@@ -402,9 +406,10 @@ class FakeVenv(Recorder):
     package replaces with a registry copy.
     """
 
-    def __init__(self, python, torch=None, source=None, replaces=None, moves_torch=None):
+    def __init__(self, python, torch=None, source=None, replaces=None, moves_torch=None, adds=None):
         super().__init__()
         self.python, self.torch, self.moves_torch = python, torch or {}, moves_torch or {}
+        self.adds = adds or {}
         self.sources = {} if source is None else {Path(source).name: source}
         self.replaces = replaces or {}
         self.envs = []
@@ -416,7 +421,8 @@ class FakeVenv(Recorder):
             if "-e" in argv:
                 checkout = argv[argv.index("-e") + 1]
                 self.sources[Path(checkout).name] = checkout
-                if "--no-build-isolation" in argv:  # vLLM's in-place build leaves its extension in the checkout
+                if "--no-build-isolation" in argv:  # vLLM's build leaves its extension in the checkout
+                    self.torch.update(self.adds)
                     (Path(checkout) / "vllm").mkdir(exist_ok=True)
                     (Path(checkout) / "vllm" / "_C.abi3.so").write_text("")
                 for gone in self.replaces.get(Path(checkout).name, ()):
@@ -492,8 +498,8 @@ def test_vllm_is_compiled_against_the_venvs_torch_with_few_jobs(tmp_path):
     assert outcome == {"vllm": "built"}
     overrides = vdir / ".vllm-overrides.txt"
     held = overrides.read_text().splitlines()
-    # the venv's torch is kept, and a companion it does not hold is left out instead of pulled in at vLLM's pin
-    assert held == ["torch==2.15.0+cu132", "torchvision==0.30.0+cu132", "torchaudio ; sys_platform == 'never'"]
+    # the venv's torch is kept, and a companion it does not hold is named without vLLM's pin, to be resolved against it
+    assert held == ["torch==2.15.0+cu132", "torchvision==0.30.0+cu132", "torchaudio"]
     uv = [c for c in rec.calls if c[0] == "uv"]
     assert uv[0] == ["uv", "pip", "install", "--python", py, "-r", str(vdir / "vllm" / "requirements/build/cuda.txt"),
                      "--override", str(overrides)]
@@ -502,6 +508,11 @@ def test_vllm_is_compiled_against_the_venvs_torch_with_few_jobs(tmp_path):
     env = rec.envs[1]
     assert env["MAX_JOBS"] == str(vendor.VLLM_JOBS) and env["NVCC_THREADS"] == "1"
     assert env["TORCH_CUDA_ARCH_LIST"] == "8.6"
+    # the compiler cache is the one a later build reads, kept under the vendor dir
+    assert env["CCACHE_DIR"] == str((vdir / ".cache" / "ccache").absolute())
+    # the checkout and the temporary build directory are both under the base dir ccache rewrites paths against
+    assert env["CCACHE_BASEDIR"] == str(vdir.absolute())
+    assert env["TMPDIR"] == str((vdir / ".cache" / "tmp").absolute()) and (vdir / ".cache" / "tmp").is_dir()
     assert any(c[:3] == ["git", "-C", str(vdir / "vllm")] and "--tags" in c for c in rec.calls)
     stamp = vendor.read_stamp(vdir / "vllm")
     assert stamp["torch"] == TORCH_HERE and stamp["python"] == py and stamp["gpu_archs"] == "86"
@@ -579,7 +590,7 @@ def test_a_checkout_path_with_a_literal_percent_escape_is_read_as_installed(tmp_
 def test_a_vllm_build_whose_extension_is_gone_is_built_again(tmp_path):
     vdir, py, _, _ = vendored_vllm(tmp_path)
     (vdir / "vllm" / "vllm" / "_C.abi3.so").unlink()
-    assert "_C.abi3.so" in vendor.check(vdir, "vllm", run=FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm")),
+    assert "_C*.so" in vendor.check(vdir, "vllm", run=FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm")),
                                         python=py)
     rec = FakeVenv(py, dict(TORCH_HERE), str(vdir / "vllm"))
     assert vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py) == {"vllm": "built"}
@@ -654,3 +665,18 @@ def test_a_selective_install_leaves_a_stamp_it_did_not_change(tmp_path, monkeypa
     assert vendor.setup(vdir, ["pkg"], run=rec, echo=lambda s: None, python=py) == {"pkg": "built"}
     assert vendor.read_stamp(vdir / "vllm") is not None
     assert "built for" in vendor.check(vdir, "vllm", run=rec, python=py)
+
+
+def test_the_companions_vllm_brings_in_are_what_its_stamp_names(tmp_path):
+    src, commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n"})
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(src), "commit": commit, "build": "vllm", "package": "vllm"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE), adds={"torchaudio": "2.11.1"})
+    assert vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py) == {"vllm": "built"}
+    assert vendor.read_stamp(vdir / "vllm")["torch"]["torchaudio"] == "2.11.1"
+    assert vendor.check(vdir, "vllm", run=rec, python=py) is None
+
+    moved = FakeVenv(py, dict(TORCH_HERE), source=str(vdir / "vllm"), adds={"torch": "2.16.0"})
+    with pytest.raises(RuntimeError, match="moved torch"):
+        vendor.setup(vdir, run=moved, archs="86", echo=lambda s: None, python=py, force=True)

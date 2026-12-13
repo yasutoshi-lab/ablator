@@ -142,7 +142,9 @@ def test_a_failed_candidate_is_recorded_and_the_others_still_run(monkeypatch):
     assert decision["candidates_measured"] == 1
 
 
-def test_a_host_without_vllm_is_recorded_as_a_fallback_with_the_reason():
+def test_a_host_without_vllm_is_recorded_as_a_fallback_with_the_reason(monkeypatch):
+    # the host is named here: a venv that holds vLLM (issue #817 installs it from vendor/) is not this host
+    monkeypatch.setattr(backend, "vllm_available", lambda: False)
     s = snap([(48 * GIB, 49 * GIB)])
     decision = backend.decide_backend("auto", "model", 256,
                                      lambda st: {"status": "failed", "reason": "no engine could be built"},

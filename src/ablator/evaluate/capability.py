@@ -154,7 +154,7 @@ def run_lm_eval(
     if _lm_eval_version() == "not-installed":
         raise RuntimeError(
             "lm-evaluation-harness is not installed. Install it into the same "
-            "environment (pip install lm-eval) — capability evaluation runs it "
+            "environment (run.sh --with-capability installs it from vendor/) — capability evaluation runs it "
             "as an external process by design."
         )
 
@@ -290,7 +290,7 @@ def score_trial(model, tokenizer, tasks: list[str], limit: int | None, batch_siz
     version = _lm_eval_version()
     if version == "not-installed":
         raise RuntimeError("lm-evaluation-harness is not installed. Install it into the same environment "
-                           "(pip install lm-eval) — capability evaluation runs it as an external process by "
+                           "(run.sh --with-capability installs it from vendor/) — capability evaluation runs it as an external process by "
                            "design (docs/evaluation.md 4.3).")
 
     from lm_eval import evaluator

@@ -35,7 +35,7 @@ import yaml
 MANIFEST_NAME = "manifest.yaml"
 STAMP_NAME = ".ablator-vendor.json"
 # Raised when what a step does changes, so a build an older ablator made is made again.
-STEPS_VERSION = 4
+STEPS_VERSION = 5
 BUILDS = ("llama_cpp", "python", "vllm")
 # The builds that install the checkout as a Python package into the venv ablator runs in (issue #817).
 PACKAGE_BUILDS = ("python", "vllm")
@@ -44,6 +44,13 @@ TORCH_FAMILY = ("torch", "torchvision", "torchaudio")
 # nvcc jobs of a vLLM build: each can take several GiB of RAM, so the build is kept narrow unless --jobs names more.
 VLLM_JOBS = 4
 VLLM_BUILD_REQUIREMENTS = "requirements/build/cuda.txt"
+# Where a vLLM build keeps its compiler cache, under the vendor dir. The editable build compiles in a temporary
+# directory it removes afterwards, so what a second build reuses is ccache's cache, which vLLM's setup.py puts in
+# front of the compilers whenever ccache is on PATH.
+CCACHE_SUBDIR = ".cache/ccache"
+# The temporary directory the build compiles in, also under the vendor dir: ccache matches a compilation by its paths
+# relative to the base dir, and with the checkout and the build directory both under it those are the same each time.
+BUILD_TMP_SUBDIR = ".cache/tmp"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 # One requirement pinned to one version: a range or a bare name would let the engine move under the record.
 EXACT_PIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.+!-]+")
@@ -232,14 +239,15 @@ def torch_overrides(torch: dict[str, str | None]) -> str:
     """The uv overrides that hold a vLLM build to the venv's torch.
 
     vLLM pins torch, torchvision and torchaudio to one release; built against the torch the venv holds, it keeps
-    that torch, and a companion the venv does not hold is left out rather than installed at vLLM's pin, which would
-    pull its own torch back in. This is the build vLLM documents as using an existing torch.
+    that torch. A companion the venv already holds is kept at its version, and one it does not hold is named without
+    a version, so the resolver picks a release that accepts the venv's torch instead of vLLM's pin, which would pull
+    its own torch back in. vLLM imports torchvision when its engine starts, so a companion cannot be left out. This
+    is the build vLLM documents as using an existing torch.
     """
     if not torch.get("torch"):
         raise RuntimeError("the venv holds no torch: install torch first (run.sh does), and vLLM is compiled "
                            "against it")
-    return "".join(f"{name}=={version}\n" if version else f"{name} ; sys_platform == 'never'\n"
-                   for name, version in torch.items())
+    return "".join(f"{name}=={version}\n" if version else f"{name}\n" for name, version in torch.items())
 
 
 def _cuda_arch_list(archs: str | None) -> str | None:
@@ -296,12 +304,18 @@ def steps(engine: Engine, dest: Path, archs: str | None, jobs: int, python: str 
         held = ("--override", str(overrides)) if overrides is not None else ()
         out.append(Step(("uv", "pip", "install", "--python", py, "-r", str(dest / VLLM_BUILD_REQUIREMENTS), *held),
                         "vLLM's build requirements, with the venv's torch kept"))
-        env = [("MAX_JOBS", str(jobs)), ("NVCC_THREADS", "1"), ("VLLM_TARGET_DEVICE", "cuda")]
+        env = [("MAX_JOBS", str(jobs)), ("NVCC_THREADS", "1"), ("VLLM_TARGET_DEVICE", "cuda"),
+               ("CCACHE_DIR", str((dest.parent / CCACHE_SUBDIR).absolute())),
+               # the build directory is a new temporary one each time; under the base dir its paths are rewritten
+               # relative to it, so the objects of one build are found by the next
+               ("TMPDIR", str((dest.parent / BUILD_TMP_SUBDIR).absolute())),
+               ("CCACHE_BASEDIR", str(dest.parent.absolute())), ("CCACHE_NOHASHDIR", "true"),
+               ("CCACHE_MAXSIZE", os.environ.get("CCACHE_MAXSIZE", "50G"))]
         arch_list = _cuda_arch_list(archs)
         if arch_list:
             env.append(("TORCH_CUDA_ARCH_LIST", arch_list))
-        # Built in place: the compiled extension and CMake's build tree stay in the checkout, so a later build of
-        # the same commit (another venv, --force) reuses what is already compiled
+        # The compiled extensions are copied into the checkout; what a later build of the same sources (another venv,
+        # another torch, --force) reuses is the compiler cache (CCACHE_SUBDIR)
         # --reinstall-package: a rebuild for another torch or other cards has to compile, not find the install of the
         # same checkout satisfied and keep the extension compiled for the old ones
         out.append(Step(("uv", "pip", "install", "--python", py, "--no-build-isolation", "--reinstall-package",
@@ -403,7 +417,7 @@ def _finished(engine: Engine, dest: Path, run: Callable, python: str | None = No
         missing.append(f"{engine.pip} in {dest / '.venv'}")
     if engine.build == "vllm" and not any((dest / "vllm").glob("_C*.so")):
         # the extension the in-place build compiled; without it the install imports and fails at the first kernel
-        missing.append(str(dest / "vllm" / "_C.abi3.so"))
+        missing.append(str(dest / "vllm" / "_C*.so"))
     if engine.build in PACKAGE_BUILDS:
         py = venv_python(python)
         source = installed_from(py, engine.package, run)
@@ -517,6 +531,9 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             # the build compiles vLLM's CUDA kernels; it is refused before anything in the venv is changed
             raise RuntimeError(f"vendor/{name}: the vLLM build compiles for CUDA cards, and the cards here are "
                                f"{_gpu_name(archs)}")
+        if engine.build == "vllm" and shutil.which("ccache") is None and shutil.which("sccache") is None:
+            echo(f"{name}: ccache is not on PATH, so this build is not cached and a rebuild compiles everything "
+                 "again (install ccache, e.g. `apt install ccache`)")
         overrides = vendor_dir / f".{name}-overrides.txt" if engine.build == "vllm" else None
         plan = steps(engine, dest, archs, (named_jobs or VLLM_JOBS) if engine.build == "vllm" else jobs, py,
                      overrides)
@@ -531,6 +548,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         (dest / STAMP_NAME).unlink(missing_ok=True)
         if overrides is not None:
             overrides.write_text(torch_overrides(torch), encoding="utf-8")
+            (vendor_dir / BUILD_TMP_SUBDIR).mkdir(parents=True, exist_ok=True)
         for step in plan:
             echo(f"{name}: {step.why}")
             res = run(list(step.argv), env={**os.environ, **dict(step.env)}) if step.env else run(list(step.argv))
@@ -547,6 +565,16 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             if missing:
                 raise RuntimeError(f"vendor/{name}: the install finished, and the venv does not hold {missing}; "
                                    "check that `package` names the distribution the checkout provides")
+        if engine.build == "vllm":
+            # The install brings in the companions vLLM needs that the venv did not hold (torchvision, torchaudio),
+            # so the torch the build stands for is read after it. torch itself has to be the one it was compiled
+            # against.
+            after = torch_versions(py, run)
+            if after.get("torch") != torch.get("torch"):
+                raise RuntimeError(f"vendor/{name}: the install moved torch from {torch.get('torch')} to "
+                                   f"{after.get('torch')}, and vLLM was compiled against the first")
+            torch = after
+            key = build_key(engine, archs, py, torch)
         built = engine.build is not None or engine.pip is not None
         stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": STEPS_VERSION, "built": built}
         if engine.build in ("llama_cpp", "vllm"):
