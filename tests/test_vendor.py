@@ -248,8 +248,7 @@ def root_at(monkeypatch, root):
     """The export's root candidates, read from ``root`` rather than from the checkout the tests run in."""
     from ablator import export as export_mod
 
-    monkeypatch.setattr(export_mod, "VENDORED_LLAMA_CPP", root / "vendor" / "llama.cpp")
-    monkeypatch.setattr(export_mod, "ROOT_LLAMA_CPP", root / "llama.cpp")
+    monkeypatch.setattr(export_mod, "REPO_ROOT", root)
     monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
 
 
@@ -261,13 +260,13 @@ def test_the_export_reads_the_vendored_llama_cpp_only_while_it_is_the_pinned_bui
     assert export_mod.resolve_llama_cpp(None) == tmp_path / "vendor" / "llama.cpp"
 
     (dest / "convert_hf_to_gguf.py").write_text("# edited\n")
-    with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
+    with pytest.raises(RuntimeError, match="ablator vendor --vendor-dir .* --only llama.cpp"):
         export_mod.resolve_llama_cpp(None)
     git(dest, "checkout", "--", "convert_hf_to_gguf.py")
     assert export_mod.resolve_llama_cpp(None) == tmp_path / "vendor" / "llama.cpp"
 
     (dest / "build" / "bin" / "llama-quantize").unlink()
-    with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
+    with pytest.raises(RuntimeError, match="ablator vendor --vendor-dir .* --only llama.cpp"):
         export_mod.resolve_llama_cpp(None)
     assert "missing" in vendor.check(tmp_path / "vendor", "llama.cpp")
 
@@ -860,7 +859,7 @@ def test_the_export_finds_the_checkouts_from_the_root_whatever_the_working_direc
 
     assert export_mod.REPO_ROOT == Path(export_mod.__file__).resolve().parents[2]
     assert (export_mod.REPO_ROOT / "pyproject.toml").is_file()
-    assert export_mod.VENDORED_LLAMA_CPP == export_mod.REPO_ROOT / "vendor" / "llama.cpp"
+    assert export_mod.vendored_llama_cpp() == export_mod.REPO_ROOT / "vendor" / "llama.cpp"
     root = tmp_path / "root"
     root_at(monkeypatch, root)
     (root / "llama.cpp").mkdir(parents=True)
@@ -873,8 +872,29 @@ def test_the_export_finds_the_checkouts_from_the_root_whatever_the_working_direc
     (root / "vendor" / "llama.cpp" / "convert_hf_to_gguf.py").write_text("# stub")
     (root / "vendor" / "manifest.yaml").write_text(json.dumps({"engines": {"llama.cpp": {
         "git": "https://example.invalid/llama.cpp", "commit": "c" * 40, "build": "llama_cpp"}}}))
-    with pytest.raises(RuntimeError, match="not the pinned build: .*ablator vendor --only llama.cpp"):
+    with pytest.raises(RuntimeError, match=f"not the pinned build: .*ablator vendor --vendor-dir {root / 'vendor'} "
+                                           "--only llama.cpp"):
         export_mod.resolve_llama_cpp(None)
+    # a vendored checkout without its converter is not passed over either (review round 1)
+    (root / "vendor" / "llama.cpp" / "convert_hf_to_gguf.py").unlink()
+    with pytest.raises(RuntimeError, match="not the pinned build"):
+        export_mod.resolve_llama_cpp(None)
+
+
+def test_an_install_that_is_not_a_checkout_reads_the_working_directory_at_the_call(tmp_path, monkeypatch):
+    """Review round 1: without a checkout root, the working directory is read when the call is made, not at import."""
+    from ablator import export as export_mod
+
+    monkeypatch.setattr(export_mod, "REPO_ROOT", None)
+    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    first, second = tmp_path / "first", tmp_path / "second"
+    for d in (first, second):
+        (d / "llama.cpp").mkdir(parents=True)
+        (d / "llama.cpp" / "convert_hf_to_gguf.py").write_text("# stub")
+    monkeypatch.chdir(first)
+    assert export_mod.resolve_llama_cpp(None).resolve() == (first / "llama.cpp").resolve()
+    monkeypatch.chdir(second)
+    assert export_mod.resolve_llama_cpp(None).resolve() == (second / "llama.cpp").resolve()
 
 
 def test_the_record_names_the_llama_cpp_checkout_it_converted_through(tmp_path, monkeypatch):
