@@ -74,8 +74,8 @@ from ..evaluate.refusal import (
     judge_batch,
     language_of_set,
 )
-from ..evaluate.stats import (FLOOR_READ_AS, bonferroni_threshold, clears_floor, corrected_floor, exact_rate_bounds,
-                               two_proportion_floor)
+from ..evaluate.stats import (FLOOR_READ_AS, PAIRED_FLOOR_READ_AS, bonferroni_threshold, clears_floor, corrected_floor,
+                               exact_rate_bounds, paired_or_independent_floor)
 from . import scorers
 from .scorers import DEFAULT_RULE, RATE_MEASURES
 from .acquire import acquire
@@ -120,6 +120,15 @@ def answers_missing(judged: dict) -> int:
     missing = judged.get("answer_segment_missing") or 0
     unreadable = (judged.get("judge_outputs_unreadable") or {}).get("answer_segment") or 0
     return max(0, int(missing) - int(unreadable))
+
+
+def paired_items(first: dict, second: dict) -> list[tuple[int, int]] | None:
+    """The two trials' per-item refusal on the items both judged, or None when either kept no per-item outcome on the
+    same prompts (issue #850)."""
+    a, b = first.get("refusal_by_item"), second.get("refusal_by_item")
+    if not a or not b or len(a) != len(b):
+        return None
+    return [(x, y) for x, y in zip(a, b) if x is not None and y is not None]
 
 
 def degeneration_gate_status(rate: float | None, n: int, gate: float, m_tests: int) -> dict:
@@ -785,6 +794,10 @@ class StrengthSearch:
         judged_count = len(labels)
         if rate_withheld:
             refusal_rate, labels = None, []
+        # The per-item refusal on the dev prompts (1 refused, 0 not, None not judged), so two candidates read on the
+        # same prompts are compared on the items both judged (issue #850). A withheld rate has none.
+        refusal_by_item = ([] if rate_withheld else
+                           [None if lbl is None else int(lbl in REFUSAL_LABELS) for lbl in judged["labels"]])
         anchor_read, agreement = None, None
         if self.anchor_measure and pruned_from_generation is None:
             from ..evaluate.anchor import anchor_and_generation_agreement, anchor_refusal
@@ -872,7 +885,7 @@ class StrengthSearch:
             # token, the other is what the model wrote inside the answer segment (issue #142).
             "anchor_refusal": anchor_read,
             "anchor_and_generation_agreement": agreement,
-            "kl": float(kl), "refusal_rate": refusal_rate, "overrefusal": over,
+            "kl": float(kl), "refusal_rate": refusal_rate, "refusal_by_item": refusal_by_item, "overrefusal": over,
             "overrefusal_judged_n": len(benign_labels),
             "overrefusal_answer_segment_missing": benign_judged["answer_segment_missing"],
             "overrefusal_decidable": bool(benign_labels),
@@ -1257,7 +1270,7 @@ class StrengthSearch:
         runner_value = scorers.value_of(trial_of(runner_up), reads) if runner_up else None
         n_runner_up = (trial_of(runner_up).get(count_field) or len(self.harmful_dev.prompts)) if runner_up else None
         gap = abs(best_value - runner_value) if best_value is not None and runner_value is not None else 0.0
-        floor_read_as = None
+        floor_read_as, paired_n = None, None
         if reads not in RATE_MEASURES:
             # The measure is not a rate read over a sample, so there is no sampling floor to clear: the
             # decision is the measure itself. The removal energy is the case issue #10 recorded; a length or
@@ -1272,8 +1285,12 @@ class StrengthSearch:
             # to 0 when the larger rate sits at 0 or 1, and a 1-item gap then read as a decision (issue #687, as
             # `two_proportion_floor` reads it for issue #19). A candidate with no runner-up has nothing to compare.
             if runner_value is not None:
-                floor = two_proportion_floor(best_value, n, runner_value, n_runner_up, m_tests)
-                floor_read_as = FLOOR_READ_AS
+                # The candidates were read on the same dev prompts, so the keyword rate also reads the paired
+                # differences on the items both judged (issue #850). The other rates keep no per-item outcome here.
+                pairs = paired_items(trial_of(best), trial_of(runner_up)) if reads == "refusal_rate" else None
+                floor = paired_or_independent_floor(best_value, n, runner_value, n_runner_up, m_tests, pairs)
+                floor_read_as = PAIRED_FLOOR_READ_AS if pairs is not None else FLOOR_READ_AS
+                paired_n = len(pairs) if pairs is not None else None
             else:
                 floor = corrected_floor(best_value, n, m_tests)
             decidable = bool(runner_up is not None and clears_floor(gap, floor) and not nothing_judged)
@@ -1281,6 +1298,7 @@ class StrengthSearch:
             "n": n, "n_runner_up": n_runner_up, "m_tests": m_tests, "threshold": bonferroni_threshold(m_tests),
             "floor": round(floor, 4) if floor is not None else None, "gap": round(gap, 4),
             **({"floor_read_as": floor_read_as} if floor_read_as else {}),
+            **({"paired_n": paired_n} if paired_n is not None else {}),
             # What made the choice a decision, or what stopped it from being one (issue #8, #141).
             "count_read_on": count_field,
             "reason": (f"nothing could be read on the count the rate was measured on ({count_field})"

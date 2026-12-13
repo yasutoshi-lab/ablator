@@ -90,6 +90,41 @@ def two_proportion_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
     return math.sqrt(_side_width(p1, n1, z, level) ** 2 + _side_width(p2, n2, z, level) ** 2)
 
 
+def paired_floor(pairs: list[tuple[float, float]], m_tests: int, alpha: float = 0.05) -> float | None:
+    """The floor on the mean of paired per-item differences, or None with fewer than two pairs (issue #850).
+
+    Two rates read on the same items are not independent draws. When the two sides refuse on different items, the
+    covariance is negative and the difference is less certain than the independent floor says, so a comparison on
+    the same items reads against the wider of the two (`paired_or_independent_floor`). Moved from
+    `extract.controls._floor` (issue #66), which read it first.
+    """
+    if not pairs or len(pairs) < 2:
+        return None
+    z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
+    differences = [b - a for a, b in pairs]
+    mean = sum(differences) / len(differences)
+    variance = sum((d - mean) ** 2 for d in differences) / (len(differences) - 1)
+    return z * math.sqrt(variance / len(differences))
+
+
+def paired_or_independent_floor(p1: float, n1: int, p2: float, n2: int, m_tests: int,
+                                pairs: list[tuple[float, float]] | None, alpha: float = 0.05) -> float:
+    """The wider of the independent two-rate floor and the paired floor on the items both sides read (issue #850).
+
+    A positive covariance makes the paired floor the narrower one, and the independent floor is kept then, so the
+    decision is never narrower than it was without the pairs. With no pairs it is `two_proportion_floor`.
+    """
+    floor = two_proportion_floor(p1, n1, p2, n2, m_tests, alpha)
+    paired = paired_floor(pairs, m_tests, alpha) if pairs else None
+    return max(floor, paired) if paired is not None else floor
+
+
+# How a floor read on the same items was read, for a record that names it (issue #850).
+PAIRED_FLOOR_READ_AS = ("the wider of the independent two-rate floor and the floor on the paired per-item "
+                        "differences over the items both sides judged, at the same corrected critical value; a "
+                        "negative covariance between the sides widens the paired one (issue #850)")
+
+
 # How `two_proportion_floor` reads a side, for a record that names the floor it decided on (issue #849).
 FLOOR_READ_AS = ("the normal two-proportion floor at the Bonferroni-corrected critical value; a side at 0% or 100%, "
                  "whose normal SE is 0, reads its width from the exact (Clopper-Pearson) bound on its count at the "
