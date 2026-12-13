@@ -732,3 +732,21 @@ def test_the_cli_takes_q4_k_m(tmp_path, monkeypatch):
                         lambda e, repo, revision, out_dir, *, outtype: seen.append(outtype) or tmp_path / "x.gguf")
     assert cli.main(["convert", "--model", "org/model", "--revision", REVISION, "--outtype", "q4_k_m"]) == 0
     assert seen == ["q4_k_m"]
+
+
+def test_a_bf16_file_whose_sidecar_does_not_name_it_is_not_quantized(tmp_path):
+    """Review round 1: a BF16 file from before the sidecar named the file is read as unverified; a 4-bit file made
+    from it would name a checkpoint nothing ties it to."""
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    bf16 = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                               echo=lambda s: None)
+    side = json.loads(convert_mod.sidecar(bf16).read_text())
+    del side["file"]
+    convert_mod.sidecar(bf16).write_text(json.dumps(side))
+    seen.clear()
+    with pytest.raises(RuntimeError, match="not a verified BF16 conversion"):
+        convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                            echo=lambda s: None, outtype="q4_k_m")
+    assert seen == [] and not (bf16.parent / f"{REVISION}-Q4_K_M.gguf").exists()

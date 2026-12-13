@@ -120,12 +120,7 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
 
     base = None
     if outtype in QUANTIZED:
-        def base() -> Path:
-            bf16 = convert_local(engine, directory, out_dir, run=run, echo=echo)
-            if read_source(bf16).get("revision") != digest:
-                # the directory was saved again after its digest was read: the BF16 file is another save's
-                raise RuntimeError(f"{directory} changed while it was converted; convert it again once it is written")
-            return bf16
+        base = lambda: convert_local(engine, directory, out_dir, run=run, echo=echo)
     return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo, check=unchanged,
                     outtype=outtype, base=base)
 
@@ -161,6 +156,13 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         made_from = {}
         if outtype in QUANTIZED:
             bf16 = base()
+            have = verified_source(bf16)
+            if not have or {k: have.get(k) for k in ("repo", "revision", "outtype", "converter")} != \
+                    dict(want, outtype=OUTTYPE):
+                # A BF16 file whose sidecar does not name it, or names another checkpoint, is not one the 4-bit file
+                # can name as its source (issue #826 review round 1).
+                raise RuntimeError(f"{bf16} is not a verified BF16 conversion of {repo}@{revision[:19]}; remove it "
+                                   "and its sidecar to convert again")
             # The BF16 file is named in the sidecar with its own fingerprint, so the 4-bit file is tied to the BF16
             # weights it was rounded from (issue #826).
             made_from = {"quantized_from": {"gguf": bf16.name, "file": fingerprint(bf16)}}
