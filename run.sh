@@ -347,7 +347,10 @@ torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKE
 # meet this venv's; the record reads their version from the command it launched (issue #617). evalscope is installed
 # with its sandbox extra: SciCode runs the model's code in a sandbox, and without the extra it cannot start (issue #668).
 capability_vendor=(uv run --no-sync ablator vendor --only transformers,lm-evaluation-harness)
-capability_installs=("${capability_vendor[*]}" "uv tool install 'evalscope[sandbox]'" "uv tool install harbor")
+# The plugin reads lm-eval's own config handling, so the run records the cap the harness runs under (issue #817).
+capability_plugin=(uv pip install --python .venv -e plugin)
+capability_installs=("${capability_vendor[*]}" "${capability_plugin[*]}" "uv tool install 'evalscope[sandbox]'"
+                     "uv tool install harbor")
 # The engines are fetched and built by the tool itself, which reads the pins from vendor/manifest.yaml (issue #778).
 vendor_cmd=(uv run --no-sync ablator vendor)
 [ -n "$WITH_VENDOR" ] && [ "$WITH_VENDOR" != all ] && vendor_cmd+=(--only "$WITH_VENDOR")
@@ -378,6 +381,7 @@ else
   fi
   if [ "$WITH_CAPABILITY" = 1 ]; then
     (cd "$REPO_DIR" && "${capability_vendor[@]}") || die "setup failed: lm-eval and transformers from vendor/"
+    (cd "$REPO_DIR" && "${capability_plugin[@]}") || die "setup failed: the plugin package"
     uv tool install 'evalscope[sandbox]' || die "setup failed: evalscope as a uv tool"
     uv tool install harbor || die "setup failed: harbor as a uv tool"
     # The tools are launched by name, so the directory uv put them in goes first on PATH for this run, and the run

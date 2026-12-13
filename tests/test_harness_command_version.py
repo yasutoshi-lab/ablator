@@ -44,6 +44,8 @@ def test_setup_names_the_capability_harnesses_when_asked():
     assert "would run: uv run --no-sync ablator vendor --only transformers,lm-evaluation-harness" in proc.stdout
     assert "would run: uv tool install 'evalscope[sandbox]'" in proc.stdout
     assert "would run: uv tool install harbor" in proc.stdout
+    # the plugin reads the cap through lm-eval's own code (issue #817)
+    assert "would run: uv pip install --python .venv -e plugin" in proc.stdout
     plain = subprocess.run(["bash", str(root / "run.sh"), "--dry-run", "--setup-only"], cwd=str(root),
                            capture_output=True, text=True, check=False)
     assert "uv tool install" not in plain.stdout

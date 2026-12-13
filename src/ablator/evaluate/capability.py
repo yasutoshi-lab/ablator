@@ -232,7 +232,9 @@ def run_lm_eval(
     # another cap is named here rather than read as a run under the one this call named (PR #628 review round 9).
     if requested_cap is not None:
         other = {task: cap for task, config in (raw.get("configs") or {}).items()
-                 if (cap := read_cap((config or {}).get("generation_kwargs") or {}, model_backend or "hf")) is not None
+                 # read the way the requested cap was, so `1e3` and `1000` are one cap (issue #817)
+                 if (cap := harness_cap((config or {}).get("generation_kwargs") or {}, model_backend or "hf"))
+                 is not None
                  and str(cap) != str(requested_cap)}
         if other:
             raise RuntimeError(f"the cap named for this run is {requested_cap!r}, but under the {model_backend or 'hf'} "
