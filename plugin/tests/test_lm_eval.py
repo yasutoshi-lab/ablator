@@ -61,3 +61,13 @@ def test_a_backend_that_reads_the_cap_in_its_own_request_code_is_not_answered_he
 def test_the_run_reads_the_config_through_the_harness_when_it_can():
     assert config.harness_gen_kwargs(['max_new_tokens="123"']) == {"max_new_tokens": "123"}
     assert config.harness_cap(config.harness_gen_kwargs(['max_new_tokens="123"']), "hf") == 123
+
+
+@pytest.mark.parametrize("tokens", [["temperature=0"], ["temperature=0.7"], ['temperature="0"'], ["temperature=-1"],
+                                    ["temperature=nan"], ["do_sample=True", "temperature=0.5"],
+                                    ["do_sample=False", "temperature=0.7"]])
+def test_the_hugging_face_decoding_is_read_as_the_harness_normalizes_it(tokens):
+    from lm_eval.models.utils import normalize_gen_kwargs
+
+    gen = plugin.cli_gen_kwargs(tokens)
+    assert config.greedy_from(gen, "hf", complete=True) is (not normalize_gen_kwargs(dict(gen))["do_sample"])

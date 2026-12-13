@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from ablator.config import generation_budget
+from ablator.config import generation_budget, greedy_from
 from ablator.evaluate.capability import evalscope_settings, harness_settings
 
 
@@ -327,3 +327,29 @@ def test_a_cap_the_harness_normalizes_is_compared_as_the_harness_reads_it(tmp_pa
     result = capability.run_lm_eval("m", out, tasks=["ifeval"], model_backend="hf", model_args="pretrained=m",
                                     extra_args=["--gen_kwargs", "max_new_tokens=1e3"])
     assert result["scores"] == {"ifeval": {"acc,none": 0.5}}
+
+
+@pytest.mark.parametrize(("temperature", "hf", "vllm", "api"), [
+    (0, True, True, True),
+    (0.7, False, False, False),
+    # lm-eval reads the Hugging Face temperature as `float()` and samples only above 0 (issue #833)
+    ("0", True, None, None),
+    (-1, True, None, None),
+    (float("nan"), True, None, None),
+    ("warm", None, None, None),
+])
+def test_a_temperature_is_read_the_way_each_backend_reads_it(temperature, hf, vllm, api):
+    gen = {"temperature": temperature}
+    assert greedy_from(gen, "hf", complete=True) is hf
+    assert greedy_from(gen, "vllm", complete=True) is vllm
+    assert greedy_from(gen, "local-completions", complete=True) is api
+
+
+def test_a_null_max_tokens_is_the_cap_an_openai_style_backend_sends():
+    from ablator.config import read_cap
+
+    # lm-eval sends `max_tokens` whenever the config holds it, a null included (issue #833)
+    assert read_cap({"max_tokens": None, "max_gen_toks": 512}, "local-completions") is None
+    assert read_cap({"max_gen_toks": 512}, "local-completions") == 512
+    assert read_cap({"max_tokens": None, "max_gen_toks": 512}, "anthropic-chat") == 512
+    assert read_cap({"max_tokens": None, "max_gen_toks": 512}, "hf") == 512
