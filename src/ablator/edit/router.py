@@ -370,6 +370,11 @@ def edit_router(rows: torch.Tensor, bias: torch.Tensor | None, mode: str, n: int
     return entry
 
 
+# What a router that answers with a tuple is named as, once per module (issue #855).
+TUPLE_NOT_READ = ("the router answered with a selection and the weights on it. The hook cannot know which function the "
+                  "module applies after the logit, so the answer is left as the module put it")
+
+
 def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = None,
                 rows_by_layer: dict[int, torch.Tensor] | None = None,
                 bias_by_layer: dict[int, torch.Tensor | None] | None = None):
@@ -428,10 +433,11 @@ def router_hook(model, arms: dict[int, dict], modules: dict[int, Any] | None = N
             # named for the whole expert set would report a mixture the module does not produce (issue #192, #134,
             # review rounds 15 and 17).
             if isinstance(output, (tuple, list)):
-                not_read.append({"module": key, "layer": layer, "named_as": "the router answered with a selection and the weights "
-                                                               "on it. The hook cannot know which function the module "
-                                                               "applies after the logit, so the answer is left as the "
-                                                               "module put it"})
+                # The hook runs on every forward, a token at a time in generation, so the module is named once and not
+                # once per call, as the clamp names a module it did not read (issue #855).
+                if not any(e.get("module") == key and e.get("layer") == layer and e.get("named_as") == TUPLE_NOT_READ
+                           for e in not_read):
+                    not_read.append({"module": key, "layer": layer, "named_as": TUPLE_NOT_READ})
                 return output
             if isinstance(output, torch.Tensor):
                 return logits.reshape(output.shape)
