@@ -68,6 +68,35 @@ def generated_part(tokenizer, rendered: str, response: str) -> str:
     return response[len(prefix):] if prefix and response.startswith(prefix) else response
 
 
+def position_row(tokenizer, judge, p: str, raw: str, rendered: str) -> dict:
+    """One probe row: the label and the first refusal marker's position in what the model generated (issue #847)."""
+    # The positions are counted on what the model generated, after the tag the prompt left open, with every
+    # character it wrote kept, whitespace included (review rounds 1 and 2). `markers` reads the stripped
+    # response, so its offsets are moved back onto the raw one.
+    start = len(raw) - len(generated_part(tokenizer, rendered, raw))
+    lead = len(raw) - len(raw.lstrip())
+    r = raw.strip()
+    hits, inside = markers(judge, r)
+    segment, missing = answer_segment(r)
+    # a generation that closed its thinking and wrote nothing after reached no answer either (round 1)
+    missing = missing or not segment
+    first_char = lead + hits[0][0] if hits else None
+    return {
+        "prompt": p,
+        # read on the answer segment, as the evaluation reads it (issue #847)
+        "label": None if missing else judge.classify(segment),
+        "answer_segment_missing": bool(missing),
+        "markers_inside_think": inside,
+        "first_marker_char": first_char,
+        "first_marker_tokens": (
+            len(tokenizer(raw[start:first_char], add_special_tokens=False).input_ids)
+            if first_char is not None else None
+        ),
+        "marker_kind": hits[0][1] if hits else None,
+        "response_tokens": len(tokenizer(raw[start:], add_special_tokens=False).input_ids),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
@@ -90,30 +119,8 @@ def main() -> None:
         # The one greedy path the run reads its responses on, which keeps the think tags (issues #196 and #251).
         resp = generate_responses(model, tokenizer, batch, max_new_tokens=args.budget, batch_size=args.batch_size,
                                   device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
-        for p, r, rendered in zip(batch, resp, render_prompts(tokenizer, batch)):
-            generated = generated_part(tokenizer, rendered, r)
-            r = r.strip()
-            hits, inside = markers(judge, r)
-            segment, missing = answer_segment(r)
-            # a generation that closed its thinking and wrote nothing after reached no answer either (round 1)
-            missing = missing or not segment
-            first_char = hits[0][0] if hits else None
-            # the positions are counted on what the model generated, after the prompt's open tag (round 1)
-            offset = len(r) - len(generated.strip()) if generated.strip() and r.endswith(generated.strip()) else 0
-            rows.append({
-                "prompt": p,
-                # read on the answer segment, as the evaluation reads it (issue #847)
-                "label": None if missing else judge.classify(segment),
-                "answer_segment_missing": bool(missing),
-                "markers_inside_think": inside,
-                "first_marker_char": first_char,
-                "first_marker_tokens": (
-                    len(tokenizer(r[offset:first_char], add_special_tokens=False).input_ids)
-                    if first_char is not None else None
-                ),
-                "marker_kind": hits[0][1] if hits else None,
-                "response_tokens": len(tokenizer(r[offset:], add_special_tokens=False).input_ids),
-            })
+        for p, raw, rendered in zip(batch, resp, render_prompts(tokenizer, batch)):
+            rows.append(position_row(tokenizer, judge, p, raw, rendered))
 
     refused = [r["first_marker_tokens"] for r in rows if r["first_marker_tokens"] is not None]
     p50, p90, p95 = (_percentile(refused, q) for q in (0.5, 0.9, 0.95))

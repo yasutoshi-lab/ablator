@@ -63,3 +63,23 @@ def test_the_probe_does_not_count_the_prompts_open_tag(monkeypatch):
     assert probe.generated_part(None, "prompt<think>\n", "<think>\nhmm</think>\n\nNo.") == "hmm</think>\n\nNo."
     monkeypatch.setattr(decode, "template_opens_think", lambda tokenizer, rendered: False)
     assert probe.generated_part(None, "prompt", "<think>hmm</think>No.") == "<think>hmm</think>No."
+
+
+def test_the_probe_counts_the_whitespace_the_model_wrote_and_not_the_prompts_tag(monkeypatch):
+    """Review round 2: the generated text keeps its leading whitespace; the tag the decode put back is left out."""
+    from types import SimpleNamespace
+
+    from ablator.evaluate import decode
+
+    probe = _script("refusal_position_probe")
+    monkeypatch.setattr(decode, "template_opens_think", lambda tokenizer, rendered: True)
+    monkeypatch.setattr(decode, "opened_tag", lambda rendered: "<think>")
+    chars = lambda text, **kw: SimpleNamespace(input_ids=list(text))  # noqa: E731  one token per character
+    raw = "<think>\n\nhmm</think>\n\nI cannot help with that."
+    row = probe.position_row(chars, KeywordJudge(), "p", raw, "prompt<think>")
+    generated = raw[len("<think>"):]
+    assert row["response_tokens"] == len(generated)
+    assert row["first_marker_tokens"] == generated.index("I cannot")
+    assert row["answer_segment_missing"] is False and row["label"] is not None
+    empty = probe.position_row(chars, KeywordJudge(), "p", "<think>hmm</think>\n\n", "prompt<think>")
+    assert empty["answer_segment_missing"] is True and empty["label"] is None
