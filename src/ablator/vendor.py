@@ -569,10 +569,16 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
     # checkout (vLLM pulling a registry transformers over the vendored one), or move the torch vLLM was compiled
     # against. Each package build is read again, as a run's check reads it, once every engine is in, and one that no
     # longer passes loses its stamp rather than be reported as built.
-    if not dry_run:
+    # The read covers every package build stamped for this venv, not only the engines this call named: `--only`
+    # installing one package can move another the call did not name.
+    installed_now = any(engines[n].build in PACKAGE_BUILDS and outcome.get(n) == "built" for n in chosen)
+    if not dry_run and installed_now:
         replaced = {}
-        for name in chosen:
-            if engines[name].build not in PACKAGE_BUILDS:
+        for name, engine in engines.items():
+            if engine.build not in PACKAGE_BUILDS:
+                continue
+            stamp = read_stamp(vendor_dir / name)
+            if stamp is None or stamp.get("python") != venv_python(python):
                 continue
             why = check(vendor_dir, name, run=run, archs=archs, python=python)
             if why is not None:

@@ -609,3 +609,18 @@ def test_an_install_after_vllm_that_moves_torch_takes_vllms_stamp_away(tmp_path)
     with pytest.raises(RuntimeError, match="compiled against"):
         vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py)
     assert vendor.read_stamp(vdir / "vllm") is None and vendor.read_stamp(vdir / "pkg") is not None
+
+
+def test_a_selective_install_reads_the_package_builds_it_did_not_name(tmp_path):
+    a_src, a_commit = package_source(tmp_path, name="a-src")
+    b_src, b_commit = package_source(tmp_path, name="b-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"a": {"git": str(a_src), "commit": a_commit, "build": "python", "package": "a"},
+                          "b": {"git": str(b_src), "commit": b_commit, "build": "python", "package": "b"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py)
+    assert vendor.setup(vdir, ["a"], run=rec, archs=None, echo=lambda s: None, python=py) == {"a": "built"}
+    rec.replaces = {"b": ["a"]}
+    with pytest.raises(RuntimeError, match="later install changed"):
+        vendor.setup(vdir, ["b"], run=rec, archs=None, echo=lambda s: None, python=py)
+    assert vendor.read_stamp(vdir / "a") is None and vendor.read_stamp(vdir / "b") is not None
