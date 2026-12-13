@@ -409,11 +409,12 @@ class FakeVenv(Recorder):
     """
 
     def __init__(self, python, torch=None, source=None, replaces=None, moves_torch=None, adds=None,
-                 version="3.12"):
+                 version="3.12", held=None):
         super().__init__()
         self.python, self.torch, self.moves_torch = python, torch or {}, moves_torch or {}
         self.adds = adds or {}
         self.version = version
+        self.held = held or {}
         self.sources = {} if source is None else {Path(source).name: source}
         self.replaces = replaces or {}
         self.envs = []
@@ -436,6 +437,9 @@ class FakeVenv(Recorder):
         if argv[0] == self.python:
             if "version_info" in argv[2]:
                 return subprocess.CompletedProcess(argv, 0, f"{self.version}\n", "")
+            if "print(m.version(sys.argv[1]))" in argv[2]:
+                held = self.held.get(argv[3])
+                return subprocess.CompletedProcess(argv, 0 if held else 3, f"{held}\n" if held else "", "")
             if "direct_url.json" in argv[2]:
                 source = self.sources.get(argv[3])
                 if source is None:
@@ -711,10 +715,10 @@ def test_a_checkout_that_needs_a_newer_python_leaves_the_venvs_copy(tmp_path):
                           "any": {"git": str(any_src), "commit": any_commit, "build": "python", "package": "any"}})
     py = str(tmp_path / "venv" / "bin" / "python")
     said = []
-    rec = FakeVenv(py, version="3.10")
+    rec = FakeVenv(py, version="3.10", held={"new": "4.57.0"})
     assert vendor.setup(vdir, ["new", "any"], run=rec, archs=None, echo=said.append, python=py) == {
         "new": "skipped", "any": "built"}
-    assert any("requires Python >=3.11" in line for line in said)
+    assert any("requires Python >=3.11" in line and "new 4.57.0 the venv holds stays" in line for line in said)
     assert not any(str(vdir / "new") in c for c in rec.calls if c[0] == "uv")
     assert vendor.read_stamp(vdir / "new") is None
     assert vendor.setup(vdir, ["new"], run=FakeVenv(py, version="3.11"), archs=None, echo=lambda s: None,
@@ -728,8 +732,12 @@ def test_a_checkout_that_refuses_a_newer_python_leaves_the_venvs_copy(tmp_path):
                                   "python": ">=3.11,<3.15"}})
     py = str(tmp_path / "venv" / "bin" / "python")
     said = []
+    # every engine asked for: one the venv cannot take is left out, held or not
     assert vendor.setup(vdir, run=FakeVenv(py, version="3.15"), archs=None, echo=said.append, python=py) == {
         "pkg": "skipped"}
+    # named, with no copy in the venv to keep: success would leave it missing
+    with pytest.raises(RuntimeError, match="the venv holds no pkg to keep"):
+        vendor.setup(vdir, ["pkg"], run=FakeVenv(py, version="3.15"), archs=None, echo=lambda s: None, python=py)
     assert any("requires Python >=3.11,<3.15" in line for line in said)
     assert vendor.setup(vdir, run=FakeVenv(py, version="3.14"), archs=None, echo=lambda s: None,
                         python=py) == {"pkg": "built"}

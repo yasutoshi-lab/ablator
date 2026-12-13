@@ -259,6 +259,18 @@ def python_version(python: str, run: Callable = subprocess.run) -> tuple[int, in
     return (int(found.group(1)), int(found.group(2))) if found else None
 
 
+def installed_version(python: str, package: str, run: Callable = subprocess.run) -> str | None:
+    """The version of ``package`` the venv of ``python`` holds, or None when it holds none or cannot be asked."""
+    script = ("import importlib.metadata as m, sys\n"
+              "try: print(m.version(sys.argv[1]))\n"
+              "except m.PackageNotFoundError: sys.exit(3)")
+    try:
+        res = run([python, "-c", script, package], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout.strip() or None if res.returncode == 0 else None
+
+
 def torch_versions(python: str, run: Callable = subprocess.run) -> dict[str, str | None]:
     """The torch distributions ``python`` holds, each by its version (None when it holds none)."""
     script = ("import importlib.metadata as m, json, sys\n"
@@ -581,8 +593,14 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             lowest, refused = python_range(engine.python)
             have = python_version(py, run)
             if have is None or have < lowest or (refused is not None and have >= refused):
-                echo(f"{name}: skipped: the checkout requires Python {engine.python}, and {py} is "
-                     f"{'.'.join(map(str, have)) if have else 'not answering'}; the copy the venv holds stays")
+                why = (f"the checkout requires Python {engine.python}, and {py} is "
+                       f"{'.'.join(map(str, have)) if have else 'not answering'}")
+                held = installed_version(py, engine.package, run)
+                if held is None and names is not None:
+                    # named, and the venv holds no copy to keep: a success here would leave the engine missing
+                    raise RuntimeError(f"vendor/{name}: {why}, and the venv holds no {engine.package} to keep")
+                echo(f"{name}: skipped: {why}; " + (f"the {engine.package} {held} the venv holds stays" if held
+                                                    else f"the venv holds no {engine.package}"))
                 outcome[name] = "skipped"
                 continue
         if engine.build == "vllm" and (not archs or archs.startswith("gfx")) and names is None:
