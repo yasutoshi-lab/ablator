@@ -36,6 +36,7 @@ from ..config import (
 from statistics import NormalDist
 
 from .stats import bootstrap_ci, bootstrap_ci_by_counts
+from ..jsonl import read_lines
 
 
 # The names are lm-eval task names, matched exactly. `gpqa_diamond` is the dataset config, not a task, so lm-eval
@@ -1149,7 +1150,7 @@ def judge_items(arm_dir: Path, benchmark: str = "aa_lcr", field: str | None = No
     ids_seen: dict[str, list[str]] = {}
     for path in judge_rows(arm_dir, benchmark, no_timestamp):
         subset = subset_name(path, benchmark)
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in read_lines(path):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -1504,7 +1505,7 @@ def execution_items(arm_dir: Path, benchmark: str = "scicode", no_timestamp: boo
     """
     out: dict[str, dict] = {}
     for path in judge_rows(arm_dir, benchmark, no_timestamp):
-        for line in path.read_text(encoding="utf-8").splitlines():
+        for line in read_lines(path):
             if not line.strip():
                 continue
             row = json.loads(line)
@@ -2540,7 +2541,7 @@ def _log_items(log: Path, field: str, filter_name: str | None, strict: bool = Fa
     """doc_id -> correctness from one per-item log, on the metric and filter named. With `strict`, a row on the
     filter that names no value on the metric leaves the log unread (empty) rather than read as a wrong answer."""
     out: dict[str | int, bool] = {}
-    for line in log.read_text(encoding="utf-8").splitlines():
+    for line in read_lines(log):
         if not line.strip():
             continue
         rec = json.loads(line)

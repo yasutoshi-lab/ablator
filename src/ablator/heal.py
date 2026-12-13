@@ -26,6 +26,7 @@ from .evaluate.decode import generated_part
 from .evaluate.degenerate import is_degenerate
 from .evaluate.paired import TURN_END_NOT_SETTLED, PairedResult, response_terminator
 from .evaluate.stats import bonferroni_threshold, clears_floor, two_proportion_floor
+from .jsonl import read_lines
 
 TFD_THRESHOLD = 2.0
 DEGENERATION_THRESHOLD = 0.1
@@ -233,7 +234,7 @@ def _prompts_in(path: Path) -> list[str] | None:
     compared, and reading it as the empty prompt would let a pass through on a set it overlaps (PR #452 review
     round 5)."""
     prompts: list[str] = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in read_lines(path):
         if not line.strip():
             continue
         try:
@@ -314,7 +315,7 @@ def pairs_from_file(path: Path, *, only_collapsed: bool = True) -> list[dict]:
     training set is the region the audit actually saw the collapse on (issue #14).
     """
     rows: list[dict] = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
+    for line in read_lines(path):
         if not line.strip():
             continue
         row = json.loads(line)

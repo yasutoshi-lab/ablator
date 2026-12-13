@@ -28,6 +28,8 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from .jsonl import read_lines
+
 # What a later judgement reads, and whether it needs the bytes to still be there. The judgement lives in
 # the per-item logs and the labels, not in the weights: `scripts/paired_compare.py` pairs by doc_id from
 # the harness logs, and pairs two arms from the saved labels. The weight artifact is the part disk
@@ -813,7 +815,7 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
             continue
         rows: list[dict] = []
         malformed = 0
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in read_lines(path, errors="replace"):
             if not line.strip():
                 continue
             try:
