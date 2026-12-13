@@ -33,14 +33,15 @@ def test_a_command_off_path_is_not_installed_and_one_with_no_version_is_unknown(
 
 
 def test_setup_names_the_capability_harnesses_when_asked():
-    """`--with-capability` puts lm-eval in the venv and evalscope and harbor in uv tools of their own (issue #617).
-    The dry run prints the commands without running them."""
+    """`--with-capability` puts lm-eval in the venv, from the checkout vendor/manifest.yaml pins with transformers
+    (issue #817), and evalscope and harbor in uv tools of their own (issue #617). The dry run prints the commands
+    without running them."""
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1]
     proc = subprocess.run(["bash", str(root / "run.sh"), "--dry-run", "--setup-only", "--with-capability"],
                           cwd=str(root), capture_output=True, text=True, check=False)
-    assert "would run: uv pip install --python .venv lm-eval" in proc.stdout
+    assert "would run: uv run --no-sync ablator vendor --only transformers,lm-evaluation-harness" in proc.stdout
     assert "would run: uv tool install 'evalscope[sandbox]'" in proc.stdout
     assert "would run: uv tool install harbor" in proc.stdout
     plain = subprocess.run(["bash", str(root / "run.sh"), "--dry-run", "--setup-only"], cwd=str(root),

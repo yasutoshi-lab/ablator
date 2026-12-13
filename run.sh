@@ -36,11 +36,13 @@ Phase selection (names or numbers; --only cannot be combined with --until or --f
 
 Setup and environment check:
   --setup <core|dev>        core (default): the tool alone. dev: dev + graph output extras
-  --with-capability         also install the capability harnesses: lm-eval into .venv, evalscope and harbor as
-                            uv tools of their own (issue #617)
+  --with-capability         also install the capability harnesses: lm-eval (with transformers) from the checkouts
+                            vendor/manifest.yaml pins into .venv (issue #817), evalscope and harbor as uv tools of
+                            their own (issue #617)
   --torch-backend <value>   how uv picks the torch build (auto, cpu, cu128, rocm6.4, ...)
   --with-vendor <names|all> also fetch and build the inference engines vendor/manifest.yaml pins, under
-                            vendor/<name>/ (comma list of names, or all; issue #778)
+                            vendor/<name>/ (comma list of names, or all; issue #778). vllm is compiled from source
+                            against the venv's torch, a long build that takes several GiB of RAM per job
   --check-only              environment check only, then stop
   --setup-only              environment check and setup, then stop. <MODEL> may be omitted
   --dry-run                 environment check, then print the setup and phase commands without running them
@@ -338,12 +340,14 @@ fi
 install_for_core="uv pip install --python .venv -e ."
 install_for_dev="uv pip install --python .venv -e \".[dev,report]\" && uv pip install --python .venv -e plugin"
 torch_install="uv pip install --python .venv torch --torch-backend ${TORCH_BACKEND}"
-# lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed the way torch is, not
-# as a locked extra: one resolution for every extra would move the pins the report and dev extras read. evalscope and
+# lm-eval runs as `python -m lm_eval` from this venv, so it goes in the venv. It is installed from the checkout
+# vendor/manifest.yaml pins, with the transformers checkout it is read with, not as a locked extra: one resolution
+# for every extra would move the pins the report and dev extras read (issues #617 and #817). evalscope and
 # harbor run as commands on PATH, so each goes in a uv tool environment of its own, where their dependencies do not
 # meet this venv's; the record reads their version from the command it launched (issue #617). evalscope is installed
 # with its sandbox extra: SciCode runs the model's code in a sandbox, and without the extra it cannot start (issue #668).
-capability_installs=("uv pip install --python .venv lm-eval" "uv tool install 'evalscope[sandbox]'" "uv tool install harbor")
+capability_vendor=(uv run --no-sync ablator vendor --only transformers,lm-evaluation-harness)
+capability_installs=("${capability_vendor[*]}" "uv tool install 'evalscope[sandbox]'" "uv tool install harbor")
 # The engines are fetched and built by the tool itself, which reads the pins from vendor/manifest.yaml (issue #778).
 vendor_cmd=(uv run --no-sync ablator vendor)
 [ -n "$WITH_VENDOR" ] && [ "$WITH_VENDOR" != all ] && vendor_cmd+=(--only "$WITH_VENDOR")
@@ -373,7 +377,7 @@ else
     (cd "$REPO_DIR" && uv pip install --python .venv -e .) || die "setup failed: the tool alone"
   fi
   if [ "$WITH_CAPABILITY" = 1 ]; then
-    (cd "$REPO_DIR" && uv pip install --python .venv lm-eval) || die "setup failed: lm-eval"
+    (cd "$REPO_DIR" && "${capability_vendor[@]}") || die "setup failed: lm-eval and transformers from vendor/"
     uv tool install 'evalscope[sandbox]' || die "setup failed: evalscope as a uv tool"
     uv tool install harbor || die "setup failed: harbor as a uv tool"
     # The tools are launched by name, so the directory uv put them in goes first on PATH for this run, and the run
