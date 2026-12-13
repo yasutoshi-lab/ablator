@@ -28,7 +28,12 @@ llama.cpp location resolution order:
   1. constructor/env argument
   2. ABULATOR_LLAMA_CPP env var
   3. vendor/llama.cpp, once `ablator vendor` has finished building it (issue #778)
-  4. ./llama.cpp in the repository root
+  4. llama.cpp in the repository root
+
+The last two are read from the root of the checkout ablator runs from, not from the working directory (issue #865);
+an install that is not a checkout reads them from the working directory. A vendored checkout that is there but is not
+the pinned build stops the call with the reason instead of passing over to an unpinned one: a checkout named with the
+argument or the env var is used as named.
 """
 
 from __future__ import annotations
@@ -46,37 +51,54 @@ from .heal import prompt_set_id
 from .retention import SECTION_FILES
 
 DEFAULT_QUANT_LEVELS = ["Q8_0", "Q4_K_M"]
-VENDORED_LLAMA_CPP = Path("vendor") / "llama.cpp"
 
 
-def _vendored_llama_cpp_ready() -> bool:
+def _repo_root() -> Path:
+    """The root of the checkout ablator runs from, or the working directory for an install that is not one."""
+    package = Path(__file__).resolve().parent
+    root = package.parent.parent
+    if package == root / "src" / "ablator" and (root / "pyproject.toml").is_file():
+        return root
+    return Path.cwd()
+
+
+REPO_ROOT = _repo_root()
+VENDORED_LLAMA_CPP = REPO_ROOT / "vendor" / "llama.cpp"
+ROOT_LLAMA_CPP = REPO_ROOT / "llama.cpp"
+
+
+def _vendored_llama_cpp_unready() -> str | None:
+    """Why the vendored checkout cannot be used, or None when it is the pinned build (or is not there at all)."""
     if not (VENDORED_LLAMA_CPP / "convert_hf_to_gguf.py").exists():
-        return False
+        return None
     from .vendor import check
 
-    return check(VENDORED_LLAMA_CPP.parent, VENDORED_LLAMA_CPP.name) is None
+    return check(VENDORED_LLAMA_CPP.parent, VENDORED_LLAMA_CPP.name)
 
 
 def resolve_llama_cpp(path: str | None = None) -> Path:
     # Each candidate is looked at only when the ones before it gave nothing, so a vendored checkout that cannot be
     # checked does not stand in the way of a path the caller named.
-    candidates = [
-        lambda: Path(path) if path else None,
-        lambda: Path(os.environ["ABULATOR_LLAMA_CPP"]) if os.environ.get("ABULATOR_LLAMA_CPP") else None,
-        # The vendored checkout is read only when it is the finished, unchanged build the manifest pins: a fetch
-        # that stopped before the build, a checkout moved off the pin or edited, or a build since removed would run
-        # programs that are not the pinned engine (issue #778).
-        lambda: VENDORED_LLAMA_CPP if _vendored_llama_cpp_ready() else None,
-        lambda: Path("llama.cpp"),
-    ]
-    for make in candidates:
-        candidate = make()
+    for candidate in (Path(path) if path else None,
+                      Path(os.environ["ABULATOR_LLAMA_CPP"]) if os.environ.get("ABULATOR_LLAMA_CPP") else None):
         if candidate and (candidate / "convert_hf_to_gguf.py").exists():
+            return candidate
+    # The vendored checkout is read only when it is the finished, unchanged build the manifest pins: a fetch that
+    # stopped before the build, a checkout moved off the pin or edited, or a build since removed would run programs
+    # that are not the pinned engine (issue #778). One that is there and is not the pinned build stops the call with
+    # its reason, rather than passing over to the unpinned checkout in the root without a word (issue #865).
+    why = _vendored_llama_cpp_unready()
+    if why is not None:
+        raise RuntimeError(f"{VENDORED_LLAMA_CPP} is not the pinned build: {why}. Build it with `ablator vendor "
+                           "--only llama.cpp`, or name the checkout to convert with --llama-cpp or "
+                           "ABULATOR_LLAMA_CPP")
+    for candidate in (VENDORED_LLAMA_CPP, ROOT_LLAMA_CPP):
+        if (candidate / "convert_hf_to_gguf.py").exists():
             return candidate
     raise RuntimeError(
         "llama.cpp repository not found. Set ABULATOR_LLAMA_CPP to a checkout "
         "containing convert_hf_to_gguf.py, build the pinned one with `ablator vendor --only llama.cpp`, "
-        "or clone it into ./llama.cpp "
+        f"or clone it into {ROOT_LLAMA_CPP} "
         "(GGUF conversion runs as an external process by design, docs/pipeline.md 4.2 [5])."
     )
 
@@ -707,6 +729,16 @@ def proxy_row(level: str, measured: dict | None) -> dict:
     return row
 
 
+def llama_cpp_used(llama: Path) -> dict:
+    """The llama.cpp checkout a record converted through: its path, its commit and change, and whether it is the
+    vendored checkout, which `resolve_llama_cpp` uses only while it is the pinned build (issue #865)."""
+    from .environment import checkout_state
+
+    where = Path(llama).resolve()
+    return {"path": str(where), "checkout": checkout_state(where),
+            "vendored": where == VENDORED_LLAMA_CPP.resolve()}
+
+
 def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], requests: list[str],
                    llama: Path, levels: list[str], *, reference: dict, m_tests: int,
                    n_tokens: int = 48, scope: str = "answer_segment",
@@ -734,7 +766,7 @@ def recheck_record(source: Path | None, out_dir: Path, prompts: list[str], reque
     that agrees across levels does not show that the behaviour came back (docs/evaluation.md 7-A-3, issue #72).
     """
     block = {"levels_requested": list(levels), "levels": {}, "m_tests": m_tests,
-            "arm_row_reference": reference, "prompt_set": prompt_set}
+            "arm_row_reference": reference, "prompt_set": prompt_set, "llama_cpp": llama_cpp_used(llama)}
     decision_ref, source_entry = reference, None
     if source is None:
         for level in levels:

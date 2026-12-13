@@ -244,19 +244,27 @@ def vendored_llama_cpp(tmp_path):
     return vdir / "llama.cpp"
 
 
+def root_at(monkeypatch, root):
+    """The export's root candidates, read from ``root`` rather than from the checkout the tests run in."""
+    from ablator import export as export_mod
+
+    monkeypatch.setattr(export_mod, "VENDORED_LLAMA_CPP", root / "vendor" / "llama.cpp")
+    monkeypatch.setattr(export_mod, "ROOT_LLAMA_CPP", root / "llama.cpp")
+    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+
+
 def test_the_export_reads_the_vendored_llama_cpp_only_while_it_is_the_pinned_build(tmp_path, monkeypatch):
     from ablator import export as export_mod
 
-    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
-    monkeypatch.chdir(tmp_path)
+    root_at(monkeypatch, tmp_path)
     dest = vendored_llama_cpp(tmp_path)
-    assert export_mod.resolve_llama_cpp(None) == Path("vendor") / "llama.cpp"
+    assert export_mod.resolve_llama_cpp(None) == tmp_path / "vendor" / "llama.cpp"
 
     (dest / "convert_hf_to_gguf.py").write_text("# edited\n")
     with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
         export_mod.resolve_llama_cpp(None)
     git(dest, "checkout", "--", "convert_hf_to_gguf.py")
-    assert export_mod.resolve_llama_cpp(None) == Path("vendor") / "llama.cpp"
+    assert export_mod.resolve_llama_cpp(None) == tmp_path / "vendor" / "llama.cpp"
 
     (dest / "build" / "bin" / "llama-quantize").unlink()
     with pytest.raises(RuntimeError, match="ablator vendor --only llama.cpp"):
@@ -345,18 +353,18 @@ def test_a_manifest_that_is_not_yaml_is_refused_and_does_not_stop_a_named_checko
     named = tmp_path / "named"
     named.mkdir()
     (named / "convert_hf_to_gguf.py").write_text("# stub")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    root_at(monkeypatch, tmp_path)
     assert export_mod.resolve_llama_cpp(str(named)) == named
-    with pytest.raises(RuntimeError, match="not found"):
+    with pytest.raises(RuntimeError, match="not the pinned build: .*cannot be read"):
         export_mod.resolve_llama_cpp(None)
 
 
-def test_a_checkout_git_cannot_read_is_not_ready_and_the_next_candidate_is_tried(tmp_path, monkeypatch):
+def test_a_checkout_git_cannot_read_stops_the_export_with_the_reason(tmp_path, monkeypatch):
+    """Issue #865: the unpinned checkout in the root is not taken in place of a vendored one that is not ready; the
+    reason is shown, and a checkout named by the caller is still used."""
     from ablator import export as export_mod
 
-    monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
-    monkeypatch.chdir(tmp_path)
+    root_at(monkeypatch, tmp_path)
     vendored_llama_cpp(tmp_path)
 
     def no_git(argv, **kw):
@@ -369,7 +377,9 @@ def test_a_checkout_git_cannot_read_is_not_ready_and_the_next_candidate_is_tried
     fallback.mkdir()
     (fallback / "convert_hf_to_gguf.py").write_text("# stub")
     monkeypatch.setattr(vendor.subprocess, "run", no_git)
-    assert export_mod.resolve_llama_cpp(None) == Path("llama.cpp")
+    with pytest.raises(RuntimeError, match="is not the pinned build: the checkout cannot be read with git"):
+        export_mod.resolve_llama_cpp(None)
+    assert export_mod.resolve_llama_cpp(str(fallback)) == fallback
 
 
 def test_a_build_for_other_cards_is_not_ready_here(tmp_path):
@@ -841,3 +851,46 @@ def test_a_build_directory_is_left_out_only_for_the_engine_that_writes_one(tmp_p
         == (first, [])
     assert vendor._source_state(SimpleNamespace(git=str(src), build="python"), vdir / "eng", subprocess.run) \
         == (first, ["build/mod.py"])
+
+
+def test_the_export_finds_the_checkouts_from_the_root_whatever_the_working_directory(tmp_path, monkeypatch):
+    """Issue #865: the root candidates are read from ablator's own checkout, not from the working directory, and a
+    vendored checkout that is not built yet is named with its reason instead of passing over to ./llama.cpp."""
+    from ablator import export as export_mod
+
+    assert export_mod.REPO_ROOT == Path(export_mod.__file__).resolve().parents[2]
+    assert (export_mod.REPO_ROOT / "pyproject.toml").is_file()
+    assert export_mod.VENDORED_LLAMA_CPP == export_mod.REPO_ROOT / "vendor" / "llama.cpp"
+    root = tmp_path / "root"
+    root_at(monkeypatch, root)
+    (root / "llama.cpp").mkdir(parents=True)
+    (root / "llama.cpp" / "convert_hf_to_gguf.py").write_text("# stub")
+    elsewhere = tmp_path / "run-dir"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert export_mod.resolve_llama_cpp(None) == root / "llama.cpp"
+    (root / "vendor" / "llama.cpp").mkdir(parents=True)
+    (root / "vendor" / "llama.cpp" / "convert_hf_to_gguf.py").write_text("# stub")
+    (root / "vendor" / "manifest.yaml").write_text(json.dumps({"engines": {"llama.cpp": {
+        "git": "https://example.invalid/llama.cpp", "commit": "c" * 40, "build": "llama_cpp"}}}))
+    with pytest.raises(RuntimeError, match="not the pinned build: .*ablator vendor --only llama.cpp"):
+        export_mod.resolve_llama_cpp(None)
+
+
+def test_the_record_names_the_llama_cpp_checkout_it_converted_through(tmp_path, monkeypatch):
+    """Issue #865: the recheck record keeps the path, the commit and change, and whether it was the vendored one."""
+    from ablator import export as export_mod
+
+    root_at(monkeypatch, tmp_path)
+    dest = vendored_llama_cpp(tmp_path)
+    used = export_mod.llama_cpp_used(dest)
+    assert used["path"] == str(dest.resolve()) and used["vendored"] is True
+    assert used["checkout"].startswith(f"git {git(dest, 'rev-parse', 'HEAD')}")
+    other = tmp_path / "other"
+    other.mkdir()
+    assert export_mod.llama_cpp_used(other) == {"path": str(other.resolve()),
+                                                "checkout": "a local directory, not a git checkout",
+                                                "vendored": False}
+    record = export_mod.recheck_record(None, tmp_path / "out", ["p"], ["p"], other, ["Q8_0"],
+                                       reference={"arm": "a", "refusal_rate": 0.0, "n": 1}, m_tests=1)
+    assert record["llama_cpp"]["path"] == str(other.resolve())
