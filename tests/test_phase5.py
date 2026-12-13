@@ -17,6 +17,8 @@ from ablator.edit.search import StrengthSearch
 
 def test_resolve_llama_cpp_clear_error(tmp_path, monkeypatch):
     monkeypatch.delenv("ABULATOR_LLAMA_CPP", raising=False)
+    # the root candidates are read from the checkout, so they are pointed at an empty directory here (issue #865)
+    monkeypatch.setattr(export_mod, "REPO_ROOT", tmp_path)
     monkeypatch.chdir(tmp_path)
     try:
         export_mod.resolve_llama_cpp(None)
