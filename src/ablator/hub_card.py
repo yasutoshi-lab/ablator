@@ -147,6 +147,10 @@ TEXT = {
         "bench_lead": "タスクと設定は元モデルと同一条件で実施しています。",
         "bench_limit": "各タスクの先頭 {limit} 件で測りました。",
         "bench_limit_some": "{tasks} は先頭 {limit} 件で測りました。",
+        "bench_sample": "{task} は、問題の {share} を seed {seed} で無作為に選んで測りました（全問の値ではありません）。",
+        "bench_sample_tasks": ("{task} は、全 {population} タスクから seed {seed} で無作為に選んだ {drawn} タスクで"
+                               "測りました（全問の値ではありません）。"),
+        "subset": "（一部）",
         "benchmark": "ベンチマーク", "delta": "差（pt）",
         "no_bench": "このモデルではベンチマークを測っていません。",
         "agentic_unattributed": ("エージェント評価の記録はありますが、公開する重みと元モデルを同じ条件で測った記録だと"
@@ -201,6 +205,11 @@ TEXT = {
         "bench_lead": "The tasks were run under the same conditions and settings as for the base model.",
         "bench_limit": "Each task was scored on its first {limit} items.",
         "bench_limit_some": "{tasks} were scored on their first {limit} items.",
+        "bench_sample": ("{task} was scored on {share} of its items, drawn at random with seed {seed} (not a score over "
+                         "all of it)."),
+        "bench_sample_tasks": ("{task} was scored on {drawn} of its {population} tasks, drawn at random with seed "
+                               "{seed} (not a score over all of it)."),
+        "subset": " (subset)",
         "benchmark": "Benchmark", "delta": "Delta (pt)",
         "no_bench": "No benchmark was run for this model.",
         "agentic_unattributed": ("An agentic evaluation record exists, but it could not be confirmed as a measurement "
@@ -477,10 +486,21 @@ def strip_front_matter(text: str) -> str:
     return text
 
 
+def sample_note(t: dict, name: str, sample: dict) -> str:
+    """The note under the table for a benchmark read on a share: Harbor's tasks drawn out of all of them, else the
+    share (issue #836)."""
+    if sample.get("drawn") is not None and sample.get("population"):
+        return t["bench_sample_tasks"].format(task=name, drawn=sample["drawn"], population=sample["population"],
+                                              seed=sample.get("seed"))
+    share = sample.get("fraction")
+    share = f"{float(share) * 100:g}%" if isinstance(share, (int, float)) else str(share)
+    return t["bench_sample"].format(task=name, share=share, seed=sample.get("seed"))
+
+
 def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
            capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
            base_card: str | None, unattributed: tuple[str, ...] = (),
-           agentic: list[tuple[str, float | None, float | None]] = (), agentic_unattributed: bool = False) -> str:
+           agentic: list[tuple] = (), agentic_unattributed: bool = False) -> str:
     """The card in one language. `records` are the repo paths of the record files that go up with it."""
     return "".join(render_parts(lang, title=title, metadata=metadata, manifest=manifest, arm=arm, refusal=refusal,
                                 capability=capability, weights=weights, records=records, license=license,
@@ -491,7 +511,7 @@ def render(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | N
 def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: str | None, refusal: dict | None,
                  capability: dict | None, weights: dict[str, str], records: list[str], license: dict,
                  base_card: str | None, unattributed: tuple[str, ...] = (),
-                 agentic: list[tuple[str, float | None, float | None]] = (),
+                 agentic: list[tuple] = (),
                  agentic_unattributed: bool = False) -> tuple[str, str]:
     """The card in two parts: what this run's values built, and the base model's README.md as the hub serves it.
 
@@ -517,9 +537,14 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     # One table, as a quantized release lays its scores out: the lm-eval tasks, then the agentic benchmarks.
     out += [f"### {t['bench']}", ""]
     rows = bench_rows(capability)
+    # A row the two sides read on a share of the benchmark carries the share (issue #836): its name says so in the
+    # table and a note names the share and the seed, so the rate is not read as one over all of the benchmark.
+    agentic = [tuple(row) + (None,) * (4 - len(row)) for row in agentic]
     agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
                      f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")
-                    for task, before, after in agentic]
+                    for task, before, after, _ in agentic]
+    names = {task: benchmark_name(task) + (t["subset"] if sample else "") for task, _, _, sample in agentic}
+    sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample in agentic if sample]
     left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
         ([t["agentic_unattributed"]] if agentic_unattributed and not agentic_rows else [])
     if not rows and not agentic_rows:
@@ -533,9 +558,13 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
                 out[-1] += sep + t["bench_limit_some"].format(tasks=tasks, limit=capability["limit"])
             else:
                 out[-1] += sep + t["bench_limit"].format(limit=capability["limit"])
+        for note in sample_notes:
+            out[-1] += sep + note
         out += ["", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
         out += [f"| {benchmark_name(task)} | {before} | {after} | {change} |"
-                for task, before, after, change in rows + agentic_rows]
+                for task, before, after, change in rows]
+        out += [f"| {names[task]} | {before} | {after} | {change} |"
+                for task, before, after, change in agentic_rows]
         out.append("")
         if left_off:
             out += [("" if lang == "ja" else " ").join(left_off), ""]

@@ -779,6 +779,18 @@ AGENTIC_SETTINGS = ("tasks", "agent", "environment", "trials_per_task", "gen_kwa
 # The conditions the harness itself reports in each side's record: Harbor's job settings, the agent's version and
 # the dataset it read, and the judge's version (PR #556 review round 22).
 AGENTIC_REPORTED = ("settings", "agent_version", "dataset_ref", "judge_version")
+# The parts of a side's `sample` that name the items it read; the time it took and the estimate scaled from it are
+# what the call measured, not which items it read (issue #836).
+SAMPLE_TIMING = ("full_seconds_estimate", "full_seconds_estimate_read_as", "read_as")
+
+
+def sample_identity(details: dict) -> dict | None:
+    """The items a side's agentic call read, as its event names them: None for all of the benchmark, else the
+    share, the seed it was drawn with and, for Harbor, the tasks drawn (issue #836)."""
+    sample = details.get("sample")
+    if not isinstance(sample, dict):
+        return None
+    return {key: value for key, value in sample.items() if key not in SAMPLE_TIMING}
 
 
 def score_metric(report: dict) -> str | None:
@@ -892,7 +904,7 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
     artifacts = (run_dir / "artifacts").resolve()
     runners = sorted({(e.get("details") or {}).get("runner") for e in events
                       if e.get("event") == "agentic" and (e.get("details") or {}).get("side")} - {None})
-    rows: list[tuple[str, float | None, float | None]] = []
+    rows: list[tuple[str, float | None, float | None, dict | None]] = []
     read_as: dict[str, str] = {}
     for runner in runners:
         last = {}
@@ -944,6 +956,12 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The harness asks the server for the served model, so a side that served another name than the
             # model it names cannot be read as that model (PR #556 review round 19).
             read_as[runner] = "a side asked the server for another model than the one it names"
+        elif sample_identity(b_details) != sample_identity(e_details) or (
+                sample_identity(b_details) and sample_identity(b_details).get("seed") is None):
+            # evalscope's record carries no job settings, so a share read on one side and all of the benchmark, or
+            # another share, on the other would pass the settings below: the event's `dataset_args` is the one the
+            # call was handed, before the shuffle a share adds (issue #836).
+            read_as[runner] = "the two sides did not read the same items of the benchmark"
         elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
                 server_settings(b_details) != server_settings(e_details) or \
                 any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
@@ -965,14 +983,32 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                        for task in order}
             apart = [task for task in order if formats[task][0] != formats[task][1]]
             order = [task for task in order if task not in apart]
+            # A share is named with its row, so the card does not read a subset's rate as the benchmark's (#836).
+            sample = sample_identity(e_details)
             for task in order:
-                rows.append((task, report_score(before[task]), report_score(after[task])))
+                rows.append((task, report_score(before[task]), report_score(after[task]),
+                             sample_of(sample, task)))
             read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
             if apart:
                 read_as[runner] += ("; " if order else " and format; ") + (
                     f"{', '.join(apart)} left out: the two sides read it in different formats")
     return {"rows": rows, "read_as": read_as,
             "unattributed": bool(runners) and not rows}
+
+
+def sample_of(sample: dict | None, task: str) -> dict | None:
+    """The share of one benchmark a row read, for the card's note: the share, the seed and, for Harbor, the number of
+    tasks drawn out of all of them. None when the row read all of it (issue #836)."""
+    if not sample:
+        return None
+    share = (sample.get("fractions") or {}).get(task)
+    if share is None:
+        return None
+    drawn = (sample.get("drawn") or {}).get(task)
+    population = (sample.get("population") or {}).get(task)
+    return {"fraction": share, "seed": sample.get("seed"),
+            "drawn": len(drawn) if isinstance(drawn, list) else None,
+            "population": population if isinstance(population, int) else None}
 
 
 def read_format_of(record: dict | None, task: str):

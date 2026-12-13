@@ -8457,6 +8457,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                               runs_in_the_dir_not_read=result.get("runs_in_the_dir_not_read"),
                               # the share read, what it drew, and the full benchmark's time as an estimate (#831)
                               sample=result.get("sample"), elapsed_seconds=result.get("elapsed_seconds"),
+                              # `dataset_args` above is what the call was handed; a share adds evalscope's shuffle
+                              # before the harness reads it, so what the harness was handed is named apart (#836)
+                              dataset_args_handed=result.get("dataset_args"),
                               out=str(agentic_dir))
     sample = result.get("sample")
     if sample:
