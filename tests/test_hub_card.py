@@ -844,6 +844,12 @@ def test_a_launched_server_is_read_by_the_checkpoint_its_record_names(tmp_path):
             agentic_side(root, "edited", artifacts, 0.35)]
         events[-2]["details"]["server"] = {"model_id": alias or "test/fixture-base", "engine": engine(base_repo),
                                            "args": ["-m", "/g/base.gguf", "--alias", "test/fixture-base", "-c", "8"]}
+        if alias:
+            # the harness asked the server by its alias, and wrote that name in its job config (issue #839)
+            path = root / "agentic" / "base" / "agentic_harbor.json"
+            record = json.loads(path.read_text(encoding="utf-8"))
+            record["settings"]["model"] = alias
+            path.write_text(json.dumps(record), encoding="utf-8")
         edited_engine = engine(artifacts if edited_repo is None else edited_repo)
         for event in events:
             if event.get("event") == "save":

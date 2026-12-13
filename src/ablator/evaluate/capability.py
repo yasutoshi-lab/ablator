@@ -64,6 +64,25 @@ HARBOR_API_FORMAT = "openai_chat_completions"
 # The evalscope flags that decide which model answered (issue #667). The API key is not one of them: it is the
 # credential the endpoint asks for, so it is still handed on through the harness arguments (review round 2).
 EVALSCOPE_MODEL_FLAGS = ("--model", "--model-id", "--eval-type", "--api-url")
+# The flags of `harbor run` (0.28) that decide which model answered and where it was asked: the run sets them from the
+# endpoint and --server-model. `-m/--model` can be named more than once, so naming it again runs a second model
+# beside the first; `--sm` is the short name of the parsing switch; a job config (`-c/--config`) names the agents and
+# their models itself (issue #839).
+HARBOR_MODEL_FLAGS = ("-m", "--model", "--base-url", "--api-format", "--skip-model-parsing-and-provider-mapping",
+                      "--sm", "-c", "--config")
+
+
+def flags_named(args: list[str] | None, flags) -> list[str]:
+    """The flags of `flags` an argument list names: `--flag`, `--flag=value`, or a short flag with its value attached
+    (`-mvalue`), as the CLI parsers read them (issue #839)."""
+    named = set()
+    for arg in args or []:
+        head = arg.split("=", 1)[0]
+        for flag in flags:
+            if head == flag or (len(flag) == 2 and flag[0] == "-" and flag[1] != "-" and arg.startswith(flag)
+                                and not arg.startswith("--")):
+                named.add(flag)
+    return sorted(named)
 
 
 def evalscope_eval_type(run_dir: Path) -> str | None:
@@ -692,6 +711,13 @@ def run_agentic(
             cmd += ["--no-timestamp"]
     elif runner == "harbor":
         benchmarks = [TERMINAL_BENCH["benchmark"]]
+        # Checked before anything is launched (the share's task listing downloads the dataset): a flag named again is
+        # read after the run's own and asks another model or another server, while the record names the served
+        # model at the endpoint (issue #839).
+        named_again = flags_named(extra_args, HARBOR_MODEL_FLAGS)
+        if named_again:
+            raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which the run sets itself from the "
+                               "endpoint and --server-model; name the model there instead (issue #839)")
         # `--jobs-dir` is where the harness puts its own job dir, so its config, its result and the trajectories the
         # trials recorded stay together and can be resolved as one run (issue #68, PR #80 review round 15; issue #91).
         cmd = ["harbor", "run", "-d", TERMINAL_BENCH["dataset"], "--jobs-dir", str(out_dir),
