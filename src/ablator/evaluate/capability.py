@@ -2510,6 +2510,17 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         field, filt = HARNESS_FIELDS.get(task, (None, None))
         items_b = per_item_scores(base_dir, task, field, filt, no_timestamp) if base_dir else {}
         items_a = per_item_scores(edited_dir, task, field, filt, no_timestamp) if edited_dir else {}
+        # A share of a benchmark reads the items it drew, so the sides are one reading only when they read the same
+        # share of the same items: a subset against all of it, or against another subset, is a changed condition,
+        # not the edit (issue #831).
+        sample_b = run_identity(base_dir, task, no_timestamp, [task]).get("sample") if base_dir else None
+        sample_a = run_identity(edited_dir, task, no_timestamp, [task]).get("sample") if edited_dir else None
+        if sample_b != sample_a:
+            entry["delta_pp"] = None
+            entry["delta_not_read"] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
+                                       f"{sample_a or 'all of it'} after, so they did not read the same items "
+                                       "(issue #831)")
+            items_b, items_a = {}, {}
         common = sorted(set(items_b) & set(items_a))
         # The name and the level the pairing is read on are named whether or not the sample resolved to an
         # interval, since a run with no pair on that level still read on it (issue #90, issue #12).

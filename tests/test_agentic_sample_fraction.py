@@ -222,3 +222,44 @@ def test_the_estimate_scales_by_the_share_of_tasks_actually_drawn(tmp_path, monk
     # one task of twenty ran, so the full benchmark is twenty times the time, not a thousand
     assert sample["fractions_read"] == {"terminal_bench": 1 / len(TASKS)}
     assert sample["full_seconds_estimate"] == 10.0 * len(TASKS)
+
+
+def _narrowed(out_dir: Path, names: list[str] | None) -> None:
+    """A Terminal-Bench job whose config names the tasks it was narrowed to, as `--include-task-name` writes it."""
+    from tests.test_terminal_bench import _job, _trial
+
+    job = _job(out_dir, [_trial("task-a", "task-a__aaaaaaa", "passed"), _trial("task-a", "task-a__bbbbbbb", "failed")])
+    config = json.loads((job / "config.json").read_text(encoding="utf-8"))
+    config["datasets"][0]["task_names"] = names
+    (job / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+
+@pytest.mark.parametrize(("base_names", "edited_names", "paired"), [
+    (["task-a"], ["task-a"], True),
+    (["task-a"], None, False),
+    (["task-a"], ["task-a", "task-b"], False),
+])
+def test_the_two_sides_are_paired_only_on_the_same_share(tmp_path, monkeypatch, base_names, edited_names, paired):
+    import importlib
+    import sys
+
+    base, edited = tmp_path / "base", tmp_path / "edited"
+    _narrowed(base, base_names)
+    _narrowed(edited, edited_names)
+
+    pc = importlib.import_module("paired_compare")
+    monkeypatch.setattr(sys, "argv", ["paired_compare.py", "--base-dir", str(base), "--arm", f"ours={edited}",
+                                      "--tasks", "terminal_bench", "--out", str(tmp_path / "out.json")])
+    pc.main()
+    cell = {row["arm"]: row["terminal_bench"] for row in json.loads((tmp_path / "out.json").read_text())["rows"]
+            if "terminal_bench" in row}["ours"]
+    assert ("error" not in cell) is paired
+    assert "_sample" not in cell
+
+    report = {"tasks": ["terminal_bench"],
+              "scores": {"terminal_bench": capability.harbor_report(base, "terminal_bench")}}
+    entry = capability.compare(report, {"tasks": ["terminal_bench"],
+                                        "scores": {"terminal_bench": capability.harbor_report(edited,
+                                                                                              "terminal_bench")}},
+                               base_dir=base, edited_dir=edited, seed=0, n_resamples=50)["deltas"]["terminal_bench"]
+    assert (entry["delta_pp"] is not None) is paired
