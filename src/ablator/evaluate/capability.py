@@ -2142,8 +2142,16 @@ def run_sample(arm_dir: Path, task: str, no_timestamp: bool = False) -> dict | N
     cannot be read the side is named as unreadable rather than as one that read all of it, so `same_sample` does
     not pair it with anything (issue #838).
     """
-    identity = run_identity(arm_dir, task, no_timestamp, [task])
-    if not identity and task in SHARE_BENCHMARKS:
+    # The config of the harness that reads the benchmark is checked itself: `run_identity` falls back to an lm-eval
+    # record in the same dir, which names no share, when evalscope's snapshot is missing (review round 1).
+    if task in AGENT_BENCHMARKS:
+        readable = bool(harbor_config(arm_dir))
+    elif task in SHARE_BENCHMARKS:
+        readable = bool(evalscope_snapshot(arm_dir, task, no_timestamp))
+    else:
+        readable = True
+    identity = run_identity(arm_dir, task, no_timestamp, [task]) if readable else {}
+    if not readable or (not identity and task in SHARE_BENCHMARKS):
         return {"unreadable": f"the settings {task}'s run wrote in {arm_dir} could not be read, so the items it read "
                               "are not known (issue #838)"}
     return identity.get("sample")

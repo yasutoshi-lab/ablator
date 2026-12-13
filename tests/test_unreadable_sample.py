@@ -50,3 +50,10 @@ def test_noise_and_null_repeat_do_not_match_a_count_alone():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.identity_mismatch(dict(run), dict(run))
+
+
+def test_an_lm_eval_record_beside_a_missing_snapshot_does_not_stand_in_for_it(tmp_path, monkeypatch):
+    """Review round 1: `run_identity` falls back to an lm-eval record, which names no share."""
+    monkeypatch.setattr(capability, "harness_record", lambda *a, **k: {"config": {"model": "hf"}})
+    assert capability.run_identity(tmp_path, "aa_lcr", False, ["aa_lcr"])
+    assert "unreadable" in run_sample(tmp_path, "aa_lcr")
