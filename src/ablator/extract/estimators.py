@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import torch
 
+from .direction import orthonormal_rows
 from .stability import (
     MIN_SAMPLES_PER_COMPONENT,
     MIN_SPLITS,
@@ -288,9 +289,8 @@ def basis_with_method(harmful: torch.Tensor, harmless: torch.Tensor, method_dire
     if rank > 1:
         _, _, vh = torch.linalg.svd(centered, full_matrices=False)
         rows.extend(vh[:rank - 1])
-    stack = torch.stack(rows)
-    q, _ = torch.linalg.qr(stack.T.to(torch.float32))
-    return q.T, ("row 0 is the method's direction. The other rows are the top singular vectors of the centered "
+    # row 0 keeps pointing the way the method's direction does (issue #843)
+    return orthonormal_rows(torch.stack(rows)), ("row 0 is the method's direction. The other rows are the top singular vectors of the centered "
                  "samples, re-orthonormalized against row 0, so the subspace is not the SVD subspace the method's "
                  "row was taken out of")
 

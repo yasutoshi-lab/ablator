@@ -901,4 +901,11 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                                                  "criterion"),
         "compared_with": {"read_as": COMPARED_WITH + (FIRING_COMPARED_WITH if clamp.fire_above is not None else ""),
                           "arm_numbers": None},
+        # The clamped form reads a signed component, so which way each row points decides which side it cuts
+        # (issue #843).
+        "row_orientation": ("row 0 points the way the mean difference, or the method's direction, does, so a "
+                            "component past the level is on the refusal side. Rows after it keep the sign of the "
+                            "singular vector each came from, which the decomposition leaves arbitrary, so the side a "
+                            "level cuts on those rows is not named. A basis written before issue #843 can carry row 0 "
+                            "the other way"),
     }

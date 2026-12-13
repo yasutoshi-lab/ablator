@@ -1884,7 +1884,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     basis_source = "dom"
     basis_note = None
     if rank_used > 1:
-        from .extract.direction import orthogonalize_subspace, subspace_basis
+        from .extract.direction import orthogonalize_subspace, orthonormal_rows, subspace_basis
 
         if args.estimator == "dom":
             basis = subspace_basis(answer["samples"][0], answer["samples"][1], rank_used)
@@ -1899,8 +1899,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if args.orthogonalize:
             direction = orthogonalize_subspace(basis, harmless_means[layer_index])
         else:
-            q, _ = torch.linalg.qr(basis.to(torch.float32).T)
-            direction = q.T
+            # row 0 keeps pointing the way the basis's row 0 does (issue #843)
+            direction = orthonormal_rows(basis)
         basis_source = "svd"
         print(f"subspace basis: rank={rank_used} (SVD of centered difference samples)"
               + (f". {basis_note}" if basis_note else ""))
