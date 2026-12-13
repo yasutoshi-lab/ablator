@@ -40,5 +40,6 @@ def test_the_refusal_leaves_the_earlier_artifacts_provenance_as_it_was():
     refused = {"event": "export", "status": "refused", "details": {"format": "adapter", "artifact_touched": False}}
     failed_write = "a write failed after the last successful write"
     assert failed_write not in _reading([refused])[1]
-    failed = {"event": "export", "status": "error", "details": {}}
+    # A failed write is one that measured what it left behind (issue #857, the rule `failed_write_after_record` reads).
+    failed = {"event": "export", "status": "error", "details": {"sizes": {"model.safetensors": 10}}}
     assert failed_write in _reading([failed])[1]
