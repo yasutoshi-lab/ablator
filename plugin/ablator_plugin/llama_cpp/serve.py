@@ -136,7 +136,9 @@ def healthy(host: str, port: int) -> bool:
 
 def port_free(host: str, port: int) -> bool:
     """Whether ``host:port`` can be bound: a server already listening there, ready or still loading, holds it."""
-    bind = "127.0.0.1" if host in ("", "0.0.0.0") else ("::1" if host == "::" else host)
+    # A wildcard is bound as it is: a port another process holds on one address only (another NIC's, or 127.0.0.2) is
+    # free on loopback but not on every address, which is what the server will ask for (issue #862).
+    bind = "0.0.0.0" if host == "" else host
     family = socket.AF_INET6 if ":" in bind else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as s:
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a closed connection still in TIME_WAIT is free
