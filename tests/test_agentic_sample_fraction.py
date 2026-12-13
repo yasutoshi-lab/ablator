@@ -1,0 +1,159 @@
+"""A run can read a share of a benchmark instead of all of it (issue #831): named for every benchmark the call submits
+(`0.1`) or for one (`scicode=0.2`). The items are drawn with the run's seed, the record names the share, what was
+drawn and the full benchmark's time as an estimate, and a share is a condition of its own."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ablator.cli import main
+from ablator.evaluate import capability
+from ablator.manifest import init_manifest
+from tests.test_terminal_bench import AGENT, DATASET, _config_root
+
+TASKS = [f"task-{i:02d}" for i in range(20)]
+
+
+@pytest.mark.parametrize(("spec", "benchmarks", "shares"), [
+    ("0.1", ["scicode", "aa_lcr"], {"scicode": 0.1, "aa_lcr": 0.1}),
+    ("scicode=0.2", ["scicode", "aa_lcr"], {"scicode": 0.2}),
+    ("0.1,scicode=0.2", ["scicode", "aa_lcr"], {"scicode": 0.2, "aa_lcr": 0.1}),
+    ("1.0", ["scicode"], {}),
+    ("0.5,scicode=1", ["scicode", "aa_lcr"], {"aa_lcr": 0.5}),
+    (None, ["scicode"], {}),
+])
+def test_a_share_is_named_for_every_benchmark_or_for_one(spec, benchmarks, shares):
+    assert capability.parse_sample_fraction(spec, benchmarks) == shares
+
+
+@pytest.mark.parametrize(("spec", "message"), [
+    ("gpqa=0.1", "does not submit"),
+    ("0", "above 0 and at most 1"),
+    ("1.5", "above 0 and at most 1"),
+    ("nan", "above 0 and at most 1"),
+    ("scicode=a", "not a number"),
+])
+def test_a_share_that_cannot_be_read_is_refused(spec, message):
+    with pytest.raises(ValueError, match=message):
+        capability.parse_sample_fraction(spec, ["scicode"])
+
+
+def test_the_draw_is_the_seeds_and_keeps_at_least_one_task():
+    drawn = capability.draw_tasks(TASKS, 0.1, 0, "terminal_bench")
+    assert len(drawn) == 2 and drawn == sorted(drawn) and set(drawn) <= set(TASKS)
+    # the same seed draws the same tasks whatever order they are listed in
+    assert capability.draw_tasks(list(reversed(TASKS)), 0.1, 0, "terminal_bench") == drawn
+    assert capability.draw_tasks(TASKS, 0.1, 1, "terminal_bench") != drawn
+    assert len(capability.draw_tasks(TASKS, 0.01, 0, "terminal_bench")) == 1
+
+
+def _harbor(calls):
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["harbor", "download"]:
+            out = Path(cmd[cmd.index("-o") + 1]) / "terminal-bench-2-1"
+            for name in TASKS:
+                (out / name).mkdir(parents=True, exist_ok=True)
+                (out / name / "task.toml").write_text("", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    return fake_run
+
+
+def test_terminal_bench_runs_the_tasks_drawn_and_the_record_names_them(tmp_path, monkeypatch):
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": "terminal_bench"}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _harbor(calls))
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--seed", "0",
+                 "--sample-fraction", "0.1"])
+    assert code == 0
+    assert calls[0][:3] == ["harbor", "download", DATASET]
+    drawn = capability.draw_tasks(TASKS, 0.1, 0, "terminal_bench")
+    launched = calls[1]
+    named = [launched[i + 1] for i, arg in enumerate(launched) if arg == "--include-task-name"]
+    assert launched[:2] == ["harbor", "run"] and named == drawn
+    # the listing is not left in the jobs dir the reader resolves runs from
+    assert not (run_dir / "agentic" / ".harbor-task-listing").exists()
+    details = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]["details"]
+    sample = details["sample"]
+    assert sample["fractions"] == {"terminal_bench": 0.1} and sample["seed"] == 0
+    assert sample["drawn"] == {"terminal_bench": drawn} and sample["population"] == {"terminal_bench": len(TASKS)}
+    assert sample["full_seconds_estimate"] is not None and "estimate" in sample["full_seconds_estimate_read_as"]
+    assert details["sample_fraction"] == "0.1"
+
+
+def test_a_share_with_no_seed_is_refused_before_anything_runs(tmp_path, monkeypatch):
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": "terminal_bench"}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _harbor(calls))
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker",
+                 "--sample-fraction", "terminal_bench=0.1"])
+    assert code == 1 and calls == []
+
+
+def _evalscope(tmp_path, monkeypatch, shares, tasks, seed=0):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(capability, "resolve_run_dir", lambda out, applied: {
+        "run_dir": out, "chosen_from": "test", "other_runs": []})
+    monkeypatch.setattr(capability, "command_version", lambda runner: {"version": "1.15.1", "command": runner,
+                                                                         "read_from": "test"})
+    monkeypatch.setattr(capability, "evalscope_eval_type", lambda run_dir: None)
+    result = capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path / "out", tasks=tasks,
+                                    model_name="m", sandbox={"enabled": True, "engine": "docker"},
+                                    judge={"models": []}, seed=seed, sample_fractions=shares, run=fake_run)
+    return calls, result
+
+
+def test_evalscope_shuffles_with_the_seed_and_keeps_the_share(tmp_path, monkeypatch):
+    calls, result = _evalscope(tmp_path, monkeypatch, {"scicode": 0.2}, ["scicode"])
+    cmd = calls[0]
+    assert cmd[cmd.index("--limit") + 1] == "0.2" and cmd[cmd.index("--seed") + 1] == "0"
+    assert json.loads(cmd[cmd.index("--dataset-args") + 1])["scicode"]["shuffle"] is True
+    assert result["sample"]["fractions"] == {"scicode": 0.2}
+
+
+def test_evalscope_benchmarks_at_different_shares_are_not_one_call(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="calls of their own"):
+        _evalscope(tmp_path, monkeypatch, {"scicode": 0.2}, ["scicode", "aa_lcr"])
+
+
+def test_a_share_is_a_condition_of_its_own():
+    from ablator.evaluate.noise import CONDITION_FIELDS
+
+    assert "sample" in CONDITION_FIELDS
+
+
+def test_the_job_config_names_the_tasks_it_was_narrowed_to(tmp_path):
+    from tests.test_terminal_bench import REF, STAMP
+
+    def job(task_names):
+        out = tmp_path / str(len(task_names or []))
+        (out / STAMP).mkdir(parents=True)
+        config = {"job_name": STAMP, "n_samples": 5, "agents": [{"name": AGENT}], "environment": {"type": "docker"},
+                  "datasets": [{"name": DATASET, "ref": REF, "task_names": task_names}]}
+        (out / STAMP / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        return capability.harbor_settings(out, "terminal_bench")["sample"]
+
+    assert job(None) is None
+    assert job(["b", "a"]) == {"tasks": ["a", "b"]}
+
+
+def test_the_evalscope_snapshot_names_the_share_it_kept():
+    settings = capability.evalscope_settings({"limit": 0.2, "dataset_args": {"scicode": {"shuffle": True}}},
+                                             ["scicode"])
+    assert settings["sample"] == {"limit": 0.2}
+    assert capability.evalscope_settings({}, ["scicode"])["sample"] is None

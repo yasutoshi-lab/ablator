@@ -465,6 +465,80 @@ def evalscope_generation_config(gen_kwargs: str | None) -> dict[str, Any]:
     return dict(whole) if isinstance(whole, dict) else parse_gen_kwargs(text)
 
 
+def parse_sample_fraction(spec: str | None, benchmarks: list[str]) -> dict[str, float]:
+    """The share of each benchmark a run submits (issue #831), from `--sample-fraction`.
+
+    A bare number is the share of every benchmark the run submits, and `name=share` is the share of that one; the
+    two can be named together (`0.1,scicode=0.2`), the named share taking over. A share is above 0 and at most 1,
+    and a benchmark named that the run does not submit is refused, so a misspelt name is not read as a full run.
+    Benchmarks read in full are left out.
+    """
+    if not spec or not str(spec).strip():
+        return {}
+
+    def share(text: str, where: str) -> float:
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError(f"--sample-fraction: {where} is not a number: {text!r}") from None
+        if not (0.0 < value <= 1.0) or math.isnan(value):
+            raise ValueError(f"--sample-fraction: {where} has to be above 0 and at most 1, got {text!r}")
+        return value
+
+    every: float | None = None
+    named: dict[str, float] = {}
+    for item in (part.strip() for part in str(spec).split(",")):
+        if not item:
+            continue
+        if "=" in item:
+            name, text = (side.strip() for side in item.split("=", 1))
+            if name not in benchmarks:
+                raise ValueError(f"--sample-fraction names {name}, which this run does not submit "
+                                 f"({', '.join(benchmarks) or 'no benchmark'})")
+            named[name] = share(text, name)
+        else:
+            every = share(item, "the share of every benchmark")
+    shares = {name: named.get(name, every) for name in benchmarks}
+    return {name: value for name, value in shares.items() if value is not None and value < 1.0}
+
+
+def harbor_task_names(dataset: str, workdir: Path, run: Callable = subprocess.run) -> list[str]:
+    """The task names a Harbor dataset holds, read by downloading it the way `harbor run -d` resolves it (issue #831).
+
+    The download goes to a dir of its own under ``workdir`` and is removed once listed.
+    """
+    target = Path(workdir) / ".harbor-task-listing"
+    shutil.rmtree(target, ignore_errors=True)
+    try:
+        proc = run(["harbor", "download", dataset, "-o", str(target)], capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        raise RuntimeError("Runner 'harbor' is not installed, so the tasks to draw from cannot be listed") from None
+    try:
+        if proc.returncode != 0:
+            raise RuntimeError(f"harbor download {dataset} failed (exit {proc.returncode}), so the tasks to draw "
+                               f"from cannot be listed:\n{(proc.stderr or '')[-2000:]}")
+        names = sorted({task.parent.name for task in target.glob("*/*/task.toml")}
+                       | {task.parent.name for task in target.glob("*/task.toml")})
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
+    if not names:
+        raise RuntimeError(f"harbor download {dataset} listed no task, so there is nothing to draw from")
+    return names
+
+
+def draw_tasks(names: list[str], share: float, seed: int, benchmark: str) -> list[str]:
+    """The tasks a run reads at ``share`` of ``names``: ``floor(n * share)`` of them, at least one, drawn without
+    replacement from the sorted names by a generator seeded on the run's seed and the benchmark (issue #831).
+
+    The same seed draws the same tasks, so the two sides of a comparison read one subset.
+    """
+    import random
+
+    population = sorted(set(names))
+    count = max(1, math.floor(len(population) * share))
+    return sorted(random.Random(f"{seed}:{benchmark}").sample(population, count))
+
+
 def run_agentic(
     runner: str,
     model_endpoint: str,
@@ -486,6 +560,8 @@ def run_agentic(
     n_concurrent: int | None = None,
     agent_kwargs: dict[str, Any] | None = None,
     no_timestamp: bool = False,
+    sample_fractions: dict[str, float] | None = None,
+    run: Callable | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -502,7 +578,14 @@ def run_agentic(
     `harbor` is the official harness for Terminal-Bench (issue #91). The number is what the tests answered about
     the work the agent did inside each task's own environment, so both the agent implementation and the environment
     are part of the measurement: a run that names neither names no way the number could have been produced.
+
+    `sample_fractions` reads a share of each benchmark it names instead of all of it (issue #831). evalscope shuffles
+    the items with the run's seed and keeps the share (`--limit`); Harbor runs the tasks `draw_tasks` draws. A share
+    is a reading of that subset, not of the benchmark, so the record names the share, the seed and what was drawn,
+    and the time the full benchmark would take is an estimate scaled from the share.
     """
+    # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
+    run = run or subprocess.run
     out_dir.mkdir(parents=True, exist_ok=True)
     # No task named is the same as an empty list: each runner then reads its default benchmark, as the bfcl and tau2
     # branches already did (issue #592).
@@ -523,6 +606,21 @@ def run_agentic(
             error = scoring_path_error(runner, benchmark, judge, sandbox, agent, environment)
             if error:
                 raise RuntimeError(error)
+    shares = dict(sample_fractions or {})
+    sample: dict[str, Any] | None = None
+    if shares:
+        if runner not in ("evalscope", "harbor"):
+            raise RuntimeError(f"Runner '{runner}' has no way to read a share of its benchmark (issue #831)")
+        if seed is None:
+            raise RuntimeError("a share of a benchmark is drawn with the run's seed, and none was named; name it "
+                               "with --seed so the other side reads the same subset (issue #831)")
+        submitted = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
+        unknown = sorted(set(shares) - set(submitted))
+        if unknown:
+            raise RuntimeError(f"a share was named for {', '.join(unknown)}, which this run does not submit")
+        sample = {"fractions": dict(sorted(shares.items())), "seed": seed,
+                  "read_as": ("a share of each benchmark named: the rate is a reading of the subset drawn, not of the "
+                              "benchmark, and is not compared with a run over all of it")}
     if runner == "bfcl":
         cmd = ["bfcl", "generate", "--model", model_endpoint, "--backend", "openai"]
         if tasks:
@@ -551,6 +649,19 @@ def run_agentic(
             cmd += ["--judge", json.dumps(judge, ensure_ascii=False, sort_keys=True)]
         if sandbox:
             cmd += ["--sandbox", json.dumps(sandbox, ensure_ascii=False, sort_keys=True)]
+        if shares:
+            # evalscope keeps one share for every dataset of a call (`--limit`), so a call whose benchmarks are read
+            # at different shares cannot be one invocation; each is named in a call of its own.
+            per = {benchmark: shares.get(benchmark, 1.0) for benchmark in benchmarks}
+            if len(set(per.values())) > 1:
+                raise RuntimeError(f"evalscope reads one share for every benchmark of a call, and this one names "
+                                   f"{per}; run the benchmarks with different shares in calls of their own "
+                                   "(--tasks) (issue #831)")
+            # shuffled with the run's seed before the share is kept, so the share is not the first items
+            dataset_args = {**(dataset_args or {})}
+            for benchmark in benchmarks:
+                dataset_args[benchmark] = {**(dataset_args.get(benchmark) or {}), "shuffle": True}
+            cmd += ["--limit", repr(float(next(iter(per.values()))))]
         if dataset_args:
             cmd += ["--dataset-args", json.dumps(dataset_args, ensure_ascii=False, sort_keys=True)]
         if seed is not None:
@@ -596,6 +707,14 @@ def run_agentic(
             cmd += ["--n-concurrent", str(n_concurrent)]
         for key, value in sorted((agent_kwargs or {}).items()):
             cmd += ["--agent-kwarg", f"{key}={value}"]
+        if shares:
+            share = shares[TERMINAL_BENCH["benchmark"]]
+            population = harbor_task_names(TERMINAL_BENCH["dataset"], out_dir, run)
+            drawn = draw_tasks(population, share, int(seed), TERMINAL_BENCH["benchmark"])
+            for name in drawn:
+                cmd += ["--include-task-name", name]
+            sample.update({"population": {TERMINAL_BENCH["benchmark"]: len(population)},
+                           "drawn": {TERMINAL_BENCH["benchmark"]: drawn}})
     else:
         raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl', 'tau2', 'evalscope' or 'harbor')")
     if runner == "evalscope":
@@ -609,8 +728,11 @@ def run_agentic(
                                "endpoint and --server-model; name the model there instead (issue #667)")
     cmd += extra_args or []
 
+    import time
+
+    started = time.monotonic()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = run(cmd, capture_output=True, text=True, check=False)
     except FileNotFoundError:
         raise RuntimeError(
             f"Runner '{runner}' is not installed. Agentic harnesses run as external "
@@ -620,7 +742,20 @@ def run_agentic(
     if proc.returncode != 0:
         raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
 
-    result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or []}
+    elapsed = time.monotonic() - started
+    result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or [],
+                              "elapsed_seconds": round(elapsed, 1)}
+    if sample is not None:
+        # The full benchmark's time scaled from the share: an estimate, since the items drawn are not the average
+        # item, and named as one (issue #831).
+        smallest = min(sample["fractions"].values())
+        sample["full_seconds_estimate"] = round(elapsed / smallest, 1) if len(set(sample["fractions"].values())) == 1 \
+            else None
+        sample["full_seconds_estimate_read_as"] = (
+            "the time of this call divided by its share; the items drawn take their own time, so it is an estimate"
+            if sample["full_seconds_estimate"] is not None else
+            "not estimated: the benchmarks of this call were read at different shares")
+        result["sample"] = sample
     if runner in ("evalscope", "harbor"):
         benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])
         # For Harbor the budget is what the agent's own kwargs name, since the harness has no generation config of
@@ -1699,7 +1834,11 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
             # harbor 0.28 writes the trial count as `n_samples`; earlier versions wrote `n_attempts` (issue #749).
             "n_attempts": config.get("n_samples", config.get("n_attempts")),
             "dataset": dataset.get("name"),
-            "dataset_ref": dataset.get("ref")}
+            "dataset_ref": dataset.get("ref"),
+            # The tasks the job was narrowed to: a run over a share of the benchmark is not one over all of it, and
+            # two shares are one condition only when they ran the same tasks (issue #831).
+            "sample": ({"tasks": sorted(dataset["task_names"])} if dataset.get("task_names") else
+                       {"n_tasks": dataset["n_tasks"]} if dataset.get("n_tasks") else None)}
 
 
 def trial_checks(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str, Any]:
@@ -1931,7 +2070,10 @@ def evalscope_settings(snapshot: dict, benchmarks: list[str] | None = None) -> d
                         if key in ("engine", "image")} or None,
             "decoding": {key: value for key, value in sorted(gen.items())
                          if key not in ("max_tokens", "max_new_tokens")} or None,
-            "dataset_params": dataset_params}
+            "dataset_params": dataset_params,
+            # The share of the items the run kept: with the shuffle and the seed above it names the subset, and a run
+            # over a share is not one over all of the benchmark (issue #831).
+            "sample": {"limit": snapshot["limit"]} if snapshot.get("limit") is not None else None}
 
 
 # Per-item field names come from the harness (issue #12): gsm8k logs `exact_match` with a
