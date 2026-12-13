@@ -61,8 +61,14 @@ class Plan:
 
 
 def absolute(path) -> Path:
-    """The path from the root, a symlink kept as named rather than followed (issue #860, review round 1)."""
-    return Path(os.path.abspath(path))
+    """The path from the root, with the file kept as named rather than followed (issue #860, review round 1).
+
+    The directory part is resolved by the filesystem, so `link/../m.gguf` names the file the call meant; only the last
+    part, the file itself, is not followed, so a symlinked GGUF keeps its name and the sidecar beside it (review
+    round 2).
+    """
+    path = Path(path).absolute()
+    return path.parent.resolve() / path.name
 
 
 def process_start(pid: int | None, proc_root: Path = Path("/proc")) -> int | None:

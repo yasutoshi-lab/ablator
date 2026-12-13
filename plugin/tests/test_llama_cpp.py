@@ -858,3 +858,12 @@ def test_a_symlinked_gguf_keeps_its_name_and_its_sidecar(tmp_path, monkeypatch):
     (tmp_path / "friendly.gguf").symlink_to(target)
     named = cli_mod._gguf(SimpleNamespace(gguf="friendly.gguf"), engine(tmp_path))
     assert named == tmp_path / "friendly.gguf" and named.stem == "friendly"
+
+
+def test_a_parent_step_after_a_symlinked_directory_is_read_by_the_filesystem(tmp_path):
+    """Review round 2: `link/../m.gguf` is the file beside the link's target, not beside the link."""
+    (tmp_path / "real" / "inner").mkdir(parents=True)
+    (tmp_path / "real" / "m.gguf").write_bytes(b"gguf")
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "inner")
+    named = serve_mod.absolute(tmp_path / "link" / ".." / "m.gguf")
+    assert named == (tmp_path / "real" / "m.gguf").resolve() and named.is_file()
