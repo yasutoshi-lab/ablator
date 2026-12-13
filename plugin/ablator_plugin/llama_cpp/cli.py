@@ -2,6 +2,7 @@
 
     ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <40-char commit>
     ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <commit> --outtype q8_0   # another model
+    ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <commit> --outtype q4_k_m # from the BF16 GGUF
     ablator-llama-cpp fit --gguf <file> --ctx 32768 --slots 8
     ablator-llama-cpp serve --model Qwen/Qwen3.6-35B-A3B --revision <commit> --ctx 32768 --slots 8 --background
 
@@ -49,8 +50,9 @@ def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
         p.add_argument("--revision", default=None, help="the full 40-character commit of --model")
         p.add_argument("--out-dir", default="outputs/gguf", help="where converted GGUFs are kept")
         p.add_argument("--outtype", default=convert_mod.OUTTYPE, choices=sorted(convert_mod.OUTTYPES),
-                       help="the type --model is converted to (default bf16). q8_0 is another model to measure, not "
-                            "the bf16 one read faster; the record names the type (issue #819)")
+                       help="the type --model is converted to (default bf16). q8_0 and q4_k_m are other models to measure, "
+                            "not the bf16 one read faster; the record names the type (issues #819, #826). q4_k_m is "
+                            "quantized from the BF16 GGUF, which is converted first when it is missing")
 
 
 def _placement(p: argparse.ArgumentParser) -> None:

@@ -3,7 +3,8 @@
 The weights stay BF16 by default: the comparison between a base model and its edit holds only when both are served at
 the precision they were measured at. A host that cannot hold the BF16 weights can ask for Q8_0, which is another model
 to measure, not the BF16 one read faster: the type is in the file's name and in its sidecar, so a server record and a
-card name which one was read (issue #819). The file is named by the repository and the
+card name which one was read (issue #819). Q4_K_M is made the same way but in two steps: the checkpoint's BF16 GGUF is
+written first and `llama-quantize` reads it, so the 4-bit weights are rounded once from BF16 (issue #826). The file is named by the repository and the
 revision it came from, and a sidecar records both and the llama.cpp commit that converted it, so a GGUF is never
 read as another revision's. A local directory (an edited artifact) is named by its path and by the digest of its
 files' content hashes, the ones a save records, so a GGUF of it is tied to the save that wrote it.
@@ -21,15 +22,21 @@ from pathlib import Path
 from .engine import LlamaCpp
 
 OUTTYPE = "bf16"
-# The types `convert_hf_to_gguf.py` writes on its own, by the name it takes and the one a file is named by. A 4-bit type
-# needs `llama-quantize` and is not offered here (issue #819).
-OUTTYPES = {"bf16": "BF16", "q8_0": "Q8_0"}
+# The types `convert_hf_to_gguf.py` writes on its own, by the name it takes and the one a file is named by (issue #819).
+DIRECT = {"bf16": "BF16", "q8_0": "Q8_0"}
+# The types `llama-quantize` makes from the BF16 GGUF, by the name the CLI takes and the one `llama-quantize` takes and a
+# file is named by (issue #826).
+QUANTIZED = {"q4_k_m": "Q4_K_M"}
+OUTTYPES = {**DIRECT, **QUANTIZED}
 
 
 def _type_name(outtype: str) -> str:
     if outtype not in OUTTYPES:
         raise ValueError(f"outtype {outtype!r}: one of {', '.join(OUTTYPES)}")
     return OUTTYPES[outtype]
+# What a sidecar records beside the conversion it names: the file it describes, and for a quantized type the BF16 file
+# it was made from. A file is read again as the conversion when the rest matches (issue #826).
+RECORDED = ("file", "quantized_from")
 FULL_REVISION = re.compile(r"[0-9a-f]{40}")
 
 
@@ -82,7 +89,10 @@ def convert(engine: LlamaCpp, repo: str, revision: str, out_dir: Path, *, run: C
             from huggingface_hub import snapshot_download as fetch
         return Path(fetch(repo_id=repo, revision=revision))
 
-    return _convert(engine, out, repo, revision, source, run=run, echo=echo, outtype=outtype)
+    base = None
+    if outtype in QUANTIZED:
+        base = lambda: convert(engine, repo, revision, out_dir, run=run, snapshot=snapshot, echo=echo)
+    return _convert(engine, out, repo, revision, source, run=run, echo=echo, outtype=outtype, base=base)
 
 
 def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Callable = subprocess.run,
@@ -108,13 +118,17 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
         if content_digest(artifact_hashes(directory)) != digest:
             raise RuntimeError(f"{directory} changed while it was converted; convert it again once it is written")
 
+    base = None
+    if outtype in QUANTIZED:
+        base = lambda: convert_local(engine, directory, out_dir, run=run, echo=echo)
     return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo, check=unchanged,
-                    outtype=outtype)
+                    outtype=outtype, base=base)
 
 
 def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Callable[[], Path], *,
              run: Callable, echo: Callable[[str], None], check: Callable[[Path], None] | None = None,
-             outtype: str = OUTTYPE) -> Path:
+             outtype: str = OUTTYPE, base: Callable[[], Path] | None = None) -> Path:
+    """``base``, for a quantized type, is the BF16 GGUF of the same checkpoint, converted first when it is missing."""
     want = {"repo": repo, "revision": revision, "outtype": outtype, "converter": engine.describe()}
     out.parent.mkdir(parents=True, exist_ok=True)
     # One conversion per output at a time: a second caller waits on the lock, then reads the file the first one
@@ -123,7 +137,7 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         fcntl.flock(lock, fcntl.LOCK_EX)
         if out.exists():
             have = read_source(out)
-            if have is not None and {k: v for k, v in have.items() if k != "file"} == want:
+            if have is not None and {k: v for k, v in have.items() if k not in RECORDED} == want:
                 if "file" not in have:
                     # A sidecar from before the file was named in it: the file is still read, but nothing ties it to
                     # the sidecar's checkpoint, so a server reading it records no source (review rounds 13 and 14).
@@ -137,16 +151,41 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
                 echo(f"{out}: already converted")
                 return out
             raise RuntimeError(f"{out} exists but its sidecar names {have}, not {want}; remove it to convert again")
-        src = source()
         partial = out.with_name(f"{out.name}.{os.getpid()}.partial")
         partial.unlink(missing_ok=True)
-        cmd = [str(engine.python), str(engine.root / "convert_hf_to_gguf.py"), str(src),
-               "--outtype", outtype, "--outfile", str(partial)]
-        echo(f"converting {repo}@{revision[:19]} to {out}")
+        made_from = {}
+        if outtype in QUANTIZED:
+            bf16 = base()
+            have = verified_source(bf16)
+            if not have or {k: have.get(k) for k in ("repo", "revision", "outtype", "converter")} != \
+                    dict(want, outtype=OUTTYPE):
+                # A BF16 file whose sidecar does not name it, or names another checkpoint, is not one the 4-bit file
+                # can name as its source (issue #826 review round 1).
+                raise RuntimeError(f"{bf16} is not a verified BF16 conversion of {repo}@{revision[:19]}; remove it "
+                                   "and its sidecar to convert again")
+            # The BF16 file is named in the sidecar with its own fingerprint, so the 4-bit file is tied to the BF16
+            # weights it was rounded from (issue #826).
+            # The fingerprint is the one its sidecar was verified against, not one read again after it, so a file
+            # replaced in between fails the check after quantization (review round 3).
+            made_from = {"quantized_from": {"gguf": bf16.name, "file": have["file"]}}
+            src = bf16
+            cmd = [str(engine.program("llama-quantize")), str(bf16), str(partial), QUANTIZED[outtype]]
+            echo(f"quantizing {bf16} to {out}")
+        else:
+            src = source()
+            cmd = [str(engine.python), str(engine.root / "convert_hf_to_gguf.py"), str(src),
+                   "--outtype", outtype, "--outfile", str(partial)]
+            echo(f"converting {repo}@{revision[:19]} to {out}")
         res = run(cmd)
         if res.returncode != 0 or not partial.exists():
             partial.unlink(missing_ok=True)
-            raise RuntimeError(f"convert_hf_to_gguf.py exited {res.returncode} on {src}")
+            tool = "llama-quantize" if outtype in QUANTIZED else "convert_hf_to_gguf.py"
+            raise RuntimeError(f"{tool} exited {res.returncode} on {src}")
+        if made_from and fingerprint(src) != made_from["quantized_from"]["file"]:
+            # The BF16 file was written or replaced while it was read, so the 4-bit file may hold other or mixed
+            # weights than the ones its sidecar would name (issue #826 review round 2).
+            partial.unlink(missing_ok=True)
+            raise RuntimeError(f"{src} changed while it was quantized; quantize it again once it is written")
         if check is not None:
             try:
                 check(partial)
@@ -154,11 +193,11 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
                 partial.unlink(missing_ok=True)
                 raise
         # The sidecar is written before the file takes its name, so a GGUF under its final name always has one.
-        sidecar(out).write_text(json.dumps(want, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        sidecar(out).write_text(json.dumps({**want, **made_from}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         partial.rename(out)
         # The sidecar then names the file it describes, so a file written or replaced after it is not read as the
         # conversion (review round 12).
-        _name_file(out, want)
+        _name_file(out, {**want, **made_from})
         return out
 
 
