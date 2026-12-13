@@ -104,6 +104,12 @@ LOCAL_MODEL_MARK = "<local model>"
 # A value recorded under a host key names the machine that wrote the record, which can be another machine than the
 # one publishing it (PR #556 review round 1).
 HOST_FIELD = re.compile(r"""((?<![\w-])["']?(?:host|hostname|host_name)["']?\s*[:=]\s*["']?)([^"'\s,}\]]+)""")
+# A server flag that names the address it listens on, written as `--host 10.1.2.3` or `--host=10.1.2.3` in a flag
+# string. Its value is read by the rule a URL's host is read by, so a public name stays and a machine is masked
+# (issue #856).
+HOST_FLAG = re.compile(r"""((?<![\w-])--(?:host|hostname|host-name|host_name)(?:=|\s+)["']?)([^"'\s,}\]]+)""",
+                       re.IGNORECASE)
+HOST_FLAG_NAME = re.compile(r"^--(?:host|hostname|host-name|host_name)$", re.IGNORECASE)
 HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 
 # The names benchmarks are published under, as a quantized release's card lists them. The table keys stay the
@@ -291,16 +297,22 @@ def redact_data(value: Any, extra: tuple[str, ...] = ()) -> tuple[Any, int]:
     if isinstance(value, str):
         return redact(value, extra=extra)
     if isinstance(value, list):
-        out_list, count, after_flag = [], 0, None
+        out_list, count, after_flag, after_host = [], 0, None, False
         for item in value:
             if after_flag and item != SECRET_MARK and not kept_under_a_token_name(after_flag, item):
                 out_list.append(SECRET_MARK)
+                count += 1
+            elif after_host and isinstance(item, str) and item != HOST_MARK and not item.startswith("-") \
+                    and _private_host(item):
+                # the address after `--host` in an argument list, read as an endpoint's host is (issue #856)
+                out_list.append(HOST_MARK)
                 count += 1
             else:
                 masked, n = redact_data(item, extra)
                 out_list.append(masked)
                 count += n
             after_flag = item if isinstance(item, str) and SECRET_FLAG_NAME.match(item) else None
+            after_host = isinstance(item, str) and bool(HOST_FLAG_NAME.match(item))
         return out_list, count
     return value, 0
 
@@ -386,6 +398,9 @@ def redact(text: str, *, extra: tuple[str, ...] = ()) -> tuple[str, int]:
                             else m.group(0), text)
     count += n
     text, n = HOST_FIELD.subn(lambda m: m.group(1) + HOST_MARK if m.group(2) != HOST_MARK else m.group(0), text)
+    count += n
+    text, n = _changed_subn(HOST_FLAG, lambda m: m.group(1) + HOST_MARK
+                            if m.group(2) != HOST_MARK and _private_host(m.group(2)) else m.group(0), text)
     count += n
     host = socket.gethostname()
     if host and len(host) >= 3:
