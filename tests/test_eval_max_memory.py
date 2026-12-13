@@ -44,7 +44,7 @@ def test_the_cap_is_read_at_the_moment_of_each_load(monkeypatch):
     assert first[0] == 8 * GIB - 24 * GIB // 20
     assert second[0] == 4 * GIB - 24 * GIB // 20 and second[0] < first[0]
     # A card key is a device number and `cpu` is a name. The env's shape is kept apart, not merged.
-    assert first["cpu"] == "64GiB" and isinstance(first[0], int)
+    assert first["cpu"] == 64 * 2**30 and isinstance(first[0], int)  # bytes, as the cards are (issue #853)
 
 
 def test_each_gpu_key_is_capped_on_its_own_card(monkeypatch):
@@ -60,7 +60,7 @@ def test_each_gpu_key_is_capped_on_its_own_card(monkeypatch):
     # Card 1 can hold more than the env asked for, so the request stays. Card 0 cannot, so its cap is
     # the reading, not the request (issue #83).
     assert cap[1] == 20 * GIB
-    assert cap[1] > cap[0] and cap["cpu"] == "64GiB"
+    assert cap[1] > cap[0] and cap["cpu"] == 64 * 2**30
     # A card with less free than the headroom cannot hold anything, so it contributes 0 instead of a negative
     # budget (issue #83, PR #117 review round 1).
     monkeypatch.setattr(provenance.torch.cuda, "mem_get_info", lambda idx: (GIB // 2, 24 * GIB))
@@ -79,7 +79,8 @@ def test_a_saved_artifact_is_read_under_the_cap_and_not_without_one(monkeypatch,
 
     monkeypatch.setattr(provenance, "AutoModelForCausalLM", SimpleNamespace(from_pretrained=fake_from_pretrained))
     model, cap = provenance.load_artifact_model(tmp_path / "artifacts", device="cuda:0")
-    assert cap == {0: "20GiB", "cpu": "64GiB"}
+    # Read as bytes on a host with no CUDA too, so accelerate reads any text the run named (issue #853).
+    assert cap == {0: 20 * 2**30, "cpu": 64 * 2**30}
     # bf16 stays bf16: the cap moves modules off the card, it does not quantize them (docs/evaluation.md 3.2 [1]).
     assert seen["max_memory"] == cap and seen["device_map"] == "cuda:0" and seen["dtype"] is provenance.BF16
     assert model is not None
@@ -180,7 +181,7 @@ def test_eval_records_the_cap_each_side_was_read_under(tmp_path, monkeypatch):
     assert read_under["edited"]["max_memory"][0] == 4 * GIB - 24 * GIB // 20
     assert read_under["edited"]["max_memory"][0] < read_under["base"]["max_memory"][0]
     # A device named by word keeps the env's shape, so the record does not turn `cpu` into a device number.
-    assert read_under["base"]["max_memory"]["cpu"] == "64GiB"
+    assert read_under["base"]["max_memory"]["cpu"] == 64 * 2**30
     # The event names the class the load resolved, not the class the caller named. On this suite the name is the
     # fake's, and the record says so (issue #153).
     loader = event["details"]["loader"]
@@ -255,7 +256,7 @@ def test_heal_records_the_cap_the_trained_model_was_read_under(tmp_path, monkeyp
     assert main(["heal", "--model", "m", "--run-dir", str(run), "--train"]) == 0
     event = [e for e in manifest_mod.load(run)["events"] if e["event"] == "heal"][-1]
     row = event["details"]["read_under"]["read"]
-    assert row["max_memory"] == {"cpu": "64GiB"} and row["device"] == "cpu"
+    assert row["max_memory"] == {"cpu": 64 * 2**30} and row["device"] == "cpu"
     # `cpu` is named as it is, so the budget did not decide where the modules went (issue #83, PR #117
     # review round 1).
     assert row["cap_enforced_by_the_device_map"] is False
