@@ -547,6 +547,9 @@ def main() -> None:
                                       "and no item is in both, so there is no pair to compare (issue #848)"}
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
+                # the step and trial readings stand on their own denominators, as on the other paths (round 1)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
+                                 _flag_for(args.no_timestamp, "base"), no_timestamp)
                 continue
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
             # One pair, or pairs that all differ by the same value, read no interval, as the capability comparison
