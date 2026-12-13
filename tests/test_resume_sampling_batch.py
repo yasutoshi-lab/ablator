@@ -19,10 +19,9 @@ def _a_search_whose_rates_the_test_names(monkeypatch):
 
     def search(run_trial, **kwargs):
         def trial(size):
+            # a trial that answers is one the search calls measured, unless it read fewer items than its size
             record = run_trial(size)
-            if record.get("status") == "measured":
-                record = {**record, "tokens_per_s": float(size)}
-            return record
+            return {**record, "tokens_per_s": float(size)} if record.get("tokens_per_s") is not None else record
         return measure(trial, **kwargs)
 
     monkeypatch.setattr(batch, "search", search)
