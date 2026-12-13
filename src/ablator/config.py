@@ -240,7 +240,14 @@ def consumed_cap_keys(gen: dict, backend: str | None) -> tuple[str, ...]:
 
 def read_cap(gen: dict, backend: str | None) -> Any:
     """The cap the backend runs under, from the keys it reads; None when none of them is named, or when the backend's
-    rule is not read here."""
+    rule is not read here.
+
+    An OpenAI-style backend reads `max_tokens` whenever the config holds the key, a null included, and sends that
+    null rather than the `max_gen_toks` named beside it (lm-eval 0.4.13, `openai_completions.py`), so a null there
+    names no cap this run can call its own (issue #833).
+    """
+    if str(backend or "") in OPENAI_STYLE_BACKENDS and "max_tokens" in gen:
+        return gen["max_tokens"]
     return next((gen[key] for key in cap_keys(backend) if gen.get(key) is not None), None)
 
 
@@ -286,7 +293,31 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
         if not complete:
             return None
         return not vllm
-    return temperature in (0, 0.0)
+    return _greedy_at(temperature, hf)
+
+
+def _greedy_at(temperature: Any, hf: bool) -> bool | None:
+    """Whether a backend decodes greedily at the temperature a config names (issue #833).
+
+    The Hugging Face backend reads it as `float(temperature)` and samples only above 0, so a temperature named as
+    text (`"0"`), a negative one or nan decodes greedily, and one `float` refuses stops the harness (lm-eval 0.4.13,
+    `normalize_gen_kwargs`). vLLM and the API backends hand the value on as named: 0 is greedy and a number above it
+    samples, while text, a negative number or nan is what the engine or the endpoint makes of it, which is not
+    known here.
+    """
+    import math
+
+    if hf:
+        try:
+            value = float(temperature)
+        except (TypeError, ValueError):
+            return None
+        return not value > 0.0
+    if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
+        return None
+    if math.isnan(temperature) or temperature < 0:
+        return None
+    return temperature == 0
 
 
 def _lm_eval_plugin():
