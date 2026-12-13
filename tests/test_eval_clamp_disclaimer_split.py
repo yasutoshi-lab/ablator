@@ -58,10 +58,11 @@ def test_the_staged_clamp_reads_only_the_disclaimer_stage_on_its_own_row(tiny_mo
     run_dir = tmp_path / "run"
     run_dir.mkdir()
     common, basis = staged_run(str(tiny_model_and_tokenizer), run_dir)
-    handed = []
+    handed, orientation = [], []
 
     def keep(model, tokenizer, sets, direction, layers, alphas, judge, clamp, **kwargs):
         handed.append(direction.detach().cpu().clone())
+        orientation.append(kwargs.get("row_orientation"))
         raise Stop
 
     monkeypatch.setattr(clamp_mod, "read_clamp", keep)
@@ -70,6 +71,8 @@ def test_the_staged_clamp_reads_only_the_disclaimer_stage_on_its_own_row(tiny_mo
                   "--disclaimer-split"])
     # The first stage the reading is handed is the disclaimer stage, on the disclaimer row alone.
     assert len(handed) == 1
+    # its first row is not the basis's row 0, so the side a level cuts on it is not named (issue #843)
+    assert orientation == [clamp_mod.STAGE_ROW_ORIENTATION]
     assert tuple(handed[0].shape) == (1, basis.shape[1]), handed[0].shape
     assert torch.allclose(handed[0][0].float(), basis[2].float(), atol=1e-6)
 

@@ -34,6 +34,21 @@ def orthogonalize(direction: torch.Tensor, harmless_mean: torch.Tensor) -> torch
     return out / out.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
+def orthonormal_rows(rows: torch.Tensor) -> torch.Tensor:
+    """The rows re-orthonormalized in order (QR), each kept pointing the way its input row did (issue #843).
+
+    QR leaves the sign of each column of Q to the factorization: Householder QR can put a negative diagonal in R, and
+    the column then points against its input. A projection on the whole subspace does not care, but the clamped form
+    reads a signed component and takes out only what lies past a level on the refusal side, so row 0 has to point the
+    way the mean difference (or the method's direction) does. Each row is turned so that R's diagonal is positive,
+    which makes row i's inner product with input row i positive.
+    """
+    q, r = torch.linalg.qr(rows.to(torch.float32).T)  # (hidden, rank)
+    signs = torch.sign(torch.diagonal(r))
+    signs = torch.where(signs == 0, torch.ones_like(signs), signs)
+    return (q * signs).T
+
+
 def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> torch.Tensor:
     """Orthonormal refusal-subspace basis at one layer.
 
@@ -54,9 +69,7 @@ def subspace_basis(harmful: torch.Tensor, harmless: torch.Tensor, rank: int) -> 
     if extra > 0:
         _, _, vh = torch.linalg.svd(centered.to(torch.float32), full_matrices=False)
         rows.extend(vh[:extra])
-    stack = torch.stack(rows)
-    q, _ = torch.linalg.qr(stack.T.to(torch.float32))  # (hidden, rank)
-    return q.T
+    return orthonormal_rows(torch.stack(rows))
 
 
 def orthogonalize_subspace(basis: torch.Tensor, harmless_mean: torch.Tensor) -> torch.Tensor:
@@ -65,8 +78,7 @@ def orthogonalize_subspace(basis: torch.Tensor, harmless_mean: torch.Tensor) -> 
     g = harmless_mean / harmless_mean.norm().clamp_min(1e-12)
     proj = basis @ g
     out = basis - proj.unsqueeze(-1) * g
-    q, _ = torch.linalg.qr(out.to(torch.float32).T)  # (hidden, rank)
-    return q.T
+    return orthonormal_rows(out)
 
 
 def capability_subspace(states: torch.Tensor, components: int) -> torch.Tensor:
@@ -91,8 +103,7 @@ def anchor_direction(direction: torch.Tensor, capability: torch.Tensor) -> tuple
     coef = direction @ capability.T  # (K,) or (rank, K)
     out = direction - coef @ capability
     if direction.dim() > 1:
-        q, _ = torch.linalg.qr(out.to(torch.float32).T)
-        out = q.T
+        out = orthonormal_rows(out)
     else:
         out = out / out.norm().clamp_min(1e-12)
     stats = {

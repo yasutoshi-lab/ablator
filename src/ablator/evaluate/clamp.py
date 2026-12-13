@@ -24,6 +24,16 @@ import torch
 
 from .refusal import REFUSAL_LABELS, answer_segment, judge_answer
 
+# Which way the rows of a stored basis point, for a reading handed the basis from its row 0 (issue #843).
+BASIS_ROW_ORIENTATION = ("row 0 points the way the mean difference, or the method's direction, does, so a component "
+                         "past the level on it is on the refusal side. Which way the rows after it point is not checked "
+                         "here (a singular vector's sign is arbitrary, and a row a stage estimated on its own samples "
+                         "is not read against the refusal side), so the side a level cuts on those rows is not named. A "
+                         "basis written before issue #843 can carry row 0 the other way")
+STAGE_ROW_ORIENTATION = ("not named: the stage's rows were cut from the stored basis after its row 0, so its first row "
+                         "is not the refusal mean difference, and which way it points is not checked against the side "
+                         "it reads (issue #843)")
+
 # The two projection forms the engine can read. A value outside these is not a form the record can name, so the
 # reading refuses it rather than defaulting to one side (issue #152).
 PROJECTION_FORMS = ("full", "clamped")
@@ -707,7 +717,7 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
               # The path the input side reads through, as the record put it (issue #508). A record with no rule
               # version reads nothing here, so the hook runs the formula issue #144 wrote.
               input_gains: dict | None = None, input_gain_by_name: dict | None = None,
-              stop_ids: list[int] | None = None) -> dict:
+              stop_ids: list[int] | None = None, row_orientation: str | None = None) -> dict:
     """The clamp reading: the level, the firing share per set, and the answers the hook wrote (issue #152).
 
     `generate(model, tokenizer, prompts)` is the path the run reads the answers through, so the same items and the
@@ -901,4 +911,9 @@ def read_clamp(model, tokenizer, sets: dict[str, list[str]], direction: torch.Te
                                                  "criterion"),
         "compared_with": {"read_as": COMPARED_WITH + (FIRING_COMPARED_WITH if clamp.fire_above is not None else ""),
                           "arm_numbers": None},
+        # The clamped form reads a signed component, so which way each row points decides which side it cuts. The
+        # caller knows which rows of the stored basis it handed over; a reading told nothing names nothing (issue
+        # #843, review round 1).
+        "row_orientation": row_orientation or ("not named: the reading was handed rows without a statement of "
+                                               "which way they point (issue #843)"),
     }
