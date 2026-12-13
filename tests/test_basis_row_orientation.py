@@ -50,3 +50,11 @@ def test_the_whole_projection_is_unchanged_by_the_signs():
     assert torch.allclose(plain.T @ plain, turned.T @ turned, atol=1e-5)
     # each row points the way its input does
     assert all(float(turned[i] @ rows[i]) > 0 for i in range(3))
+
+
+def test_a_clamp_reading_told_nothing_names_no_orientation():
+    """Review round 1: the side a row's level cuts is named only by a caller that knows which rows it handed."""
+    from ablator.evaluate import clamp
+
+    assert "row 0 points the way the mean difference" in clamp.BASIS_ROW_ORIENTATION
+    assert clamp.STAGE_ROW_ORIENTATION.startswith("not named")

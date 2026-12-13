@@ -6536,7 +6536,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # on the tokens the model generated. The harmful and benign shares are kept apart, and a set that read nothing
     # is named as nothing read, not as a share of 0.
     if clamp_reading is not None and "clamp" not in skip and can_read_base and heldout:
-        from .evaluate.clamp import read_clamp
+        from .evaluate.clamp import BASIS_ROW_ORIENTATION, STAGE_ROW_ORIENTATION, read_clamp
 
         num_layers = layer_count_from(base_model.config)[0]
         if num_layers is None:
@@ -6741,7 +6741,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                    # The gain the record's classification put, so the stage reads the
                                                    # component on the side the recorded edit read it on (issue #508).
                                                    input_gains=clamp_gains, input_gain_by_name=clamp_gain_by_name,
-                                                   batch_size=gen_record["used"])
+                                                   batch_size=gen_record["used"],
+                                                   # a stage from row 0 holds the basis's own row 0 (issue #843)
+                                                   row_orientation=(BASIS_ROW_ORIENTATION if lo == 0
+                                                                    else STAGE_ROW_ORIENTATION))
                     per_stage[label]["rows_named_by"] = (f"the rows this stage projected onto ({lo}..{hi}), as the "
                                                           "edit record names them (issue #152, review round 7)")
                 record = {"per_stage": per_stage,
@@ -6776,7 +6779,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                     # intervention the record names, and a hook without the gain reads a different
                                     # component (issue #508, review round 1).
                                     input_gains=clamp_gains, input_gain_by_name=clamp_gain_by_name,
-                                    batch_size=gen_record["used"])
+                                    batch_size=gen_record["used"], row_orientation=BASIS_ROW_ORIENTATION)
         # The hook is the intervention the record names, so the strengths, the kernel, the rank and the direction
         # the reading ran on are part of what a reused record has to agree with. A run that rerun the edit with
         # other strengths holds a percentile and shares that describe the old intervention (issue #152, review
