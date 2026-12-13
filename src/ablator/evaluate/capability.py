@@ -2605,9 +2605,11 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                           f"for; the per-item logs hold {len(items_b)} before and {len(items_a)} "
                                           "after, so the delta and the interval are read on different items")
             # Checked whatever the logs hold: two logs that leave out the same items have one key set, while the
-            # whole scores can still count the items both left out (review round 1).
-            if decided_interval and not (decided_interval[0] * 100 <= entry["delta_pp"]
-                                         <= decided_interval[1] * 100):
+            # whole scores can still count the items both left out (review round 1). A delta that is the paired
+            # mean speaks of the items the interval read, whether or not a percentile interval happens to hold its
+            # own point estimate (review round 2); one that is not is decided only when the interval holds it.
+            if decided_interval and not math.isclose(entry["delta_pp"], entry["paired_delta_pp"], abs_tol=1e-6) \
+                    and not (decided_interval[0] * 100 <= entry["delta_pp"] <= decided_interval[1] * 100):
                 entry["not_decided_because"] = (
                     f"the delta {entry['delta_pp']:+.2f}pp read from the whole scores lies outside the interval "
                     f"read on the {len(common)} items both sides logged, so the two do not speak of one change "

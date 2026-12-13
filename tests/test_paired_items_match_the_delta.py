@@ -54,3 +54,15 @@ def test_logs_that_leave_out_the_same_items_still_check_the_delta(tmp_path, monk
     entry = _compare(tmp_path, monkeypatch, 0.90, 0.09, before, after)
     assert "pairs_read_as" not in entry
     assert entry["decidable"] is None and "lies outside the interval" in entry["decided_on"]
+
+
+def test_a_delta_that_is_the_paired_mean_decides_on_its_interval(tmp_path, monkeypatch):
+    """Review round 2: a percentile interval need not hold its own point estimate; that is not another item set."""
+    (tmp_path / "b").mkdir()
+    (tmp_path / "a").mkdir()
+    before, after = {"0": 0.0, "1": 0.0}, {"0": 0.5, "1": 1.0}
+    monkeypatch.setattr(capability, "per_item_scores", lambda arm, *a, **k: before if arm.name == "b" else after)
+    entry = capability.compare(_record(0.0), _record(0.75), base_dir=tmp_path / "b", edited_dir=tmp_path / "a",
+                               n_resamples=1)["deltas"]["mmlu"]
+    assert entry["ci_corrected_pp"] == [100.0, 100.0]
+    assert entry["decidable"] is True
