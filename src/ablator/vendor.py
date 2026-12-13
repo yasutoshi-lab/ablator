@@ -34,8 +34,16 @@ import yaml
 
 MANIFEST_NAME = "manifest.yaml"
 STAMP_NAME = ".ablator-vendor.json"
-# Raised when what a step does changes, so a build an older ablator made is made again.
-STEPS_VERSION = 5
+# Raised when what a step does changes, so a build an older ablator made is made again. It is kept per kind of
+# build, so a change to one kind's steps does not take away the stamps of the others: the llama.cpp, plain git and
+# pip steps are still the ones version 3 named.
+STEPS_VERSION = 3
+PACKAGE_STEPS_VERSION = 5
+
+
+def steps_version(engine: Engine) -> int:
+    """The version of the steps that build ``engine``."""
+    return PACKAGE_STEPS_VERSION if engine.build in PACKAGE_BUILDS else STEPS_VERSION
 BUILDS = ("llama_cpp", "python", "vllm")
 # The builds that install the checkout as a Python package into the venv ablator runs in (issue #817).
 PACKAGE_BUILDS = ("python", "vllm")
@@ -201,7 +209,7 @@ def build_key(engine: Engine, archs: str | None, python: str | None = None,
 
     A package build is also the venv it was installed in, and a vLLM build the torch it was compiled against.
     """
-    body: dict = {"pin": engine.pin(), "steps": STEPS_VERSION}
+    body: dict = {"pin": engine.pin(), "steps": steps_version(engine)}
     if engine.build in ("llama_cpp", "vllm"):
         body["gpu_archs"] = archs
     if engine.build in PACKAGE_BUILDS:
@@ -568,6 +576,20 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             echo(f"{name}: ccache is not on PATH, so this build is not cached and a rebuild compiles everything "
                  "again (install ccache, e.g. `apt install ccache`)")
         overrides = vendor_dir / f".{name}-overrides.txt" if engine.build == "vllm" else None
+        # A directory an earlier manifest filled another way (vLLM was a pip engine: a venv and a stamp, no checkout)
+        # cannot be cloned into. It is removed when its stamp shows ablator made it for a pip pin; anything else is
+        # left for the user to look at.
+        stale = engine.git is not None and dest.exists() and not (dest / ".git").exists() and any(dest.iterdir())
+        if stale:
+            earlier = read_stamp(dest)
+            if not (earlier and "pip" in (earlier.get("pin") or {})):
+                raise RuntimeError(f"vendor/{name} holds files and no checkout, and no stamp shows ablator made it: "
+                                   f"remove vendor/{name} to fetch {engine.git} there")
+            if dry_run:
+                echo(f"would remove {dest}    # the {earlier['pin']['pip']} install an earlier manifest made")
+            else:
+                echo(f"{name}: removing {dest}, the {earlier['pin']['pip']} install an earlier manifest made")
+                shutil.rmtree(dest)
         plan = steps(engine, dest, archs, (named_jobs or VLLM_JOBS) if engine.build == "vllm" else jobs, py,
                      overrides)
         if dry_run:
@@ -609,7 +631,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
             torch = after
             key = build_key(engine, archs, py, torch)
         built = engine.build is not None or engine.pip is not None
-        stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": STEPS_VERSION, "built": built}
+        stamp = {"name": name, "key": key, "pin": engine.pin(), "steps": steps_version(engine), "built": built}
         if engine.build in ("llama_cpp", "vllm"):
             stamp["gpu_archs"] = archs
         if py is not None:

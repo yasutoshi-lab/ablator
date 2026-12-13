@@ -715,3 +715,38 @@ def test_a_checkout_that_needs_a_newer_python_leaves_the_venvs_copy(tmp_path):
     assert vendor.read_stamp(vdir / "new") is None
     assert vendor.setup(vdir, ["new"], run=FakeVenv(py, version="3.11"), archs=None, echo=lambda s: None,
                         python=py) == {"new": "built"}
+
+
+def test_vllm_installed_by_an_earlier_pip_manifest_is_replaced_by_the_checkout(tmp_path):
+    src, commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n"})
+    vdir = tmp_path / "vendor"
+    old = vdir / "vllm"
+    (old / ".venv" / "bin").mkdir(parents=True)
+    (old / ".venv" / "bin" / "python").write_text("")
+    (old / vendor.STAMP_NAME).write_text(json.dumps({"name": "vllm", "pin": {"pip": "vllm==0.35.0"}}))
+    write_manifest(vdir, {"vllm": {"git": str(src), "commit": commit, "build": "vllm", "package": "vllm"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    said = []
+    assert vendor.setup(vdir, run=FakeVenv(py, dict(TORCH_HERE)), archs="86", echo=said.append, python=py) == {
+        "vllm": "built"}
+    assert any("vllm==0.35.0 install an earlier manifest made" in line for line in said)
+    assert (old / ".git").exists() and not (old / ".venv").exists()
+
+
+def test_a_directory_ablator_did_not_make_is_not_removed(tmp_path):
+    src, commit = package_source(tmp_path)
+    vdir = tmp_path / "vendor"
+    (vdir / "pkg").mkdir(parents=True)
+    (vdir / "pkg" / "notes.txt").write_text("mine")
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    with pytest.raises(RuntimeError, match="no stamp shows ablator made it"):
+        vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py)
+    assert (vdir / "pkg" / "notes.txt").read_text() == "mine"
+
+
+def test_a_change_to_the_package_steps_keeps_the_stamps_of_other_builds():
+    llama = vendor.Engine("llama.cpp", git="u", commit="a" * 40, build="llama_cpp")
+    pkg = vendor.Engine("pkg", git="u", commit="a" * 40, build="python", package="pkg")
+    assert vendor.steps_version(llama) == vendor.STEPS_VERSION == 3
+    assert vendor.steps_version(pkg) == vendor.PACKAGE_STEPS_VERSION
