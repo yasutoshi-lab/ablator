@@ -130,6 +130,16 @@ def package_source(distribution: str) -> str:
     return checkout_state(Path(url2pathname(parsed.path)))
 
 
+# What `ablator vendor` writes into a checkout it built (vendor.STAMP_NAME)
+VENDOR_STAMP = ".ablator-vendor.json"
+# Run in each submodule that differs from its own HEAD: its path, its change, and each untracked file with its
+# content. A clean submodule prints nothing, so a clean checkout with submodules is named by its commit alone.
+SUBMODULE_CHANGE = ("if [ -n \"$(git status --porcelain)\" ]; then "
+                    "printf '%s\\0' \"$displaypath\"; git diff --binary HEAD; "
+                    "git ls-files -z --others --exclude-standard | "
+                    "xargs -0 -r sh -c 'for f; do printf \"%s\\0\" \"$f\"; cat -- \"$f\"; done' _; fi")
+
+
 def checkout_state(where: Path) -> str:
     """``git <commit>`` for the checkout at ``where``, with ``+dirty <digest>`` when its files differ from it.
 
@@ -150,16 +160,21 @@ def checkout_state(where: Path) -> str:
     try:
         change = subprocess.run(["git", "-C", str(where), "diff", "--binary", "HEAD"], capture_output=True,
                                 check=False, timeout=120)
-        others = subprocess.run(["git", "-C", str(where), "ls-files", "-z", "--others", "--exclude-standard"],
-                                capture_output=True, check=False, timeout=120)
+        # the stamp `ablator vendor` writes into the checkout names the venv it built for, not code
+        others = subprocess.run(["git", "-C", str(where), "ls-files", "-z", "--others", "--exclude-standard", "--",
+                                 ".", f":(exclude){VENDOR_STAMP}"], capture_output=True, check=False, timeout=120)
+        # a submodule's own change is not in the diff above, which names only that it changed
+        nested = subprocess.run(["git", "-C", str(where), "submodule", "foreach", "--quiet", "--recursive",
+                                 SUBMODULE_CHANGE], capture_output=True, check=False, timeout=300)
     except Exception:  # noqa: BLE001
         return f"git {head}+unread"
-    if change.returncode != 0 or others.returncode != 0:
+    if change.returncode != 0 or others.returncode != 0 or nested.returncode != 0:
         return f"git {head}+unread"
     untracked = sorted(name for name in others.stdout.decode("utf-8", "surrogateescape").split("\0") if name)
-    if not change.stdout and not untracked:
+    if not change.stdout and not untracked and not nested.stdout:
         return f"git {head}"
     digest = hashlib.sha256(change.stdout)
+    digest.update(b"\0submodules\0" + nested.stdout)
     for name in untracked:
         digest.update(b"\0" + name.encode("utf-8", "surrogateescape") + b"\0")
         try:

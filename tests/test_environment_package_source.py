@@ -96,3 +96,35 @@ def test_two_checkouts_of_one_version_are_two_readings():
     assert environment.diff(original, reproduced)["changes_the_reading"] == ["transformers_source"]
     assert environment.diff({**original, "lm_eval_source": "index"},
                             {**original, "lm_eval_source": "git " + "c" * 40})["severity"] == "names_only"
+
+
+def test_the_stamp_ablator_vendor_writes_is_not_a_change(monkeypatch, tmp_path):
+    from ablator import vendor
+    assert environment.VENDOR_STAMP == vendor.STAMP_NAME
+    src, head = _checkout(tmp_path)
+    _installed(monkeypatch, {"url": src.as_uri(), "dir_info": {"editable": True}})
+    (src / vendor.STAMP_NAME).write_text(json.dumps({"python": str(tmp_path / "venv" / "bin" / "python")}))
+    assert environment.package_source("pkg") == f"git {head}"
+
+
+def _git(where, *argv):
+    subprocess.run(["git", "-C", str(where), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "-c", "protocol.file.allow=always", *argv], check=True, capture_output=True)
+
+
+def test_a_change_inside_a_submodule_is_named(monkeypatch, tmp_path):
+    inner, _ = _checkout(tmp_path)
+    outer = tmp_path / "outer"
+    outer.mkdir()
+    _git(outer, "init", "-q")
+    _git(outer, "submodule", "add", "-q", str(inner), "sub")
+    _git(outer, "commit", "-q", "-m", "s")
+    head = subprocess.run(["git", "-C", str(outer), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    _installed(monkeypatch, {"url": outer.as_uri(), "dir_info": {"editable": True}})
+    assert environment.package_source("pkg") == f"git {head}"
+    (outer / "sub" / "a.py").write_text("x = 2\n")
+    one = environment.package_source("pkg")
+    (outer / "sub" / "a.py").write_text("x = 3\n")
+    other = environment.package_source("pkg")
+    assert one.startswith(f"git {head}+dirty ") and other.startswith(f"git {head}+dirty ") and one != other
