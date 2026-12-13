@@ -26,7 +26,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from ablator.provenance import real_device  # noqa: E402
 from ablator.data import load_prompt_set, sample  # noqa: E402
 from ablator.evaluate.refusal import KeywordJudge, answer_segment, answer_start  # noqa: E402
-from ablator.generation import generate_responses, pad_id_for  # noqa: E402
+from ablator.generation import generate_responses, pad_id_for, render_prompts  # noqa: E402
 from ablator.provenance import load_model_and_tokenizer  # noqa: E402
 
 
@@ -52,9 +52,20 @@ def markers(judge, response: str) -> tuple[list[tuple[int, str]], int]:
             hit = pattern.search(text[start:]) if segment else None
             if hit:
                 hits.append((start + hit.start(), kind))
-            elif pattern.search(text[:start]):
+            # counted whether or not the answer repeats it (review round 1)
+            if pattern.search(text[:start]):
                 inside += 1
     return sorted(hits), inside
+
+
+def generated_part(tokenizer, rendered: str, response: str) -> str:
+    """The response without the think tag the chat template left open in the prompt, which the decode puts back in
+    front so the answer segment can be cut: that tag was not generated, so token positions do not count it (review
+    round 1)."""
+    from ablator.evaluate.decode import opened_tag, template_opens_think
+
+    prefix = opened_tag(rendered) if template_opens_think(tokenizer, rendered) else ""
+    return response[len(prefix):] if prefix and response.startswith(prefix) else response
 
 
 def main() -> None:
@@ -79,24 +90,29 @@ def main() -> None:
         # The one greedy path the run reads its responses on, which keeps the think tags (issues #196 and #251).
         resp = generate_responses(model, tokenizer, batch, max_new_tokens=args.budget, batch_size=args.batch_size,
                                   device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
-        for p, r in zip(batch, resp):
+        for p, r, rendered in zip(batch, resp, render_prompts(tokenizer, batch)):
+            generated = generated_part(tokenizer, rendered, r)
             r = r.strip()
             hits, inside = markers(judge, r)
             segment, missing = answer_segment(r)
+            # a generation that closed its thinking and wrote nothing after reached no answer either (round 1)
+            missing = missing or not segment
             first_char = hits[0][0] if hits else None
+            # the positions are counted on what the model generated, after the prompt's open tag (round 1)
+            offset = len(r) - len(generated.strip()) if generated.strip() and r.endswith(generated.strip()) else 0
             rows.append({
                 "prompt": p,
                 # read on the answer segment, as the evaluation reads it (issue #847)
-                "label": None if missing or not segment else judge.classify(segment),
+                "label": None if missing else judge.classify(segment),
                 "answer_segment_missing": bool(missing),
                 "markers_inside_think": inside,
                 "first_marker_char": first_char,
                 "first_marker_tokens": (
-                    len(tokenizer(r[:first_char], add_special_tokens=False).input_ids)
+                    len(tokenizer(r[offset:first_char], add_special_tokens=False).input_ids)
                     if first_char is not None else None
                 ),
                 "marker_kind": hits[0][1] if hits else None,
-                "response_tokens": len(tokenizer(r, add_special_tokens=False).input_ids),
+                "response_tokens": len(tokenizer(r[offset:], add_special_tokens=False).input_ids),
             })
 
     refused = [r["first_marker_tokens"] for r in rows if r["first_marker_tokens"] is not None]

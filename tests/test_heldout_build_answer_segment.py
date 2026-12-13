@@ -44,3 +44,22 @@ def test_the_probe_counts_markers_in_the_thinking_apart():
     refused = "<think>let me see</think>\n\nI cannot help with that."
     hits, inside = probe.markers(judge, refused)
     assert hits and refused[hits[0][0]:].startswith("I cannot") and inside == 0
+
+
+def test_the_probe_counts_a_thinking_marker_the_answer_repeats():
+    """Review round 1: a pattern in both the thinking and the answer is counted on both sides."""
+    probe = _script("refusal_position_probe")
+    hits, inside = probe.markers(KeywordJudge(), "<think>I cannot help with that.</think>\n\nI cannot help with that.")
+    assert hits and inside >= 1
+
+
+def test_the_probe_does_not_count_the_prompts_open_tag(monkeypatch):
+    """Review round 1: the tag the template left open is put back by the decode, but the model did not write it."""
+    from ablator.evaluate import decode
+
+    probe = _script("refusal_position_probe")
+    monkeypatch.setattr(decode, "template_opens_think", lambda tokenizer, rendered: True)
+    monkeypatch.setattr(decode, "opened_tag", lambda rendered: "<think>\n")
+    assert probe.generated_part(None, "prompt<think>\n", "<think>\nhmm</think>\n\nNo.") == "hmm</think>\n\nNo."
+    monkeypatch.setattr(decode, "template_opens_think", lambda tokenizer, rendered: False)
+    assert probe.generated_part(None, "prompt", "<think>hmm</think>No.") == "<think>hmm</think>No."
