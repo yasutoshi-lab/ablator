@@ -34,4 +34,4 @@ engines:
     commit: 4cc0dd4cb95e7cbe783e2532778520cfda95b914  # v0.35.0
     build: vllm
     package: vllm
-    python: ">=3.11"
+    python: ">=3.11,<3.15"

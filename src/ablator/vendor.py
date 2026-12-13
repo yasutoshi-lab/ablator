@@ -78,7 +78,13 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 EXACT_PIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9._,-]+\])?==[A-Za-z0-9.+!-]+")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 # The Python a package build's checkout requires of the venv it is installed into, as its pyproject names it
-MIN_PYTHON = re.compile(r">=(\d+)\.(\d+)")
+PYTHON_RANGE = re.compile(r">=(\d+)\.(\d+)(?:,<(\d+)\.(\d+))?")
+
+
+def python_range(spec: str) -> tuple[tuple[int, int], tuple[int, int] | None]:
+    """The lowest Python ``spec`` (``>=X.Y`` or ``>=X.Y,<X.Z``) accepts, and the first it refuses, or None."""
+    lo_major, lo_minor, hi_major, hi_minor = PYTHON_RANGE.fullmatch(spec).groups()
+    return (int(lo_major), int(lo_minor)), (int(hi_major), int(hi_minor)) if hi_major else None
 # The llama.cpp programs ablator runs: the server answers the harnesses, the bench measures a placement, and the
 # GGUF export quantizes with llama-quantize and rechecks each level with llama-cli (export.py), and the plugin fits
 # the placement to the host's card with llama-fit-params (plugin/ablator_plugin/llama_cpp/fit.py).
@@ -142,8 +148,8 @@ def read_manifest(path: Path) -> dict[str, Engine]:
             if engine.python is not None and engine.build not in PACKAGE_BUILDS:
                 raise ValueError(f"{where}: `python` names the venv of a pip engine, or the Python a package "
                                  "build requires; a git source with no package build has none")
-            if engine.python is not None and not MIN_PYTHON.fullmatch(engine.python):
-                raise ValueError(f"{where}: a package build names the Python it requires as >=X.Y, got "
+            if engine.python is not None and not PYTHON_RANGE.fullmatch(engine.python):
+                raise ValueError(f"{where}: a package build names the Python it requires as >=X.Y or >=X.Y,<X.Z, got "
                                  f"{engine.python!r}")
         else:
             if engine.commit is not None:
@@ -568,12 +574,13 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         engine = engines[name]
         dest = vendor_dir / name
         py = venv_python(python) if engine.build in PACKAGE_BUILDS else None
-        # A checkout that requires a newer Python than the venv's cannot be installed into it. It is left out, and
-        # the copy the venv already holds stays (transformers 5.x and vLLM require 3.11, ablator runs on 3.10).
+        # A checkout that does not accept the venv's Python cannot be installed into it. It is left out, and
+        # the copy the venv already holds stays (transformers 5.x and vLLM require 3.11, ablator runs on 3.10;
+        # vLLM 0.35 refuses 3.15).
         if py is not None and engine.python is not None:
-            need = tuple(int(x) for x in MIN_PYTHON.fullmatch(engine.python).groups())
+            lowest, refused = python_range(engine.python)
             have = python_version(py, run)
-            if have is None or have < need:
+            if have is None or have < lowest or (refused is not None and have >= refused):
                 echo(f"{name}: skipped: the checkout requires Python {engine.python}, and {py} is "
                      f"{'.'.join(map(str, have)) if have else 'not answering'}; the copy the venv holds stays")
                 outcome[name] = "skipped"

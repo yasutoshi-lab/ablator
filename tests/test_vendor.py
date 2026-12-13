@@ -165,7 +165,7 @@ def test_the_cards_are_read_from_nvidia_smi(monkeypatch):
     ({"git": "u", "commit": "a" * 40, "package": "x"}, "`package` names the distribution"),
     ({"git": "u", "commit": "a" * 40, "build": "python", "package": "a/b"}, "not a distribution name"),
     ({"git": "u", "commit": "a" * 40, "python": ">=3.11"}, "a git source with no package build has none"),
-    ({"git": "u", "commit": "a" * 40, "build": "python", "package": "p", "python": "3.11"}, "as >=X.Y"),
+    ({"git": "u", "commit": "a" * 40, "build": "python", "package": "p", "python": "3.11"}, "as >=X.Y or"),
 ])
 def test_an_engine_that_is_not_pinned_is_refused(tmp_path, spec, message):
     write_manifest(tmp_path, {"eng": spec})
@@ -719,6 +719,20 @@ def test_a_checkout_that_needs_a_newer_python_leaves_the_venvs_copy(tmp_path):
     assert vendor.read_stamp(vdir / "new") is None
     assert vendor.setup(vdir, ["new"], run=FakeVenv(py, version="3.11"), archs=None, echo=lambda s: None,
                         python=py) == {"new": "built"}
+
+
+def test_a_checkout_that_refuses_a_newer_python_leaves_the_venvs_copy(tmp_path):
+    src, commit = package_source(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"pkg": {"git": str(src), "commit": commit, "build": "python", "package": "pkg",
+                                  "python": ">=3.11,<3.15"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    said = []
+    assert vendor.setup(vdir, run=FakeVenv(py, version="3.15"), archs=None, echo=said.append, python=py) == {
+        "pkg": "skipped"}
+    assert any("requires Python >=3.11,<3.15" in line for line in said)
+    assert vendor.setup(vdir, run=FakeVenv(py, version="3.14"), archs=None, echo=lambda s: None,
+                        python=py) == {"pkg": "built"}
 
 
 def test_vllm_installed_by_an_earlier_pip_manifest_is_replaced_by_the_checkout(tmp_path):

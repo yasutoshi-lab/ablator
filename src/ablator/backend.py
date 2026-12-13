@@ -64,13 +64,50 @@ def special_token_note(counter: Callable | None, measured: bool) -> str:
     return "counted with the special tokens the engine tokenizes with"
 
 
-def vllm_available() -> bool:
-    """Whether the vLLM path can be built here, read from the environment the run executes in.
+def vllm_checkout() -> Path | None:
+    """The checkout the vLLM here is an editable install of, or None for one installed from a wheel."""
+    from importlib import metadata
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
+    try:
+        text = metadata.distribution("vllm").read_text("direct_url.json")
+    except metadata.PackageNotFoundError:
+        return None
+    try:
+        url = json.loads(text or "{}")
+    except ValueError:
+        return None
+    if not isinstance(url, dict) or not (url.get("dir_info") or {}).get("editable"):
+        return None
+    parsed = urlparse(str(url.get("url") or ""))
+    return Path(url2pathname(parsed.path)) if parsed.scheme == "file" else None
 
-    A package that is importable is not a package that runs on this host's driver, so this answers only whether
-    the module is present. What the import did is recorded, not what the tuner assumed.
+
+def vllm_unusable() -> str | None:
+    """Why the vLLM path cannot be built here, or None, read from the environment the run executes in.
+
+    A package that is importable is not a package that runs on this host's driver, so this answers whether the
+    module is present and, for one `ablator vendor` compiled (issue #817), whether its build still fits: compiled
+    against another torch or for other cards, its extension may fail to load or hold no kernels for these cards.
+    What the import did is recorded, not what the tuner assumed.
     """
-    return importlib.util.find_spec("vllm") is not None
+    if importlib.util.find_spec("vllm") is None:
+        return "vllm is not importable in this environment"
+    from ablator import vendor
+    source = vllm_checkout()
+    if source is None or not (source / vendor.STAMP_NAME).exists():
+        return None  # a wheel, or a checkout ablator did not build: nothing here says what it was built for
+    why = vendor.check(source.parent, source.name)
+    return None if why is None else f"the vLLM compiled in {source} does not fit this environment: {why}"
+
+
+def vllm_available() -> bool:
+    """Whether the vLLM path can be built here (``vllm_unusable`` names why not)."""
+    return vllm_unusable() is None
+
+
+def _why_no_vllm() -> str:
+    return vllm_unusable() or "vllm is not importable in this environment"
 
 
 def vllm_takes_offload_params() -> bool:
@@ -1620,7 +1657,7 @@ def decide_backend(requested: str, model: str, budget: int, run_trial: Callable[
                 "tuning_status": "not run, the flag named the backend"}
     if not vllm_available():
         return {"requested": requested, "backend": "hf", "read_from": "the fallback that ran",
-                "fallback_reason": "vllm is not importable in this environment",
+                "fallback_reason": _why_no_vllm(),
                 "hardware_named": hardware_block(snap), "trials": [], "chosen": None,
                 "tuning_status": "no candidate could be built"}
 
@@ -1729,7 +1766,7 @@ def derive_settings(requested: str, model: str, budget: int,
             "candidates_weighed": len(candidates), "candidates_measured": 0,
             "candidates_failed": 0, "candidates_without_a_rate": 0,
             "fallback_reason": None if backend_name == "vllm" or requested == "hf" else
-            ("vllm is not importable in this environment" if not vllm_available() else
+            (_why_no_vllm() if not vllm_available() else
              "the generation kwargs name no max_new_tokens, so no vLLM context could be sized" if budget is None else
              f"the generation budget ({budget}) leaves no room for a prompt in the model's window ({native_context})"
              if no_room else

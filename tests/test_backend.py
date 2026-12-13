@@ -13,12 +13,24 @@ import math
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from ablator import backend
 from ablator.evaluate.noise import CONDITION_FIELDS
 
 GIB = 2 ** 30
 # The head counts a tensor split has to divide, named by the test (issue #693).
 HEADS = {"num_attention_heads": 32, "num_key_value_heads": 8, "read_from": "named by the test"}
+
+
+REAL_VLLM_UNUSABLE = backend.vllm_unusable
+
+
+@pytest.fixture(autouse=True)
+def _a_host_without_vllm(monkeypatch):
+    # The host is named here, not read from the venv the tests run in: one that holds vLLM (issue #817 installs it
+    # from vendor/) is not the host these tests describe. A test that means a host with vLLM says so.
+    monkeypatch.setattr(backend, "vllm_unusable", lambda: "vllm is not importable in this environment")
 
 
 def snap(cards, ram_gib=46, at=1000.0):
@@ -142,9 +154,7 @@ def test_a_failed_candidate_is_recorded_and_the_others_still_run(monkeypatch):
     assert decision["candidates_measured"] == 1
 
 
-def test_a_host_without_vllm_is_recorded_as_a_fallback_with_the_reason(monkeypatch):
-    # the host is named here: a venv that holds vLLM (issue #817 installs it from vendor/) is not this host
-    monkeypatch.setattr(backend, "vllm_available", lambda: False)
+def test_a_host_without_vllm_is_recorded_as_a_fallback_with_the_reason():
     s = snap([(48 * GIB, 49 * GIB)])
     decision = backend.decide_backend("auto", "model", 256,
                                      lambda st: {"status": "failed", "reason": "no engine could be built"},
@@ -1419,3 +1429,41 @@ def test_the_pinning_copy_counts_against_the_ram():
     c = backend.vllm_candidates(s, 66 * GIB, 256, heads=HEADS, experts=(61 * GIB, 5 * GIB, "named by the test"))[0]
     assert c["cpu_offload_gb"] + 5 < 34 < c["cpu_offload_gb"] + 10
     assert c["cpu_offload_params"] is None and "two copies" in c["cpu_offload_params_named_by"]
+
+
+def _editable_vllm(monkeypatch, tmp_path, why):
+    import importlib.util
+    from importlib import metadata
+
+    from ablator import vendor
+    src = tmp_path / "vendor" / "vllm"
+    src.mkdir(parents=True)
+    (src / vendor.STAMP_NAME).write_text("{}")
+
+    class Dist:
+        def read_text(self, name):
+            return json.dumps({"url": src.as_uri(), "dir_info": {"editable": True}})
+
+    real = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda n, *a: object() if n == "vllm" else real(n, *a))
+    monkeypatch.setattr(metadata, "distribution", lambda n: Dist())
+    seen = []
+    monkeypatch.setattr(backend, "vllm_unusable", REAL_VLLM_UNUSABLE)
+    monkeypatch.setattr(vendor, "check", lambda d, n, **k: seen.append((Path(d), n)) or why)
+    return src, seen
+
+
+def test_a_vendored_vllm_whose_build_no_longer_fits_is_not_used(monkeypatch, tmp_path):
+    # the host is named here: an editable vLLM that `ablator vendor` stamped, built against another torch
+    src, seen = _editable_vllm(monkeypatch, tmp_path, "it was compiled against {'torch': '2.14.0'}")
+    assert not backend.vllm_available()
+    assert seen == [(src.parent, "vllm")]
+    decision = backend.decide_backend("auto", "model", 256, lambda st: {"status": "failed"},
+                                     snapshot=snap([(48 * GIB, 49 * GIB)]))
+    assert decision["backend"] == "hf"
+    assert "compiled against" in decision["fallback_reason"] and str(src) in decision["fallback_reason"]
+
+
+def test_a_vendored_vllm_whose_build_fits_is_used(monkeypatch, tmp_path):
+    _editable_vllm(monkeypatch, tmp_path, None)
+    assert backend.vllm_unusable() is None
