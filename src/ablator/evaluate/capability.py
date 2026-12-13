@@ -765,11 +765,17 @@ def run_agentic(
     if sample is not None:
         # The full benchmark's time scaled from the share: an estimate, since the items drawn are not the average
         # item, and named as one (issue #831).
-        smallest = min(sample["fractions"].values())
-        sample["full_seconds_estimate"] = round(elapsed / smallest, 1) if len(set(sample["fractions"].values())) == 1 \
-            else None
+        # The share actually read: Harbor draws a whole number of tasks, at least one, so the share it ran can be
+        # above the one named; evalscope keeps the share it was handed.
+        drawn, population = sample.get("drawn") or {}, sample.get("population") or {}
+        read = {name: (len(drawn[name]) / population[name] if population.get(name) and name in drawn else share)
+                for name, share in sample["fractions"].items()}
+        sample["fractions_read"] = read
+        sample["full_seconds_estimate"] = round(elapsed / next(iter(read.values())), 1) \
+            if len(set(read.values())) == 1 else None
         sample["full_seconds_estimate_read_as"] = (
-            "the time of this call divided by its share; the items drawn take their own time, so it is an estimate"
+            "the time of this call divided by the share it read; the items drawn take their own time, so it is an "
+            "estimate"
             if sample["full_seconds_estimate"] is not None else
             "not estimated: the benchmarks of this call were read at different shares")
         result["sample"] = sample

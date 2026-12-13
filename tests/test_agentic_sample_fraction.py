@@ -205,3 +205,20 @@ def test_a_null_repeat_is_not_made_from_two_runs_over_different_shares():
     assert module.identity_mismatch(first, {"seed": 0, "sample": {"tasks": ["a", "c"]}})
     assert module.identity_mismatch(first, {"seed": 0})
     assert module.identity_mismatch(first, dict(first)) == []
+
+
+def test_the_estimate_scales_by_the_share_of_tasks_actually_drawn(tmp_path, monkeypatch):
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": "terminal_bench"}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    monkeypatch.setattr(subprocess, "run", _harbor([]))
+    ticks = iter([100.0, 110.0])
+    monkeypatch.setattr("time.monotonic", lambda: next(ticks, 110.0))
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--seed", "0",
+                 "--sample-fraction", "0.001"])
+    assert code == 0
+    sample = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]["details"]["sample"]
+    # one task of twenty ran, so the full benchmark is twenty times the time, not a thousand
+    assert sample["fractions_read"] == {"terminal_bench": 1 / len(TASKS)}
+    assert sample["full_seconds_estimate"] == 10.0 * len(TASKS)
