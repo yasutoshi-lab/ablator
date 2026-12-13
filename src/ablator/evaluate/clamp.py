@@ -26,12 +26,13 @@ from .refusal import REFUSAL_LABELS, answer_segment, judge_answer
 
 # Which way the rows of a stored basis point, for a reading handed the basis from its row 0 (issue #843).
 BASIS_ROW_ORIENTATION = ("row 0 points the way the mean difference, or the method's direction, does, so a component "
-                         "past the level on it is on the refusal side. Rows after it keep the sign of the singular "
-                         "vector each came from, which the decomposition leaves arbitrary, so the side a level cuts on "
-                         "those rows is not named. A basis written before issue #843 can carry row 0 the other way")
+                         "past the level on it is on the refusal side. Which way the rows after it point is not checked "
+                         "here (a singular vector's sign is arbitrary, and a row a stage estimated on its own samples "
+                         "is not read against the refusal side), so the side a level cuts on those rows is not named. A "
+                         "basis written before issue #843 can carry row 0 the other way")
 STAGE_ROW_ORIENTATION = ("not named: the stage's rows were cut from the stored basis after its row 0, so its first row "
-                         "is not the mean difference and keeps the arbitrary sign of the singular vector it came from "
-                         "(issue #843)")
+                         "is not the refusal mean difference, and which way it points is not checked against the side "
+                         "it reads (issue #843)")
 
 # The two projection forms the engine can read. A value outside these is not a form the record can name, so the
 # reading refuses it rather than defaulting to one side (issue #152).
