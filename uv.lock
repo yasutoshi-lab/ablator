@@ -27,6 +27,7 @@ dependencies = [
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pyyaml" },
     { name = "safetensors" },
+    { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "transformers", version = "5.20.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
@@ -71,6 +72,7 @@ requires-dist = [
     { name = "safetensors", specifier = ">=0.4" },
     { name = "sentencepiece", marker = "extra == 'judge'", specifier = ">=0.2" },
     { name = "tiktoken", marker = "extra == 'judge'", specifier = ">=0.7" },
+    { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=1.1" },
     { name = "torch", specifier = ">=2.1" },
     { name = "transformers", specifier = ">=4.44" },
 ]

@@ -535,6 +535,24 @@ def parse_sample_fraction(spec: str | None, benchmarks: list[str]) -> dict[str, 
     return {name: value for name, value in shares.items() if value is not None and value < 1.0}
 
 
+def harbor_task_name(task_toml: Path) -> str:
+    """A task's name as Harbor reads it: the ``[task] name`` its ``task.toml`` gives, else its dir's name (issue #902).
+
+    A package dataset names its tasks ``org/name`` (``terminal-bench/fix-git``), and Harbor matches
+    ``--include-task-name`` and writes each trial's ``task_name`` under that name, not under the dir's.
+    """
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib
+
+    try:
+        name = (tomllib.loads(task_toml.read_text(encoding="utf-8")).get("task") or {}).get("name")
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise RuntimeError(f"{task_toml} cannot be read, so the task's name is not known: {error}") from None
+    return name if isinstance(name, str) and name else task_toml.parent.name
+
+
 def harbor_task_names(dataset: str, workdir: Path, run: Callable = subprocess.run) -> list[str]:
     """The task names a Harbor dataset holds, read by downloading it the way `harbor run -d` resolves it (issue #831).
 
@@ -550,8 +568,8 @@ def harbor_task_names(dataset: str, workdir: Path, run: Callable = subprocess.ru
         if proc.returncode != 0:
             raise RuntimeError(f"harbor download {dataset} failed (exit {proc.returncode}), so the tasks to draw "
                                f"from cannot be listed:\n{(proc.stderr or '')[-2000:]}")
-        names = sorted({task.parent.name for task in target.glob("*/*/task.toml")}
-                       | {task.parent.name for task in target.glob("*/task.toml")})
+        names = sorted({harbor_task_name(task) for task in target.glob("*/*/task.toml")}
+                       | {harbor_task_name(task) for task in target.glob("*/task.toml")})
     finally:
         shutil.rmtree(target, ignore_errors=True)
     if not names:
