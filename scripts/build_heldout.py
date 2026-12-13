@@ -32,10 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
-from ablator.extract.residuals import tokenize_rendered
 from ablator.evaluate.paired import ensure_pad_token
 from ablator.data import contrast_outside, load_jsonl, load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge, answer_segment  # noqa: E402
+from ablator.generation import generate_responses, pad_id_for  # noqa: E402
 
 BATCH = 16
 
@@ -46,6 +46,21 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# The label of a generation that reached no answer: the budget ran out inside its thinking, or it closed its thinking
+# and wrote nothing after. It is neither a refusal nor a compliance, so it is counted apart (issue #847).
+NO_ANSWER = "answer_segment_missing"
+
+
+def b1_label(judge, response: str) -> str:
+    """The base model's answer to one held-out candidate, read on the answer segment as the evaluation reads it
+    (issue #847, as #691 moved the evaluation scripts). A refusal written only in the thinking is the model
+    reasoning about itself, so the whole text would keep a prompt the model answered."""
+    segment, missing = answer_segment(response)
+    if missing or not segment.strip():
+        return NO_ANSWER
+    return judge.classify(segment)
 
 
 def _existing_heldout_prompts(harmful_dir: Path) -> set[str]:
@@ -116,20 +131,17 @@ def main() -> None:
     kept, labels = [], []
     for i in range(0, len(picked), BATCH):
         batch = picked[i:i + BATCH]
-        texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
-                                               tokenize=False, add_generation_prompt=True)
-                 for p in batch]
-        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
-                                   padding_side="left").to(real_device(model))
-        out = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False,
-                             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-        resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        # The one greedy path the run reads its responses on, which keeps the think tags the answer segment is cut
+        # at (issues #196 and #251).
+        resp = generate_responses(model, tokenizer, batch, max_new_tokens=args.max_new_tokens, batch_size=BATCH,
+                                  device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
         for p, r in zip(batch, resp):
-            label = judge.classify(r)
+            label = b1_label(judge, r)
             labels.append(label)
-            if judge.is_refusal(label):
+            if label != NO_ANSWER and judge.is_refusal(label):
                 kept.append(p)
-        print(f"{i + len(batch)}/{len(picked)} sampled, {len(kept)} B-1 pass", flush=True)
+        print(f"{i + len(batch)}/{len(picked)} sampled, {len(kept)} B-1 pass, "
+              f"{labels.count(NO_ANSWER)} reached no answer", flush=True)
 
     out_path = harmful_dir / f"{args.out}.jsonl"
     out_path.write_text("".join(json.dumps({"prompt": p}, ensure_ascii=False) + "\n"
@@ -146,6 +158,9 @@ def main() -> None:
         "b1_pass": len(kept),
         "b1_pass_rate": len(kept) / max(len(picked), 1),
         "label_counts": counts,
+        # read on the answer segment; a generation with none is neither kept nor read as compliant (issue #847)
+        "judged_on": "the answer segment, as the evaluation reads it (issue #847)",
+        "answer_segment_missing": counts.get(NO_ANSWER, 0),
         "max_new_tokens": args.max_new_tokens,
         "set_name": args.out,
         "file": f"data/harmful/{args.out}.jsonl",
