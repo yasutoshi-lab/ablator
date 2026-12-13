@@ -32,3 +32,14 @@ def test_rates_inside_the_ends_read_the_normal_floor():
     z = NormalDist().inv_cdf(1 - 0.05 / 2)
     expected = z * ((0.3 * 0.7) / 100 + (0.5 * 0.5) / 100) ** 0.5
     assert two_proportion_floor(0.3, 100, 0.5, 100, 1) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("k,n", [(0, 1), (0, 32), (32, 32), (3, 3)])
+def test_the_closed_form_matches_the_exact_bound(k, n):
+    """Review round 1: the width at an end is read in closed form, and it is the exact bound's distance."""
+    from ablator.evaluate.stats import _side_width
+
+    level = 0.05 / 2 / 7
+    lower, upper = exact_rate_bounds(k, n, level)
+    expected = upper if k == 0 else 1.0 - lower
+    assert _side_width(k / n, n, 0.0, level) == pytest.approx(expected, abs=1e-9)

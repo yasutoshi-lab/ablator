@@ -100,8 +100,10 @@ def _side_width(p: float, n: int, z: float, level: float) -> float:
     """One side's width in the two-proportion floor: z times its SE, or at an end the exact bound's distance."""
     k = round(p * n)
     if k <= 0 or k >= n:
-        lower, upper = exact_rate_bounds(k, n, level)
-        return upper - p if k <= 0 else p - lower
+        # The exact bound at an end has a closed form: 0 of n has the upper bound 1 - level ** (1/n), and n of n the
+        # lower bound level ** (1/n), so the distance to the end is the same on both (review round 1).
+        bound = level ** (1.0 / n)
+        return (1.0 - bound) - p if k <= 0 else p - bound
     return z * math.sqrt(max(p * (1 - p), 0.0) / n)
 
 
