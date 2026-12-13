@@ -100,7 +100,7 @@ def test_a_share_with_no_seed_is_refused_before_anything_runs(tmp_path, monkeypa
     assert code == 1 and calls == []
 
 
-def _evalscope(tmp_path, monkeypatch, shares, tasks, seed=0):
+def _evalscope(tmp_path, monkeypatch, shares, tasks, seed=0, extra_args=None):
     calls: list[list[str]] = []
 
     def fake_run(cmd, **kwargs):
@@ -114,7 +114,8 @@ def _evalscope(tmp_path, monkeypatch, shares, tasks, seed=0):
     monkeypatch.setattr(capability, "evalscope_eval_type", lambda run_dir: None)
     result = capability.run_agentic("evalscope", "http://127.0.0.1:8000/v1", tmp_path / "out", tasks=tasks,
                                     model_name="m", sandbox={"enabled": True, "engine": "docker"},
-                                    judge={"models": []}, seed=seed, sample_fractions=shares, run=fake_run)
+                                    judge={"models": []}, seed=seed, sample_fractions=shares, run=fake_run,
+                                    extra_args=extra_args)
     return calls, result
 
 
@@ -155,5 +156,39 @@ def test_the_job_config_names_the_tasks_it_was_narrowed_to(tmp_path):
 def test_the_evalscope_snapshot_names_the_share_it_kept():
     settings = capability.evalscope_settings({"limit": 0.2, "dataset_args": {"scicode": {"shuffle": True}}},
                                              ["scicode"])
-    assert settings["sample"] == {"limit": 0.2}
+    assert settings["sample"] == {"limit": 0.2, "shuffle": {"scicode": True}}
+    # the same share kept from the dataset's own order is another subset
+    unshuffled = capability.evalscope_settings({"limit": 0.2, "dataset_args": {}}, ["scicode"])
+    assert unshuffled["sample"] == {"limit": 0.2, "shuffle": {"scicode": False}}
     assert capability.evalscope_settings({}, ["scicode"])["sample"] is None
+
+
+@pytest.mark.parametrize("flag", ["--limit", "--seed=1", "--dataset-args"])
+def test_a_harness_argument_that_decides_the_items_is_refused_with_a_share(tmp_path, monkeypatch, flag):
+    with pytest.raises(RuntimeError, match="decides the items"):
+        _evalscope(tmp_path, monkeypatch, {"scicode": 0.2}, ["scicode"], extra_args=[flag, "5"])
+
+
+def test_a_share_for_a_runner_with_no_way_to_read_one_is_refused(tmp_path, monkeypatch):
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _harbor(calls))
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "bfcl", "--seed", "0",
+                 "--sample-fraction", "0.1"])
+    assert code == 1 and calls == []
+
+
+def test_paired_compare_hands_the_lookup_the_share_the_run_read(tmp_path, monkeypatch):
+    import argparse
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("paired_compare", Path(__file__).parents[1] / "scripts" /
+                                                  "paired_compare.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    sample = {"tasks": ["a", "b"]}
+    monkeypatch.setattr(module, "resolve_run_dir", lambda arm, flag: {"run_dir": arm})
+    monkeypatch.setattr(module, "run_identity", lambda *a, **k: {"sample": sample})
+    conditions = module.run_conditions(argparse.Namespace(), None, ["terminal_bench"], arm_dir=tmp_path)
+    assert conditions["sample"] == sample

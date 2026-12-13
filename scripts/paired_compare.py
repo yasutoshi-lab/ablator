@@ -147,7 +147,10 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   # The parameters the run handed the dataset are part of the identity the record names
                   # (issue #578).
                   "dataset_params": identity.get("dataset_params"),
-                  "decoding": identity.get("decoding")}
+                  "decoding": identity.get("decoding"),
+                  # A share of the benchmark and the subset it drew, so a repeat over the same subset is read as
+                  # this run's noise and one over another is not (issue #831).
+                  "sample": identity.get("sample")}
     return {key: value for key, value in conditions.items() if value is not None}
 
 

@@ -8413,6 +8413,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                         "mmmu_pro question comes with; the benchmark is left out for this model (issue #559)."
                     )
         # The share of each benchmark the run reads, named for every benchmark at once or for one (issue #831)
+        if args.sample_fraction and args.runner not in ("evalscope", "harbor"):
+            raise RuntimeError(f"Runner '{args.runner}' has no way to read a share of its benchmark, so "
+                               "--sample-fraction is refused instead of running all of it (issue #831)")
         submitted = tasks or ([TERMINAL_BENCH["benchmark"]] if args.runner == "harbor"
                               else [AA_LCR["benchmark"]] if args.runner == "evalscope" else [])
         try:

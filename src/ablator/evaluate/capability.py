@@ -465,6 +465,14 @@ def evalscope_generation_config(gen_kwargs: str | None) -> dict[str, Any]:
     return dict(whole) if isinstance(whole, dict) else parse_gen_kwargs(text)
 
 
+# The harness flags that decide which items a share of a benchmark reads (issue #831).
+SAMPLE_FLAGS = {
+    "evalscope": frozenset({"--limit", "--seed", "--dataset-args", "--datasets", "--repeats"}),
+    "harbor": frozenset({"-i", "--include-task-name", "-x", "--exclude-task-name", "-l", "--n-tasks", "-t",
+                         "--task", "-d", "--dataset", "-p", "--path", "-c", "--config"}),
+}
+
+
 def parse_sample_fraction(spec: str | None, benchmarks: list[str]) -> dict[str, float]:
     """The share of each benchmark a run submits (issue #831), from `--sample-fraction`.
 
@@ -726,6 +734,15 @@ def run_agentic(
         if named_again:
             raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which the run sets itself from the "
                                "endpoint and --server-model; name the model there instead (issue #667)")
+    if shares:
+        # The flags that decide which items a share reads are the run's own: one named again would be read after
+        # them and run another subset, or all of the benchmark, while the record names the share (issue #831).
+        flags = SAMPLE_FLAGS[runner]
+        named_again = sorted({arg.split("=", 1)[0] for arg in (extra_args or [])
+                              if arg.split("=", 1)[0] in flags})
+        if named_again:
+            raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which decides the items the share "
+                               "reads and is set by --sample-fraction and --seed (issue #831)")
     cmd += extra_args or []
 
     import time
@@ -2073,7 +2090,11 @@ def evalscope_settings(snapshot: dict, benchmarks: list[str] | None = None) -> d
             "dataset_params": dataset_params,
             # The share of the items the run kept: with the shuffle and the seed above it names the subset, and a run
             # over a share is not one over all of the benchmark (issue #831).
-            "sample": {"limit": snapshot["limit"]} if snapshot.get("limit") is not None else None}
+            "sample": ({"limit": snapshot["limit"],
+                        # the order the share was kept from: shuffled with the seed, or the dataset's own
+                        "shuffle": {name: bool((dataset_args.get(name) or {}).get("shuffle"))
+                                    if isinstance(dataset_args.get(name), dict) else False for name in read_for}}
+                       if snapshot.get("limit") is not None else None)}
 
 
 # Per-item field names come from the harness (issue #12): gsm8k logs `exact_match` with a
