@@ -51,6 +51,7 @@ from ablator.evaluate.capability import (
     AGENT_BENCHMARKS,
     EXECUTION_BENCHMARKS,
     budget_from_results,
+    degenerate_pairs,
     harbor_metrics,
     item_entries,
     item_log,
@@ -539,8 +540,23 @@ def main() -> None:
                 _keep_pairing(row, task, pairing)
                 continue
             common = sorted(set(items) & set(base_items))
+            if not common:
+                # Two sides that share no item compared nothing: a row of zeros would read as "no change" to anything
+                # that reads the delta or the decision alone (issue #848).
+                row[task] = {"error": f"the base read {len(base_items)} items of {task} and this arm {len(items)}, "
+                                      "and no item is in both, so there is no pair to compare (issue #848)"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
+                # the step and trial readings stand on their own denominators, as on the other paths (round 1)
+                _keep_step_pairs(row, task, resolved["base"], resolved[name], args, rules, name,
+                                 _flag_for(args.no_timestamp, "base"), no_timestamp)
+                continue
             diffs = [float(items[k]) - float(base_items[k]) for k in common]
-            ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
+            # One pair, or pairs that all differ by the same value, read no interval, as the capability comparison
+            # reads them (issues #730 and #848).
+            degenerate = degenerate_pairs(diffs)
+            ci = None if degenerate else bootstrap_ci(diffs, args.bootstrap_seed,
+                                                      args.n_resamples or rules["n_resamples"])
             cell_names = [str(doc_id) for doc_id in common]
             row[task] = {
                 "n": len(common),
@@ -551,6 +567,7 @@ def main() -> None:
                 "seed": args.bootstrap_seed,
                 "n_resamples": args.n_resamples or rules["n_resamples"],
                 "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None,
+                **({"ci_read_as": degenerate} if degenerate else {}),
                 # The name the pairing was read on, as the harness puts it on an item, and the level the pair is
                 # read at: a benchmark scored a subproblem at a time pairs on the step, not on the problem
                 # (issue #68, PR #80 review round 5; issues #92, #90 and #91).

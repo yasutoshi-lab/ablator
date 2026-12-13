@@ -2582,6 +2582,21 @@ def _is_task_pattern(name: str) -> bool:
     return any(char in name for char in "*?[")
 
 
+def degenerate_pairs(diffs: list[float]) -> str | None:
+    """Why the paired differences read no interval, or None (issue #730).
+
+    One pair, or pairs that all differ by the same value, leave every resample on one mean: the interval shrinks to a
+    point that reads no spread between items, so it decides nothing. Shared by `compare` and
+    `scripts/paired_compare.py` (issue #848).
+    """
+    if len(diffs) < 2:
+        return "one item pair only, so the resamples read no spread between items and no interval is read from them"
+    if len(set(diffs)) == 1:
+        return ("every item pair differs by the same value, so the resamples read no spread between items and no "
+                "interval is read from them")
+    return None
+
+
 def compare(before: dict[str, Any], after: dict[str, Any], *,
            base_dir: Path | None = None, edited_dir: Path | None = None,
            seed: int = 0, n_resamples: int = 2000, method: str = "bootstrap_ci",
@@ -2666,13 +2681,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # One pair, or pairs that all differ by the same value, leave every resample on one mean: the interval
             # shrinks to a point that reads no spread between items, so it decides nothing, as a zero stderr does
             # on the harness side (issue #730).
-            degenerate = len(diffs) < 2 or len(set(diffs)) == 1
+            degenerate = degenerate_pairs(diffs)
             ci = None if degenerate else bootstrap_ci(diffs, seed, n_resamples)
             if degenerate:
-                entry["ci_read_as"] = ("one item pair only, so the resamples read no spread between items and no "
-                                       "interval is read from them" if len(diffs) < 2 else
-                                       "every item pair differs by the same value, so the resamples read no spread "
-                                       "between items and no interval is read from them")
+                entry["ci_read_as"] = degenerate
             entry["n_pairs"] = len(common)
             entry["method"] = "bootstrap_ci"
             entry["seed"] = seed
