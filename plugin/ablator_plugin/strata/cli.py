@@ -126,6 +126,8 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--vendor-dir", default="vendor")
     r.add_argument("--out", default=DEFAULT_OUT)
     r.add_argument("--gguf", required=True)
+    r.add_argument("--archs", default=None,
+                   help="the CUDA compute capabilities to read the build against (default: the cards on this host)")
     r.add_argument("--ctx", type=int, default=4096)
     r.add_argument("--pp", type=_positive, default=512,
                    help="prompt tokens read before decoding (at least 1: the engine always reads a prompt first)")
@@ -139,6 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--vendor-dir", default="vendor")
     s.add_argument("--out", default=DEFAULT_OUT)
     s.add_argument("--gguf", required=True)
+    s.add_argument("--archs", default=None,
+                   help="the CUDA compute capabilities to read the build against (default: the cards on this host)")
     s.add_argument("--tokenizer-dir", default=None,
                    help="the checkpoint's tokenizer.json and chat_template.jinja (default: the checkpoint the GGUF's "
                         "sidecar names, from the Hugging Face cache)")
@@ -163,7 +167,7 @@ def _serve(args) -> int:
     from ..llama_cpp import serve as llama_serve
     from . import serve as serve_mod
 
-    engine = build_mod.locate(Path(args.out), Path(args.vendor_dir))
+    engine = build_mod.locate(Path(args.out), Path(args.vendor_dir), archs=args.archs)
     gguf = Path(args.gguf).resolve()
     if not gguf.is_file():
         raise RuntimeError(f"{gguf} is not a file")
@@ -211,7 +215,7 @@ def main(argv: list[str] | None = None, *, run=subprocess.run) -> int:
         if args.tg < 0 or args.pp + args.tg > args.ctx:
             # the engine's bench loop does not stop at the context, so a run past it would write past its caches
             raise RuntimeError(f"--pp {args.pp} + --tg {args.tg} must fit --ctx {args.ctx} (and --tg be at least 0)")
-        engine = build_mod.locate(Path(args.out), Path(args.vendor_dir))
+        engine = build_mod.locate(Path(args.out), Path(args.vendor_dir), archs=args.archs)
         argv2 = capped(bench_argv(engine, Path(args.gguf), ctx=args.ctx, pp=args.pp, tg=args.tg,
                                   cpu_threads=args.cpu_threads),
                        ram_gib=None if args.no_ram_cap else args.ram_gib, unit=args.unit)

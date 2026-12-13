@@ -100,15 +100,16 @@ def test_a_failed_step_leaves_no_stamp(tmp_path, pinned):
 def test_a_build_of_another_pin_or_other_patches_is_not_located(tmp_path, pinned):
     out, pd = tmp_path / "out", patch_dir(tmp_path)
     build_mod.build(tmp_path / "vendor", out, archs="86", patch_dir=pd, run=fake_run(out, []), echo=lambda s: None)
-    assert build_mod.locate(out, tmp_path / "vendor", patch_dir=pd).gpu_archs == "86"
+    # the cards are named by the test: the runner has none (issue #863)
+    assert build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: "86").gpu_archs == "86"
     patch_dir(tmp_path, "diff --git a/z b/z\n")
     with pytest.raises(RuntimeError, match="other patches"):
-        build_mod.locate(out, tmp_path / "vendor", patch_dir=pd)
+        build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: "86")
 
 
 def test_the_bench_runs_the_low_ram_placement_under_the_ram_cap(tmp_path, monkeypatch):
     made = build_mod.StrataBuild(root=tmp_path, commit=COMMIT, patches="sha256:x", gpu_archs="86")
-    monkeypatch.setattr(cli_mod.build_mod, "locate", lambda out, vendor_dir: made)
+    monkeypatch.setattr(cli_mod.build_mod, "locate", lambda out, vendor_dir, archs=None: made)
     monkeypatch.setattr(cli_mod.shutil, "which", lambda name: "/usr/bin/systemd-run")
     seen = []
 
@@ -169,3 +170,24 @@ def test_the_compile_jobs_are_capped_as_the_vendored_builds_cap_them(tmp_path, p
 def test_jobs_below_one_are_refused(jobs):
     with pytest.raises(SystemExit):
         cli_mod.build_parser().parse_args(["build", "--jobs", jobs])
+
+
+def test_a_build_for_other_cards_is_not_located_unless_its_cards_are_named(tmp_path, pinned):
+    """Issue #863: a build is read against the cards here, as the vendored builds are; --archs names the cards a build
+    made for others was meant for, and a host that lists no card asks for them."""
+    out, pd = tmp_path / "out", patch_dir(tmp_path)
+    build_mod.build(tmp_path / "vendor", out, archs="80", patch_dir=pd, run=fake_run(out, []), echo=lambda s: None)
+    with pytest.raises(RuntimeError, match="built for sm_80, and the cards here are sm_89"):
+        build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: "89")
+    with pytest.raises(RuntimeError, match="no CUDA card was found"):
+        build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: None)
+    assert build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, archs="80", detect=lambda: "89").gpu_archs == "80"
+
+
+def test_a_build_made_with_other_cmake_flags_is_not_located(tmp_path, pinned):
+    out, pd = tmp_path / "out", patch_dir(tmp_path)
+    build_mod.build(tmp_path / "vendor", out, archs="86", patch_dir=pd, run=fake_run(out, []), echo=lambda s: None)
+    stamp = json.loads((out / build_mod.STAMP).read_text())
+    (out / build_mod.STAMP).write_text(json.dumps(dict(stamp, cmake=["-DOLD=ON"])))
+    with pytest.raises(RuntimeError, match="other CMake flags"):
+        build_mod.locate(out, tmp_path / "vendor", patch_dir=pd, detect=lambda: "86")

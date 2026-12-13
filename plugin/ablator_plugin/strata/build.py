@@ -130,8 +130,14 @@ def build(vendor_dir: Path, out: Path, *, archs: str | None = None, jobs: int | 
     return made
 
 
-def locate(out: Path, vendor_dir: Path, patch_dir: Path = PATCH_DIR) -> StrataBuild:
-    """The finished build in ``out``, while it is still the build of vendor/strata's pin and these patches."""
+def locate(out: Path, vendor_dir: Path, patch_dir: Path = PATCH_DIR, *, archs: str | None = None,
+           detect: Callable[[], str | None] = vendor.cuda_archs) -> StrataBuild:
+    """The finished build in ``out``, while it is still the build of vendor/strata's pin and these patches, made with
+    the steps `build` takes now, for the cards here (issue #863).
+
+    ``archs`` names the cards to read the build against, for a build made with `--archs` for other cards than these;
+    with none, the cards this host lists are read, as the vendored builds read theirs.
+    """
     out = Path(out)
     have = read_stamp(out)
     if have is None:
@@ -140,6 +146,18 @@ def locate(out: Path, vendor_dir: Path, patch_dir: Path = PATCH_DIR) -> StrataBu
     if have.get("commit") != commit or have.get("patches") != digest or have.get("steps_version") != STEPS_VERSION:
         raise RuntimeError(f"{out} was built from another pin or other patches; build it again with "
                            "`ablator-strata build`")
+    if have.get("cmake") != list(CMAKE_FLAGS) or have.get("targets") != list(TARGETS):
+        raise RuntimeError(f"{out} was built with other CMake flags or targets than `ablator-strata build` uses now; "
+                           "build it again")
+    # A build is for the cards it was compiled for: one made for other cards may hold no code for these (issue #863,
+    # as `vendor` reads a llama.cpp build).
+    here = archs or detect()
+    if not here:
+        raise RuntimeError(f"no CUDA card was found to read {out}'s build (made for sm_{have.get('gpu_archs')}) "
+                           "against; name the cards with --archs")
+    if here != have.get("gpu_archs"):
+        raise RuntimeError(f"{out} was built for sm_{have.get('gpu_archs')}, and the cards here are sm_{here}; build "
+                           "it again with `ablator-strata build`, or name the cards it was built for with --archs")
     made = StrataBuild(root=out, commit=commit, patches=digest, gpu_archs=have["gpu_archs"])
     missing = [t for t in TARGETS if not made.program(t).is_file()]
     if missing:
