@@ -567,6 +567,45 @@ def draw_tasks(names: list[str], share: float, seed: int, benchmark: str) -> lis
     return sorted(random.Random(f"{seed}:{benchmark}").sample(population, count))
 
 
+def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, population: dict, *, runner: str,
+                       n_attempts: int | None = None, n_concurrent: int | None = None,
+                       eval_batch_size: int | None = None) -> dict:
+    """The full benchmark's time scaled from the share a call read: an estimate, named as one (issue #831).
+
+    Harbor runs ``n_concurrent`` trials at once, so its wall time grows with the rounds of trials, not with the trials:
+    nine tasks eight at a time take two rounds, all ninety take twelve, and dividing by the share would read twenty.
+    The estimate is scaled by the rounds, every attempt (``-k``) counted as a trial (issue #866). A run whose
+    concurrency is not known is scaled by the share, and the record says so.
+    """
+    if len(set(read.values())) != 1:
+        return {"full_seconds_estimate": None,
+                "full_seconds_estimate_read_as": "not estimated: the benchmarks of this call were read at different "
+                                                 "shares"}
+    name, share = next(iter(read.items()))
+    if runner == "harbor" and n_concurrent and population.get(name) and name in drawn:
+        # -k not named: taken as one attempt per task, which harbor runs by default (assumed, not read from harbor)
+        attempts = n_attempts or 1
+        rounds_read = math.ceil(len(drawn[name]) * attempts / n_concurrent)
+        rounds_full = math.ceil(population[name] * attempts / n_concurrent)
+        return {"full_seconds_estimate": round(elapsed / rounds_read * rounds_full, 1),
+                "full_seconds_estimate_read_as": (
+                    f"the time of this call scaled by the rounds of trials: {len(drawn[name])} of "
+                    f"{population[name]} tasks × {attempts} attempts, {n_concurrent} at a time, are {rounds_read} "
+                    f"rounds here and {rounds_full} for all of it; the items drawn take their own time and the "
+                    "harness's own start-up is scaled with them, so it is an estimate")}
+    if runner == "harbor":
+        how = ("the concurrency was not named to the run, so the time is scaled by the share; trials run at once "
+               "make a small share take longer than its share of the whole")
+    elif runner == "evalscope" and eval_batch_size and eval_batch_size > 1:
+        how = (f"the requests were sent {eval_batch_size} at a time, and the time is scaled by the share without "
+               "that; a small share then takes longer than its share of the whole")
+    else:
+        how = "the items drawn take their own time"
+    return {"full_seconds_estimate": round(elapsed / share, 1),
+            "full_seconds_estimate_read_as": f"the time of this call divided by the share it read; {how}, so it is an "
+                                             "estimate"}
+
+
 def run_agentic(
     runner: str,
     model_endpoint: str,
@@ -806,13 +845,8 @@ def run_agentic(
         read = {name: (len(drawn[name]) / population[name] if population.get(name) and name in drawn else share)
                 for name, share in sample["fractions"].items()}
         sample["fractions_read"] = read
-        sample["full_seconds_estimate"] = round(elapsed / next(iter(read.values())), 1) \
-            if len(set(read.values())) == 1 else None
-        sample["full_seconds_estimate_read_as"] = (
-            "the time of this call divided by the share it read; the items drawn take their own time, so it is an "
-            "estimate"
-            if sample["full_seconds_estimate"] is not None else
-            "not estimated: the benchmarks of this call were read at different shares")
+        sample.update(full_time_estimate(elapsed, read, drawn, population, runner=runner, n_attempts=n_attempts,
+                                         n_concurrent=n_concurrent, eval_batch_size=eval_batch_size))
         result["sample"] = sample
     if runner in ("evalscope", "harbor"):
         benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])

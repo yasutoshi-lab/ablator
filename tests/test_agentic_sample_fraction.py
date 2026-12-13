@@ -322,3 +322,46 @@ def test_the_tasks_a_job_left_out_are_part_of_its_share(tmp_path):
               "datasets": [{"name": DATASET, "ref": REF, "exclude_task_names": ["b", "a"]}]}
     (out / STAMP / "config.json").write_text(json.dumps(config), encoding="utf-8")
     assert capability.harbor_settings(out, "terminal_bench")["sample"] == {"excluded": ["a", "b"]}
+
+
+def test_a_concurrent_harbor_run_is_scaled_by_its_rounds_of_trials():
+    """Issue #866: nine of ninety tasks eight at a time are two rounds, all of them twelve, so the estimate is six
+    times the time, not ten; attempts count as trials, and a run whose concurrency is not known says it was scaled by
+    the share."""
+    drawn, population = {"terminal_bench": [f"t{i}" for i in range(9)]}, {"terminal_bench": 90}
+    read = {"terminal_bench": 9 / 90}
+    est = capability.full_time_estimate(200.0, read, drawn, population, runner="harbor", n_concurrent=8)
+    assert est["full_seconds_estimate"] == 200.0 / 2 * 12
+    assert "2 rounds here and 12 for all of it" in est["full_seconds_estimate_read_as"]
+    # three attempts each: 27 trials are 4 rounds, 270 are 34
+    est = capability.full_time_estimate(200.0, read, drawn, population, runner="harbor", n_attempts=3, n_concurrent=8)
+    assert est["full_seconds_estimate"] == round(200.0 / 4 * 34, 1)
+    # one at a time is the share again
+    est = capability.full_time_estimate(200.0, read, drawn, population, runner="harbor", n_concurrent=1)
+    assert est["full_seconds_estimate"] == 2000.0
+    est = capability.full_time_estimate(200.0, read, drawn, population, runner="harbor")
+    assert est["full_seconds_estimate"] == 2000.0
+    assert "concurrency was not named" in est["full_seconds_estimate_read_as"]
+    est = capability.full_time_estimate(200.0, {"aa_lcr": 0.1}, {}, {}, runner="evalscope", eval_batch_size=4)
+    assert est["full_seconds_estimate"] == 2000.0 and "4 at a time" in est["full_seconds_estimate_read_as"]
+    est = capability.full_time_estimate(200.0, {"a": 0.1, "b": 0.2}, {}, {}, runner="evalscope")
+    assert est["full_seconds_estimate"] is None
+
+
+def test_the_cli_run_scales_the_estimate_by_the_concurrency_it_handed_harbor(tmp_path, monkeypatch):
+    """Issue #866, end to end: the concurrency the call hands harbor is the one the estimate reads."""
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": "terminal_bench"}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    calls = []
+    monkeypatch.setattr(subprocess, "run", _harbor(calls))
+    ticks = iter([100.0, 110.0])
+    monkeypatch.setattr("time.monotonic", lambda: next(ticks, 110.0))
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--seed", "0",
+                 "--sample-fraction", "0.1", "--n-concurrent", "2"])
+    assert code == 0
+    assert any("--n-concurrent" in c and c[c.index("--n-concurrent") + 1] == "2" for c in calls)
+    sample = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]["details"]["sample"]
+    # two of twenty tasks two at a time are one round, all twenty are ten
+    assert sample["full_seconds_estimate"] == 10.0 * 10
