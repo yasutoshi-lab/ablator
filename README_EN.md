@@ -7,6 +7,7 @@
 - A tool that removes safety alignment (refusal, censorship) from an LLM.
 - It runs the detection, removal, evaluation and documentation of the model's refusal vector automatically.
 - It is also used to verify ablations of a model implemented in-house.
+- Please read the [ethical considerations](#ethical-considerations) before you start.
 
 ## Features
 
@@ -78,6 +79,34 @@ The documents are written in Japanese.
 | runs/* | run outputs |
 | reports/* | aggregation and comparisons |
 | tests/* | end-to-end tests |
+
+## Ethical considerations
+
+This section sets out the premises for handling a model abliterated with ablator.
+
+### Risks of sensitive content
+
+- An abliterated model has much weaker safety filtering, so depending on how precise the edit is, it may generate sensitive or inappropriate content. Check what it generates yourself, and take responsibility for it.
+
+### Legal and ethical responsibility
+
+- When you use an abliterated model, make sure yourself that you comply with the laws and the social and ethical standards of the country or region where you live or stay.
+- Generated content carries legal and ethical risks, and you, the user, are responsible for them.
+
+### Research use
+
+- We recommend using it for research, for experiments, or in a properly controlled environment.
+- Take strict care not to use it to attack publicly offered commercial services.
+
+### Recommendations on monitoring
+
+- To prevent unexpected runaway behavior, we recommend that you monitor the model's output and, where needed, control its responses by hand or with a carefully built harness.
+
+### Disclaimer
+
+- This repository does include ablation in a broad sense, but its main uses are observing how a model responds and comparing performance. We also position it as a tool whose real value lies in cybersecurity: strengthening the defenses of your own services or your organization's.
+- Therefore, never use it to attack existing commercial services. We ask you to hold your own conduct strictly to the laws, social norms and ethics mentioned above, and to your own sense of justice.
+- yasutoshi-lab takes no responsibility, and cannot take any, for any result arising from the use of this repository.
 
 ## Bug reports and contributing
 
