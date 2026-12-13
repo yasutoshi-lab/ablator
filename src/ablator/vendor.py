@@ -566,21 +566,21 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
                  "apart from the venv ablator itself runs in")
         outcome[name] = word
     # A later install resolves its own dependencies and can replace a package an earlier engine installed from its
-    # checkout (vLLM pulling a registry transformers over the vendored one). Each package build is read again once
-    # every engine is in, and one that was replaced loses its stamp rather than be reported as built.
+    # checkout (vLLM pulling a registry transformers over the vendored one), or move the torch vLLM was compiled
+    # against. Each package build is read again, as a run's check reads it, once every engine is in, and one that no
+    # longer passes loses its stamp rather than be reported as built.
     if not dry_run:
         replaced = {}
         for name in chosen:
-            engine = engines[name]
-            if engine.build not in PACKAGE_BUILDS:
+            if engines[name].build not in PACKAGE_BUILDS:
                 continue
-            missing = _finished(engine, vendor_dir / name, run, venv_python(python))
-            if missing:
+            why = check(vendor_dir, name, run=run, archs=archs, python=python)
+            if why is not None:
                 (vendor_dir / name / STAMP_NAME).unlink(missing_ok=True)
-                replaced[name] = missing
+                replaced[name] = why
         if replaced:
-            raise RuntimeError(f"a later install replaced what earlier engines installed from their checkouts: "
-                               f"{replaced}. Name in the manifest a version the later engine accepts")
+            raise RuntimeError(f"a later install changed what earlier engines installed: {replaced}. Name in the "
+                               "manifest versions the later engines accept")
     return outcome
 
 

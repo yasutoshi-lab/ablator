@@ -402,9 +402,9 @@ class FakeVenv(Recorder):
     package replaces with a registry copy.
     """
 
-    def __init__(self, python, torch=None, source=None, replaces=None):
+    def __init__(self, python, torch=None, source=None, replaces=None, moves_torch=None):
         super().__init__()
-        self.python, self.torch = python, torch or {}
+        self.python, self.torch, self.moves_torch = python, torch or {}, moves_torch or {}
         self.sources = {} if source is None else {Path(source).name: source}
         self.replaces = replaces or {}
         self.envs = []
@@ -421,6 +421,7 @@ class FakeVenv(Recorder):
                     (Path(checkout) / "vllm" / "_C.abi3.so").write_text("")
                 for gone in self.replaces.get(Path(checkout).name, ()):
                     self.sources.pop(gone, None)
+                self.torch.update(self.moves_torch.get(Path(checkout).name, {}))
             return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[0] == self.python:
             if "direct_url.json" in argv[2]:
@@ -558,7 +559,7 @@ def test_an_install_that_replaces_an_earlier_vendored_package_is_not_reported_as
     write_manifest(vdir, {"a": {"git": str(a_src), "commit": a_commit, "build": "python", "package": "a"},
                           "b": {"git": str(b_src), "commit": b_commit, "build": "python", "package": "b"}})
     py = str(tmp_path / "venv" / "bin" / "python")
-    with pytest.raises(RuntimeError, match="replaced what earlier engines installed"):
+    with pytest.raises(RuntimeError, match="later install changed what earlier engines installed"):
         vendor.setup(vdir, run=FakeVenv(py, replaces={"b": ["a"]}), archs=None, echo=lambda s: None, python=py)
     assert vendor.read_stamp(vdir / "a") is None and vendor.read_stamp(vdir / "b") is not None
     assert vendor.setup(vdir, run=FakeVenv(py), archs=None, echo=lambda s: None, python=py) == {
@@ -595,3 +596,16 @@ def test_vllm_is_not_built_where_there_is_no_cuda_card(tmp_path, archs):
     with pytest.raises(RuntimeError, match="compiles for CUDA cards"):
         vendor.setup(vdir, run=rec, archs=archs, echo=lambda s: None, python=py)
     assert not any(c[0] == "uv" for c in rec.calls)
+
+
+def test_an_install_after_vllm_that_moves_torch_takes_vllms_stamp_away(tmp_path):
+    v_src, v_commit = package_source(tmp_path, {"requirements/build/cuda.txt": "torch==2.14.0\n"}, name="v-src")
+    p_src, p_commit = package_source(tmp_path, name="p-src")
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"vllm": {"git": str(v_src), "commit": v_commit, "build": "vllm", "package": "vllm"},
+                          "pkg": {"git": str(p_src), "commit": p_commit, "build": "python", "package": "pkg"}})
+    py = str(tmp_path / "venv" / "bin" / "python")
+    rec = FakeVenv(py, dict(TORCH_HERE), moves_torch={"pkg": {"torch": "2.16.0"}})
+    with pytest.raises(RuntimeError, match="compiled against"):
+        vendor.setup(vdir, run=rec, archs="86", echo=lambda s: None, python=py)
+    assert vendor.read_stamp(vdir / "vllm") is None and vendor.read_stamp(vdir / "pkg") is not None
