@@ -52,3 +52,23 @@ def test_the_two_readings_keep_two_names():
     assert hub_card.benchmark_name("gpqa_diamond") == "GPQA Diamond (CoT, evalscope)"
     assert capability.HARNESS_FIELDS["gpqa_diamond_zeroshot"][0] == "acc_norm"
     assert capability.HARNESS_FIELDS["gpqa_diamond"][0] == "acc"
+
+
+def test_a_repeat_on_the_same_answers_measured_the_scoring_not_a_judge(tmp_path):
+    """PR #822 review round 1: GPQA Diamond has no judge, so a repeat whose answers were the same measured the
+    harness's scoring, and one whose answers moved measured the generation."""
+    def run(root, answers):
+        rows = root / "20261213_120000" / "reviews" / "m"
+        rows.mkdir(parents=True)
+        lines = [{"index": i, "sample_score": {"sample_id": i, "score": {
+                     "status": "success", "value": {"acc": 1.0},
+                     "prediction": text}}} for i, text in enumerate(answers)]
+        (rows / "gpqa_diamond_default.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines),
+                                                         encoding="utf-8")
+        return root
+
+    same = capability.item_pairing("gpqa_diamond", run(tmp_path / "a", ["A", "B"]), run(tmp_path / "b", ["A", "B"]))
+    moved = capability.item_pairing("gpqa_diamond", run(tmp_path / "c", ["A", "B"]), run(tmp_path / "d", ["A", "C"]))
+    assert same is not None and moved is not None
+    assert same["generations_matched"] and same["measured"] == "scoring"
+    assert moved["measured"] == "generation"

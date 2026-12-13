@@ -1269,6 +1269,10 @@ def read_format(arm_dir: Path, benchmark: str, no_timestamp: bool = False) -> st
 # could not execute. The record keeps those apart from a test that failed: an item the sandbox could not run is
 # not read as the model answering wrong (issue #90, docs/evaluation.md 7-A-5, issue #8).
 EXECUTION_BENCHMARKS = ("scicode",)
+# Benchmarks the harness scores by a fixed rule on the answer the model wrote, with no judge: two reads of the same
+# generations can differ only in that rule's run, so a repeat that read the same generations measured the scoring,
+# not a judge (issue #821, PR #822 review round 1).
+RULE_SCORED_BENCHMARKS = ("gpqa_diamond",)
 EXECUTED_STATUSES = ("executed", "test_failed")
 
 
@@ -1806,7 +1810,8 @@ def item_pairing(task: str, first_dir: Path, second_dir: Path, first_no_timestam
         return None
     same = sum(1 for key in common
                if read_path(left[key]) is not None and read_path(left[key]) == read_path(right[key]))
-    side = ("agent" if task in AGENT_BENCHMARKS else "execution" if task in EXECUTION_BENCHMARKS else "judge")
+    side = ("agent" if task in AGENT_BENCHMARKS else "execution" if task in EXECUTION_BENCHMARKS
+            else "scoring" if task in RULE_SCORED_BENCHMARKS else "judge")
     return {"measured": side if same == len(common) else "generation",
             "generations_equal_count": same, "generations_matched": same == len(common),
             "paired_by": HARNESS_ITEM_KEY.get(task, "doc_id")}
