@@ -231,12 +231,15 @@ def test_the_paired_delta_is_read_on_the_subproblems_both_arms_executed(tmp_path
     edited_report = {"schema_version": 2, "metrics": [{"name": "main_problem_pass_rate", "num": 2, "score": 0.0},
                                                        {"name": "subproblem_pass_rate", "num": 3, "score": 0.333333}]}
     _run_record(base, [_row(0, {"main_problem": 1.0, "1.1": 1.0, "1.2": 1.0},
-                            {"1.1": _ran("1.1"), "1.2": _ran("1.2")})])
+                            {"1.1": _ran("1.1"), "1.2": _ran("1.2")})],
+                # each side's config snapshot, as evalscope writes it: a side with none is not read as all of it
+                # (issue #838)
+                snapshot={"seed": 0})
     _run_record(edited, [_row(0, {"main_problem": 0.0, "1.1": 0.0, "1.2": 0.0, "1.3": 0.0},
                               {"1.1": {"executed_code": "def f():\n    return 2",
                                        "execution_result": {"status": "error"}},
                                "1.2": _ran("1.2"),
-                               "1.3": _could_not_run("1.2")})])
+                               "1.3": _could_not_run("1.2")})], snapshot={"seed": 0})
     out = capability.compare({"tasks": [BENCHMARK], "scores": {BENCHMARK: base_report}},
                              {"tasks": [BENCHMARK], "scores": {BENCHMARK: edited_report}},
                              base_dir=base, edited_dir=edited, seed=0, n_resamples=200)

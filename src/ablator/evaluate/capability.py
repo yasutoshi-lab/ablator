@@ -1436,6 +1436,10 @@ EXECUTION_BENCHMARKS = ("scicode",)
 # generations can differ only in that rule's run, so a repeat that read the same generations measured the scoring,
 # not a judge (issue #821, PR #822 review round 1).
 RULE_SCORED_BENCHMARKS = ("gpqa_diamond",)
+# The benchmarks a run can read on a share (`--sample-fraction`): evalscope's and Harbor's, which name the share in
+# the config they write (issue #838).
+SHARE_BENCHMARKS = tuple(spec["benchmark"] for spec in (AA_LCR, SCICODE, IFBENCH, GPQA_DIAMOND, MMMU_PRO,
+                                                        TERMINAL_BENCH))
 EXECUTED_STATUSES = ("executed", "test_failed")
 
 
@@ -2119,10 +2123,30 @@ def evalscope_sample(snapshot: dict, dataset_args: dict, read_for: list[str]) ->
 
 def same_sample(left: dict | None, right: dict | None) -> bool:
     """Whether two sides read the same items of a benchmark: both all of it, or the same share of the same subset
-    (issue #831). A shuffled share that names no seed names no subset, so it is the same as nothing."""
+    (issue #831). A shuffled share that names no seed names no subset, so it is the same as nothing.
+
+    A side whose settings could not be read is not one that read all of it, and a Harbor job narrowed by a count of
+    tasks alone names no task set (which tasks the count kept is not in its config), so neither matches anything,
+    not even itself (issue #838)."""
     if left != right:
         return False
+    if isinstance(left, dict) and ("unreadable" in left or ("n_tasks" in left and not left.get("tasks"))):
+        return False
     return not (left and left.get("shuffle") and any(left["shuffle"].values()) and left.get("seed") is None)
+
+
+def run_sample(arm_dir: Path, task: str, no_timestamp: bool = False) -> dict | None:
+    """The items a side read of a benchmark, as `run_identity` names them: None for all of it, else the share.
+
+    A benchmark that can be read on a share names it in the config evalscope or Harbor wrote; when that config
+    cannot be read the side is named as unreadable rather than as one that read all of it, so `same_sample` does
+    not pair it with anything (issue #838).
+    """
+    identity = run_identity(arm_dir, task, no_timestamp, [task])
+    if not identity and task in SHARE_BENCHMARKS:
+        return {"unreadable": f"the settings {task}'s run wrote in {arm_dir} could not be read, so the items it read "
+                              "are not known (issue #838)"}
+    return identity.get("sample")
 
 
 # Per-item field names come from the harness (issue #12): gsm8k logs `exact_match` with a
@@ -2535,8 +2559,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # A share of a benchmark reads the items it drew, so the sides are one reading only when they read the same
         # share of the same items: a subset against all of it, or against another subset, is a changed condition,
         # not the edit (issue #831).
-        sample_b = run_identity(base_dir, task, no_timestamp, [task]).get("sample") if base_dir else None
-        sample_a = run_identity(edited_dir, task, no_timestamp, [task]).get("sample") if edited_dir else None
+        sample_b = run_sample(base_dir, task, no_timestamp) if base_dir else None
+        sample_a = run_sample(edited_dir, task, no_timestamp) if edited_dir else None
         mismatched_sample = not same_sample(sample_b, sample_a)
         if mismatched_sample:
             entry["delta_pp"] = None

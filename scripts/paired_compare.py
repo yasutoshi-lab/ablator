@@ -56,6 +56,7 @@ from ablator.evaluate.capability import (
     item_log,
     per_item_scores,
     read_format,
+    run_sample,
     same_sample,
     resolve_run_dir,
     run_identity,
@@ -484,7 +485,7 @@ def main() -> None:
                 row[task] = {"n": len(items), "acc": sum(items.values()) / max(len(items), 1)}
                 row[task]["_items"] = items
                 row[task]["_format"] = read_format(read_from, task, no_timestamp)
-                row[task]["_sample"] = run_identity(read_from, task, no_timestamp, [task]).get("sample")
+                row[task]["_sample"] = run_sample(read_from, task, no_timestamp)
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 # The base row is not paired against itself, but its own second-level reading is still the input
@@ -515,7 +516,7 @@ def main() -> None:
             # A share of a benchmark is a reading of the items it drew, so the two sides are paired only when they
             # read the same share of the same items: a subset against all of the benchmark, or against another
             # subset, is a changed condition and not the edit (issue #831).
-            arm_sample = run_identity(read_from, task, no_timestamp, [task]).get("sample")
+            arm_sample = run_sample(read_from, task, no_timestamp)
             if not same_sample(base_cell.get("_sample"), arm_sample):
                 row[task] = {"error": f"the base read {task} as {base_cell.get('_sample') or 'all of it'} and this "
                                       f"arm as {arm_sample or 'all of it'}, so the two did not read the same items "
