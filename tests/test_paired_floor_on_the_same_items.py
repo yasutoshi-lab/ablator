@@ -111,3 +111,11 @@ def test_a_few_shared_items_do_not_stand_in_for_rates_read_on_many():
     floor = paired_or_independent_floor(0.2, 400, 0.6, 400, 1, [(1, 0), (0, 1)])
     assert floor < 0.4 and floor == pytest.approx(independent, rel=0.05)
     assert paired_floor([(1, 0), (0, 1)], 1) > 1.0
+
+
+def test_on_fully_shared_items_the_floor_is_the_paired_floor():
+    """Review round 2: the marginal variances take the sample correction the covariance takes."""
+    pairs = [(0, 1)] + [(1, 0)] * 5 + [(1, 1)]
+    a, b = sum(x for x, _ in pairs) / 7, sum(y for _, y in pairs) / 7
+    assert paired_or_independent_floor(a, 7, b, 7, 1, pairs) == pytest.approx(paired_floor(pairs, 1))
+    assert not clears_floor(abs(a - b), paired_or_independent_floor(a, 7, b, 7, 1, pairs))

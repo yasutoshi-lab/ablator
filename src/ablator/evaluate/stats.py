@@ -127,7 +127,12 @@ def paired_or_independent_floor(p1: float, n1: int, p2: float, n2: int, m_tests:
     if covariance >= 0:
         return floor
     z = NormalDist().inv_cdf(1 - alpha / 2 / max(m_tests, 1))
-    variance = (p1 * (1 - p1) / n1 + p2 * (1 - p2) / n2 - 2 * covariance * shared / (n1 * n2))
+    # The marginal variances take the same sample correction as the covariance, so on fully shared items the floor is
+    # the paired-difference floor exactly (review round 2).
+    def sample_variance(p, n):
+        return p * (1 - p) * n / (n - 1) if n > 1 else p * (1 - p)
+
+    variance = (sample_variance(p1, n1) / n1 + sample_variance(p2, n2) / n2 - 2 * covariance * shared / (n1 * n2))
     return max(floor, z * math.sqrt(max(variance, 0.0)))
 
 
