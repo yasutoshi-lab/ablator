@@ -18,6 +18,7 @@ import shlex
 import sys
 from pathlib import Path
 
+from ..args import port, positive
 from . import convert as convert_mod
 from . import fit as fit_mod
 from . import serve as serve_mod
@@ -63,8 +64,10 @@ def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
 
 
 def _placement(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--ctx", type=int, required=True, help="tokens per stream")
-    p.add_argument("--slots", type=int, default=1, help="streams served at once")
+    # Refused in the parser, naming the flag: a context or a slot count below 1 would plan a placement for a context
+    # the run did not name (issue #861).
+    p.add_argument("--ctx", type=positive, required=True, help="tokens per stream (at least 1)")
+    p.add_argument("--slots", type=positive, default=1, help="streams served at once (at least 1)")
     p.add_argument("--ram-gib", type=float, default=None,
                    help=f"RAM the server may take (default: {int(fit_mod.DEFAULT_RAM_SHARE * 100)}%% of this "
                         "process's RAM ceiling, its cgroup limit when one is set)")
@@ -83,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     _placement(p)
     p.add_argument("--alias", default=None, help="the model id the server answers to (default: --model)")
     p.add_argument("--host", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--port", type=port, default=8000, help="from 1 to 65535 (default 8000)")
     p.add_argument("--threads", type=int, default=None, help="CPU threads (default: the CPU count)")
     p.add_argument("--log", default=None, help="server log (default: logs/llama-server-<port>.log)")
     p.add_argument("--no-ram-cap", action="store_true", help="start without the systemd scope that caps the RAM")
