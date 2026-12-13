@@ -34,7 +34,7 @@ def made(tmp_path, monkeypatch):
     (term / "serve").mkdir()
     (term / "requirements.txt").write_text("numpy==2.5.3\n")
     m = build_mod.StrataBuild(root=root, commit=COMMIT, patches="sha256:p", gpu_archs="86")
-    monkeypatch.setattr(cli_mod.build_mod, "locate", lambda out, vendor_dir: m)
+    monkeypatch.setattr(cli_mod.build_mod, "locate", lambda out, vendor_dir, archs=None: m)
     # uv and systemd-run are on this fake PATH
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
     return m
