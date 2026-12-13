@@ -154,9 +154,10 @@ def test_the_job_config_names_the_tasks_it_was_narrowed_to(tmp_path):
 
 
 def test_the_evalscope_snapshot_names_the_share_it_kept():
-    settings = capability.evalscope_settings({"limit": 0.2, "dataset_args": {"scicode": {"shuffle": True}}},
+    settings = capability.evalscope_settings({"limit": 0.2, "seed": 0,
+                                              "dataset_args": {"scicode": {"shuffle": True}}},
                                              ["scicode"])
-    assert settings["sample"] == {"limit": 0.2, "shuffle": {"scicode": True}}
+    assert settings["sample"] == {"limit": 0.2, "shuffle": {"scicode": True}, "seed": 0}
     # the same share kept from the dataset's own order is another subset
     unshuffled = capability.evalscope_settings({"limit": 0.2, "dataset_args": {}}, ["scicode"])
     assert unshuffled["sample"] == {"limit": 0.2, "shuffle": {"scicode": False}}
@@ -263,3 +264,24 @@ def test_the_two_sides_are_paired_only_on_the_same_share(tmp_path, monkeypatch, 
                                                                                               "terminal_bench")}},
                                base_dir=base, edited_dir=edited, seed=0, n_resamples=50)["deltas"]["terminal_bench"]
     assert (entry["delta_pp"] is not None) is paired
+
+
+def test_a_shuffled_share_is_the_same_subset_only_under_a_named_seed():
+    shuffled = {"limit": 0.2, "shuffle": {"scicode": True}}
+    assert capability.same_sample(dict(shuffled, seed=0), dict(shuffled, seed=0))
+    assert not capability.same_sample(dict(shuffled, seed=0), dict(shuffled, seed=1))
+    assert not capability.same_sample(dict(shuffled, seed=None), dict(shuffled, seed=None))
+    assert capability.same_sample(None, None)
+    assert capability.same_sample({"tasks": ["a"]}, {"tasks": ["a"]})
+
+
+def test_a_comparison_over_different_shares_reads_no_interval_from_the_harness_stderr(tmp_path, monkeypatch):
+    samples = {"base": {"tasks": ["a"]}, "edited": None}
+    monkeypatch.setattr(capability, "run_identity", lambda where, *a, **k: {"sample": samples[Path(where).name]})
+    monkeypatch.setattr(capability, "per_item_scores", lambda *a, **k: {"x": 1.0})
+    monkeypatch.setattr(capability, "item_entries", lambda *a, **k: {})
+    report = {"tasks": ["hellaswag"], "scores": {"hellaswag": {"acc,none": 0.5, "acc_stderr,none": 0.05}}}
+    entry = capability.compare(report, report, base_dir=tmp_path / "base", edited_dir=tmp_path / "edited",
+                               seed=0, n_resamples=50)["deltas"]["hellaswag"]
+    assert entry["delta_pp"] is None and entry.get("ci_95_pp") is None
+    assert "same items" in entry["delta_not_read"]

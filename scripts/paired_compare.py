@@ -56,6 +56,7 @@ from ablator.evaluate.capability import (
     item_log,
     per_item_scores,
     read_format,
+    same_sample,
     resolve_run_dir,
     run_identity,
     subproblem_pairs,
@@ -515,7 +516,7 @@ def main() -> None:
             # read the same share of the same items: a subset against all of the benchmark, or against another
             # subset, is a changed condition and not the edit (issue #831).
             arm_sample = run_identity(read_from, task, no_timestamp, [task]).get("sample")
-            if arm_sample != base_cell.get("_sample"):
+            if not same_sample(base_cell.get("_sample"), arm_sample):
                 row[task] = {"error": f"the base read {task} as {base_cell.get('_sample') or 'all of it'} and this "
                                       f"arm as {arm_sample or 'all of it'}, so the two did not read the same items "
                                       "(issue #831)"}

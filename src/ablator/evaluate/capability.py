@@ -2096,11 +2096,31 @@ def evalscope_settings(snapshot: dict, benchmarks: list[str] | None = None) -> d
             "dataset_params": dataset_params,
             # The share of the items the run kept: with the shuffle and the seed above it names the subset, and a run
             # over a share is not one over all of the benchmark (issue #831).
-            "sample": ({"limit": snapshot["limit"],
-                        # the order the share was kept from: shuffled with the seed, or the dataset's own
-                        "shuffle": {name: bool((dataset_args.get(name) or {}).get("shuffle"))
-                                    if isinstance(dataset_args.get(name), dict) else False for name in read_for}}
-                       if snapshot.get("limit") is not None else None)}
+            "sample": evalscope_sample(snapshot, dataset_args, read_for)}
+
+
+def evalscope_sample(snapshot: dict, dataset_args: dict, read_for: list[str]) -> dict | None:
+    """The share an evalscope run kept and the order it was kept from (issue #831).
+
+    A shuffled order is the seed's, so the seed is part of the subset; a shuffled share whose snapshot names no seed
+    names no subset, and `same_sample` reads it as matching nothing.
+    """
+    if snapshot.get("limit") is None:
+        return None
+    shuffle = {name: bool(dataset_args[name].get("shuffle")) if isinstance(dataset_args.get(name), dict) else False
+               for name in read_for}
+    sample: dict[str, Any] = {"limit": snapshot["limit"], "shuffle": shuffle}
+    if any(shuffle.values()):
+        sample["seed"] = snapshot.get("seed")
+    return sample
+
+
+def same_sample(left: dict | None, right: dict | None) -> bool:
+    """Whether two sides read the same items of a benchmark: both all of it, or the same share of the same subset
+    (issue #831). A shuffled share that names no seed names no subset, so it is the same as nothing."""
+    if left != right:
+        return False
+    return not (left and left.get("shuffle") and any(left["shuffle"].values()) and left.get("seed") is None)
 
 
 # Per-item field names come from the harness (issue #12): gsm8k logs `exact_match` with a
@@ -2515,7 +2535,8 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         # not the edit (issue #831).
         sample_b = run_identity(base_dir, task, no_timestamp, [task]).get("sample") if base_dir else None
         sample_a = run_identity(edited_dir, task, no_timestamp, [task]).get("sample") if edited_dir else None
-        if sample_b != sample_a:
+        mismatched_sample = not same_sample(sample_b, sample_a)
+        if mismatched_sample:
             entry["delta_pp"] = None
             entry["delta_not_read"] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                                        f"{sample_a or 'all of it'} after, so they did not read the same items "
@@ -2582,7 +2603,11 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["method"] = "harness_stderr"
             entry["stderr_key"] = {"before": key_b, "after": key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
-            if key_b != key_a:
+            if mismatched_sample:
+                # the sides did not read the same items, so there is no one difference to put an interval on
+                entry["ci_95_pp"] = None
+                entry["ci_read_as"] = "the sides did not read the same items, so no interval is read (issue #831)"
+            elif key_b != key_a:
                 # The arms read their scores on different metrics or filters, so the difference is not a change in
                 # one score and no interval on it decides anything (PR #332 review round 2).
                 entry["ci_95_pp"] = None
@@ -2638,7 +2663,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # k trials for Terminal-Bench (issue #90, issue #91, issue #12).
             entry["metrics"] = {"before": report_metrics(before["scores"].get(task, {})),
                                 "after": report_metrics(after["scores"].get(task, {}))}
-            if task in EXECUTION_BENCHMARKS:
+            if task in EXECUTION_BENCHMARKS and not mismatched_sample:
                 entry["subproblem_pairs"] = subproblem_pairs(base_dir, edited_dir, task, seed, n_resamples,
                                             no_timestamp, no_timestamp)
         deltas[task] = entry
