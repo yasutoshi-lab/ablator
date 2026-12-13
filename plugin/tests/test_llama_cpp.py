@@ -581,3 +581,66 @@ def test_the_record_is_written_through_a_file_of_this_launch_alone(tmp_path, mon
     assert f"record.json.{os.getpid()}.partial" in written
     assert other.read_text() == "another launch, still writing"
     assert json.loads((tmp_path / "record.json").read_text())["server_args"] == "-c 8"
+
+
+def test_a_q8_0_conversion_is_another_file_named_by_its_type(tmp_path):
+    """Issue #819: a host that cannot hold BF16 asks for Q8_0. It is another model, so it is another file with its
+    type in the name and in the sidecar, and the BF16 file of the same revision is neither read nor replaced."""
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    bf16 = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                               echo=lambda s: None)
+    q8 = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                             echo=lambda s: None, outtype="q8_0")
+    assert bf16.name == f"{REVISION}-BF16.gguf" and q8 == tmp_path / "gguf" / "org--model" / f"{REVISION}-Q8_0.gguf"
+    assert seen[1][seen[1].index("--outtype") + 1] == "q8_0"
+    assert convert_mod.read_source(q8)["outtype"] == "q8_0" and convert_mod.read_source(bf16)["outtype"] == "bf16"
+    assert convert_mod.verified_source(q8) is not None and convert_mod.verified_source(bf16) is not None
+    # each is read again from its own file
+    seen.clear()
+    assert convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                               echo=lambda s: None, outtype="q8_0") == q8
+    assert seen == []
+    # a file under the Q8_0 name whose sidecar names another type is not read as the Q8_0 conversion
+    side = json.loads(convert_mod.sidecar(q8).read_text())
+    convert_mod.sidecar(q8).write_text(json.dumps(dict(side, outtype="bf16")))
+    with pytest.raises(RuntimeError, match="remove it to convert again"):
+        convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                            echo=lambda s: None, outtype="q8_0")
+    # a type the converter does not write on its own is refused before anything is read
+    with pytest.raises(ValueError, match="outtype 'q4_k_m'"):
+        convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
+                            echo=lambda s: None, outtype="q4_k_m")
+
+
+def test_a_local_checkpoint_is_converted_to_q8_0_beside_its_bf16_file(tmp_path):
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+
+    def run(cmd):
+        Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf " + cmd[cmd.index("--outtype") + 1])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    bf16 = convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None)
+    q8 = convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=run, echo=lambda s: None,
+                                   outtype="q8_0")
+    assert bf16.parent == q8.parent and bf16.name.endswith("-BF16.gguf") and q8.name.endswith("-Q8_0.gguf")
+    assert q8.read_text() == "gguf q8_0" and convert_mod.read_source(q8)["outtype"] == "q8_0"
+
+
+def test_the_cli_passes_the_type_and_keeps_bf16_by_default(tmp_path, monkeypatch):
+    from ablator_plugin.llama_cpp import cli
+
+    seen = {}
+    monkeypatch.setattr(cli, "locate", lambda vendor: engine(tmp_path))
+    monkeypatch.setattr(cli.convert_mod, "convert",
+                        lambda e, repo, revision, out_dir, *, outtype: seen.setdefault("types", []).append(outtype)
+                        or tmp_path / f"{outtype}.gguf")
+    assert cli.main(["convert", "--model", "org/model", "--revision", REVISION]) == 0
+    assert cli.main(["convert", "--model", "org/model", "--revision", REVISION, "--outtype", "q8_0"]) == 0
+    assert seen["types"] == ["bf16", "q8_0"]
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["convert", "--outtype", "q4_k_m"])

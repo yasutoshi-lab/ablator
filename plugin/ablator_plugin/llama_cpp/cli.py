@@ -1,6 +1,7 @@
-"""`ablator-llama-cpp`: convert to a BF16 GGUF, fit the placement to this host, and serve (issue #778).
+"""`ablator-llama-cpp`: convert to a GGUF (BF16 by default), fit the placement to this host, and serve (issue #778).
 
     ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <40-char commit>
+    ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <commit> --outtype q8_0   # another model
     ablator-llama-cpp fit --gguf <file> --ctx 32768 --slots 8
     ablator-llama-cpp serve --model Qwen/Qwen3.6-35B-A3B --revision <commit> --ctx 32768 --slots 8 --background
 
@@ -33,10 +34,10 @@ def _gguf(args, engine) -> Path:
         return Path(args.gguf)
     if args.model and Path(args.model).is_dir():
         # a local checkpoint (an edited artifact): named by its path and its content, so no revision is asked for
-        return convert_mod.convert_local(engine, Path(args.model), Path(args.out_dir))
+        return convert_mod.convert_local(engine, Path(args.model), Path(args.out_dir), outtype=args.outtype)
     if not (args.model and args.revision):
         raise ValueError("name the weights by --gguf, or by --model and --revision to convert them first")
-    return convert_mod.convert(engine, args.model, args.revision, Path(args.out_dir))
+    return convert_mod.convert(engine, args.model, args.revision, Path(args.out_dir), outtype=args.outtype)
 
 
 def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
@@ -47,6 +48,9 @@ def _common(p: argparse.ArgumentParser, *, weights: bool = True) -> None:
                        help="Hugging Face repository to convert, or a local checkpoint directory (an edited artifact)")
         p.add_argument("--revision", default=None, help="the full 40-character commit of --model")
         p.add_argument("--out-dir", default="outputs/gguf", help="where converted GGUFs are kept")
+        p.add_argument("--outtype", default=convert_mod.OUTTYPE, choices=sorted(convert_mod.OUTTYPES),
+                       help="the type --model is converted to (default bf16). q8_0 is another model to measure, not "
+                            "the bf16 one read faster; the record names the type (issue #819)")
 
 
 def _placement(p: argparse.ArgumentParser) -> None:
@@ -60,7 +64,7 @@ def _placement(p: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="ablator-llama-cpp", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("convert", help="convert a checkpoint to one BF16 GGUF")
+    p = sub.add_parser("convert", help="convert a checkpoint to one GGUF (BF16 by default)")
     _common(p)
     p = sub.add_parser("fit", help="print the placement fitted to this host's card and RAM")
     _common(p)

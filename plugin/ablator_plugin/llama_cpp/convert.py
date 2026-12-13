@@ -1,7 +1,9 @@
-"""A Hugging Face checkpoint converted to one BF16 GGUF with the vendored llama.cpp (issue #778).
+"""A Hugging Face checkpoint converted to one GGUF with the vendored llama.cpp (issue #778).
 
-The weights stay BF16: the comparison between a base model and its edit holds only when both are served at the
-precision they were measured at, so the conversion never quantizes. The file is named by the repository and the
+The weights stay BF16 by default: the comparison between a base model and its edit holds only when both are served at
+the precision they were measured at. A host that cannot hold the BF16 weights can ask for Q8_0, which is another model
+to measure, not the BF16 one read faster: the type is in the file's name and in its sidecar, so a server record and a
+card name which one was read (issue #819). The file is named by the repository and the
 revision it came from, and a sidecar records both and the llama.cpp commit that converted it, so a GGUF is never
 read as another revision's. A local directory (an edited artifact) is named by its path and by the digest of its
 files' content hashes, the ones a save records, so a GGUF of it is tied to the save that wrote it.
@@ -19,11 +21,20 @@ from pathlib import Path
 from .engine import LlamaCpp
 
 OUTTYPE = "bf16"
+# The types `convert_hf_to_gguf.py` writes on its own, by the name it takes and the one a file is named by. A 4-bit type
+# needs `llama-quantize` and is not offered here (issue #819).
+OUTTYPES = {"bf16": "BF16", "q8_0": "Q8_0"}
+
+
+def _type_name(outtype: str) -> str:
+    if outtype not in OUTTYPES:
+        raise ValueError(f"outtype {outtype!r}: one of {', '.join(OUTTYPES)}")
+    return OUTTYPES[outtype]
 FULL_REVISION = re.compile(r"[0-9a-f]{40}")
 
 
-def gguf_path(out_dir: Path, repo: str, revision: str) -> Path:
-    return Path(out_dir) / repo.replace("/", "--") / f"{revision}-BF16.gguf"
+def gguf_path(out_dir: Path, repo: str, revision: str, outtype: str = OUTTYPE) -> Path:
+    return Path(out_dir) / repo.replace("/", "--") / f"{revision}-{_type_name(outtype)}.gguf"
 
 
 def sidecar(gguf: Path) -> Path:
@@ -58,8 +69,9 @@ def read_source(gguf: Path) -> dict | None:
 
 
 def convert(engine: LlamaCpp, repo: str, revision: str, out_dir: Path, *, run: Callable = subprocess.run,
-            snapshot: Callable | None = None, echo: Callable[[str], None] = print) -> Path:
-    """The BF16 GGUF of ``repo`` at ``revision``: converted once, then read from ``out_dir``."""
+            snapshot: Callable | None = None, echo: Callable[[str], None] = print, outtype: str = OUTTYPE) -> Path:
+    """The GGUF of ``repo`` at ``revision`` in ``outtype``: converted once, then read from ``out_dir``."""
+    out = gguf_path(out_dir, repo, revision, outtype)
     if not FULL_REVISION.fullmatch(revision):
         raise ValueError(f"revision {revision!r}: a GGUF is named by the full 40-character commit it was converted "
                          "from, since a branch or a tag can come to name other weights")
@@ -70,14 +82,15 @@ def convert(engine: LlamaCpp, repo: str, revision: str, out_dir: Path, *, run: C
             from huggingface_hub import snapshot_download as fetch
         return Path(fetch(repo_id=repo, revision=revision))
 
-    return _convert(engine, gguf_path(out_dir, repo, revision), repo, revision, source, run=run, echo=echo)
+    return _convert(engine, out, repo, revision, source, run=run, echo=echo, outtype=outtype)
 
 
 def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Callable = subprocess.run,
-                  echo: Callable[[str], None] = print) -> Path:
-    """The BF16 GGUF of a local checkpoint directory, named by its path and the digest of its content."""
+                  echo: Callable[[str], None] = print, outtype: str = OUTTYPE) -> Path:
+    """The GGUF of a local checkpoint directory in ``outtype``, named by its path and the digest of its content."""
     from ablator.artifacts import artifact_hashes, content_digest
 
+    type_name = _type_name(outtype)
     directory = Path(directory).resolve()
     if not (directory / "config.json").is_file():
         raise ValueError(f"{directory} holds no config.json, so it is not a checkpoint to convert")
@@ -87,7 +100,7 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
     import hashlib
 
     key = f"local--{directory.name}-{hashlib.sha256(str(directory).encode()).hexdigest()[:12]}"
-    out = Path(out_dir) / key / f"{digest.split(':', 1)[1][:16]}-BF16.gguf"
+    out = Path(out_dir) / key / f"{digest.split(':', 1)[1][:16]}-{type_name}.gguf"
 
     def unchanged(partial: Path) -> None:
         # The directory is read while the conversion runs; a save that wrote it meanwhile leaves a file of mixed
@@ -95,12 +108,14 @@ def convert_local(engine: LlamaCpp, directory: Path, out_dir: Path, *, run: Call
         if content_digest(artifact_hashes(directory)) != digest:
             raise RuntimeError(f"{directory} changed while it was converted; convert it again once it is written")
 
-    return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo, check=unchanged)
+    return _convert(engine, out, str(directory), digest, lambda: directory, run=run, echo=echo, check=unchanged,
+                    outtype=outtype)
 
 
 def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Callable[[], Path], *,
-             run: Callable, echo: Callable[[str], None], check: Callable[[Path], None] | None = None) -> Path:
-    want = {"repo": repo, "revision": revision, "outtype": OUTTYPE, "converter": engine.describe()}
+             run: Callable, echo: Callable[[str], None], check: Callable[[Path], None] | None = None,
+             outtype: str = OUTTYPE) -> Path:
+    want = {"repo": repo, "revision": revision, "outtype": outtype, "converter": engine.describe()}
     out.parent.mkdir(parents=True, exist_ok=True)
     # One conversion per output at a time: a second caller waits on the lock, then reads the file the first one
     # finished instead of writing beside it.
@@ -126,7 +141,7 @@ def _convert(engine: LlamaCpp, out: Path, repo: str, revision: str, source: Call
         partial = out.with_name(f"{out.name}.{os.getpid()}.partial")
         partial.unlink(missing_ok=True)
         cmd = [str(engine.python), str(engine.root / "convert_hf_to_gguf.py"), str(src),
-               "--outtype", OUTTYPE, "--outfile", str(partial)]
+               "--outtype", outtype, "--outfile", str(partial)]
         echo(f"converting {repo}@{revision[:19]} to {out}")
         res = run(cmd)
         if res.returncode != 0 or not partial.exists():
