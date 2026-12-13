@@ -107,7 +107,7 @@ def test_a_source_changed_by_hand_stops_the_call_and_keeps_the_change(tmp_path):
     write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
     vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
     (vdir / "eng" / "a.txt").write_text("edited\n")
-    with pytest.raises(RuntimeError, match="changed after the checkout"):
+    with pytest.raises(RuntimeError, match="changed or added after the checkout"):
         vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None, force=True)
     assert (vdir / "eng" / "a.txt").read_text() == "edited\n"
 
@@ -792,3 +792,52 @@ def test_a_venv_holding_every_companion_installs_none_first(tmp_path):
     _, _, rec, _ = vendored_vllm(tmp_path, torch=held)
     uv = [c for c in rec.calls if c[0] == "uv"]
     assert len(uv) == 2 and "--constraint" not in uv[0]
+
+
+def test_an_untracked_file_is_a_change_and_the_stamp_is_not(tmp_path):
+    """Issue #864: a file git does not ignore is read as a change whether it is tracked or not, as the environment's
+    record reads a checkout; the stamp ablator writes is left out, and the message names the file."""
+    from types import SimpleNamespace
+
+    src, first, _ = source_repo(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
+    vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
+    dest = vdir / "eng"
+    assert (dest / vendor.STAMP_NAME).exists()
+    engine = SimpleNamespace(git=str(src))
+    assert vendor._source_state(engine, dest, subprocess.run) == (first, [])
+    (dest / "extra.cu").write_text("// not in the pin\n")
+    assert vendor._source_state(engine, dest, subprocess.run) == (first, ["extra.cu"])
+    with pytest.raises(RuntimeError, match="changed or added after the checkout \\(extra.cu\\)"):
+        vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None, force=True)
+    assert (dest / "extra.cu").exists()
+
+
+def test_a_modified_tracked_file_is_named_on_the_first_status_line(tmp_path):
+    """The status code of the first line begins with a space, which the git helper strips; the path is still read."""
+    from types import SimpleNamespace
+
+    src, first, _ = source_repo(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
+    vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
+    (vdir / "eng" / "a.txt").write_text("edited\n")
+    assert vendor._source_state(SimpleNamespace(git=str(src)), vdir / "eng", subprocess.run) == (first, ["a.txt"])
+
+
+def test_a_build_directory_is_left_out_only_for_the_engine_that_writes_one(tmp_path):
+    """Review round 1: llama.cpp's setup writes build/, so its files are not a change there; another engine's setup
+    writes none, so an untracked build/ module is read as a change to it."""
+    from types import SimpleNamespace
+
+    src, first, _ = source_repo(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
+    vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
+    (vdir / "eng" / "build").mkdir()
+    (vdir / "eng" / "build" / "mod.py").write_text("")
+    assert vendor._source_state(SimpleNamespace(git=str(src), build="llama_cpp"), vdir / "eng", subprocess.run) \
+        == (first, [])
+    assert vendor._source_state(SimpleNamespace(git=str(src), build="python"), vdir / "eng", subprocess.run) \
+        == (first, ["build/mod.py"])

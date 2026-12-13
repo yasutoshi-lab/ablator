@@ -17,6 +17,7 @@ compiled for: a build for another venv, another torch or other cards is not the 
 """
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -430,14 +431,43 @@ def _git(dest: Path, *args: str, run: Callable, check: bool = True) -> str:
     return res.stdout.strip()
 
 
-def _source_state(engine: Engine, dest: Path, run: Callable) -> tuple[str | None, bool]:
-    """The commit checked out under ``dest`` (None before the first fetch) and whether tracked files were changed."""
+def _named(changed: list[str], most: int = 5) -> str:
+    """The changed files a message names, the first few and a count of the rest."""
+    shown = ", ".join(changed[:most])
+    return shown + (f" and {len(changed) - most} more" if len(changed) > most else "")
+
+
+# What `setup` writes into a checkout itself, by the build that writes it: the stamp on every checkout, the llama.cpp
+# build and its converter's venv, and vLLM's compiled extension. Not every upstream ignores these, and none is a change
+# to the pinned source; a path another engine's setup does not write is read as a change there (issue #864, review
+# round 1).
+OWN_OUTPUTS = {None: (STAMP_NAME,), "llama_cpp": ("build/*", ".venv-convert/*"), "vllm": ("vllm/_C*.so",)}
+
+
+def _own_output(engine: Engine, path: str) -> bool:
+    patterns = (*OWN_OUTPUTS[None], *OWN_OUTPUTS.get(getattr(engine, "build", None), ()))
+    return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+
+
+def _source_state(engine: Engine, dest: Path, run: Callable) -> tuple[str | None, list[str]]:
+    """The commit checked out under ``dest`` (None before the first fetch) and the files changed since, empty when none.
+
+    A file git does not ignore is counted whether it is tracked or not: an editable install imports an untracked
+    module, and a build that globs its sources compiles an untracked one, so a checkout holding one is not the pinned
+    engine, as `environment.checkout_state` reads a checkout (issue #864). The stamp ablator writes is left out.
+    """
     if engine.git is None or not (dest / ".git").exists():
-        return None, False
+        return None, []
     head = _git(dest, "rev-parse", "HEAD", run=run) if _git(dest, "rev-parse", "--verify", "-q", "HEAD^{commit}",
                                                              run=run, check=False) else None
-    dirty = bool(head) and bool(_git(dest, "status", "--porcelain", "--untracked-files=no", run=run))
-    return head, dirty
+    if not head:
+        return head, []
+    lines = (_git(dest, "status", "--porcelain", "--untracked-files=all", run=run) or "").splitlines()
+    # Read past the status code by splitting once: `_git` strips the output, so the first line can lose the space a
+    # status code begins with. An untracked file `setup` itself writes into the checkout is not a change to it.
+    entries = [line.split(maxsplit=1) for line in lines if len(line.split(maxsplit=1)) == 2]
+    changed = [path for code, path in entries if not (code == "??" and _own_output(engine, path))]
+    return head, changed
 
 
 def artifacts(engine: Engine, dest: Path) -> list[Path]:
@@ -555,7 +585,7 @@ def check(vendor_dir: Path, name: str, run: Callable | None = None,
     if engine.git is not None and head != engine.commit:
         return f"HEAD is {head}, not the pinned {engine.commit}"
     if dirty:
-        return "the tracked files were changed after the checkout"
+        return f"files were changed or added after the checkout: {_named(dirty)}"
     missing = _finished(engine, dest, run, py)
     if missing:
         return f"the build is missing {missing}"
@@ -622,7 +652,7 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         # the call stops rather than build on it or discard it.
         head, dirty = _source_state(engine, dest, run)
         if dirty:
-            raise RuntimeError(f"vendor/{name}: the tracked files were changed after the checkout. Remove "
+            raise RuntimeError(f"vendor/{name}: files were changed or added after the checkout ({_named(dirty)}). Remove "
                                f"vendor/{name} to fetch it again, or keep the change outside vendor/ (plugin/ is "
                                "where ablator's own changes go)")
         stamp = read_stamp(dest)
@@ -680,7 +710,8 @@ def setup(vendor_dir: Path, names: list[str] | None = None, *, dry_run: bool = F
         head, dirty = _source_state(engine, dest, run)
         if engine.git is not None and (head != engine.commit or dirty):
             raise RuntimeError(f"vendor/{name}: after the checkout HEAD is {head} "
-                               f"({'with changed files' if dirty else 'clean'}), not the pinned {engine.commit}")
+                               f"({'with changed files: ' + _named(dirty) if dirty else 'clean'}), not the pinned "
+                               f"{engine.commit}")
         # An install that exited 0 is not yet the package the manifest names: a `package` the checkout does not
         # provide would be stamped as finished and then refused by every check
         if engine.build in PACKAGE_BUILDS:
