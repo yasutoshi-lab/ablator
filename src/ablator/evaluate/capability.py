@@ -2657,7 +2657,9 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
         # whose merged config names none (it ran under the backend's own default, which the record does not name),
         # leave it unestablished. The per-task caps are kept in the decoding, so two records whose tasks ran under
         # different caps are not read as one condition through two missing budgets (PR #628 review rounds 5 to 7).
-        caps = {task: read_cap(config, rule) if config is not None else None for task, config in entries.items()}
+        # read the way the run's own check read them, so a cap named `"123"` and one named `123` are one budget
+        # (issue #817)
+        caps = {task: harness_cap(config, rule) if config is not None else None for task, config in entries.items()}
         one_cap = len({repr(value) for value in caps.values()}) == 1 and None not in caps.values()
         budget = next(iter(caps.values())) if one_cap else None
         reads = {task: greedy_from(config, rule, complete=True) if config is not None else None
@@ -2676,7 +2678,7 @@ def harness_settings(record: dict, tasks: list[str] | None = None) -> dict:
         # that key (ifeval names `max_gen_toks: 1280`) keeps it over a cap named under another (PR #628 review round
         # 22).
         keys = cap_keys(rule)
-        budget = read_cap(gen, rule) if keys and gen.get(keys[0]) is not None else None
+        budget = harness_cap(gen, rule) if keys and gen.get(keys[0]) is not None else None
         greedy = greedy_from(gen, rule)
         task_conditions = {}
     settings = {"model": checkpoint, "model_backend": backend, "model_loading": loading, "seed": seed,
