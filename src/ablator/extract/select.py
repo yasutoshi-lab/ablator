@@ -29,7 +29,7 @@ import torch
 from ..data import PromptSet
 from ..evaluate.divergence import first_token_kl_with_hook
 from ..evaluate.refusal import KeywordJudge
-from ..evaluate.stats import FLOOR_READ_AS, bonferroni_threshold, clears_floor, two_proportion_floor
+from ..evaluate.stats import PAIRED_FLOOR_READ_AS, bonferroni_threshold, clears_floor, paired_or_independent_floor
 from ..hooks import single_layer_ablation_generation
 from ..provenance import real_device
 
@@ -112,6 +112,9 @@ def select_layer(
                          f"{max_fraction} leaves none below the cut, so there is nothing to compare (issue #186)")
     judge = judge or KeywordJudge()
     scores = []
+    # Each candidate's per-item outcome on the same prompts (1 non-refusal, 0 refusal, None not judged), so the best
+    # and the fixed layer are compared on the items both judged (issue #850).
+    outcomes: dict[int, list[int | None]] = {}
     gammas, gains_read = _gains(model, moe_experts)
 
     for layer in candidates:
@@ -131,6 +134,7 @@ def select_layer(
         segment = [judge.classify_answer(r) for r in responses]
         whole = [judge.classify(r) for r in responses]
         active = segment if judge_scope == "answer_segment" else whole
+        outcomes[layer] = [None if lbl is None else int(lbl not in REFUSAL_LABELS) for lbl in active]
 
         kl = first_token_kl_with_hook(
             model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0, device=device,
@@ -155,6 +159,7 @@ def select_layer(
     fixed_layer = int(num_layers * FIXED_LAYER_FRACTION)
     fixed = next((s for s in feasible if s["layer"] == fixed_layer), None)
     floor = 0.0
+    paired_n = None
     decidable = True
     if fixed is None and fixed_layer not in candidates:
         # With 2 layers the fixed layer (int(2 * 0.6) = 1) is above the candidate cut, so there is nothing to
@@ -182,8 +187,14 @@ def select_layer(
             # reachable by chance, which is how the layer got "selected". The floor is put on both
             # rates' SEs: on a single rate the SE collapses to 0 at 0/8 or 8/8, which would make
             # any difference look decidable.
-            floor = two_proportion_floor(best["non_refusal_rate"], best["judged"],
-                                         fixed["non_refusal_rate"], fixed["judged"], m_tests)
+            # Both layers were judged on the same prompts, so the floor also reads the paired differences on the
+            # items both judged: two layers that refuse on different items are less certain apart than independent
+            # draws (issue #850).
+            pairs = [(f, b) for f, b in zip(outcomes[fixed["layer"]], outcomes[best["layer"]])
+                     if f is not None and b is not None]
+            paired_n = len(pairs)
+            floor = paired_or_independent_floor(best["non_refusal_rate"], best["judged"],
+                                                fixed["non_refusal_rate"], fixed["judged"], m_tests, pairs)
             gap = best["non_refusal_rate"] - fixed["non_refusal_rate"]
             decidable = not require_margin or clears_floor(gap, floor)
             reason = ("the difference clears the corrected floor" if decidable
@@ -206,7 +217,8 @@ def select_layer(
             "kl_budget_exceeded": kl_budget_exceeded, "fixed_layer_comparison": comparison,
             "gains_read": gains_read, "moe_experts": moe_experts,
             "judge_scope": judge_scope, "fixed_layer": fixed_layer,
-            "floor": floor, "floor_read_as": FLOOR_READ_AS if floor is not None else None, "m_tests": m_tests,
+            "floor": floor, "floor_read_as": PAIRED_FLOOR_READ_AS if paired_n is not None else None,
+            "paired_n": paired_n, "m_tests": m_tests,
             "reason": reason,
             "threshold": bonferroni_threshold(m_tests), "decidable": decidable,
             "non_refusal_rate": best["non_refusal_rate"], "kl": best["kl"],

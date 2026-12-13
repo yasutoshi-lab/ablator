@@ -39,7 +39,7 @@ import torch
 from ..evaluate.noise import (EQUALITY_TOLERANCE_PP, conditions_mismatch, decision_floor, sample_mismatch,
                               seed_record)
 from ..evaluate.refusal import REFUSAL_LABELS
-from ..evaluate.stats import clears_floor, two_proportion_floor, wilson
+from ..evaluate.stats import clears_floor, paired_floor, two_proportion_floor, wilson
 
 CONTROL_SIDES = ("arm", "random", "wrong_layer", "matched_dense")
 # What each control holds constant against the arm. The matched dense control is read at the same removal budget
@@ -339,11 +339,9 @@ def _floor(p1: float, n1: int, p2: float, n2: int, m_tests: int, alpha: float,
     floors = [binomial]
     if w1 is not None and w2 is not None:
         floors.append((w1[1] - w1[0]) / 2 + (w2[1] - w2[0]) / 2)
-    if pairs and len(pairs) > 1:
-        differences = [b - a for a, b in pairs]
-        mean = sum(differences) / len(differences)
-        variance = sum((d - mean) ** 2 for d in differences) / (len(differences) - 1)
-        floors.append(z * math.sqrt(variance / len(differences)))
+    paired = paired_floor(pairs, m_tests, alpha) if pairs else None
+    if paired is not None:
+        floors.append(paired)
     return max(floors)
 
 
