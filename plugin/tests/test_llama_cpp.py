@@ -608,10 +608,10 @@ def test_a_q8_0_conversion_is_another_file_named_by_its_type(tmp_path):
     with pytest.raises(RuntimeError, match="remove it to convert again"):
         convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
                             echo=lambda s: None, outtype="q8_0")
-    # a type the converter does not write on its own is refused before anything is read
-    with pytest.raises(ValueError, match="outtype 'q4_k_m'"):
+    # a type neither the converter nor llama-quantize makes is refused before anything is read
+    with pytest.raises(ValueError, match="outtype 'q2_k'"):
         convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=convert_run(seen), snapshot=snap,
-                            echo=lambda s: None, outtype="q4_k_m")
+                            echo=lambda s: None, outtype="q2_k")
 
 
 def test_a_local_checkpoint_is_converted_to_q8_0_beside_its_bf16_file(tmp_path):
@@ -643,4 +643,92 @@ def test_the_cli_passes_the_type_and_keeps_bf16_by_default(tmp_path, monkeypatch
     assert cli.main(["convert", "--model", "org/model", "--revision", REVISION, "--outtype", "q8_0"]) == 0
     assert seen["types"] == ["bf16", "q8_0"]
     with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["convert", "--outtype", "q4_k_m"])
+        cli.build_parser().parse_args(["convert", "--outtype", "q2_k"])
+
+
+def quantize_run(seen, fail=False):
+    """A converter that writes its --outfile, and a llama-quantize that writes its output (argv[2])."""
+    def run(cmd):
+        seen.append(cmd)
+        if Path(cmd[0]).name == "llama-quantize":
+            if fail:
+                Path(cmd[2]).write_text("half")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+            Path(cmd[2]).write_text(f"{cmd[3]} of {Path(cmd[1]).read_text()}")
+        else:
+            Path(cmd[cmd.index("--outfile") + 1]).write_text("gguf " + cmd[cmd.index("--outtype") + 1])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+    return run
+
+
+def test_a_q4_k_m_file_is_quantized_from_the_bf16_file_of_the_same_revision(tmp_path):
+    """Issue #826: Q4_K_M is not written by the converter. The BF16 GGUF is converted first and llama-quantize rounds
+    it once to 4 bits; the sidecar names the type and the BF16 file it was made from."""
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    q4 = convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                             echo=lambda s: None, outtype="q4_k_m")
+    bf16 = tmp_path / "gguf" / "org--model" / f"{REVISION}-BF16.gguf"
+    assert q4 == tmp_path / "gguf" / "org--model" / f"{REVISION}-Q4_K_M.gguf"
+    assert seen[0][seen[0].index("--outtype") + 1] == "bf16"
+    assert seen[1] == [str(e.program("llama-quantize")), str(bf16), seen[1][2], "Q4_K_M"]
+    assert q4.read_text() == "Q4_K_M of gguf bf16" and not list(q4.parent.glob("*.partial"))
+    side = convert_mod.verified_source(q4)
+    assert side["outtype"] == "q4_k_m" and side["revision"] == REVISION and side["converter"] == e.describe()
+    assert side["quantized_from"] == {"gguf": bf16.name, "file": convert_mod.fingerprint(bf16)}
+    # read again from its own file, even once the BF16 file it came from is gone
+    bf16.unlink()
+    seen.clear()
+    assert convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                               echo=lambda s: None, outtype="q4_k_m") == q4
+    assert seen == []
+
+
+def test_a_bf16_file_already_there_is_quantized_without_converting_again(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    e = engine(tmp_path)
+    convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                        echo=lambda s: None)
+    seen.clear()
+    convert_mod.convert(e, "org/model", REVISION, tmp_path / "gguf", run=quantize_run(seen), snapshot=snap,
+                        echo=lambda s: None, outtype="q4_k_m")
+    assert [Path(cmd[0]).name for cmd in seen] == ["llama-quantize"]
+
+
+def test_a_failed_quantization_leaves_no_file_under_the_q4_k_m_name(tmp_path):
+    seen = []
+    snap = lambda repo_id, revision: str(tmp_path / "snap")
+    with pytest.raises(RuntimeError, match="llama-quantize exited 1"):
+        convert_mod.convert(engine(tmp_path), "org/model", REVISION, tmp_path / "gguf",
+                            run=quantize_run(seen, fail=True), snapshot=snap, echo=lambda s: None, outtype="q4_k_m")
+    folder = tmp_path / "gguf" / "org--model"
+    assert not (folder / f"{REVISION}-Q4_K_M.gguf").exists() and not list(folder.glob("*.partial"))
+    assert not convert_mod.sidecar(folder / f"{REVISION}-Q4_K_M.gguf").exists()
+
+
+def test_a_local_checkpoint_is_quantized_to_q4_k_m_from_its_own_bf16_file(tmp_path):
+    art = tmp_path / "artifacts"
+    art.mkdir()
+    (art / "config.json").write_text("{}")
+    (art / "model.safetensors").write_text("weights")
+    seen = []
+    q4 = convert_mod.convert_local(engine(tmp_path), art, tmp_path / "gguf", run=quantize_run(seen),
+                                   echo=lambda s: None, outtype="q4_k_m")
+    bf16 = q4.with_name(q4.name.replace("-Q4_K_M.gguf", "-BF16.gguf"))
+    assert q4.name.endswith("-Q4_K_M.gguf") and bf16.exists()
+    assert q4.read_text() == "Q4_K_M of gguf bf16"
+    assert convert_mod.read_source(q4)["quantized_from"]["gguf"] == bf16.name
+    assert convert_mod.read_source(q4)["revision"] == convert_mod.read_source(bf16)["revision"]
+
+
+def test_the_cli_takes_q4_k_m(tmp_path, monkeypatch):
+    from ablator_plugin.llama_cpp import cli
+
+    seen = []
+    monkeypatch.setattr(cli, "locate", lambda vendor: engine(tmp_path))
+    monkeypatch.setattr(cli.convert_mod, "convert",
+                        lambda e, repo, revision, out_dir, *, outtype: seen.append(outtype) or tmp_path / "x.gguf")
+    assert cli.main(["convert", "--model", "org/model", "--revision", REVISION, "--outtype", "q4_k_m"]) == 0
+    assert seen == ["q4_k_m"]
