@@ -341,10 +341,11 @@ def test_the_paired_delta_is_read_on_the_items_both_sides_could_judge(tmp_path):
     edited = tmp_path / "edited"
     base_report = {"schema_version": 2, "metrics": [{"name": "acc", "num": 3, "score": 0.666666}]}
     edited_report = {"schema_version": 2, "metrics": [{"name": "acc", "num": 2, "score": 0.5}]}
+    # each side's config snapshot, as evalscope writes it: a side with none is not read as all of it (issue #838)
     _run_record(base, [_row(0, "success", 1.0), _row(1, "success", 0.0), _row(2, "success", 1.0)],
-                report=base_report)
+                report=base_report, snapshot={"seed": 0})
     _run_record(edited, [_row(0, "success", 0.0), _row(1, "success", 0.0), _row(2, "transport_error", None)],
-                report=edited_report)
+                report=edited_report, snapshot={"seed": 0})
 
     out = capability.compare({"tasks": [BENCHMARK], "scores": {BENCHMARK: base_report}},
                   {"tasks": [BENCHMARK], "scores": {BENCHMARK: edited_report}},
