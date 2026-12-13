@@ -21,10 +21,15 @@ from . import __version__
 
 # The CUDA build torch runs on and the vLLM version decide the kernels a judge or a generation reads through, so a
 # difference there is two readings (issue #291).
-CHANGES_THE_READING = ("torch", "torch_cuda", "cuda_available", "gpu", "gpu_count", "transformers", "vllm")
+# A package installed from a checkout (issue #817) is named by the commit too: two checkouts of one version are
+# two codes.
+CHANGES_THE_READING = ("torch", "torch_cuda", "cuda_available", "gpu", "gpu_count", "transformers", "vllm",
+                       "transformers_source", "vllm_source")
 # The commit, the OS, the CPU and the driver name the machine a card reports, and a difference there does not by
 # itself make two readings different (issue #547).
-NAMES_ONLY = ("python", "ablator", "lm_eval", "ablator_commit", "os", "cpu", "gpu_driver")
+NAMES_ONLY = ("python", "ablator", "lm_eval", "lm_eval_source", "ablator_commit", "os", "cpu", "gpu_driver")
+# The packages `ablator vendor` installs from a pinned checkout, by the name the record gives them
+SOURCED = {"transformers": "transformers", "lm_eval": "lm_eval", "vllm": "vllm"}
 SEVERITIES = ("changes_the_reading", "names_only", "same", "not_judged")
 
 
@@ -66,6 +71,8 @@ def collect() -> dict[str, Any]:
         info["vllm"] = str(metadata.version("vllm"))
     except metadata.PackageNotFoundError:
         info["vllm"] = "not-installed"
+    for key, distribution in SOURCED.items():
+        info[f"{key}_source"] = package_source(distribution)
     info["ablator_commit"] = ablator_commit()
     info["os"] = os_name()
     info["cpu"] = cpu_name()
@@ -85,6 +92,48 @@ def _run(command: list[str]) -> str | None:
         return None
     line = proc.stdout.strip().splitlines()[0].strip() if proc.returncode == 0 and proc.stdout.strip() else ""
     return line or None
+
+
+def package_source(distribution: str) -> str:
+    """Where an installed package came from (issue #817).
+
+    ``git <commit>`` for one installed from a checkout, with ``+dirty`` when the tracked files were changed after
+    it; ``index`` for a wheel or sdist from a package index, which the version names; ``not-installed``. An
+    editable install of a directory git cannot read is named as such: no commit names its code.
+    """
+    import json
+    from importlib import metadata
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
+
+    try:
+        text = metadata.distribution(distribution).read_text("direct_url.json")
+    except metadata.PackageNotFoundError:
+        return "not-installed"
+    if not text:
+        return "index"
+    try:
+        url = json.loads(text)
+    except ValueError:
+        return "unknown"
+    if not isinstance(url, dict):
+        return "unknown"
+    vcs = url.get("vcs_info") or {}
+    if vcs.get("commit_id"):
+        return f"git {vcs['commit_id']}"
+    parsed = urlparse(str(url.get("url") or ""))
+    if parsed.scheme != "file":
+        return "unknown"
+    where = url2pathname(parsed.path)
+    head = _run(["git", "-C", where, "rev-parse", "HEAD"])
+    if not head:
+        return "a local directory, not a git checkout"
+    try:
+        status = subprocess.run(["git", "-C", where, "status", "--porcelain", "--untracked-files=no"],
+                                capture_output=True, text=True, check=False, timeout=30)
+    except Exception:  # noqa: BLE001
+        return f"git {head}"
+    return f"git {head}+dirty" if status.returncode == 0 and status.stdout.strip() else f"git {head}"
 
 
 def ablator_commit() -> str:

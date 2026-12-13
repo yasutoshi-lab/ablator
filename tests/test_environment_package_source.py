@@ -1,0 +1,70 @@
+"""The record names where a package came from, not only its version (issue #817)."""
+from __future__ import annotations
+
+import json
+import subprocess
+from importlib import metadata
+
+import pytest
+
+from ablator import environment
+
+
+def _installed(monkeypatch, direct_url):
+    class Dist:
+        def read_text(self, name):
+            assert name == "direct_url.json"
+            return None if direct_url is None else json.dumps(direct_url)
+
+    monkeypatch.setattr(metadata, "distribution", lambda name: Dist())
+
+
+def _checkout(tmp_path):
+    src = tmp_path / "pkg-src"
+    src.mkdir()
+    (src / "a.py").write_text("x = 1\n")
+    for argv in (["init", "-q"], ["add", "a.py"],
+                 ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "a"]):
+        subprocess.run(["git", "-C", str(src), *argv], check=True)
+    head = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"], capture_output=True, text=True,
+                          check=True).stdout.strip()
+    return src, head
+
+
+def test_an_editable_install_of_a_checkout_is_named_by_its_commit(monkeypatch, tmp_path):
+    src, head = _checkout(tmp_path)
+    _installed(monkeypatch, {"url": src.as_uri(), "dir_info": {"editable": True}})
+    assert environment.package_source("pkg") == f"git {head}"
+    (src / "a.py").write_text("x = 2\n")
+    assert environment.package_source("pkg") == f"git {head}+dirty"
+
+
+@pytest.mark.parametrize(("direct_url", "named"), [
+    (None, "index"),
+    ({"url": "https://github.com/o/r", "vcs_info": {"vcs": "git", "commit_id": "c" * 40}}, "git " + "c" * 40),
+    ({"url": "https://example.invalid/p.whl", "archive_info": {}}, "unknown"),
+])
+def test_an_install_not_from_a_local_checkout_is_named_by_what_it_records(monkeypatch, direct_url, named):
+    _installed(monkeypatch, direct_url)
+    assert environment.package_source("pkg") == named
+
+
+def test_a_local_directory_that_is_not_a_checkout_names_no_commit(monkeypatch, tmp_path):
+    _installed(monkeypatch, {"url": tmp_path.as_uri(), "dir_info": {"editable": True}})
+    monkeypatch.setattr(environment, "_run", lambda argv: None)
+    assert environment.package_source("pkg") == "a local directory, not a git checkout"
+
+
+def test_a_package_not_installed_is_named_so(monkeypatch):
+    def missing(name):
+        raise metadata.PackageNotFoundError(name)
+    monkeypatch.setattr(metadata, "distribution", missing)
+    assert environment.package_source("pkg") == "not-installed"
+
+
+def test_two_checkouts_of_one_version_are_two_readings():
+    original = {"transformers": "5.24.1", "transformers_source": "git " + "a" * 40}
+    reproduced = {"transformers": "5.24.1", "transformers_source": "git " + "b" * 40}
+    assert environment.diff(original, reproduced)["changes_the_reading"] == ["transformers_source"]
+    assert environment.diff({**original, "lm_eval_source": "index"},
+                            {**original, "lm_eval_source": "git " + "c" * 40})["severity"] == "names_only"
