@@ -842,3 +842,19 @@ def test_the_record_and_the_server_name_the_gguf_by_one_absolute_path(tmp_path, 
                        ram_budget=40 * fit_mod.GIB, threads=4, run=fit_run("-c 8 -ngl 99\n"))
     assert p.argv[p.argv.index("-m") + 1] == str(tmp_path / relative)
     assert p.record(engine(tmp_path), Path(relative))["gguf"] == str(tmp_path / relative)
+
+
+def test_a_symlinked_gguf_keeps_its_name_and_its_sidecar(tmp_path, monkeypatch):
+    """Review round 1: the symlink is named absolute but not followed, so its stem stays the default alias and its
+    sidecar is read beside it."""
+    from types import SimpleNamespace
+
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "store").mkdir()
+    target = tmp_path / "store" / "abc123.gguf"
+    target.write_bytes(b"gguf")
+    (tmp_path / "friendly.gguf").symlink_to(target)
+    named = cli_mod._gguf(SimpleNamespace(gguf="friendly.gguf"), engine(tmp_path))
+    assert named == tmp_path / "friendly.gguf" and named.stem == "friendly"

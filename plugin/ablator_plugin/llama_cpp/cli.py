@@ -32,8 +32,9 @@ def _ram_budget(args) -> int:
 
 def _gguf(args, engine) -> Path:
     """The GGUF to read, as an absolute path: the record names it, and a relative path says nothing of the directory it
-    was read from (issue #860)."""
-    return _weights(args, engine).resolve()
+    was read from (issue #860). A symlink is kept as named, not followed: its name is the default alias, and its sidecar
+    is the one beside it (review round 1)."""
+    return serve_mod.absolute(_weights(args, engine))
 
 
 def _weights(args, engine) -> Path:
