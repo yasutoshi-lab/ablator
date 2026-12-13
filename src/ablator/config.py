@@ -289,6 +289,34 @@ def greedy_from(gen: dict, backend: str | None = None, complete: bool = False) -
     return temperature in (0, 0.0)
 
 
+def _lm_eval_plugin():
+    """The plugin that reads lm-eval through its own code (issue #817), or None when it is not installed."""
+    try:
+        from ablator_plugin import lm_eval as plugin
+    except ImportError:
+        return None
+    return plugin if plugin.available() else None
+
+
+def harness_gen_kwargs(tokens: list[str]) -> dict[str, Any]:
+    """The config `lm_eval --gen_kwargs <tokens>` runs under.
+
+    The harness's own command line reads it when the plugin can ask the lm-eval this venv holds; with no lm-eval to
+    ask, ablator's reading (`parse_gen_kwargs`) answers, which follows the pinned lm-eval's rules (issue #817).
+    """
+    plugin = _lm_eval_plugin()
+    parsed = plugin.cli_gen_kwargs(list(tokens)) if plugin is not None else None
+    return parsed if parsed is not None else parse_gen_kwargs(" ".join(str(t) for t in tokens))
+
+
+def harness_cap(gen: dict, backend: str | None) -> Any:
+    """The cap the backend runs a config under: the harness's own reading for the backends that read it through
+    `normalize_gen_kwargs` when the plugin can ask it, else `read_cap` (issue #817)."""
+    plugin = _lm_eval_plugin()
+    value = plugin.cap(gen, backend) if plugin is not None else None
+    return value if value is not None else read_cap(gen, backend)
+
+
 def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     """The `--gen_kwargs` tokens with the cap renamed to `max_gen_toks`, the key the task's own cap is named under.
 

@@ -27,6 +27,8 @@ from ..config import (
     cap_keys,
     consumed_cap_keys,
     greedy_from,
+    harness_cap,
+    harness_gen_kwargs,
     hand_cap_to_backend,
     parse_gen_kwargs,
     read_cap,
@@ -193,7 +195,8 @@ def run_lm_eval(
             start = extra.index("--gen_kwargs") + 1
             end = next((i for i in range(start, len(extra)) if extra[i].startswith("--")), len(extra))
             extra[start:end] = hand_cap_to_backend(extra[start:end], model_backend or "hf")
-            requested_cap = read_cap(parse_gen_kwargs(" ".join(extra[start:end])), model_backend or "hf")
+            # read as the harness reads it, through its own code when the plugin can ask it (issue #817)
+            requested_cap = harness_cap(harness_gen_kwargs(extra[start:end]), model_backend or "hf")
         cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
