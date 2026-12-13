@@ -824,3 +824,20 @@ def test_a_modified_tracked_file_is_named_on_the_first_status_line(tmp_path):
     vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
     (vdir / "eng" / "a.txt").write_text("edited\n")
     assert vendor._source_state(SimpleNamespace(git=str(src)), vdir / "eng", subprocess.run) == (first, ["a.txt"])
+
+
+def test_a_build_directory_is_left_out_only_for_the_engine_that_writes_one(tmp_path):
+    """Review round 1: llama.cpp's setup writes build/, so its files are not a change there; another engine's setup
+    writes none, so an untracked build/ module is read as a change to it."""
+    from types import SimpleNamespace
+
+    src, first, _ = source_repo(tmp_path)
+    vdir = tmp_path / "vendor"
+    write_manifest(vdir, {"eng": {"git": str(src), "commit": first}})
+    vendor.setup(vdir, run=Recorder(), archs=None, echo=lambda s: None)
+    (vdir / "eng" / "build").mkdir()
+    (vdir / "eng" / "build" / "mod.py").write_text("")
+    assert vendor._source_state(SimpleNamespace(git=str(src), build="llama_cpp"), vdir / "eng", subprocess.run) \
+        == (first, [])
+    assert vendor._source_state(SimpleNamespace(git=str(src), build="python"), vdir / "eng", subprocess.run) \
+        == (first, ["build/mod.py"])

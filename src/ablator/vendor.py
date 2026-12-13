@@ -429,14 +429,16 @@ def _named(changed: list[str], most: int = 5) -> str:
     return shown + (f" and {len(changed) - most} more" if len(changed) > most else "")
 
 
-# What `setup` writes into a checkout itself: the stamp, the llama.cpp build and its converter's venv, a package
-# engine's venv, and vLLM's compiled extension. Not every upstream ignores these, and none is a change to the pinned
-# source (issue #864).
-OWN_OUTPUTS = (STAMP_NAME, "build/*", ".venv-convert/*", ".venv/*", "vllm/_C*.so")
+# What `setup` writes into a checkout itself, by the build that writes it: the stamp on every checkout, the llama.cpp
+# build and its converter's venv, and vLLM's compiled extension. Not every upstream ignores these, and none is a change
+# to the pinned source; a path another engine's setup does not write is read as a change there (issue #864, review
+# round 1).
+OWN_OUTPUTS = {None: (STAMP_NAME,), "llama_cpp": ("build/*", ".venv-convert/*"), "vllm": ("vllm/_C*.so",)}
 
 
-def _own_output(path: str) -> bool:
-    return any(fnmatch.fnmatchcase(path, pattern) for pattern in OWN_OUTPUTS)
+def _own_output(engine: Engine, path: str) -> bool:
+    patterns = (*OWN_OUTPUTS[None], *OWN_OUTPUTS.get(getattr(engine, "build", None), ()))
+    return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
 
 
 def _source_state(engine: Engine, dest: Path, run: Callable) -> tuple[str | None, list[str]]:
@@ -456,7 +458,7 @@ def _source_state(engine: Engine, dest: Path, run: Callable) -> tuple[str | None
     # Read past the status code by splitting once: `_git` strips the output, so the first line can lose the space a
     # status code begins with. An untracked file `setup` itself writes into the checkout is not a change to it.
     entries = [line.split(maxsplit=1) for line in lines if len(line.split(maxsplit=1)) == 2]
-    changed = [path for code, path in entries if not (code == "??" and _own_output(path))]
+    changed = [path for code, path in entries if not (code == "??" and _own_output(engine, path))]
     return head, changed
 
 
