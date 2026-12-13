@@ -23,3 +23,11 @@ def test_the_argument_list_masks_the_address_as_the_endpoint_is():
 def test_a_public_name_or_a_following_flag_is_kept(value):
     out, count = redact_data({"args": value})
     assert out["args"] == value and count == 0
+
+
+def test_the_flag_string_keeps_a_following_flag_and_reads_past_a_delimiter():
+    """Review round 1."""
+    assert redact_data({"a": "--host --port 8080"})[0]["a"] == "--host --port 8080"
+    out, count = redact_data({"a": "serve --host 10.1.2.3; echo done", "b": "--host=10.1.2.3&&run"})
+    assert "10.1.2.3" not in str(out) and count == 2
+    assert out["a"] == f"serve --host {HOST_MARK}; echo done"

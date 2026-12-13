@@ -107,8 +107,10 @@ HOST_FIELD = re.compile(r"""((?<![\w-])["']?(?:host|hostname|host_name)["']?\s*[
 # A server flag that names the address it listens on, written as `--host 10.1.2.3` or `--host=10.1.2.3` in a flag
 # string. Its value is read by the rule a URL's host is read by, so a public name stays and a machine is masked
 # (issue #856).
-HOST_FLAG = re.compile(r"""((?<![\w-])--(?:host|hostname|host-name|host_name)(?:=|\s+)["']?)([^"'\s,}\]]+)""",
-                       re.IGNORECASE)
+# A value is not a following flag, and stops at a shell delimiter so `--host 10.1.2.3;` is read as the address
+# (review round 1).
+HOST_FLAG = re.compile(r"""((?<![\w-])--(?:host|hostname|host-name|host_name)(?:=|\s+)["']?)(?!-)"""
+                       r"""([^"'\s,}\];&|()<>`]+)""", re.IGNORECASE)
 HOST_FLAG_NAME = re.compile(r"^--(?:host|hostname|host-name|host_name)$", re.IGNORECASE)
 HUB_ID = re.compile(r"^[A-Za-z0-9][\w.-]*/[\w.-]+$")
 
