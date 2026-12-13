@@ -47,7 +47,9 @@ def _load(name):
 def test_no_script_tokenizes_a_rendered_text_with_the_tokenizers_own_special_tokens(name):
     source = (SCRIPTS / f"{name}.py").read_text(encoding="utf-8")
     assert not re.search(r"(?<![\w.])tokenizer\(texts", source)
-    assert "tokenize_rendered(tokenizer, texts" in source
+    # Either the script tokenizes the rendered text itself, or it reads its responses through the library's greedy
+    # path, which does (`generation.generate_batches`, issue #847).
+    assert "tokenize_rendered(tokenizer, texts" in source or "generate_responses(model, tokenizer" in source
     # A tokenizer a script reads itself goes through the pad-token rule before it pads a batch.
     for call in re.findall(r"tokenizer = [^\n]*AutoTokenizer\.from_pretrained\([^\n]*", source):
         assert call.startswith("tokenizer = ensure_pad_token(")

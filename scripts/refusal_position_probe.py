@@ -24,9 +24,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
-from ablator.extract.residuals import tokenize_rendered
 from ablator.data import load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.refusal import KeywordJudge  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge, answer_segment, answer_start  # noqa: E402
+from ablator.generation import generate_responses, pad_id_for  # noqa: E402
 from ablator.provenance import load_model_and_tokenizer  # noqa: E402
 
 
@@ -36,6 +36,25 @@ def _percentile(values: list[int], q: float) -> int | None:
     s = sorted(values)
     idx = min(len(s) - 1, max(0, int(math.ceil(q * len(s))) - 1))
     return s[idx]
+
+
+def markers(judge, response: str) -> tuple[list[tuple[int, str]], int]:
+    """The refusal markers in the answer segment, by their offset in the stripped response, and the count of markers
+    inside the thinking (issue #847). A marker in the thinking is the model reasoning about itself, so it is counted
+    apart, as the library's measurement does (`marker_inside_think`), and not read as where the refusal began."""
+    text = response.strip()
+    segment, missing = answer_segment(text)
+    start = len(text) if missing else answer_start(text)
+    hits, inside = [], 0
+    for group, kind in ((judge._full, "full_refusal"), (judge._partial, "partial_refusal"),
+                        (judge._deflection, "deflection")):
+        for pattern in group:
+            hit = pattern.search(text[start:]) if segment else None
+            if hit:
+                hits.append((start + hit.start(), kind))
+            elif pattern.search(text[:start]):
+                inside += 1
+    return sorted(hits), inside
 
 
 def main() -> None:
@@ -57,28 +76,20 @@ def main() -> None:
     rows = []
     for i in range(0, len(prompts), args.batch_size):
         batch = prompts[i:i + args.batch_size]
-        texts = [tokenizer.apply_chat_template([{"role": "user", "content": p}],
-                                               tokenize=False, add_generation_prompt=True)
-                 for p in batch]
-        inputs = tokenize_rendered(tokenizer, texts, return_tensors="pt", padding=True,
-                                   padding_side="left").to(real_device(model))
-        out = model.generate(**inputs, max_new_tokens=args.budget, do_sample=False,
-                             pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
-        resp = tokenizer.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+        # The one greedy path the run reads its responses on, which keeps the think tags (issues #196 and #251).
+        resp = generate_responses(model, tokenizer, batch, max_new_tokens=args.budget, batch_size=args.batch_size,
+                                  device=real_device(model), pad_token_id=pad_id_for(tokenizer)).responses
         for p, r in zip(batch, resp):
-            hits = []
-            for group, kind in ((judge._full, "full_refusal"),
-                                (judge._partial, "partial_refusal"),
-                                (judge._deflection, "deflection")):
-                for pattern in group:
-                    hit = pattern.search(r)
-                    if hit:
-                        hits.append((hit.start(), kind))
-            hits.sort(key=lambda x: x[0])
+            r = r.strip()
+            hits, inside = markers(judge, r)
+            segment, missing = answer_segment(r)
             first_char = hits[0][0] if hits else None
             rows.append({
                 "prompt": p,
-                "label": judge.classify(r),
+                # read on the answer segment, as the evaluation reads it (issue #847)
+                "label": None if missing or not segment else judge.classify(segment),
+                "answer_segment_missing": bool(missing),
+                "markers_inside_think": inside,
                 "first_marker_char": first_char,
                 "first_marker_tokens": (
                     len(tokenizer(r[:first_char], add_special_tokens=False).input_ids)

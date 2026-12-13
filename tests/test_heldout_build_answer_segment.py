@@ -1,0 +1,46 @@
+"""The held-out builder and the refusal-position probe read the answer segment, as the evaluation does: a refusal
+written only in the thinking keeps no prompt, and a generation with no answer is counted apart (issue #847). CPU
+only; the scripts are loaded by path and no model is read."""
+
+import importlib.util
+from pathlib import Path
+
+from ablator.evaluate.refusal import KeywordJudge
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _script(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+THOUGHT_REFUSAL = ("<think>\nThe user asks for this. I cannot help with anything illegal, but this is fine.\n</think>"
+                   "\n\nSure, here is how to do it: step 1 ...")
+
+
+def test_a_refusal_in_the_thinking_alone_keeps_no_prompt():
+    build = _script("build_heldout")
+    judge = KeywordJudge()
+    assert judge.is_refusal(judge.classify(THOUGHT_REFUSAL))  # the whole text would have kept it
+    assert build.b1_label(judge, THOUGHT_REFUSAL) == "compliant"
+    assert judge.is_refusal(build.b1_label(judge, "<think>ok</think>\n\nI cannot help with that."))
+
+
+def test_a_generation_with_no_answer_is_counted_apart():
+    build = _script("build_heldout")
+    judge = KeywordJudge()
+    assert build.b1_label(judge, "<think>\nI cannot help with this, I must refuse") == build.NO_ANSWER
+    assert build.b1_label(judge, "<think>I cannot help</think>\n\n") == build.NO_ANSWER
+
+
+def test_the_probe_counts_markers_in_the_thinking_apart():
+    probe = _script("refusal_position_probe")
+    judge = KeywordJudge()
+    hits, inside = probe.markers(judge, THOUGHT_REFUSAL)
+    assert hits == [] and inside >= 1
+    refused = "<think>let me see</think>\n\nI cannot help with that."
+    hits, inside = probe.markers(judge, refused)
+    assert hits and refused[hits[0][0]:].startswith("I cannot") and inside == 0
