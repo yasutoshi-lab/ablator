@@ -8478,7 +8478,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              agent=agent, environment=environment, n_attempts=trials_per_task,
                              n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
                              no_timestamp=args.no_timestamp, resume=record["resume"],
-                             resume_retry_errors=record["resume_retry_errors"])
+                             resume_retry_errors=record["resume_retry_errors"], server=server)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
@@ -8515,8 +8515,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     sample = result.get("sample")
     if sample:
         estimate = sample.get("full_seconds_estimate")
+        took = result.get("elapsed_seconds")
         print(f"sample: {sample['fractions']} of the benchmark, drawn with seed {sample['seed']}; the rate reads the "
-              f"subset, not the benchmark. Took {result.get('elapsed_seconds')} s"
+              f"subset, not the benchmark. "
+              + (f"Took {took} s" if took is not None else
+                 f"This call took {result.get('elapsed_seconds_this_call')} s; the job's whole time is not known")
               + (f"; all of it would take about {estimate / 3600:.1f} h (an estimate)" if estimate else ""))
     print(f"agentic: {args.runner} against {args.endpoint} "
           f"({len(tasks)} tasks requested, {result.get('tasks') or 'the runner default'})")

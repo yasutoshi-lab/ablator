@@ -247,8 +247,8 @@ def test_a_call_killed_before_it_wrote_its_end_is_named(tmp_path, monkeypatch):
     assert read["elapsed_seconds_total"] is None and read["elapsed_seconds_before_resume"] is None
     assert read["elapsed_seconds_after_resume"] is not None
     assert read["elapsed_known_for_every_call"] is False and read["elapsed_not_recorded_for"]
-    # the record still names a time, this call's, rather than none
-    assert record["elapsed_seconds"] == record["elapsed_seconds_this_call"]
+    # the job's time is not given as this call's; this call's is named apart (review round 1)
+    assert record["elapsed_seconds"] is None and record["elapsed_seconds_this_call"] is not None
 
 
 def test_only_harbor_resumes(tmp_path):
@@ -347,3 +347,41 @@ def test_a_trial_left_with_no_result_is_named_as_unfinished(tmp_path, monkeypatc
     code, _, run_dir = _call(tmp_path, monkeypatch, resume, extra=["--resume"])
     assert code == 0
     assert _record(run_dir)["sessions"]["sessions"][1]["unfinished_trials"] == ["task-c__0"]
+
+
+def test_a_call_that_names_another_server_is_refused(tmp_path, monkeypatch):
+    """Review round 1: the job's config does not name the server's flags, so they are compared with the earlier call's."""
+    _call(tmp_path, monkeypatch, Harbor(stop=True), extra=["--server-args=--max-model-len 32768"])
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume", "--server-args=--max-model-len 8192"])
+    assert code == 1 and "answers of two servers" in event["details"]["error"]
+    assert harbor.calls == []
+    code, _, _ = _call(tmp_path, monkeypatch, Harbor(), extra=["--resume", "--server-args=--max-model-len 32768"])
+    assert code == 0
+
+
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+def test_a_call_stopped_by_a_signal_hands_harbor_the_same_stop(tmp_path, signame):
+    """Review round 1: a SIGTERM or SIGHUP to this call no longer reaches harbor in its own session, so it is handed on."""
+    import os
+    import signal
+    import sys
+    import threading
+    import time
+
+    out = tmp_path / "child"
+
+    def fire():
+        deadline = time.monotonic() + 10
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        os.kill(os.getpid(), getattr(signal, signame))
+
+    before = signal.getsignal(getattr(signal, signame))
+    threading.Thread(target=fire, daemon=True).start()
+    with pytest.raises(KeyboardInterrupt):
+        capability.run_letting_harbor_stop([sys.executable, "-c", CHILD, str(out), "closes"], grace=20)
+    assert out.read_text(encoding="utf-8") == "closed on SIGTERM"
+    # the handler is put back once harbor has ended
+    assert signal.getsignal(getattr(signal, signame)) is before

@@ -730,7 +730,7 @@ def _now() -> str:
 
 def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = None,
                          retry_errors: list[str] | None = None, retried_trials: list[str] | None = None,
-                         unfinished_trials: list[str] | None = None) -> str:
+                         unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None) -> str:
     """Write down that a call began (`run`) or resumed (`resume`) a job, before harbor is launched, and return the
     entry's id (issue #905).
 
@@ -738,7 +738,7 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
     one that appears as its own when it ends.
     """
     entry = {"id": os.urandom(6).hex(), "kind": kind, "job_name": job_name, "started_at": _now(),
-             "finished_at": None, "elapsed_seconds": None, "exit": None}
+             "finished_at": None, "elapsed_seconds": None, "exit": None, "server": server}
     if kind == "run":
         entry["jobs_before"] = _harbor_jobs(out_dir)
     else:
@@ -792,7 +792,13 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
         return round(sum(times), 1) if times and all(isinstance(t, (int, float)) for t in times) else None
 
     unknown = [entry.get("started_at") for entry in mine if not isinstance(entry.get("elapsed_seconds"), (int, float))]
+    servers = []
+    for entry in mine:
+        if entry.get("server") is not None and entry["server"] not in servers:
+            servers.append(entry["server"])
     return {"job_name": job_name, "resumed": sum(1 for entry in mine if entry.get("kind") == "resume"),
+            # the server each call named, once each: a resume is refused when it names another (review round 1)
+            "servers": servers,
             "sessions": shown,
             "elapsed_seconds_total": total(mine),
             "elapsed_seconds_before_resume": total(mine[:first_resume]),
@@ -801,6 +807,12 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
             **({"elapsed_not_recorded_for": unknown,
                 "elapsed_read_as": ("a call that began at the times named ended without writing how long it ran, so "
                                     "the totals that hold it are not given")} if unknown else {})}
+
+
+def server_identity(server: dict[str, Any] | None) -> Any:
+    """The part of a server's record that decides what answered: the model, its flags and the engine's own record.
+    Where that record was read from is a path on this machine, not a property of the server (review round 1)."""
+    return {key: value for key, value in (server or {}).items() if key != "engine_read_from"}
 
 
 def harbor_unfinished_trials(job: Path) -> list[str]:
@@ -833,25 +845,42 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
     SIGTERM (`_handle_sigterm` in `harbor/cli/jobs.py` and the trial's own handler in `harbor/trial/trial.py`), so
     harbor runs in a process group of its own, where the terminal's Ctrl-C does not reach it, and is handed exactly
     that one signal. A second Ctrl-C, or ``grace`` seconds, kills it.
+
+    A SIGTERM or SIGHUP that stops this call (a scheduler stopping the process group, the ssh session closing) would no
+    longer reach harbor in its own session, and harbor would go on running the job after the call reads as stopped
+    (review round 1). While harbor runs, both are read as a Ctrl-C, so harbor is handed the same one signal and waited
+    for.
     """
     import signal
+    import threading
 
-    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                            start_new_session=True)
+    def interrupted(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.signal(signum, interrupted)
     try:
-        stdout, stderr = proc.communicate()
-    except KeyboardInterrupt:
-        proc.send_signal(signal.SIGTERM)
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, start_new_session=True)
         try:
-            proc.communicate(timeout=grace)
-        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            stdout, stderr = proc.communicate()
+        except KeyboardInterrupt:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.communicate(timeout=grace)
+            except (KeyboardInterrupt, subprocess.TimeoutExpired):
+                proc.kill()
+                proc.wait()
+            raise
+        except BaseException:
             proc.kill()
             proc.wait()
-        raise
-    except BaseException:
-        proc.kill()
-        proc.wait()
-        raise
+            raise
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
@@ -879,6 +908,7 @@ def run_agentic(
     sample_fractions: dict[str, float] | None = None,
     resume: bool = False,
     resume_retry_errors: list[str] | None = None,
+    server: dict[str, Any] | None = None,
     run: Callable | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
@@ -1075,6 +1105,15 @@ def run_agentic(
                 raise RuntimeError(f"the job in {job} ran under other conditions than this call names, so resuming it "
                                    "would put the trials of two conditions in one result: " + "; ".join(mismatches)
                                    + " (issue #905)")
+            # The server the trials were answered by is not in the job's config: a server restarted with other weights
+            # or flags under the same name and endpoint would answer the rest of the job, so it is compared with the
+            # one each earlier call of the job named (review round 1).
+            named_before = harbor_sessions(out_dir, job.name)["servers"]
+            other = [named for named in named_before if server_identity(named) != server_identity(server)]
+            if other:
+                raise RuntimeError(f"the job in {job} was answered by the server {other[0]!r}, and this call names "
+                                   f"{server!r}; resuming it would put the answers of two servers in one result "
+                                   "(issue #905)")
             retry_errors = list(resume_retry_errors or HARBOR_RESUME_RETRY_ERRORS)
             cmd = ["harbor", "jobs", "resume", "-p", str(job)]
             for error in retry_errors:
@@ -1109,9 +1148,10 @@ def run_agentic(
     session = None
     if runner == "harbor":
         session = (harbor_session_start(out_dir, kind="resume", job_name=job.name, retry_errors=retry_errors,
+                                        server=server,
                                         retried_trials=harbor_trials_to_retry(job, retry_errors),
                                         unfinished_trials=harbor_unfinished_trials(job))
-                   if resume else harbor_session_start(out_dir, kind="run"))
+                   if resume else harbor_session_start(out_dir, kind="run", server=server))
     started = time.monotonic()
     proc = None
     try:
@@ -1142,7 +1182,9 @@ def run_agentic(
     else:
         elapsed_read = elapsed
     result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or [],
-                              "elapsed_seconds": round(elapsed_read if elapsed_read is not None else elapsed, 1)}
+                              # A job whose earlier call did not record its time took an unknown time; this call's
+                              # own is named apart rather than as the job's (review round 1).
+                              "elapsed_seconds": round(elapsed_read, 1) if elapsed_read is not None else None}
     if sessions is not None:
         result["elapsed_seconds_this_call"] = round(elapsed, 1)
         result["resumed"] = bool(resume)
