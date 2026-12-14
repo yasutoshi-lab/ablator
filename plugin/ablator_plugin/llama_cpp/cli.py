@@ -5,6 +5,7 @@
     ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <commit> --outtype q4_k_m # from the BF16 GGUF
     ablator-llama-cpp fit --gguf <file> --ctx 32768 --slots 8
     ablator-llama-cpp serve --model Qwen/Qwen3.6-35B-A3B --revision <commit> --ctx 32768 --slots 8 --background
+    ablator-llama-cpp serve --gguf <file> --ctx 98304 --presence-penalty 1.5 --min-p 0 --predict 32768  # sampling defaults
 
 The server's record (engine, commit, GGUF, arguments) is printed as one ``server: {...}`` line; its
 ``server_args`` is what ``ablator agentic --server-args`` takes.
@@ -93,7 +94,51 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
     p.add_argument("--record-file", default=None,
                    help="write the server's record here once it answers, for `ablator agentic --server-record`")
+    # Sampling defaults (issue #909): a client that sends no sampling parameters is answered with these. Each one
+    # named is handed to the server by its own flag and kept in the record's server_args; one not named is left to
+    # the server, which reads some from the GGUF.
+    group = p.add_argument_group("sampling defaults (the server's own when not named)")
+    group.add_argument("--temp", type=non_negative, default=None, help="temperature")
+    group.add_argument("--top-k", type=non_negative_int, default=None, help="top-k (0 turns it off)")
+    group.add_argument("--top-p", type=unit_interval, default=None, help="top-p, from 0 to 1 (1 turns it off)")
+    group.add_argument("--min-p", type=unit_interval, default=None, help="min-p, from 0 to 1 (0 turns it off)")
+    group.add_argument("--presence-penalty", type=float, default=None, help="presence penalty (0 turns it off)")
+    group.add_argument("--repeat-penalty", type=non_negative, default=None, help="repeat penalty (1 turns it off)")
+    group.add_argument("--predict", type=predict, default=None,
+                       help="the most tokens one answer may take (-1 for no limit)")
     return ap
+
+
+def non_negative(text: str) -> float:
+    value = float(text)
+    if not value >= 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def unit_interval(text: str) -> float:
+    value = float(text)
+    if not 0 <= value <= 1:
+        raise argparse.ArgumentTypeError("must be from 0 to 1")
+    return value
+
+
+def predict(text: str) -> int:
+    value = int(text)
+    if value < 1 and value != -1:
+        raise argparse.ArgumentTypeError("must be at least 1, or -1 for no limit")
+    return value
+
+
+def _sampling(args) -> dict:
+    return {key: getattr(args, key) for key in serve_mod.SAMPLING if getattr(args, key, None) is not None}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -119,7 +164,8 @@ def main(argv: list[str] | None = None) -> int:
         proc, plan = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
                                      ram_budget=budget, log=log, threads=args.threads, host=args.host,
                                      port=args.port,
-                                     unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
+                                     unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}",
+                                     sampling=_sampling(args))
         if record is not None:
             try:
                 record.parent.mkdir(parents=True, exist_ok=True)
