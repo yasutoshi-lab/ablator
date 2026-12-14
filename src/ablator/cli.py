@@ -8303,6 +8303,21 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     except ValueError as exc:
         harness_argv = [args.harness_args]
         record_conflict = record_conflict or f"--harness-args the shell cannot split: {exc} (issue #851)"
+    # A Harbor time limit scaled away from the benchmark's own is another condition than the published one, so the
+    # run names why, and the record keeps the reason beside the flags (issue #912). A reason with no such flag would
+    # name a change the run did not make.
+    from .evaluate.capability import HARBOR_TIMEOUT_FLAGS, flags_named
+
+    timeout_flags = flags_named(harness_argv, HARBOR_TIMEOUT_FLAGS) if args.runner == "harbor" else []
+    timeout_reason = (getattr(args, "timeout_reason", None) or "").strip() or None
+    if timeout_flags and not timeout_reason:
+        record_conflict = record_conflict or (
+            f"--harness-args names {', '.join(timeout_flags)}, which scales the benchmark's time limits; name why "
+            "with --timeout-reason, so the record says why the run's limits are not the benchmark's (issue #912)")
+    elif timeout_reason and not timeout_flags:
+        record_conflict = record_conflict or (
+            "--timeout-reason names a reason, but --harness-args scales no Harbor time limit "
+            f"({', '.join(HARBOR_TIMEOUT_FLAGS)}) (issue #912)")
     # The harness takes a benchmark's own options under `extra_params`: a key at the top level names a field of the
     # benchmark's metadata, and one it has no field for is dropped without a word (issue #559). Only the
     # benchmarks the run submits hand theirs over, so a block left off adds nothing to the command.
@@ -8388,6 +8403,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               # The harness's own flags can change what it scores, so a paired comparison reads them too (PR #556
               # review round 19).
               "harness_args": harness_argv,
+              # Why the run's Harbor time limits are not the benchmark's, as the call named it (issue #912).
+              "timeout_reason": timeout_reason,
               # Whether the call continued the job already in the dir, and the trials' error types it ran again
               # (issue #905).
               "resume": bool(getattr(args, "resume", False)),
@@ -8497,6 +8514,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     if written.is_file():
         payload = json.loads(written.read_text(encoding="utf-8"))
         payload.update(record_id=record_id, side=side)
+        if timeout_reason:
+            # the reason travels with the numbers it explains, not only in the event (issue #912)
+            payload["timeout_reason"] = timeout_reason
         written.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     manifest_mod.append_event(run_dir, manifest, "agentic", status="ok", record_id=record_id,
                               harness=result.get("harness") or args.runner,
@@ -10402,6 +10422,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
+    p.add_argument("--timeout-reason", default=None,
+                   help="why --harness-args scales Harbor's time limits (--timeout-multiplier, "
+                        "--agent-timeout-multiplier, ...): required when it does, refused when it does not, and kept "
+                        "in the record, since a run under other limits is another condition than the benchmark's "
+                        "(issue #912)")
     p.add_argument("--resume", action="store_true",
                    help="continue the Harbor job already in the run's agentic dir (`harbor jobs resume`) instead of "
                         "starting a new one. The job runs what its own config names, so the call has to name the same "

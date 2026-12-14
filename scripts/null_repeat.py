@@ -80,7 +80,9 @@ IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generatio
                    "environment", "n_attempts", "dataset", "dataset_ref",
                    # a share of the benchmark and the subset it drew: two shares are one condition only when they
                    # read the same items (issue #831)
-                   "sample")
+                   "sample",
+                   # the Harbor time limits the trials ran under (issue #912)
+                   "timeouts")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:

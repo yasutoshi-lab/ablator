@@ -1,0 +1,98 @@
+"""A Harbor run whose time limits are scaled names the multipliers as a condition and says why (issue #912).
+
+The multipliers come from the job's own config, so two runs under other limits are not compared as one condition;
+a run that scales a limit has to name its reason, which the record and its event keep. CPU only; `subprocess.run`
+is patched."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import yaml
+
+from ablator.cli import main
+from ablator.evaluate import capability
+from ablator.evaluate.noise import CONDITION_FIELDS
+from ablator.manifest import init_manifest
+from tests.test_terminal_bench import AGENT, DATASET, REF, STAMP, _config_root, _job, _trial
+
+REASON = "sub-pc generates about 76 tok/s; one 32768-token answer took 432 s of the 900 s limit"
+
+
+def _config(**timeouts):
+    return {"job_name": STAMP, "n_samples": 1, "n_concurrent_trials": 1,
+            "agents": [{"name": AGENT, "model_name": "m", "model_api_format": "openai"}],
+            "environment": {"type": "docker"}, "datasets": [{"name": DATASET, "version": "2.1", "ref": REF}],
+            "timeout_multiplier": 1.0, "agent_timeout_multiplier": None, **timeouts}
+
+
+def test_the_settings_name_the_multipliers_the_job_ran_under(tmp_path):
+    _job(tmp_path / "a", [_trial("t", "t__1")], config=_config(agent_timeout_multiplier=3.0))
+    _job(tmp_path / "b", [_trial("t", "t__1")], config=_config())
+    scaled = capability.harbor_settings(tmp_path / "a")["timeouts"]
+    plain = capability.harbor_settings(tmp_path / "b")["timeouts"]
+    assert scaled == {"timeout_multiplier": 1.0, "agent_timeout_multiplier": 3.0}
+    assert plain == {"timeout_multiplier": 1.0}
+    assert "timeouts" in CONDITION_FIELDS
+
+
+def test_a_repeat_under_other_limits_is_not_the_same_identity(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("null_repeat", Path(__file__).parents[1] / "scripts" / "null_repeat.py")
+    null_repeat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(null_repeat)
+    mismatch = null_repeat.identity_mismatch({"timeouts": {"agent_timeout_multiplier": 3.0}},
+                                             {"timeouts": {"timeout_multiplier": 1.0}})
+    assert len(mismatch) == 1 and mismatch[0].startswith("timeouts")
+
+
+def _call(tmp_path, monkeypatch, harness_args, reason=None):
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": "terminal_bench"}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    handed = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["harbor", "run"]:
+            handed.append(list(cmd))
+            multiplier = float(cmd[cmd.index("--agent-timeout-multiplier") + 1]) \
+                if "--agent-timeout-multiplier" in cmd else None
+            _job(Path(cmd[cmd.index("--jobs-dir") + 1]), [_trial("task-a", "task-a__1")],
+                 config=_config(agent_timeout_multiplier=multiplier))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    argv = ["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+            "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--trials-per-task", "1",
+            f"--harness-args={harness_args}"]
+    if reason is not None:
+        argv += ["--timeout-reason", reason]
+    code = main(argv)
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]
+    return code, event, run_dir, handed
+
+
+def test_a_scaled_limit_with_its_reason_is_run_and_the_reason_is_kept(tmp_path, monkeypatch):
+    code, event, run_dir, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier 3", REASON)
+    assert code == 0 and event["status"] == "ok", event
+    assert handed and handed[0][handed[0].index("--agent-timeout-multiplier") + 1] == "3"
+    assert event["details"]["timeout_reason"] == REASON
+    record = json.loads((run_dir / "agentic" / "agentic_harbor.json").read_text(encoding="utf-8"))
+    assert record["timeout_reason"] == REASON
+    assert record["settings"]["timeouts"]["agent_timeout_multiplier"] == 3.0
+
+
+def test_a_scaled_limit_without_a_reason_is_refused_before_harbor_runs(tmp_path, monkeypatch):
+    for args in ("--agent-timeout-multiplier 3", "--timeout-multiplier=2"):
+        code, event, run_dir, handed = _call(tmp_path / args.split()[0].strip("-=2"), monkeypatch, args, None)
+        assert code == 1 and event["status"] == "error" and "--timeout-reason" in event["details"]["error"]
+        assert not handed and not (run_dir / "agentic" / "agentic_harbor.json").exists()
+    code, event, _, handed = _call(tmp_path / "blank", monkeypatch, "--agent-timeout-multiplier 3", "  ")
+    assert code == 1 and not handed
+
+
+def test_a_reason_with_no_scaled_limit_is_refused(tmp_path, monkeypatch):
+    code, event, _, handed = _call(tmp_path, monkeypatch, "", REASON)
+    assert code == 1 and "scales no Harbor time limit" in event["details"]["error"] and not handed

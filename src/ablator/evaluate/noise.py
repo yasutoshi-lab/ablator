@@ -57,7 +57,9 @@ CONDITION_FIELDS = ("model", "model_backend", "model_loading", "set", "tasks", "
                     "generation_batch_size", "greedy", "judge", "sandbox", "decoding", "agent", "agent_version",
                     "environment", "n_attempts", "dataset", "dataset_ref", "dataset_format", "dataset_params",
                     # a share of the benchmark and the subset it drew (issue #831)
-                    "sample")
+                    "sample",
+                    # the Harbor time limits the trials ran under (issue #912)
+                    "timeouts")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
 # its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.

@@ -77,6 +77,11 @@ HARBOR_MODEL_FLAGS = ("-m", "--model", "--base-url", "--api-format", "--skip-mod
 # after the run's own, so the estimate cannot take the values the run named (issue #866, review round 1). `-n` is
 # taken as harbor's short form of --n-concurrent (assumed, not read from harbor).
 HARBOR_ROUND_FLAGS = ("--n-concurrent", "-n", "-k", "--n-attempts", "--n-samples")
+# The flags that scale a Harbor task's time limits, and the fields the job's config names them under (issue #912).
+HARBOR_TIMEOUT_FLAGS = ("--timeout-multiplier", "--agent-timeout-multiplier", "--verifier-timeout-multiplier",
+                        "--agent-setup-timeout-multiplier", "--environment-build-timeout-multiplier")
+HARBOR_TIMEOUT_FIELDS = ("timeout_multiplier", "agent_timeout_multiplier", "verifier_timeout_multiplier",
+                         "agent_setup_timeout_multiplier", "environment_build_timeout_multiplier")
 # What harbor 0.28 writes into a job's config when the call named no count: one trial per task (`n_samples`) and four
 # at once (`n_concurrent_trials`), read from `harbor/models/job/config.py` of 0.28.0 (issue #905).
 HARBOR_CONFIG_DEFAULTS = {"n_samples": 1, "n_concurrent_trials": 4}
@@ -2391,6 +2396,11 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
             "n_attempts": config.get("n_samples", config.get("n_attempts")),
             "dataset": dataset.get("name"),
             "dataset_ref": dataset.get("ref"),
+            # The time limits the job scaled: a trial cut off at another limit is not the same measurement, so two
+            # runs are one condition only under the same multipliers. Fields the config leaves unset are not named
+            # (issue #912).
+            "timeouts": {field: config[field] for field in HARBOR_TIMEOUT_FIELDS
+                         if config.get(field) is not None} or None,
             # The filters the job narrowed the tasks with: a run over a share of the benchmark is not one over all of
             # it, and two shares are one condition only when they ran the same tasks (issue #831).
             "sample": {key: (sorted(value) if isinstance(value, list) else value)

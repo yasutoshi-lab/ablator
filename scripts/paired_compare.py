@@ -153,7 +153,10 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   "decoding": identity.get("decoding"),
                   # A share of the benchmark and the subset it drew, so a repeat over the same subset is read as
                   # this run's noise and one over another is not (issue #831).
-                  "sample": identity.get("sample")}
+                  "sample": identity.get("sample"),
+                  # The Harbor time limits the trials ran under: a trial cut off at another limit is another
+                  # measurement (issue #912).
+                  "timeouts": identity.get("timeouts")}
     return {key: value for key, value in conditions.items() if value is not None}
 
 
