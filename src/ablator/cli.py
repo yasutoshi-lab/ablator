@@ -8387,7 +8387,12 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               "model_path": str(Path(args.model).resolve()) if Path(args.model).exists() else None,
               # The harness's own flags can change what it scores, so a paired comparison reads them too (PR #556
               # review round 19).
-              "harness_args": harness_argv}
+              "harness_args": harness_argv,
+              # Whether the call continued the job already in the dir, and the trials' error types it ran again
+              # (issue #905).
+              "resume": bool(getattr(args, "resume", False)),
+              "resume_retry_errors": ((getattr(args, "resume_retry_error", None) or ["CancelledError"])
+                                      if getattr(args, "resume", False) else None)}
     side = getattr(args, "side", None)
     if side and args.runner not in ("evalscope", "harbor"):
         # The card compares the scores a side's record carries, and only these runners read their scores into the
@@ -8452,6 +8457,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                         f"{args.model} names no vision tower in its config, so it cannot read the images every "
                         "mmmu_pro question comes with; the benchmark is left out for this model (issue #559)."
                     )
+        if getattr(args, "resume_retry_error", None) and not getattr(args, "resume", False):
+            raise RuntimeError("--resume-retry-error names the trials a resumed job runs again, and the call does "
+                               "not resume (--resume) (issue #905)")
         # The share of each benchmark the run reads, named for every benchmark at once or for one (issue #831)
         if args.sample_fraction and args.runner not in ("evalscope", "harbor"):
             raise RuntimeError(f"Runner '{args.runner}' has no way to read a share of its benchmark, so "
@@ -8469,7 +8477,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              eval_batch_size=args.eval_batch_size, max_context=max_context,
                              agent=agent, environment=environment, n_attempts=trials_per_task,
                              n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
-                             no_timestamp=args.no_timestamp)
+                             no_timestamp=args.no_timestamp, resume=record["resume"],
+                             resume_retry_errors=record["resume_retry_errors"])
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
@@ -8497,6 +8506,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                               runs_in_the_dir_not_read=result.get("runs_in_the_dir_not_read"),
                               # the share read, what it drew, and the full benchmark's time as an estimate (#831)
                               sample=result.get("sample"), elapsed_seconds=result.get("elapsed_seconds"),
+                              # every call that ran the Harbor job, and the time before and after it was resumed (#905)
+                              sessions=result.get("sessions"),
                               # `dataset_args` above is what the call was handed; a share adds evalscope's shuffle
                               # before the harness reads it, so what the harness was handed is named apart (#836)
                               dataset_args_handed=result.get("dataset_args"),
@@ -8539,6 +8550,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         # flags ablator passed.
         settings = result.get("settings") or {}
         print(f"harness: harbor {result.get('harness_version')}")
+        sessions = result.get("sessions") or {}
+        if sessions.get("resumed"):
+            total = sessions.get("elapsed_seconds_total")
+            print(f"job {sessions.get('job_name')}: resumed {sessions['resumed']} time(s); "
+                  f"{sessions.get('elapsed_seconds_before_resume')} s before the first resume, "
+                  f"{sessions.get('elapsed_seconds_after_resume')} s after, "
+                  + (f"{total} s in all" if total is not None else "the total is not known (a call did not record "
+                                                                    "its time)"))
         print(f"agent: {settings.get('agent') or 'not named'}, version "
               f"{settings.get('agent_version') or 'the run named nothing'}")
         print(f"environment: {settings.get('environment') or 'not named'}, "
@@ -10376,6 +10395,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
+    p.add_argument("--resume", action="store_true",
+                   help="continue the Harbor job already in the run's agentic dir (`harbor jobs resume`) instead of "
+                        "starting a new one. The job runs what its own config names, so the call has to name the same "
+                        "agent, environment, model, endpoint, trial count, concurrency, agent kwargs and share "
+                        "(--sample-fraction and --seed); a call that names others is refused, and --harness-args "
+                        "cannot be named. The record names every call that ran the job and the time each took "
+                        "(issue #905)")
+    p.add_argument("--resume-retry-error", action="append", default=None,
+                   help="with --resume, an error type whose trials are removed and run again (repeatable; default: "
+                        "CancelledError, the error an interrupted trial ends with). Naming one replaces the default "
+                        "(issue #905)")
     p.add_argument("--no-timestamp", action="store_true",
                    help="ask evalscope to write into the work dir instead of a timestamped dir inside it, and read "
                         "the run as the dir this invocation wrote into. Without the flag the newest timestamped dir "

@@ -1,0 +1,349 @@
+"""A Harbor job stopped part way is continued with `harbor jobs resume`, and the result reads as one call through
+would read it (issue #905). CPU only: the CI runner has no card, so the job dirs are fixtures and `subprocess.run` is
+patched."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ablator.cli import main
+from ablator.evaluate import capability
+from ablator.manifest import init_manifest
+from tests.test_terminal_bench import AGENT, DATASET, REF, STAMP, _config_root, _trial
+
+TASKS = ("task-a", "task-b", "task-c")
+ENDPOINT = "http://127.0.0.1:8000/v1"
+
+
+def _config(cmd: list[str]) -> dict:
+    """The job config `harbor run` writes for the flags it was handed (the fields harbor 0.28 names)."""
+    def value(flag):
+        return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
+    kwargs = dict(cmd[i + 1].split("=", 1) for i, arg in enumerate(cmd) if arg == "--agent-kwarg")
+    named = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--include-task-name"]
+    return {"job_name": STAMP, "n_samples": int(value("-k") or 1),
+            "n_concurrent_trials": int(value("--n-concurrent") or 4),
+            "agents": [{"name": value("--agent"), "model_name": value("--model"), "base_url": value("--base-url"),
+                        "model_api_format": value("--api-format"), "skip_model_parsing": True,
+                        "kwargs": {key: capability.harbor_kwarg_value(v) for key, v in kwargs.items()}}],
+            "environment": {"type": value("--env")},
+            "datasets": [{"name": DATASET, "ref": REF, "task_names": named or None}]}
+
+
+def _write(job: Path, config: dict | None, trials: list[dict], total: int) -> None:
+    job.mkdir(parents=True, exist_ok=True)
+    if config is not None:
+        (job / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (job / "result.json").write_text(json.dumps({"schema_version": 1, "n_total_trials": total,
+                                                 "stats": {"evals": {}}}), encoding="utf-8")
+    for trial in trials:
+        (job / trial["trial_name"]).mkdir(parents=True, exist_ok=True)
+        (job / trial["trial_name"] / "result.json").write_text(json.dumps(trial), encoding="utf-8")
+
+
+def _all_trials(tasks=TASKS) -> list[dict]:
+    return [_trial(task, f"{task}__{i}", status="passed" if task != "task-b" else "failed")
+            for task in tasks for i in range(2)]
+
+
+class Harbor:
+    """`harbor run` that writes the whole job, or stops after the first trials (the rest cut short with
+    `CancelledError`), and `harbor jobs resume` that removes the trials of the error types it was handed and runs the
+    rest, as harbor 0.28 does."""
+
+    def __init__(self, stop: bool = False, killed: bool = False):
+        self.stop, self.killed, self.calls = stop, killed, []
+
+    def __call__(self, cmd, **kwargs):
+        self.calls.append(list(cmd))
+        if cmd[:2] == ["harbor", "run"]:
+            job = Path(cmd[cmd.index("--jobs-dir") + 1]) / STAMP
+            trials = _all_trials(_config(cmd)["datasets"][0]["task_names"] or TASKS)
+            if self.stop or self.killed:
+                done = trials[:3] + [{**trials[3], "reward_valid": False,
+                                      "exception_info": {"exception_type": "CancelledError"}}]
+                _write(job, _config(cmd), done, len(done))
+                if self.killed:
+                    raise SystemExit("killed")
+                return subprocess.CompletedProcess(cmd, 130, stdout="", stderr="Cancelled")
+            _write(job, _config(cmd), trials, len(trials))
+        elif cmd[:3] == ["harbor", "jobs", "resume"]:
+            job = Path(cmd[cmd.index("-p") + 1])
+            drop = {cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-f"}
+            for child in job.iterdir():
+                record = capability._read_json(child / "result.json") if child.is_dir() else {}
+                if (record.get("exception_info") or {}).get("exception_type") in drop:
+                    shutil.rmtree(child)
+            named = capability._read_json(job / "config.json")["datasets"][0]["task_names"] or TASKS
+            _write(job, None, _all_trials(named), len(_all_trials(named)))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+
+def _call(tmp_path, monkeypatch, harbor, name="run", extra=()):
+    root = tmp_path / "configs"
+    if not root.exists():
+        _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": "terminal_bench"}})
+    run_dir = tmp_path / name
+    if not run_dir.exists():
+        init_manifest(run_dir, model="fixture", config="agentic")
+    monkeypatch.setattr(subprocess, "run", harbor)
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker",
+                 "--trials-per-task", "2", "--n-concurrent", "2", "--agent-kwarg", "max_tokens=1024", *extra])
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]
+    return code, event, run_dir
+
+
+def _record(run_dir: Path) -> dict:
+    return json.loads((run_dir / "agentic" / "agentic_harbor.json").read_text(encoding="utf-8"))
+
+
+def test_a_resumed_job_reads_as_one_call_through(tmp_path, monkeypatch):
+    code, _, straight = _call(tmp_path, monkeypatch, Harbor(), name="straight")
+    assert code == 0
+
+    code, event, run_dir = _call(tmp_path, monkeypatch, Harbor(stop=True))
+    assert code == 1 and event["status"] == "error" and "exit 130" in event["details"]["error"]
+    harbor = Harbor()
+    code, event, run_dir = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 0 and event["status"] == "ok"
+    # the job already there is continued, the cut-short trials run again, and nothing is started anew
+    job = run_dir / "agentic" / STAMP
+    assert harbor.calls == [["harbor", "jobs", "resume", "-p", str(job), "-f", "CancelledError"]]
+
+    one, resumed = _record(straight), _record(run_dir)
+    for key in ("scores", "items", "checks", "metrics_named", "settings", "job_name", "benchmarks"):
+        # the two runs sit in dirs of their own, so a path is read relative to each
+        assert (json.dumps(resumed[key]).replace(str(run_dir), "<run>")
+                == json.dumps(one[key]).replace(str(straight), "<run>")), key
+    assert set(one) == set(resumed)
+    assert one["resumed"] is False and one["sessions"]["resumed"] == 0
+    assert resumed["resumed"] is True
+
+    sessions = resumed["sessions"]
+    assert sessions["job_name"] == STAMP and sessions["resumed"] == 1
+    assert [entry["kind"] for entry in sessions["sessions"]] == ["run", "resume"]
+    assert sessions["sessions"][0]["exit"] == 130 and sessions["sessions"][1]["exit"] == 0
+    assert sessions["sessions"][1]["retried_error_types"] == ["CancelledError"]
+    assert sessions["sessions"][1]["retried_trials"] == ["task-b__1"]
+    assert all(entry["started_at"] and entry["finished_at"] for entry in sessions["sessions"])
+    first, second = (entry["elapsed_seconds"] for entry in sessions["sessions"])
+    assert sessions["elapsed_seconds_before_resume"] == first
+    assert sessions["elapsed_seconds_after_resume"] == second
+    assert sessions["elapsed_seconds_total"] == round(first + second, 1) == resumed["elapsed_seconds"]
+    assert sessions["elapsed_known_for_every_call"] is True
+    # the event names the resume and the error types it ran again
+    details = event["details"]
+    assert details["resume"] is True and details["resume_retry_errors"] == ["CancelledError"]
+    assert details["sessions"]["resumed"] == 1
+
+
+@pytest.mark.parametrize("extra, named", [
+    (["--trials-per-task", "3"], "trials per task"),
+    (["--n-concurrent", "4"], "trials at once"),
+    (["--agent", "other-agent"], "agent"),
+    (["--environment", "daytona"], "environment"),
+    (["--server-model", "another"], "model"),
+    (["--endpoint", "http://127.0.0.1:9000/v1"], "endpoint"),
+    (["--agent-kwarg", "temperature=0.7"], "agent kwargs"),
+    (["--sample-fraction", "0.5", "--seed", "0"], "tasks drawn"),
+])
+def test_a_call_that_names_other_conditions_is_refused(tmp_path, monkeypatch, extra, named):
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    listing = Harbor()
+
+    def harbor(cmd, **kwargs):
+        if cmd[:2] == ["harbor", "download"]:
+            out = Path(cmd[cmd.index("-o") + 1]) / "terminal-bench-2-1"
+            for task in TASKS:
+                (out / task).mkdir(parents=True, exist_ok=True)
+                (out / task / "task.toml").write_text("", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return listing(cmd, **kwargs)
+
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume", *extra])
+    assert code == 1 and event["status"] == "error"
+    assert "ran under other conditions" in event["details"]["error"] and f"{named}:" in event["details"]["error"]
+    assert not any(cmd[:3] == ["harbor", "jobs", "resume"] for cmd in listing.calls)
+
+
+def test_a_resumed_share_draws_the_same_tasks(tmp_path, monkeypatch):
+    def with_listing(inner):
+        def harbor(cmd, **kwargs):
+            if cmd[:2] == ["harbor", "download"]:
+                out = Path(cmd[cmd.index("-o") + 1]) / "terminal-bench-2-1"
+                for task in TASKS:
+                    (out / task).mkdir(parents=True, exist_ok=True)
+                    (out / task / "task.toml").write_text("", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return inner(cmd, **kwargs)
+        return harbor
+
+    share = ["--sample-fraction", "0.67", "--seed", "0"]
+    code, _, _ = _call(tmp_path, monkeypatch, with_listing(Harbor(stop=True)), extra=share)
+    assert code == 1
+    code, event, run_dir = _call(tmp_path, monkeypatch, with_listing(Harbor()), extra=["--resume", *share])
+    assert code == 0, event
+    assert _record(run_dir)["sample"]["full_seconds_estimate"] is not None
+
+
+def test_a_dir_with_no_job_is_refused(tmp_path, monkeypatch):
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 1 and "no Harbor job to resume" in event["details"]["error"]
+    assert harbor.calls == []
+
+
+def test_harness_args_are_refused_when_resuming(tmp_path, monkeypatch):
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume", "--harness-args=--debug"])
+    assert code == 1 and "drop them when resuming" in event["details"]["error"]
+    assert harbor.calls == []
+
+
+def test_the_error_types_named_replace_the_default(tmp_path, monkeypatch):
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    harbor = Harbor()
+    code, event, run_dir = _call(tmp_path, monkeypatch, harbor,
+                                 extra=["--resume", "--resume-retry-error", "CancelledError",
+                                        "--resume-retry-error", "AgentTimeoutError"])
+    assert code == 0
+    assert harbor.calls[0][-4:] == ["-f", "CancelledError", "-f", "AgentTimeoutError"]
+    assert event["details"]["resume_retry_errors"] == ["CancelledError", "AgentTimeoutError"]
+    assert _record(run_dir)["sessions"]["sessions"][1]["retried_error_types"] == ["CancelledError",
+                                                                                  "AgentTimeoutError"]
+
+
+def test_retry_errors_without_resume_are_refused(tmp_path, monkeypatch):
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume-retry-error", "CancelledError"])
+    assert code == 1 and "does not resume" in event["details"]["error"]
+    assert harbor.calls == []
+
+
+def test_a_call_killed_before_it_wrote_its_end_is_named(tmp_path, monkeypatch):
+    with pytest.raises(SystemExit):
+        _call(tmp_path, monkeypatch, Harbor(killed=True))
+    # the end was written on the way out; take it back to read as a call that could not write it
+    agentic = tmp_path / "run" / "agentic"
+    sessions = capability._read_sessions(agentic)
+    assert sessions[0]["exit"] == "interrupted" and sessions[0]["job_name"] == STAMP
+    sessions[0].update(finished_at=None, elapsed_seconds=None, exit=None, job_name=None)
+    capability._write_sessions(agentic, sessions)
+
+    code, _, run_dir = _call(tmp_path, monkeypatch, Harbor(), extra=["--resume"])
+    assert code == 0
+    record = _record(run_dir)
+    read = record["sessions"]
+    # the call is taken as the job's, and the totals that would hold its time are not given
+    assert [entry["kind"] for entry in read["sessions"]] == ["run", "resume"]
+    assert read["elapsed_seconds_total"] is None and read["elapsed_seconds_before_resume"] is None
+    assert read["elapsed_seconds_after_resume"] is not None
+    assert read["elapsed_known_for_every_call"] is False and read["elapsed_not_recorded_for"]
+    # the record still names a time, this call's, rather than none
+    assert record["elapsed_seconds"] == record["elapsed_seconds_this_call"]
+
+
+def test_only_harbor_resumes(tmp_path):
+    with pytest.raises(RuntimeError, match="no job to resume"):
+        capability.run_agentic("evalscope", ENDPOINT, tmp_path, resume=True, model_name="m")
+
+
+def test_a_kwarg_is_compared_as_harbor_reads_it():
+    assert capability.harbor_kwarg_value("1024") == 1024
+    assert capability.harbor_kwarg_value("True") is True
+    assert capability.harbor_kwarg_value("terse") == "terse"
+
+
+CHILD = """
+import signal, sys, time
+from pathlib import Path
+out = Path(sys.argv[1])
+def closed(*_):
+    time.sleep(0.3)  # the trials take a moment to be written as cut short
+    out.write_text("closed on SIGTERM", encoding="utf-8")
+    sys.exit(3)
+signal.signal(signal.SIGTERM, closed if sys.argv[2] == "closes" else signal.SIG_IGN)
+out.write_text("started", encoding="utf-8")
+time.sleep(30)
+"""
+
+
+def _interrupt_after(seconds: float, started: Path):
+    """Raise KeyboardInterrupt in this thread once the child has started, as a Ctrl-C would."""
+    import os
+    import signal
+    import threading
+
+    def fire():
+        import time
+        deadline = time.monotonic() + 10
+        while not started.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(seconds)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    threading.Thread(target=fire, daemon=True).start()
+    return previous
+
+
+def test_an_interrupted_harbor_is_handed_one_sigterm_and_waited_for(tmp_path):
+    import signal
+    import sys
+
+    out = tmp_path / "child"
+    previous = _interrupt_after(0.2, out)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            capability.run_letting_harbor_stop([sys.executable, "-c", CHILD, str(out), "closes"], grace=20)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    # the child, in a session of its own, was not hit by the Ctrl-C; it closed on the SIGTERM and was waited for
+    assert out.read_text(encoding="utf-8") == "closed on SIGTERM"
+
+
+def test_a_harbor_that_does_not_stop_is_killed_after_the_grace(tmp_path):
+    import signal
+    import sys
+    import time
+
+    out = tmp_path / "child"
+    previous = _interrupt_after(0.2, out)
+    started = time.monotonic()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            capability.run_letting_harbor_stop([sys.executable, "-c", CHILD, str(out), "ignores"], grace=1)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert time.monotonic() - started < 15 and out.read_text(encoding="utf-8") == "started"
+
+
+def test_a_harbor_run_to_its_end_returns_its_output(tmp_path):
+    import sys
+
+    done = capability.run_letting_harbor_stop([sys.executable, "-c", "print('ok'); import sys; sys.exit(2)"])
+    assert done.returncode == 2 and done.stdout.strip() == "ok"
+
+
+def test_a_trial_left_with_no_result_is_named_as_unfinished(tmp_path, monkeypatch):
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    job = tmp_path / "run" / "agentic" / STAMP
+    (job / "task-c__0").mkdir()
+    (job / "task-c__0" / "config.json").write_text("{}", encoding="utf-8")
+
+    def resume(cmd, **kwargs):
+        if cmd[:3] == ["harbor", "jobs", "resume"]:
+            shutil.rmtree(job / "task-c__0")
+        return Harbor()(cmd, **kwargs)
+
+    code, _, run_dir = _call(tmp_path, monkeypatch, resume, extra=["--resume"])
+    assert code == 0
+    assert _record(run_dir)["sessions"]["sessions"][1]["unfinished_trials"] == ["task-c__0"]
