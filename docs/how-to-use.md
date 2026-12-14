@@ -260,7 +260,7 @@ uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
 ```
 
 - 再開するのは、run dir の中でいちばん新しい job です。`harbor run` の代わりに `harbor jobs resume -p <job dir>` を呼びます。
-- harbor は、job の設定（`config.json`）に書かれた条件で再開し、今回の呼び出しの指定は読みません。そのため ablator は、agent・environment・モデル・endpoint・trial 数・同時実行数・agent kwargs・選んだ task が 1 回目と同じかを先に確かめ、違えば理由を示して断ります。`--harness-args` も指定できません。
+- harbor は、job の設定（`config.json`）に書かれた条件で再開し、今回の呼び出しの指定は読みません。そのため ablator は、agent・environment・モデル・endpoint・trial 数・同時実行数・agent kwargs・選んだ task が 1 回目と同じかを先に確かめ、違えば理由を示して断ります。`--harness-args` は、1 回目と同じものを指定します（harbor には渡しません。job の設定に残っているためです）。
 - サーバーの条件（`--server-args` や `--server-record` の記録）は job の設定に残らないので、ablator が各回の記録と比べます。サーバーの記録が無い回を含む job（この機能より前に始めた job など）は再開できません。新しい job として回し直します。
 - 中断で打ち切られた trial（`CancelledError`）は消してから回し直します。ほかのエラーで終わった trial も回し直すときは、`--resume-retry-error` で種類を指定します（複数指定可、指定すると既定の `CancelledError` を置き換えます）。
 - 記録には、job を回した各回の開始・終了時刻、所要時間、終わり方、回し直した trial が残ります。所要時間は、各回の合計と、再開前・再開後の内訳で残ります。

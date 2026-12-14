@@ -734,7 +734,7 @@ def _now() -> str:
 def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = None,
                          retry_errors: list[str] | None = None, retried_trials: list[str] | None = None,
                          unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None,
-                         share: dict[str, Any] | None = None) -> str:
+                         share: dict[str, Any] | None = None, harness_args: list[str] | None = None) -> str:
     """Write down that a call began (`run`) or resumed (`resume`) a job, before harbor is launched, and return the
     entry's id (issue #905).
 
@@ -744,7 +744,9 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
     entry = {"id": os.urandom(6).hex(), "kind": kind, "job_name": job_name, "started_at": _now(),
              "finished_at": None, "elapsed_seconds": None, "exit": None, "server": server,
              # the share and the seed the call named: two shares can draw the same tasks (PR #906 review round 4)
-             "share": share}
+             "share": share,
+             # the flags the call handed `harbor run` (or named again for a resume) (PR #906 review round 6)
+             "harness_args": list(harness_args or [])}
     if kind == "run":
         entry["jobs_before"] = _harbor_jobs(out_dir)
     else:
@@ -807,6 +809,8 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
             # when a call named none (review round 2)
             "servers": servers,
             "server_not_recorded_for": [entry.get("started_at") for entry in mine if entry.get("server") is None],
+            "harness_args": [entry.get("harness_args") for i, entry in enumerate(mine) if "harness_args" in entry
+                             and entry.get("harness_args") not in [e.get("harness_args") for e in mine[:i]]],
             "shares": [entry.get("share") for i, entry in enumerate(mine)
                        if "share" in entry and entry.get("share") not in [e.get("share") for e in mine[:i]]],
             "sessions": shown,
@@ -1110,11 +1114,6 @@ def run_agentic(
             if job == out_dir or not (job / "config.json").is_file():
                 raise RuntimeError(f"{out_dir} holds no Harbor job to resume (no stamped job dir with a config.json); "
                                    "run without --resume to start one (issue #905)")
-            if extra_args:
-                # `harbor jobs resume` takes none of `harbor run`'s flags: the job's config already holds what the
-                # first call named, so flags named again would be recorded without being run (issue #905).
-                raise RuntimeError(f"--harness-args names {' '.join(extra_args)}, and a resumed job runs what its "
-                                   f"config names ({job / 'config.json'}); drop them when resuming (issue #905)")
             mismatches = harbor_resume_mismatches(
                 _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
                 environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
@@ -1134,6 +1133,14 @@ def run_agentic(
                                    f"it ({before['server_not_recorded_for'] or 'no call of this job was recorded'}"
                                    f"{'; this call names none' if server is None else ''}), so resuming it could put "
                                    "the answers of two servers in one result; start a new job instead (issue #905)")
+            # `harbor jobs resume` takes none of `harbor run`'s flags: the job's config holds what the first call
+            # named, and the job still runs under them. The call names the same ones, so the record names the flags
+            # the trials ran under; they are not handed to harbor again (PR #906 review round 6).
+            other_args = [named for named in before["harness_args"] if named != list(extra_args or [])]
+            if other_args:
+                raise RuntimeError(f"the job in {job} was started with --harness-args {other_args[0]!r}, and this "
+                                   f"call names {list(extra_args or [])!r}; a resumed job runs under the flags its "
+                                   "config holds, so name the same ones (issue #905)")
             asked_share = {"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None
             other_share = [named for named in before["shares"] if named != asked_share]
             if other_share:
@@ -1178,11 +1185,11 @@ def run_agentic(
     session = None
     if runner == "harbor":
         session = (harbor_session_start(out_dir, kind="resume", job_name=job.name, retry_errors=retry_errors,
-                                        server=server, share=asked_share,
+                                        server=server, share=asked_share, harness_args=extra_args,
                                         retried_trials=harbor_trials_to_retry(job, retry_errors),
                                         unfinished_trials=harbor_unfinished_trials(job))
                    if resume else harbor_session_start(
-                       out_dir, kind="run", server=server,
+                       out_dir, kind="run", server=server, harness_args=extra_args,
                        share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
     proc = None
@@ -1239,7 +1246,7 @@ def run_agentic(
             sample.update(full_time_estimate(elapsed_read, read, drawn, population, runner=runner,
                                              n_attempts=n_attempts, n_concurrent=n_concurrent,
                                              eval_batch_size=eval_batch_size,
-                                             extra_args=None if resume else extra_args))
+                                             extra_args=extra_args))
         result["sample"] = sample
     if runner in ("evalscope", "harbor"):
         benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])

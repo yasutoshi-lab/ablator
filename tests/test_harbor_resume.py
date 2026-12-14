@@ -200,12 +200,18 @@ def test_a_dir_with_no_job_is_refused(tmp_path, monkeypatch):
     assert harbor.calls == []
 
 
-def test_harness_args_are_refused_when_resuming(tmp_path, monkeypatch):
-    _call(tmp_path, monkeypatch, Harbor(stop=True))
+def test_harness_args_are_held_to_the_first_calls_and_not_handed_on(tmp_path, monkeypatch):
+    """Review round 6: the job runs under the flags its first call named, so the record names them again."""
+    _call(tmp_path, monkeypatch, Harbor(stop=True), extra=["--harness-args=--debug"])
     harbor = Harbor()
-    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume", "--harness-args=--debug"])
-    assert code == 1 and "drop them when resuming" in event["details"]["error"]
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 1 and "started with --harness-args ['--debug']" in event["details"]["error"]
     assert harbor.calls == []
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume", "--harness-args=--debug"])
+    assert code == 0 and event["details"]["harness_args"] == ["--debug"]
+    # `harbor jobs resume` takes none of `harbor run`'s flags
+    assert len(harbor.calls) == 1 and harbor.calls[0][-2:] == ["-f", "CancelledError"]
+    assert "--debug" not in harbor.calls[0]
 
 
 def test_the_error_types_named_replace_the_default(tmp_path, monkeypatch):

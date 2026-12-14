@@ -10406,8 +10406,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="continue the Harbor job already in the run's agentic dir (`harbor jobs resume`) instead of "
                         "starting a new one. The job runs what its own config names, so the call has to name the same "
                         "agent, environment, model, endpoint, trial count, concurrency, agent kwargs and share "
-                        "(--sample-fraction and --seed); a call that names others is refused, and --harness-args "
-                        "cannot be named. The record names every call that ran the job and the time each took "
+                        "(--sample-fraction and --seed); a call that names others is refused. --harness-args has to "
+                        "name the first call's flags, which are not handed to harbor again. The record names every call "
+                        "that ran the job and the time each took "
                         "(issue #905)")
     p.add_argument("--resume-retry-error", action="append", default=None,
                    help="with --resume, an error type whose trials are removed and run again (repeatable; default: "
