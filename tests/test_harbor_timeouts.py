@@ -30,10 +30,18 @@ def _config(**timeouts):
 def test_the_settings_name_the_multipliers_the_job_ran_under(tmp_path):
     _job(tmp_path / "a", [_trial("t", "t__1")], config=_config(agent_timeout_multiplier=3.0))
     _job(tmp_path / "b", [_trial("t", "t__1")], config=_config())
+    _job(tmp_path / "c", [_trial("t", "t__1")], config=_config(agent_timeout_multiplier=1.0))
+    _job(tmp_path / "d", [_trial("t", "t__1")], config=_config(timeout_multiplier=2.0, verifier_timeout_multiplier=1.0))
     scaled = capability.harbor_settings(tmp_path / "a")["timeouts"]
     plain = capability.harbor_settings(tmp_path / "b")["timeouts"]
-    assert scaled == {"timeout_multiplier": 1.0, "agent_timeout_multiplier": 3.0}
-    assert plain == {"timeout_multiplier": 1.0}
+    assert scaled == {"agent": 3.0, "verifier": 1.0, "agent_setup": 1.0, "environment_build": 1.0}
+    assert plain == {"agent": 1.0, "verifier": 1.0, "agent_setup": 1.0, "environment_build": 1.0}
+    # naming the benchmark's own limit is the same condition as naming nothing (review round 1)
+    assert capability.harbor_settings(tmp_path / "c")["timeouts"] == plain
+    # a phase's own multiplier wins over the global one
+    assert capability.harbor_settings(tmp_path / "d")["timeouts"] == {
+        "agent": 2.0, "verifier": 1.0, "agent_setup": 2.0, "environment_build": 2.0}
+    assert capability.timeouts_scaled(scaled) and not capability.timeouts_scaled(plain)
     assert "timeouts" in CONDITION_FIELDS
 
 
@@ -59,6 +67,9 @@ def _call(tmp_path, monkeypatch, harness_args, reason=None):
             handed.append(list(cmd))
             multiplier = float(cmd[cmd.index("--agent-timeout-multiplier") + 1]) \
                 if "--agent-timeout-multiplier" in cmd else None
+            if "--config" in cmd:
+                # the config file stands in for one that scales the agent's limit
+                multiplier = json.loads(Path(cmd[cmd.index("--config") + 1]).read_text())["agent_timeout_multiplier"]
             _job(Path(cmd[cmd.index("--jobs-dir") + 1]), [_trial("task-a", "task-a__1")],
                  config=_config(agent_timeout_multiplier=multiplier))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -81,7 +92,7 @@ def test_a_scaled_limit_with_its_reason_is_run_and_the_reason_is_kept(tmp_path, 
     assert event["details"]["timeout_reason"] == REASON
     record = json.loads((run_dir / "agentic" / "agentic_harbor.json").read_text(encoding="utf-8"))
     assert record["timeout_reason"] == REASON
-    assert record["settings"]["timeouts"]["agent_timeout_multiplier"] == 3.0
+    assert record["settings"]["timeouts"]["agent"] == 3.0
 
 
 def test_a_scaled_limit_without_a_reason_is_refused_before_harbor_runs(tmp_path, monkeypatch):
@@ -96,3 +107,28 @@ def test_a_scaled_limit_without_a_reason_is_refused_before_harbor_runs(tmp_path,
 def test_a_reason_with_no_scaled_limit_is_refused(tmp_path, monkeypatch):
     code, event, _, handed = _call(tmp_path, monkeypatch, "", REASON)
     assert code == 1 and "scales no Harbor time limit" in event["details"]["error"] and not handed
+
+
+
+def test_the_jobs_own_limits_decide_after_it_ran(tmp_path, monkeypatch):
+    """Review round 1: the record describes the job, so the limits the job's config names decide, not only the flags
+    the call named; a job that ran scaled with no reason is not marked as this run's."""
+    def scaled_anyway(cmd, **kwargs):
+        if cmd[:2] == ["harbor", "run"]:
+            _job(Path(cmd[cmd.index("--jobs-dir") + 1]), [_trial("task-a", "task-a__1")],
+                 config=_config(agent_timeout_multiplier=3.0))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    root = _config_root(tmp_path, {"agent_environment": {"enabled": True, "benchmark": "terminal_bench"}})
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="agentic")
+    monkeypatch.setattr(subprocess, "run", scaled_anyway)
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--trials-per-task", "1"])
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]
+    assert code == 1 and "no --timeout-reason" in event["details"]["error"]
+
+
+def test_a_reason_for_a_job_that_ran_under_its_own_limits_is_refused(tmp_path, monkeypatch):
+    code, event, _, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier 1", REASON)
+    assert code == 1 and handed and "its own time limits" in event["details"]["error"]

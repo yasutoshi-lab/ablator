@@ -82,6 +82,27 @@ HARBOR_TIMEOUT_FLAGS = ("--timeout-multiplier", "--agent-timeout-multiplier", "-
                         "--agent-setup-timeout-multiplier", "--environment-build-timeout-multiplier")
 HARBOR_TIMEOUT_FIELDS = ("timeout_multiplier", "agent_timeout_multiplier", "verifier_timeout_multiplier",
                          "agent_setup_timeout_multiplier", "environment_build_timeout_multiplier")
+HARBOR_TIMEOUT_PHASES = ("agent", "verifier", "agent_setup", "environment_build")
+
+
+def harbor_timeouts(config: dict) -> dict | None:
+    """The multiplier each phase's time limit ran under, as Harbor resolves it: a phase's own multiplier, else the
+    global one, else 1 (issue #912). Resolved, a run that names `--agent-timeout-multiplier 1` and one that names
+    nothing are one condition (PR #913 review round 1). A config that names none of the fields names no limits."""
+    if not any(field in config for field in HARBOR_TIMEOUT_FIELDS):
+        return None
+    overall = config.get("timeout_multiplier")
+    overall = 1.0 if overall is None else float(overall)
+    resolved = {}
+    for phase in HARBOR_TIMEOUT_PHASES:
+        own = config.get(f"{phase}_timeout_multiplier")
+        resolved[phase] = overall if own is None else float(own)
+    return resolved
+
+
+def timeouts_scaled(timeouts: dict | None) -> bool:
+    """Whether any phase ran under a limit other than the benchmark's own (issue #912)."""
+    return any(value != 1.0 for value in (timeouts or {}).values())
 # What harbor 0.28 writes into a job's config when the call named no count: one trial per task (`n_samples`) and four
 # at once (`n_concurrent_trials`), read from `harbor/models/job/config.py` of 0.28.0 (issue #905).
 HARBOR_CONFIG_DEFAULTS = {"n_samples": 1, "n_concurrent_trials": 4}
@@ -2396,11 +2417,9 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
             "n_attempts": config.get("n_samples", config.get("n_attempts")),
             "dataset": dataset.get("name"),
             "dataset_ref": dataset.get("ref"),
-            # The time limits the job scaled: a trial cut off at another limit is not the same measurement, so two
-            # runs are one condition only under the same multipliers. Fields the config leaves unset are not named
-            # (issue #912).
-            "timeouts": {field: config[field] for field in HARBOR_TIMEOUT_FIELDS
-                         if config.get(field) is not None} or None,
+            # The time limits the job ran under, each phase's multiplier resolved as Harbor resolves it: a trial cut
+            # off at another limit is not the same measurement (issue #912).
+            "timeouts": harbor_timeouts(config),
             # The filters the job narrowed the tasks with: a run over a share of the benchmark is not one over all of
             # it, and two shares are one condition only when they ran the same tasks (issue #831).
             "sample": {key: (sorted(value) if isinstance(value, list) else value)

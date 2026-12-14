@@ -8500,6 +8500,23 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              # resume is compared on, beside the server's own record (PR #906 review round 3).
                              server={**server, "model": args.model, "revision": getattr(args, "revision", None),
                                      "model_path": record["model_path"]})
+        if args.runner == "harbor":
+            # The limits the job ran under are read from its own config, not only from the flags this call named:
+            # the job is what the record describes, and a resumed job runs what its first call set (PR #913 review
+            # round 1, issue #912). A job config file, which could set them too, is refused with the model flags
+            # (issue #839).
+            from .evaluate.capability import timeouts_scaled
+
+            effective = (result.get("settings") or {}).get("timeouts")
+            if timeouts_scaled(effective) and not timeout_reason:
+                raise RuntimeError(
+                    f"the Harbor job ran under scaled time limits {effective}, and the call named no "
+                    "--timeout-reason; the record is not marked as this run's, so name why and run it again "
+                    "(issue #912)")
+            if timeout_reason and effective is not None and not timeouts_scaled(effective):
+                raise RuntimeError(
+                    f"--timeout-reason names a reason, but the Harbor job ran under its own time limits {effective} "
+                    "(issue #912)")
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
