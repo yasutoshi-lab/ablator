@@ -949,7 +949,7 @@ def test_the_cli_hands_the_sampling_flags_to_serve(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("flag,value", [("--temp", "-0.1"), ("--temp", "nan"), ("--top-k", "-1"), ("--top-p", "1.5"),
                                         ("--min-p", "-0.01"), ("--presence-penalty", "2.5"),
-                                        ("--repeat-penalty", "inf"), ("--n-predict", "0"), ("--n-predict", "-2")])
+                                        ("--repeat-penalty", "inf"), ("--repeat-penalty", "0"), ("--n-predict", "0"), ("--n-predict", "-2")])
 def test_a_sampling_value_out_of_range_is_refused_naming_its_flag(flag, value, capsys):
     from ablator_plugin.llama_cpp import cli as cli_mod
 

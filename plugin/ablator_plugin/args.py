@@ -37,6 +37,14 @@ def non_negative(text: str) -> float:
     return value
 
 
+def positive_float(text: str) -> float:
+    """A finite number above 0: llama-server refuses a repeat penalty of 0, and would not start."""
+    value = _finite(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be above 0")
+    return value
+
+
 def unit_interval(text: str) -> float:
     """A finite number from 0 to 1."""
     value = _finite(text)

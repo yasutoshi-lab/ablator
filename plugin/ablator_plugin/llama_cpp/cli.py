@@ -26,6 +26,7 @@ from ..args import (
     penalty,
     port,
     positive,
+    positive_float,
     token_limit,
     unit_interval,
 )
@@ -112,7 +113,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--top-p", type=unit_interval, default=None, help="top-p, from 0 to 1")
     s.add_argument("--min-p", type=unit_interval, default=None, help="min-p, from 0 to 1 (llama-server's default is 0.05)")
     s.add_argument("--presence-penalty", type=penalty, default=None, help="presence penalty, from -2 to 2")
-    s.add_argument("--repeat-penalty", type=non_negative, default=None, help="repeat penalty (1.0 turns it off)")
+    s.add_argument("--repeat-penalty", type=positive_float, default=None,
+                   help="repeat penalty, above 0 (1.0 turns it off)")
     s.add_argument("--n-predict", type=token_limit, default=None,
                    help="tokens one response may take, at least 1, or -1 for no limit (llama-server's default)")
     return ap
