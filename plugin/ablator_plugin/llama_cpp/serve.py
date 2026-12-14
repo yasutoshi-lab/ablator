@@ -29,6 +29,13 @@ from .engine import LlamaCpp
 
 FALLBACK_MARGIN_MIB = 1024
 
+# The server's own sampling defaults, which a request that names none is generated with. harbor's terminus-2 sends no
+# temperature and no max_tokens, so an agentic run is sampled with these (issue #908). Named in this order, and only
+# the ones given, so a server started without any runs on the arguments it did before.
+SAMPLING_FLAGS = (("temp", "--temp"), ("top_k", "--top-k"), ("top_p", "--top-p"), ("min_p", "--min-p"),
+                  ("presence_penalty", "--presence-penalty"), ("repeat_penalty", "--repeat-penalty"),
+                  ("n_predict", "-n"))
+
 
 @dataclass
 class Plan:
@@ -87,18 +94,28 @@ def process_start(pid: int | None, proc_root: Path = Path("/proc")) -> int | Non
         return None
 
 
-def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int) -> list[str]:
+def sampling_args(sampling: dict | None) -> list[str]:
+    """llama-server's flags for the sampling defaults given; a key it does not take is refused, not dropped."""
+    sampling = {k: v for k, v in (sampling or {}).items() if v is not None}
+    unknown = set(sampling) - {key for key, _ in SAMPLING_FLAGS}
+    if unknown:
+        raise ValueError(f"no llama-server sampling flag for {sorted(unknown)}")
+    return [arg for key, flag in SAMPLING_FLAGS if key in sampling for arg in (flag, str(sampling[key]))]
+
+
+def server_args(placed: fit_mod.Fit, *, alias: str, slots: int, threads: int, host: str, port: int,
+                sampling: dict | None = None) -> list[str]:
     return [*placed.args(), "--fit", "off", "-np", str(slots), "-fa", "on", "-lm", "none", "-t", str(threads),
-            "--alias", alias, "--host", host, "--port", str(port)]
+            "--alias", alias, "--host", host, "--port", str(port), *sampling_args(sampling)]
 
 
 def plan(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots: int, ram_budget: int,
          threads: int | None = None, host: str = "127.0.0.1", port: int = 8000, fit_target_mib: int = 1024,
-         unit: str | None = None, run: Callable = subprocess.run) -> Plan:
+         unit: str | None = None, run: Callable = subprocess.run, sampling: dict | None = None) -> Plan:
     placed = fit_mod.fit(engine, gguf, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
                          fit_target_mib=fit_target_mib, run=run)
     args = server_args(placed, alias=alias, slots=slots, threads=threads or (os.cpu_count() or 1), host=host,
-                       port=port)
+                       port=port, sampling=sampling)
     # The path the server is handed is the one the record names, absolute, so the server's /props model_path and the
     # record's gguf are one string (issue #860).
     argv = [str(engine.program("llama-server")), "-m", str(absolute(gguf)), *args]
@@ -211,7 +228,8 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
           log: Path, threads: int | None = None, host: str = "127.0.0.1", port: int = 8000,
           unit: str | None = "ablator-llama-server", run: Callable = subprocess.run,
           popen: Callable = subprocess.Popen, is_healthy: Callable = healthy, sleep: Callable = time.sleep,
-          is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print):
+          is_free: Callable = port_free, lock_dir: Path | None = None, echo: Callable[[str], None] = print,
+          sampling: dict | None = None):
     """Fit, start and wait; on a start that fails, fit once more with a wider margin and start again.
 
     Starts on one port are taken one at a time (a lock per port, whatever the address: a wildcard bind and a
@@ -230,7 +248,8 @@ def serve(engine: LlamaCpp, gguf: Path, *, alias: str, ctx_per_slot: int, slots:
         margin = 1024
         for attempt in (1, 2):
             p = plan(engine, gguf, alias=alias, ctx_per_slot=ctx_per_slot, slots=slots, ram_budget=ram_budget,
-                     threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run)
+                     threads=threads, host=host, port=port, fit_target_mib=margin, unit=unit, run=run,
+                     sampling=sampling)
             echo(f"starting llama-server (attempt {attempt}): {shlex.join(p.argv)}")
             from .convert import verified_source
 

@@ -5,6 +5,8 @@
     ablator-llama-cpp convert --model Qwen/Qwen3.6-35B-A3B --revision <commit> --outtype q4_k_m # from the BF16 GGUF
     ablator-llama-cpp fit --gguf <file> --ctx 32768 --slots 8
     ablator-llama-cpp serve --model Qwen/Qwen3.6-35B-A3B --revision <commit> --ctx 32768 --slots 8 --background
+    ablator-llama-cpp serve --gguf <file> --ctx 98304 --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0 \
+        --presence-penalty 1.5 --repeat-penalty 1.0 --n-predict 32768   # the model card's sampling as the default
 
 The server's record (engine, commit, GGUF, arguments) is printed as one ``server: {...}`` line; its
 ``server_args`` is what ``ablator agentic --server-args`` takes.
@@ -18,7 +20,16 @@ import shlex
 import sys
 from pathlib import Path
 
-from ..args import port, positive
+from ..args import (
+    non_negative,
+    non_negative_int,
+    penalty,
+    port,
+    positive,
+    positive_float,
+    token_limit,
+    unit_interval,
+)
 from . import convert as convert_mod
 from . import fit as fit_mod
 from . import serve as serve_mod
@@ -93,7 +104,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--background", action="store_true", help="return once the server answers, leaving it running")
     p.add_argument("--record-file", default=None,
                    help="write the server's record here once it answers, for `ablator agentic --server-record`")
+    s = p.add_argument_group(
+        "sampling defaults", "what a request that names none is sampled with; harbor's terminus-2 names neither the "
+        "temperature nor max_tokens, so an agentic run takes these. Unset, llama-server's own default holds; set ones "
+        "are in the record's server_args (issue #908)")
+    s.add_argument("--temp", type=non_negative, default=None, help="temperature (at least 0)")
+    s.add_argument("--top-k", type=non_negative_int, default=None, help="top-k (0 turns it off)")
+    s.add_argument("--top-p", type=unit_interval, default=None, help="top-p, from 0 to 1")
+    s.add_argument("--min-p", type=unit_interval, default=None, help="min-p, from 0 to 1 (llama-server's default is 0.05)")
+    s.add_argument("--presence-penalty", type=penalty, default=None, help="presence penalty, from -2 to 2")
+    s.add_argument("--repeat-penalty", type=positive_float, default=None,
+                   help="repeat penalty, above 0 (1.0 turns it off)")
+    s.add_argument("--n-predict", type=token_limit, default=None,
+                   help="tokens one response may take, at least 1, or -1 for no limit (llama-server's default)")
     return ap
+
+
+SAMPLING_ARGS = ("temp", "top_k", "top_p", "min_p", "presence_penalty", "repeat_penalty", "n_predict")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -118,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         log = Path(args.log or f"logs/llama-server-{args.port}.log")
         proc, plan = serve_mod.serve(engine, gguf, alias=alias, ctx_per_slot=args.ctx, slots=args.slots,
                                      ram_budget=budget, log=log, threads=args.threads, host=args.host,
-                                     port=args.port,
+                                     port=args.port, sampling={key: getattr(args, key) for key in SAMPLING_ARGS},
                                      unit=None if args.no_ram_cap else f"ablator-llama-server-{args.port}")
         if record is not None:
             try:
