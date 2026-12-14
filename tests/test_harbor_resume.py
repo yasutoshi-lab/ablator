@@ -442,3 +442,24 @@ def test_a_call_that_names_other_weights_under_the_same_alias_is_refused(tmp_pat
     event = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]
     assert code == 1 and "answers of two servers" in event["details"]["error"]
     assert harbor.calls == []
+
+
+def test_a_share_that_draws_the_same_tasks_under_another_fraction_is_refused(tmp_path, monkeypatch):
+    """Review round 4: 0.67 and 0.7 of three tasks both draw two, and the seed draws the same two."""
+    def with_listing(inner):
+        def harbor(cmd, **kwargs):
+            if cmd[:2] == ["harbor", "download"]:
+                out = Path(cmd[cmd.index("-o") + 1]) / "terminal-bench-2-1"
+                for task in TASKS:
+                    (out / task).mkdir(parents=True, exist_ok=True)
+                    (out / task / "task.toml").write_text("", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return inner(cmd, **kwargs)
+        return harbor
+
+    _call(tmp_path, monkeypatch, with_listing(Harbor(stop=True)), extra=["--sample-fraction", "0.67", "--seed", "0"])
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, with_listing(harbor),
+                           extra=["--resume", "--sample-fraction", "0.7", "--seed", "0"])
+    assert code == 1 and "started with the share" in event["details"]["error"]
+    assert not any(cmd[:3] == ["harbor", "jobs", "resume"] for cmd in harbor.calls)

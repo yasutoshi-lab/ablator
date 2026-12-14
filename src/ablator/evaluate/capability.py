@@ -730,7 +730,8 @@ def _now() -> str:
 
 def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = None,
                          retry_errors: list[str] | None = None, retried_trials: list[str] | None = None,
-                         unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None) -> str:
+                         unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None,
+                         share: dict[str, Any] | None = None) -> str:
     """Write down that a call began (`run`) or resumed (`resume`) a job, before harbor is launched, and return the
     entry's id (issue #905).
 
@@ -738,7 +739,9 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
     one that appears as its own when it ends.
     """
     entry = {"id": os.urandom(6).hex(), "kind": kind, "job_name": job_name, "started_at": _now(),
-             "finished_at": None, "elapsed_seconds": None, "exit": None, "server": server}
+             "finished_at": None, "elapsed_seconds": None, "exit": None, "server": server,
+             # the share and the seed the call named: two shares can draw the same tasks (PR #906 review round 4)
+             "share": share}
     if kind == "run":
         entry["jobs_before"] = _harbor_jobs(out_dir)
     else:
@@ -801,6 +804,8 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
             # when a call named none (review round 2)
             "servers": servers,
             "server_not_recorded_for": [entry.get("started_at") for entry in mine if entry.get("server") is None],
+            "shares": [entry.get("share") for i, entry in enumerate(mine)
+                       if "share" in entry and entry.get("share") not in [e.get("share") for e in mine[:i]]],
             "sessions": shown,
             "elapsed_seconds_total": total(mine),
             "elapsed_seconds_before_resume": total(mine[:first_resume]),
@@ -1121,6 +1126,11 @@ def run_agentic(
                                    f"it ({before['server_not_recorded_for'] or 'no call of this job was recorded'}"
                                    f"{'; this call names none' if server is None else ''}), so resuming it could put "
                                    "the answers of two servers in one result; start a new job instead (issue #905)")
+            asked_share = {"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None
+            other_share = [named for named in before["shares"] if named != asked_share]
+            if other_share:
+                raise RuntimeError(f"the job in {job} was started with the share {other_share[0]!r}, and this call "
+                                   f"names {asked_share!r}; name the same --sample-fraction and --seed (issue #905)")
             other = [named for named in before["servers"] if server_identity(named) != server_identity(server)]
             if other:
                 raise RuntimeError(f"the job in {job} was answered by the server {other[0]!r}, and this call names "
@@ -1160,10 +1170,12 @@ def run_agentic(
     session = None
     if runner == "harbor":
         session = (harbor_session_start(out_dir, kind="resume", job_name=job.name, retry_errors=retry_errors,
-                                        server=server,
+                                        server=server, share=asked_share,
                                         retried_trials=harbor_trials_to_retry(job, retry_errors),
                                         unfinished_trials=harbor_unfinished_trials(job))
-                   if resume else harbor_session_start(out_dir, kind="run", server=server))
+                   if resume else harbor_session_start(
+                       out_dir, kind="run", server=server,
+                       share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
     proc = None
     try:
