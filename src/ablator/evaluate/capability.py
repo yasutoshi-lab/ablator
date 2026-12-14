@@ -12,6 +12,7 @@ import hashlib
 import importlib
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -76,6 +77,24 @@ HARBOR_MODEL_FLAGS = ("-m", "--model", "--base-url", "--api-format", "--skip-mod
 # after the run's own, so the estimate cannot take the values the run named (issue #866, review round 1). `-n` is
 # taken as harbor's short form of --n-concurrent (assumed, not read from harbor).
 HARBOR_ROUND_FLAGS = ("--n-concurrent", "-n", "-k", "--n-attempts", "--n-samples")
+# What harbor 0.28 writes into a job's config when the call named no count: one trial per task (`n_samples`) and four
+# at once (`n_concurrent_trials`), read from `harbor/models/job/config.py` of 0.28.0 (issue #905).
+HARBOR_CONFIG_DEFAULTS = {"n_samples": 1, "n_concurrent_trials": 4}
+# The error types `harbor jobs resume -f` removes by default before it resumes: a trial an interruption cut short
+# ends with `CancelledError` (harbor 0.28.0, `harbor/cli/jobs.py`), so it is run again rather than read (issue #905).
+HARBOR_RESUME_RETRY_ERRORS = ("CancelledError",)
+# The file beside the job dirs that names each call that ran a job: when it started and ended, and whether it began
+# the job or resumed it (issue #905). A call that harbor's run was interrupted in writes no record, so the times are
+# kept here as the call goes.
+HARBOR_SESSIONS = "harbor_sessions.json"
+# The fields of a server record (`ablator-llama-cpp serve --record-file`) that name one running process rather than
+# the server's configuration: a restart changes them and nothing that answered (PR #906 review round 5).
+SERVER_PROCESS_KEYS = ("process", "instance_id")
+# How long an interrupted call waits for harbor to close the trials it was running before it kills it (issue #905).
+HARBOR_STOP_GRACE_SECONDS = 600
+# `subprocess.run` as this module was loaded with: a call handed it (no test replaced it) launches harbor through
+# `run_letting_harbor_stop`, so an interruption reaches harbor the way harbor closes its trials (issue #905).
+_SUBPROCESS_RUN = subprocess.run
 
 
 def flags_named(args: list[str] | None, flags) -> list[str]:
@@ -634,6 +653,288 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                                              "estimate"}
 
 
+def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: dict[str, Any] | None,
+                           environment: dict[str, Any] | None, n_attempts: int | None, n_concurrent: int | None,
+                           agent_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+    """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
+    return {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
+            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
+            "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
+
+
+def harbor_kwarg_value(text: str) -> Any:
+    """An `--agent-kwarg` value as harbor 0.28 reads it into the job's config: JSON, then the Python literals
+    True/False/None, else the text (`parse_kwargs` in `harbor/cli/utils.py`), so a value is compared with the one the
+    config holds the way harbor wrote it (issue #905)."""
+    text = str(text).strip()
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"True": True, "False": False, "None": None}.get(text, text)
+
+
+def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: str | None,
+                             agent: dict[str, Any] | None, environment: dict[str, Any] | None,
+                             n_attempts: int | None, n_concurrent: int | None,
+                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None) -> list[str]:
+    """Where the job's own config and this call disagree, one line each; empty when the call asks for the job the
+    config names (issue #905).
+
+    `harbor jobs resume` runs what the job's config names and reads none of the call's flags, so a call that names
+    another agent, model, endpoint, trial count, concurrency or task subset would record conditions the trials did not
+    run under, and the trials of two conditions would land in one result.
+    """
+    agents = [item for item in (config.get("agents") or []) if isinstance(item, dict)]
+    job_agent = agents[0] if len(agents) == 1 else {}
+    datasets = [item for item in (config.get("datasets") or []) if isinstance(item, dict)]
+    dataset = datasets[0] if len(datasets) == 1 else {}
+    job_environment = config.get("environment") if isinstance(config.get("environment"), dict) else {}
+    job_samples = config.get("n_samples", config.get("n_attempts", HARBOR_CONFIG_DEFAULTS["n_samples"]))
+    job_concurrent = config.get("n_concurrent_trials", HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"])
+    asked: list[tuple[str, Any, Any]] = [
+        ("agents", len(agents), 1),
+        ("dataset", dataset.get("name") if len(datasets) == 1 else [d.get("name") for d in datasets],
+         TERMINAL_BENCH["dataset"]),
+        ("agent", job_agent.get("name"), (agent or {}).get("name")),
+        ("environment", job_environment.get("type"), (environment or {}).get("type")),
+        ("trials per task", job_samples, HARBOR_CONFIG_DEFAULTS["n_samples"] if n_attempts is None else n_attempts),
+        ("trials at once", job_concurrent,
+         HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"] if n_concurrent is None else n_concurrent),
+        ("tasks drawn", sorted(dataset.get("task_names") or []) or None, sorted(drawn) if drawn else None),
+        ("tasks excluded", dataset.get("exclude_task_names") or None, None),
+        ("tasks counted", dataset.get("n_tasks"), None),
+        ("model", job_agent.get("model_name"), model_name),
+        ("endpoint", job_agent.get("base_url"), model_endpoint),
+        ("agent kwargs", job_agent.get("kwargs") or {},
+         {key: harbor_kwarg_value(value) for key, value in (agent_kwargs or {}).items()}),
+    ]
+    if model_name:
+        asked.append(("API format", job_agent.get("model_api_format"), HARBOR_API_FORMAT))
+    return [f"{what}: the job names {job!r}, this call {call!r}" for what, job, call in asked if job != call]
+
+
+def _harbor_jobs(out_dir: Path) -> list[str]:
+    """The job dirs `harbor run` named with its stamp under ``out_dir`` (issue #905)."""
+    root = Path(out_dir)
+    return sorted(p.name for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name)) if root.is_dir() else []
+
+
+def _read_sessions(out_dir: Path) -> list[dict]:
+    try:
+        loaded = json.loads((Path(out_dir) / HARBOR_SESSIONS).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [entry for entry in loaded if isinstance(entry, dict)] if isinstance(loaded, list) else []
+
+
+def _write_sessions(out_dir: Path, sessions: list[dict]) -> None:
+    path = Path(out_dir) / HARBOR_SESSIONS
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(sessions, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _now() -> str:
+    from datetime import datetime
+
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = None,
+                         retry_errors: list[str] | None = None, retried_trials: list[str] | None = None,
+                         unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None,
+                         share: dict[str, Any] | None = None, harness_args: list[str] | None = None,
+                         conditions: dict[str, Any] | None = None) -> str:
+    """Write down that a call began (`run`) or resumed (`resume`) a job, before harbor is launched, and return the
+    entry's id (issue #905).
+
+    A `run` does not know the stamp harbor will name its job with, so it names the jobs already there and takes the
+    one that appears as its own when it ends.
+    """
+    entry = {"id": os.urandom(6).hex(), "kind": kind, "job_name": job_name, "started_at": _now(),
+             "finished_at": None, "elapsed_seconds": None, "exit": None, "server": server,
+             # the share and the seed the call named: two shares can draw the same tasks (PR #906 review round 4)
+             "share": share,
+             # the flags the call handed `harbor run` (or named again for a resume) (PR #906 review round 6)
+             "harness_args": list(harness_args or []),
+             # what the call asked harbor for, compared with exactly on a resume (PR #906 review round 8)
+             "conditions": conditions}
+    if kind == "run":
+        entry["jobs_before"] = _harbor_jobs(out_dir)
+    else:
+        entry.update({"retried_error_types": list(retry_errors or []), "retried_trials": list(retried_trials or []),
+                      "unfinished_trials": list(unfinished_trials or [])})
+    _write_sessions(out_dir, [*_read_sessions(out_dir), entry])
+    return entry["id"]
+
+
+def harbor_session_end(out_dir: Path, session_id: str, elapsed: float, exit_status: Any) -> None:
+    """Write down when the call ended and how (harbor's exit code, or `interrupted`) (issue #905)."""
+    sessions = _read_sessions(out_dir)
+    for entry in sessions:
+        if entry.get("id") != session_id:
+            continue
+        entry.update({"finished_at": _now(), "elapsed_seconds": round(elapsed, 1), "exit": exit_status})
+        if entry.get("kind") == "run" and not entry.get("job_name"):
+            new = sorted(set(_harbor_jobs(out_dir)) - set(entry.get("jobs_before") or []))
+            entry["job_name"] = new[0] if len(new) == 1 else None
+    _write_sessions(out_dir, sessions)
+
+
+def harbor_session_drop(out_dir: Path, session_id: str) -> None:
+    """Take back the entry of a call whose harness never started (issue #905)."""
+    _write_sessions(out_dir, [entry for entry in _read_sessions(out_dir) if entry.get("id") != session_id])
+
+
+def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
+    """The calls that ran one job, with the time each took and the totals before and after it was resumed (issue
+    #905).
+
+    A `run` whose call was killed before it could write its end names no job; the latest one that began before the job
+    appeared is taken as the job's. Its time is not known, so the totals name the calls they could not count.
+    """
+    sessions = _read_sessions(out_dir)
+    if job_name and not any(entry.get("job_name") == job_name and entry.get("kind") == "run" for entry in sessions):
+        pending = [entry for entry in sessions if entry.get("kind") == "run" and not entry.get("job_name")
+                   and job_name not in (entry.get("jobs_before") or [])]
+        if pending:
+            max(pending, key=lambda entry: str(entry.get("started_at") or ""))["job_name"] = job_name
+            _write_sessions(out_dir, sessions)
+    mine = [entry for entry in sessions if job_name and entry.get("job_name") == job_name]
+    shown = [{key: entry.get(key) for key in ("kind", "started_at", "finished_at", "elapsed_seconds", "exit",
+                                              "retried_error_types", "retried_trials", "unfinished_trials")
+                       if key in entry}
+             for entry in mine]
+    first_resume = next((i for i, entry in enumerate(mine) if entry.get("kind") == "resume"), len(mine))
+
+    def total(entries: list[dict]) -> float | None:
+        times = [entry.get("elapsed_seconds") for entry in entries]
+        return round(sum(times), 1) if times and all(isinstance(t, (int, float)) for t in times) else None
+
+    unknown = [entry.get("started_at") for entry in mine if not isinstance(entry.get("elapsed_seconds"), (int, float))]
+    servers = []
+    for entry in mine:
+        if entry.get("server") is not None and entry["server"] not in servers:
+            servers.append(entry["server"])
+    return {"job_name": job_name, "resumed": sum(1 for entry in mine if entry.get("kind") == "resume"),
+            # the server each call named, once each: a resume is refused when it names another (review round 1), or
+            # when a call named none (review round 2)
+            "servers": servers,
+            "server_not_recorded_for": [entry.get("started_at") for entry in mine
+                                        if entry.get("server") is None or entry.get("conditions") is None],
+            "harness_args": [entry.get("harness_args") for i, entry in enumerate(mine) if "harness_args" in entry
+                             and entry.get("harness_args") not in [e.get("harness_args") for e in mine[:i]]],
+            "conditions": [entry.get("conditions") for i, entry in enumerate(mine) if entry.get("conditions")
+                           is not None and entry.get("conditions") not in [e.get("conditions") for e in mine[:i]]],
+            "shares": [entry.get("share") for i, entry in enumerate(mine)
+                       if "share" in entry and entry.get("share") not in [e.get("share") for e in mine[:i]]],
+            "sessions": shown,
+            "elapsed_seconds_total": total(mine),
+            "elapsed_seconds_before_resume": total(mine[:first_resume]),
+            "elapsed_seconds_after_resume": total(mine[first_resume:]) if first_resume < len(mine) else None,
+            "elapsed_known_for_every_call": not unknown,
+            **({"elapsed_not_recorded_for": unknown,
+                "elapsed_read_as": ("a call that began at the times named ended without writing how long it ran, so "
+                                    "the totals that hold it are not given")} if unknown else {})}
+
+
+def server_identity(server: dict[str, Any] | None) -> Any:
+    """The part of a server's record that decides what answered: the model, its flags and the engine's own record.
+    Where that record was read from is a path on this machine, not a property of the server (review round 1), and the
+    process and instance id name one running server, which a restart between two GPU windows changes while the
+    weights, the engine and the flags stay (PR #906 review round 5)."""
+    out = {key: value for key, value in (server or {}).items() if key != "engine_read_from"}
+    if isinstance(out.get("engine"), dict):
+        out["engine"] = {key: value for key, value in out["engine"].items() if key not in SERVER_PROCESS_KEYS}
+    return out
+
+
+def harbor_unfinished_trials(job: Path) -> list[str]:
+    """The trial dirs of a job that hold no result: a trial whose harbor was killed before it wrote one. `harbor jobs
+    resume` removes them and runs them again whatever error types it was handed (harbor 0.28.0, `harbor/job.py`), so
+    the record names them beside the ones removed for their error type (issue #905)."""
+    return [child.name for child in sorted(Path(job).iterdir()) if child.is_dir()
+            and (child / "config.json").is_file() and not (child / "result.json").is_file()] \
+        if Path(job).is_dir() else []
+
+
+def harbor_trials_to_retry(job: Path, retry_errors: list[str]) -> list[str]:
+    """The trials of a job that ended with one of ``retry_errors``, which `harbor jobs resume -f` removes and runs
+    again (issue #905)."""
+    names = []
+    for child in sorted(Path(job).iterdir()) if Path(job).is_dir() else []:
+        record = _read_json(child / "result.json") if child.is_dir() else {}
+        if (record.get("exception_info") or {}).get("exception_type") in set(retry_errors):
+            names.append(str(record.get("trial_name") or child.name))
+    return names
+
+
+def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_SECONDS,
+                            **_ignored: Any) -> subprocess.CompletedProcess:
+    """Run harbor to its end, and on an interruption let it close its trials before the interruption goes on (issue
+    #905).
+
+    `subprocess.run` kills the child a quarter second after a Ctrl-C, so harbor never writes the trials it was running
+    as cut short (`CancelledError`) and the containers it started are left to it. harbor 0.28 closes them on one
+    SIGTERM (`_handle_sigterm` in `harbor/cli/jobs.py` and the trial's own handler in `harbor/trial/trial.py`), so
+    harbor runs in a process group of its own, where the terminal's Ctrl-C does not reach it, and is handed exactly
+    that one signal. A second Ctrl-C, or ``grace`` seconds, kills it.
+
+    A SIGTERM or SIGHUP that stops this call (a scheduler stopping the process group, the ssh session closing) would no
+    longer reach harbor in its own session, and harbor would go on running the job after the call reads as stopped
+    (review round 1). While harbor runs, both are read as a Ctrl-C, so harbor is handed the same one signal and waited
+    for.
+    """
+    import signal
+    import threading
+
+    def interrupted(_signum, _frame):
+        raise KeyboardInterrupt
+
+    # Only the main thread can set a handler. Called from another thread, nothing could hand a signal on, so harbor
+    # stays in this call's process group, where a signal to the group reaches it as it did before (review round 2).
+    isolate = threading.current_thread() is threading.main_thread()
+    # `harbor run` closes its trials on SIGTERM; `harbor jobs resume` sets no handler for it and would end at once, but
+    # reads SIGINT as Python does, as a KeyboardInterrupt its trials close on (harbor 0.28.0: `_handle_sigterm` is
+    # installed by `start` only, `harbor/cli/jobs.py`) (PR #906 review round 7).
+    stop = signal.SIGINT if list(cmd[1:3]) == ["jobs", "resume"] else signal.SIGTERM
+    previous: dict[int, Any] = {}
+    if isolate:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.signal(signum, interrupted)
+    # A call started with SIGINT ignored (a shell's `&` job) would hand harbor that ignore across exec, and the SIGINT a
+    # resume is stopped with would not reach it. A handler set while harbor is started is reset to the default in
+    # harbor, and the ignore is put back for this call at once.
+    unignore = isolate and stop == signal.SIGINT and signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+    try:
+        if unignore:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, start_new_session=isolate)
+        finally:
+            if unignore:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            stdout, stderr = proc.communicate()
+        except KeyboardInterrupt:
+            proc.send_signal(stop)
+            try:
+                proc.communicate(timeout=grace)
+            except (KeyboardInterrupt, subprocess.TimeoutExpired):
+                proc.kill()
+                proc.wait()
+            raise
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 def run_agentic(
     runner: str,
     model_endpoint: str,
@@ -656,6 +957,9 @@ def run_agentic(
     agent_kwargs: dict[str, Any] | None = None,
     no_timestamp: bool = False,
     sample_fractions: dict[str, float] | None = None,
+    resume: bool = False,
+    resume_retry_errors: list[str] | None = None,
+    server: dict[str, Any] | None = None,
     run: Callable | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
@@ -678,9 +982,16 @@ def run_agentic(
     the items with the run's seed and keeps the share (`--limit`); Harbor runs the tasks `draw_tasks` draws. A share
     is a reading of that subset, not of the benchmark, so the record names the share, the seed and what was drawn,
     and the time the full benchmark would take is an estimate scaled from the share.
+
+    `resume` continues the Harbor job already in ``out_dir`` with `harbor jobs resume` instead of starting a new one
+    (issue #905). The job runs what its own config names, so the call has to name the same conditions and is refused
+    otherwise; the trials that ended with one of ``resume_retry_errors`` (an interruption's `CancelledError` by
+    default) are removed and run again. The record names every call that ran the job and the time each took.
     """
     # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
     run = run or subprocess.run
+    if resume and runner != "harbor":
+        raise RuntimeError(f"Runner '{runner}' has no job to resume; --resume continues a Harbor job (issue #905)")
     out_dir.mkdir(parents=True, exist_ok=True)
     # No task named is the same as an empty list: each runner then reads its default benchmark, as the bfcl and tau2
     # branches already did (issue #592).
@@ -825,6 +1136,75 @@ def run_agentic(
                 sample["population_read_as"] = (
                     f"the dataset listing named {len(population)} tasks, while the benchmark's record names "
                     f"{TERMINAL_BENCH['tasks']}; the draw read the listing")
+        if resume:
+            # The job read is the newest one in the dir, the same one the reader below takes, so the job resumed is
+            # the job recorded (issue #905).
+            job = harbor_job_dir(out_dir)
+            if job == out_dir or not (job / "config.json").is_file():
+                raise RuntimeError(f"{out_dir} holds no Harbor job to resume (no stamped job dir with a config.json); "
+                                   "run without --resume to start one (issue #905)")
+            # The job's config is what harbor runs. A call that named --harness-args changed fields of it the call's own
+            # flags do not name (counts, agent kwargs, task filters), so the config is read against the call only when
+            # it named none; the call is then held to the first call's own conditions and flags, recorded below
+            # (PR #906 review round 8).
+            mismatches = harbor_resume_mismatches(
+                _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
+                environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
+                drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None)
+            if extra_args and shares:
+                # A share refuses harness flags that pick tasks, so the tasks the job holds are still the draw's and are
+                # read against this call's draw: a listing that changed since would resume the old subset and then
+                # be refused for it (PR #906 review round 9).
+                mismatches = [line for line in mismatches if line.startswith("tasks drawn:")]
+            elif extra_args:
+                mismatches = []
+            if mismatches:
+                raise RuntimeError(f"the job in {job} ran under other conditions than this call names, so resuming it "
+                                   "would put the trials of two conditions in one result: " + "; ".join(mismatches)
+                                   + " (issue #905)")
+            # The server the trials were answered by is not in the job's config: a server restarted with other weights
+            # or flags under the same name and endpoint would answer the rest of the job, so it is compared with the
+            # one each earlier call of the job named (review round 1).
+            before = harbor_sessions(out_dir, job.name)
+            asked_conditions = harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
+                                                      n_concurrent, agent_kwargs)
+            other_conditions = [named for named in before["conditions"] if named != asked_conditions]
+            if other_conditions:
+                differ = sorted(key for key in asked_conditions if other_conditions[0].get(key) != asked_conditions[key])
+                raise RuntimeError(f"the job in {job} was started with other conditions than this call names ("
+                                   + "; ".join(f"{key}: the job {other_conditions[0].get(key)!r}, this call "
+                                               f"{asked_conditions[key]!r}" for key in differ)
+                                   + "), so resuming it would put the trials of two conditions in one result "
+                                   "(issue #905)")
+            if not before["sessions"] or before["server_not_recorded_for"] or server is None:
+                # A call that named no server (one made before resumes were recorded, or with none handed) cannot be
+                # shown to have used the same one, so the resume is not taken as a match (review round 2).
+                raise RuntimeError(f"the server that answered the job in {job} is not known for every call that ran "
+                                   f"it ({before['server_not_recorded_for'] or 'no call of this job was recorded'}"
+                                   f"{'; this call names none' if server is None else ''}), so resuming it could put "
+                                   "the answers of two servers in one result; start a new job instead (issue #905)")
+            # `harbor jobs resume` takes none of `harbor run`'s flags: the job's config holds what the first call
+            # named, and the job still runs under them. The call names the same ones, so the record names the flags
+            # the trials ran under; they are not handed to harbor again (PR #906 review round 6).
+            other_args = [named for named in before["harness_args"] if named != list(extra_args or [])]
+            if other_args:
+                raise RuntimeError(f"the job in {job} was started with --harness-args {other_args[0]!r}, and this "
+                                   f"call names {list(extra_args or [])!r}; a resumed job runs under the flags its "
+                                   "config holds, so name the same ones (issue #905)")
+            asked_share = {"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None
+            other_share = [named for named in before["shares"] if named != asked_share]
+            if other_share:
+                raise RuntimeError(f"the job in {job} was started with the share {other_share[0]!r}, and this call "
+                                   f"names {asked_share!r}; name the same --sample-fraction and --seed (issue #905)")
+            other = [named for named in before["servers"] if server_identity(named) != server_identity(server)]
+            if other:
+                raise RuntimeError(f"the job in {job} was answered by the server {other[0]!r}, and this call names "
+                                   f"{server!r}; resuming it would put the answers of two servers in one result "
+                                   "(issue #905)")
+            retry_errors = list(resume_retry_errors or HARBOR_RESUME_RETRY_ERRORS)
+            cmd = ["harbor", "jobs", "resume", "-p", str(job)]
+            for error in retry_errors:
+                cmd += ["-f", error]
     else:
         raise ValueError(f"Unknown agentic runner: {runner} (expected 'bfcl', 'tau2', 'evalscope' or 'harbor')")
     if runner == "evalscope":
@@ -845,25 +1225,62 @@ def run_agentic(
         if named_again:
             raise RuntimeError(f"--harness-args names {', '.join(named_again)}, which decides the items the share "
                                "reads and is set by --sample-fraction and --seed (issue #831)")
-    cmd += extra_args or []
+    if not resume:
+        cmd += extra_args or []
 
     import time
 
+    # Each call that runs a Harbor job is written down before harbor starts and again when it ends, however it ends:
+    # an interrupted call writes no record, and its time is still part of the job's (issue #905).
+    session = None
+    if runner == "harbor":
+        session = (harbor_session_start(out_dir, kind="resume", job_name=job.name, retry_errors=retry_errors,
+                                        server=server, share=asked_share, harness_args=extra_args,
+                                        conditions=asked_conditions,
+                                        retried_trials=harbor_trials_to_retry(job, retry_errors),
+                                        unfinished_trials=harbor_unfinished_trials(job))
+                   if resume else harbor_session_start(
+                       out_dir, kind="run", server=server, harness_args=extra_args,
+                       conditions=harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
+                                                         n_concurrent, agent_kwargs),
+                       share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
+    proc = None
     try:
-        proc = run(cmd, capture_output=True, text=True, check=False)
+        launch = run_letting_harbor_stop if runner == "harbor" and run is _SUBPROCESS_RUN else run
+        proc = launch(cmd, capture_output=True, text=True, check=False)
     except FileNotFoundError:
+        if session:
+            harbor_session_drop(out_dir, session)
+            session = None
         raise RuntimeError(
             f"Runner '{runner}' is not installed. Agentic harnesses run as external "
             "processes by design (docs/evaluation.md 4.3.1); install BFCL v3, tau2-bench, "
             "evalscope or Harbor into the environment first."
         )
+    finally:
+        if session:
+            harbor_session_end(out_dir, session, time.monotonic() - started,
+                               proc.returncode if proc is not None else "interrupted")
     if proc.returncode != 0:
         raise RuntimeError(f"{runner} failed (exit {proc.returncode}):\n{proc.stderr[-4000:]}")
 
     elapsed = time.monotonic() - started
+    sessions = harbor_sessions(out_dir, harbor_job_dir(out_dir).name) if runner == "harbor" else None
+    if sessions and sessions["resumed"]:
+        # A resumed job took the time of every call that ran it, so the time read is their sum, as one call through
+        # would read it; this call's own time is kept beside it (issue #905).
+        elapsed_read = sessions["elapsed_seconds_total"]
+    else:
+        elapsed_read = elapsed
     result: dict[str, Any] = {"runner": runner, "model_endpoint": model_endpoint, "tasks": tasks or [],
-                              "elapsed_seconds": round(elapsed, 1)}
+                              # A job whose earlier call did not record its time took an unknown time; this call's
+                              # own is named apart rather than as the job's (review round 1).
+                              "elapsed_seconds": round(elapsed_read, 1) if elapsed_read is not None else None}
+    if sessions is not None:
+        result["elapsed_seconds_this_call"] = round(elapsed, 1)
+        result["resumed"] = bool(resume)
+        result["sessions"] = sessions
     if sample is not None:
         # The full benchmark's time scaled from the share: an estimate, since the items drawn are not the average
         # item, and named as one (issue #831).
@@ -873,9 +1290,16 @@ def run_agentic(
         read = {name: (len(drawn[name]) / population[name] if population.get(name) and name in drawn else share)
                 for name, share in sample["fractions"].items()}
         sample["fractions_read"] = read
-        sample.update(full_time_estimate(elapsed, read, drawn, population, runner=runner, n_attempts=n_attempts,
-                                         n_concurrent=n_concurrent, eval_batch_size=eval_batch_size,
-                                         extra_args=extra_args))
+        if elapsed_read is None:
+            # A call that ran the job ended without writing its time, so the job's time is not known (issue #905).
+            sample.update({"full_seconds_estimate": None,
+                           "full_seconds_estimate_read_as": "not estimated: a call that ran this job did not record "
+                                                            "how long it ran (issue #905)"})
+        else:
+            sample.update(full_time_estimate(elapsed_read, read, drawn, population, runner=runner,
+                                             n_attempts=n_attempts, n_concurrent=n_concurrent,
+                                             eval_batch_size=eval_batch_size,
+                                             extra_args=extra_args))
         result["sample"] = sample
     if runner in ("evalscope", "harbor"):
         benchmarks = list(tasks) or ([TERMINAL_BENCH["benchmark"]] if runner == "harbor" else [AA_LCR["benchmark"]])

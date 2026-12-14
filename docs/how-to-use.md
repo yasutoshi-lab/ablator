@@ -245,6 +245,29 @@ uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
 全問を回した結果とは、別の条件として扱います。
 関連:（[#831](https://github.com/yasutoshi-lab/ablator/issues/831)）
 
+#### 止めた Terminal-Bench の run を続きから回す
+
+harbor の runner は、止めた job を `--resume` で続きから回せます。
+GPU を使える時間が決まっていて、1 回の時間内に全 task が終わらないときに使います。
+止めるときは、ふつうに Ctrl-C を押します。
+ablator は harbor に止まるよう伝え、harbor が走っていた trial を `CancelledError` で閉じるまで待ちます（最長 600 秒、もう一度 Ctrl-C を押すとすぐに止めます）。
+
+```bash
+# 1 回目と同じ指定に --resume を足す
+uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
+    --tasks terminal_bench --agent terminus-2 --environment docker --endpoint http://127.0.0.1:8000/v1 \
+    --trials-per-task 5 --seed 0 --sample-fraction 0.1 --resume
+```
+
+- 再開するのは、run dir の中でいちばん新しい job です。`harbor run` の代わりに `harbor jobs resume -p <job dir>` を呼びます。
+- harbor は、job の設定（`config.json`）に書かれた条件で再開し、今回の呼び出しの指定は読みません。そのため ablator は、agent・environment・モデル・endpoint・trial 数・同時実行数・agent kwargs・選んだ task が 1 回目と同じかを先に確かめ、違えば理由を示して断ります。`--harness-args` は、1 回目と同じものを指定します（harbor には渡しません。job の設定に残っているためです）。
+- サーバーの条件（`--server-args` や `--server-record` の記録）は job の設定に残らないので、ablator が各回の記録と比べます。サーバーの記録が無い回を含む job（この機能より前に始めた job など）は再開できません。新しい job として回し直します。
+- 中断で打ち切られた trial（`CancelledError`）は消してから回し直します。ほかのエラーで終わった trial も回し直すときは、`--resume-retry-error` で種類を指定します（複数指定可、指定すると既定の `CancelledError` を置き換えます）。
+- 記録には、job を回した各回の開始・終了時刻、所要時間、終わり方、回し直した trial が残ります。所要時間は、各回の合計と、再開前・再開後の内訳で残ります。
+
+再開を経た結果は、通しで 1 回回した結果と同じ形で読めます。
+関連:（[#905](https://github.com/yasutoshi-lab/ablator/issues/905)）
+
 ### 編集の中身を調べる
 
 ```bash
