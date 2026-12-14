@@ -72,7 +72,9 @@ def test_the_cli_hands_the_defaults_named_to_the_server(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize(("flag", "value"), [("--top-p", "1.5"), ("--min-p", "-0.1"), ("--temp", "-1"),
                                              ("--top-k", "-1"), ("--predict", "0"), ("--predict", "-2"),
-                                             ("--temp", "nan")])
+                                             ("--temp", "nan"), ("--temp", "inf"), ("--top-p", "nan"),
+                                             ("--repeat-penalty", "0"), ("--repeat-penalty", "inf"),
+                                             ("--presence-penalty", "nan"), ("--presence-penalty", "-inf")])
 def test_a_default_out_of_range_is_refused_naming_its_flag(tmp_path, flag, value, capsys):
     with pytest.raises(SystemExit):
         cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--ctx", "8", flag, value])

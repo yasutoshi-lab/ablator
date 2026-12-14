@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shlex
 import sys
@@ -102,17 +103,33 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--top-k", type=non_negative_int, default=None, help="top-k (0 turns it off)")
     group.add_argument("--top-p", type=unit_interval, default=None, help="top-p, from 0 to 1 (1 turns it off)")
     group.add_argument("--min-p", type=unit_interval, default=None, help="min-p, from 0 to 1 (0 turns it off)")
-    group.add_argument("--presence-penalty", type=float, default=None, help="presence penalty (0 turns it off)")
-    group.add_argument("--repeat-penalty", type=non_negative, default=None, help="repeat penalty (1 turns it off)")
+    group.add_argument("--presence-penalty", type=finite, default=None, help="presence penalty (0 turns it off)")
+    group.add_argument("--repeat-penalty", type=positive_float, default=None,
+                       help="repeat penalty, above 0 (1 turns it off)")
     group.add_argument("--predict", type=predict, default=None,
                        help="the most tokens one answer may take (-1 for no limit)")
     return ap
 
 
-def non_negative(text: str) -> float:
+def finite(text: str) -> float:
     value = float(text)
-    if not value >= 0:
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError("must be a finite number")
+    return value
+
+
+def non_negative(text: str) -> float:
+    value = finite(text)
+    if value < 0:
         raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def positive_float(text: str) -> float:
+    # llama-server refuses a repeat penalty of 0 or less and does not start (review round 1)
+    value = finite(text)
+    if value <= 0:
+        raise argparse.ArgumentTypeError("must be above 0")
     return value
 
 
@@ -124,7 +141,7 @@ def non_negative_int(text: str) -> int:
 
 
 def unit_interval(text: str) -> float:
-    value = float(text)
+    value = finite(text)
     if not 0 <= value <= 1:
         raise argparse.ArgumentTypeError("must be from 0 to 1")
     return value
