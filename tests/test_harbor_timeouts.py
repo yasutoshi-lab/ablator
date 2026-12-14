@@ -104,9 +104,16 @@ def test_a_scaled_limit_without_a_reason_is_refused_before_harbor_runs(tmp_path,
     assert code == 1 and not handed
 
 
-def test_a_reason_with_no_scaled_limit_is_refused(tmp_path, monkeypatch):
+def test_a_reason_with_no_limit_flag_is_left_to_the_jobs_own_config(tmp_path, monkeypatch):
+    """Review round 3: with no time-limit flag the limits are not known from the arguments, so the job decides."""
     code, event, _, handed = _call(tmp_path, monkeypatch, "", REASON)
-    assert code == 1 and "scales no Harbor time limit" in event["details"]["error"] and not handed
+    assert code == 1 and handed and "its own time limits" in event["details"]["error"]
+
+
+def test_a_reason_for_flags_that_change_nothing_is_refused_before_harbor_runs(tmp_path, monkeypatch):
+    """Review round 3: a known conflict is caught before the benchmark runs."""
+    code, event, _, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier 1", REASON)
+    assert code == 1 and not handed and "keeps the benchmark's own limit" in event["details"]["error"]
 
 
 
@@ -127,11 +134,6 @@ def test_the_jobs_own_limits_decide_after_it_ran(tmp_path, monkeypatch):
                  "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--trials-per-task", "1"])
     event = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]
     assert code == 1 and "no --timeout-reason" in event["details"]["error"]
-
-
-def test_a_reason_for_a_job_that_ran_under_its_own_limits_is_refused(tmp_path, monkeypatch):
-    code, event, _, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier 1", REASON)
-    assert code == 1 and handed and "its own time limits" in event["details"]["error"]
 
 
 def test_a_flag_that_names_the_benchmarks_own_limit_needs_no_reason(tmp_path, monkeypatch):

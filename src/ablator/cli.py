@@ -8315,10 +8315,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         record_conflict = record_conflict or (
             f"--harness-args names {', '.join(timeout_flags)}, which scales the benchmark's time limits; name why "
             "with --timeout-reason, so the record says why the run's limits are not the benchmark's (issue #912)")
-    elif timeout_reason and args.runner == "harbor" and not flags_named(harness_argv, HARBOR_TIMEOUT_FLAGS):
+    elif (timeout_reason and args.runner == "harbor" and not timeout_flags
+          and flags_named(harness_argv, HARBOR_TIMEOUT_FLAGS)):
+        # Every time-limit flag the call named keeps the benchmark's own limit, so the reason names a change the
+        # job will not make. With no such flag the limits are not known from the arguments, and the job's own
+        # config decides once it has run (PR #913 review round 3).
         record_conflict = record_conflict or (
-            "--timeout-reason names a reason, but --harness-args scales no Harbor time limit "
-            f"({', '.join(HARBOR_TIMEOUT_FLAGS)}) (issue #912)")
+            "--timeout-reason names a reason, but every Harbor time-limit flag --harness-args names keeps the "
+            "benchmark's own limit (issue #912)")
     elif timeout_reason and args.runner != "harbor":
         record_conflict = record_conflict or "--timeout-reason is read only by the harbor runner (issue #912)"
     # The harness takes a benchmark's own options under `extra_params`: a key at the top level names a field of the
