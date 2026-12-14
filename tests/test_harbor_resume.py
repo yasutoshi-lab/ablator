@@ -534,3 +534,27 @@ def test_a_job_started_with_harness_args_resumes_on_the_same_call(tmp_path, monk
     code, event, _ = _call(tmp_path, monkeypatch, harbor, name="other",
                            extra=["--resume", "--trials-per-task", "3", *extra])
     assert code == 1 and "trials_per_task" in event["details"]["error"] and harbor.calls == []
+
+
+def test_with_harness_args_a_share_still_reads_the_tasks_the_job_holds(tmp_path, monkeypatch):
+    """Review round 9: a listing that changed since the job began draws other tasks, and the job holds the old ones."""
+    listing = list(TASKS)
+
+    def with_listing(inner):
+        def harbor(cmd, **kwargs):
+            if cmd[:2] == ["harbor", "download"]:
+                out = Path(cmd[cmd.index("-o") + 1]) / "terminal-bench-2-1"
+                for task in listing:
+                    (out / task).mkdir(parents=True, exist_ok=True)
+                    (out / task / "task.toml").write_text("", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            return inner(cmd, **kwargs)
+        return harbor
+
+    extra = ["--sample-fraction", "0.67", "--seed", "0", "--harness-args=--n-concurrent 8"]
+    _call(tmp_path, monkeypatch, with_listing(Harbor(stop=True)), extra=extra)
+    listing[:] = ["task-x", "task-y", "task-z"]
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, with_listing(harbor), extra=["--resume", *extra])
+    assert code == 1 and "tasks drawn:" in event["details"]["error"]
+    assert not any(cmd[:3] == ["harbor", "jobs", "resume"] for cmd in harbor.calls)

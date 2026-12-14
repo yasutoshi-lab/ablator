@@ -1147,10 +1147,17 @@ def run_agentic(
             # flags do not name (counts, agent kwargs, task filters), so the config is read against the call only when
             # it named none; the call is then held to the first call's own conditions and flags, recorded below
             # (PR #906 review round 8).
-            mismatches = [] if extra_args else harbor_resume_mismatches(
+            mismatches = harbor_resume_mismatches(
                 _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
                 environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
                 drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None)
+            if extra_args and shares:
+                # A share refuses harness flags that pick tasks, so the tasks the job holds are still the draw's and are
+                # read against this call's draw: a listing that changed since would resume the old subset and then
+                # be refused for it (PR #906 review round 9).
+                mismatches = [line for line in mismatches if line.startswith("tasks drawn:")]
+            elif extra_args:
+                mismatches = []
             if mismatches:
                 raise RuntimeError(f"the job in {job} ran under other conditions than this call names, so resuming it "
                                    "would put the trials of two conditions in one result: " + "; ".join(mismatches)
