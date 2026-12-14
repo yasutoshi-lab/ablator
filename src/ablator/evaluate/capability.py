@@ -2762,6 +2762,14 @@ def evalscope_sample(snapshot: dict, dataset_args: dict, read_for: list[str]) ->
     return sample
 
 
+def side_timeouts(arm_dir: Path | None, task: str, no_timestamp: bool = False) -> dict | None:
+    """The Harbor time limits a side's trials of ``task`` ran under, or None for a benchmark not read through Harbor
+    or a side with no dir (issue #912)."""
+    if arm_dir is None or task not in AGENT_BENCHMARKS:
+        return None
+    return run_identity(arm_dir, task, no_timestamp, [task]).get("timeouts")
+
+
 def same_sample(left: dict | None, right: dict | None) -> bool:
     """Whether two sides read the same items of a benchmark: both all of it, or the same share of the same subset
     (issue #831). A shuffled share that names no seed names no subset, so it is the same as nothing.
@@ -3195,6 +3203,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     samples = {task: (run_sample(base_dir, task, no_timestamp) if base_dir else None,
                       run_sample(edited_dir, task, no_timestamp) if edited_dir else None)
                for task in scored}
+    # A Harbor trial cut off at another time limit is another measurement, so the sides are one reading only under
+    # the same limits (PR #913 review round 6, issue #912).
+    limits = {task: (side_timeouts(base_dir, task, no_timestamp), side_timeouts(edited_dir, task, no_timestamp))
+              for task in scored}
     unpaired: dict[str, str] = {}
     for task in judged:
         key_b, key_a = _score_key(before["scores"].get(task, {})), _score_key(after["scores"].get(task, {}))
@@ -3203,6 +3215,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             unpaired[task] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                               f"{sample_a or 'all of it'} after, so they did not read the same items (issues #831 "
                               "and #852)")
+        elif limits[task][0] != limits[task][1]:
+            unpaired[task] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
+                              f"{limits[task][1]} after, so they are not one measurement (issue #912)")
         elif key_b != key_a:
             unpaired[task] = (f"the sides read their scores on different keys ({key_b} before, {key_a} after), so "
                               "there is no one score's difference to decide (issues #732 and #852)")
@@ -3246,6 +3261,11 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["delta_not_read"] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                                        f"{sample_a or 'all of it'} after, so they did not read the same items "
                                        "(issue #831)")
+            items_b, items_a = {}, {}
+        elif limits[task][0] != limits[task][1]:
+            entry["delta_pp"] = None
+            entry["delta_not_read"] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
+                                       f"{limits[task][1]} after, so they are not one measurement (issue #912)")
             items_b, items_a = {}, {}
         common = sorted(set(items_b) & set(items_a))
         # The name and the level the pairing is read on are named whether or not the sample resolved to an

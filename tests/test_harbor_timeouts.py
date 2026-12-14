@@ -9,6 +9,7 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from ablator.cli import main
@@ -191,3 +192,35 @@ def test_a_resumed_job_with_scaled_limits_and_no_reason_is_refused_before_it_run
     code, event = resume_call(tmp_path, monkeypatch, harbor, extra=("--resume",))[:2]
     assert code == 1 and "no --timeout-reason" in event["details"]["error"]
     assert not [cmd for cmd in harbor.calls if cmd[:3] == ["harbor", "jobs", "resume"]]
+
+
+def _side(out_dir, multiplier):
+    _job(out_dir, [_trial("task-a", "task-a__aaaaaaa", "passed"), _trial("task-b", "task-b__bbbbbbb", "failed")],
+         config=_config(agent_timeout_multiplier=multiplier))
+
+
+@pytest.mark.parametrize(("base_multiplier", "edited_multiplier", "paired"), [
+    (3.0, 3.0, True), (None, 1.0, True), (None, 3.0, False)])
+def test_the_two_sides_are_paired_only_under_the_same_limits(tmp_path, monkeypatch, base_multiplier,
+                                                            edited_multiplier, paired):
+    """Review round 6: paired_compare and compare read the two sides as one measurement only under one set of
+    limits, resolved the way Harbor resolves them."""
+    import importlib
+    import sys
+
+    base, edited = tmp_path / "base", tmp_path / "edited"
+    _side(base, base_multiplier)
+    _side(edited, edited_multiplier)
+    pc = importlib.import_module("paired_compare")
+    monkeypatch.setattr(sys, "argv", ["paired_compare.py", "--base-dir", str(base), "--arm", f"ours={edited}",
+                                      "--tasks", "terminal_bench", "--out", str(tmp_path / "out.json")])
+    pc.main()
+    cell = {row["arm"]: row["terminal_bench"] for row in json.loads((tmp_path / "out.json").read_text())["rows"]
+            if "terminal_bench" in row}["ours"]
+    assert ("error" not in cell) is paired and "_timeouts" not in cell
+    report = {"tasks": ["terminal_bench"], "scores": {"terminal_bench": capability.harbor_report(base, "terminal_bench")}}
+    entry = capability.compare(report, {"tasks": ["terminal_bench"],
+                                        "scores": {"terminal_bench": capability.harbor_report(edited,
+                                                                                              "terminal_bench")}},
+                               base_dir=base, edited_dir=edited, seed=0, n_resamples=50)["deltas"]["terminal_bench"]
+    assert (entry["delta_pp"] is not None) is paired
