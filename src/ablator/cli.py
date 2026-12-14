@@ -8318,8 +8318,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     elif (timeout_reason and args.runner == "harbor" and not timeout_flags
           and flags_named(harness_argv, HARBOR_TIMEOUT_FLAGS)):
         # Every time-limit flag the call named keeps the benchmark's own limit, so the reason names a change the
-        # job will not make. With no such flag the limits are not known from the arguments, and the job's own
-        # config decides once it has run (PR #913 review round 3).
+        # job will not make: a job config file, the one other source of multipliers, is refused with the model
+        # flags (`-c`/`--config` in HARBOR_MODEL_FLAGS, issue #839). With no such flag the limits are not known from
+        # the arguments, and the job's own config decides (PR #913 review rounds 3 and 4).
         record_conflict = record_conflict or (
             "--timeout-reason names a reason, but every Harbor time-limit flag --harness-args names keeps the "
             "benchmark's own limit (issue #912)")

@@ -163,3 +163,19 @@ def test_a_refused_job_leaves_the_record_an_earlier_call_wrote(tmp_path, monkeyp
     code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
                  "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--trials-per-task", "1"])
     assert code == 1 and written.read_text(encoding="utf-8") == before
+
+
+def test_a_resumed_job_with_scaled_limits_and_no_reason_is_refused_before_it_runs(tmp_path, monkeypatch):
+    """Review round 4: a resumed job's limits are already in its config, so the conflict is caught before the
+    remaining trials run."""
+    from tests.test_harbor_resume import Harbor
+    from tests.test_harbor_resume import _call as resume_call
+
+    resume_call(tmp_path, monkeypatch, Harbor(stop=True))
+    config = next((tmp_path / "run" / "agentic").glob(f"{STAMP}/config.json"))
+    config.write_text(json.dumps({**json.loads(config.read_text()), "agent_timeout_multiplier": 3.0}),
+                      encoding="utf-8")
+    harbor = Harbor()
+    code, event = resume_call(tmp_path, monkeypatch, harbor, extra=("--resume",))[:2]
+    assert code == 1 and "no --timeout-reason" in event["details"]["error"]
+    assert not [cmd for cmd in harbor.calls if cmd[:3] == ["harbor", "jobs", "resume"]]

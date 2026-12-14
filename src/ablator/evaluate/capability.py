@@ -1199,6 +1199,11 @@ def run_agentic(
             if job == out_dir or not (job / "config.json").is_file():
                 raise RuntimeError(f"{out_dir} holds no Harbor job to resume (no stamped job dir with a config.json); "
                                    "run without --resume to start one (issue #905)")
+            # The limits a resumed job runs under are its first call's, already in its config, so a reason that does
+            # not go with them is refused before the remaining trials run (PR #913 review round 4, issue #912).
+            problem = timeout_problem(harbor_timeouts(_read_json(job / "config.json")), timeout_reason)
+            if problem:
+                raise RuntimeError(problem)
             # The job's config is what harbor runs. A call that named --harness-args changed fields of it the call's own
             # flags do not name (counts, agent kwargs, task filters), so the config is read against the call only when
             # it named none; the call is then held to the first call's own conditions and flags, recorded below
