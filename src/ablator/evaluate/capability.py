@@ -653,6 +653,29 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                                              "estimate"}
 
 
+def harness_flag_value(args: list[str] | None, flags: tuple[str, ...], default: Any) -> Any:
+    """The integer the last of ``flags`` in ``args`` names (`-k 3`, `-k=3`, `-k3`, `--n-concurrent 8`), as the CLI parser
+    reads a repeated flag, or ``default`` when none is named or its value is not an integer (PR #906 review round 7)."""
+    value = default
+    items = list(args or [])
+    for i, arg in enumerate(items):
+        for flag in flags:
+            if arg == flag and i + 1 < len(items):
+                text = items[i + 1]
+            elif arg.startswith(flag + "="):
+                text = arg.split("=", 1)[1]
+            elif len(flag) == 2 and flag[1] != "-" and arg.startswith(flag) and not arg.startswith("--") \
+                    and len(arg) > 2:
+                text = arg[2:]
+            else:
+                continue
+            try:
+                value = int(text)
+            except ValueError:
+                pass
+    return value
+
+
 def harbor_kwarg_value(text: str) -> Any:
     """An `--agent-kwarg` value as harbor 0.28 reads it into the job's config: JSON, then the Python literals
     True/False/None, else the text (`parse_kwargs` in `harbor/cli/utils.py`), so a value is compared with the one the
@@ -667,7 +690,8 @@ def harbor_kwarg_value(text: str) -> Any:
 def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: str | None,
                              agent: dict[str, Any] | None, environment: dict[str, Any] | None,
                              n_attempts: int | None, n_concurrent: int | None,
-                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None) -> list[str]:
+                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None,
+                             extra_args: list[str] | None = None) -> list[str]:
     """Where the job's own config and this call disagree, one line each; empty when the call asks for the job the
     config names (issue #905).
 
@@ -681,6 +705,10 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
     dataset = datasets[0] if len(datasets) == 1 else {}
     job_environment = config.get("environment") if isinstance(config.get("environment"), dict) else {}
     job_samples = config.get("n_samples", config.get("n_attempts", HARBOR_CONFIG_DEFAULTS["n_samples"]))
+    # A count the first call named again in --harness-args is the one harbor wrote, read after the run's own flag; the
+    # call names the same flags, so the count is read from them (PR #906 review round 7).
+    n_attempts = harness_flag_value(extra_args, ("-k", "--n-attempts", "--n-samples"), n_attempts)
+    n_concurrent = harness_flag_value(extra_args, ("--n-concurrent", "-n"), n_concurrent)
     job_concurrent = config.get("n_concurrent_trials", HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"])
     asked: list[tuple[str, Any, Any]] = [
         ("agents", len(agents), 1),
@@ -879,17 +907,31 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
     # Only the main thread can set a handler. Called from another thread, nothing could hand a signal on, so harbor
     # stays in this call's process group, where a signal to the group reaches it as it did before (review round 2).
     isolate = threading.current_thread() is threading.main_thread()
+    # `harbor run` closes its trials on SIGTERM; `harbor jobs resume` sets no handler for it and would end at once, but
+    # reads SIGINT as Python does, as a KeyboardInterrupt its trials close on (harbor 0.28.0: `_handle_sigterm` is
+    # installed by `start` only, `harbor/cli/jobs.py`) (PR #906 review round 7).
+    stop = signal.SIGINT if list(cmd[1:3]) == ["jobs", "resume"] else signal.SIGTERM
     previous: dict[int, Any] = {}
     if isolate:
         for signum in (signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, interrupted)
+    # A call started with SIGINT ignored (a shell's `&` job) would hand harbor that ignore across exec, and the SIGINT a
+    # resume is stopped with would not reach it. A handler set while harbor is started is reset to the default in
+    # harbor, and the ignore is put back for this call at once.
+    unignore = isolate and stop == signal.SIGINT and signal.getsignal(signal.SIGINT) == signal.SIG_IGN
     try:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, start_new_session=isolate)
+        if unignore:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, start_new_session=isolate)
+        finally:
+            if unignore:
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             stdout, stderr = proc.communicate()
         except KeyboardInterrupt:
-            proc.send_signal(signal.SIGTERM)
+            proc.send_signal(stop)
             try:
                 proc.communicate(timeout=grace)
             except (KeyboardInterrupt, subprocess.TimeoutExpired):
@@ -1117,6 +1159,7 @@ def run_agentic(
             mismatches = harbor_resume_mismatches(
                 _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
                 environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
+                extra_args=extra_args,
                 drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None)
             if mismatches:
                 raise RuntimeError(f"the job in {job} ran under other conditions than this call names, so resuming it "

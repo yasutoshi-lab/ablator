@@ -23,7 +23,9 @@ ENDPOINT = "http://127.0.0.1:8000/v1"
 def _config(cmd: list[str]) -> dict:
     """The job config `harbor run` writes for the flags it was handed (the fields harbor 0.28 names)."""
     def value(flag):
-        return cmd[cmd.index(flag) + 1] if flag in cmd else None
+        # the last one, as harbor's parser reads a flag named twice
+        at = [i for i, arg in enumerate(cmd) if arg == flag]
+        return cmd[at[-1] + 1] if at else None
 
     kwargs = dict(cmd[i + 1].split("=", 1) for i, arg in enumerate(cmd) if arg == "--agent-kwarg")
     named = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--include-task-name"]
@@ -481,3 +483,50 @@ def test_a_restarted_server_is_the_same_server():
     assert capability.server_identity(before) == capability.server_identity(after)
     other = {**after, "engine": {**after["engine"], "commit": "def"}}
     assert capability.server_identity(before) != capability.server_identity(other)
+
+
+RESUME_CHILD = """#!{python}
+import sys, time
+from pathlib import Path
+out = Path(sys.argv[3])
+out.write_text("started", encoding="utf-8")
+try:
+    time.sleep(30)
+except KeyboardInterrupt:
+    time.sleep(0.3)
+    out.write_text("closed on SIGINT", encoding="utf-8")
+    sys.exit(130)
+"""
+
+
+def test_an_interrupted_resume_is_handed_sigint(tmp_path):
+    """Review round 7: `harbor jobs resume` sets no SIGTERM handler and ends at once on it, while SIGINT is read as the
+    KeyboardInterrupt its trials close on."""
+    import signal
+    import sys
+
+    script = tmp_path / "harbor"
+    script.write_text(RESUME_CHILD.format(python=sys.executable), encoding="utf-8")
+    script.chmod(0o755)
+    out = tmp_path / "child"
+    previous = _interrupt_after(0.2, out)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            capability.run_letting_harbor_stop([str(script), "jobs", "resume", str(out)], grace=20)
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert out.read_text(encoding="utf-8") == "closed on SIGINT"
+
+
+def test_a_count_named_again_in_the_harness_args_is_the_one_compared(tmp_path, monkeypatch):
+    """Review round 7: harbor writes the count the harness args named last, so the same call resumes."""
+    extra = ["--harness-args=--n-concurrent 8 -k 3"]
+    _call(tmp_path, monkeypatch, Harbor(stop=True), extra=extra)
+    config = json.loads((tmp_path / "run" / "agentic" / STAMP / "config.json").read_text(encoding="utf-8"))
+    assert config["n_concurrent_trials"] == 8 and config["n_samples"] == 3
+    assert capability.harbor_resume_mismatches(
+        config, model_endpoint=ENDPOINT, model_name="edited", agent={"name": AGENT}, environment={"type": "docker"},
+        n_attempts=2, n_concurrent=2, agent_kwargs={"max_tokens": "1024"}, drawn=None,
+        extra_args=["--n-concurrent", "8", "-k", "3"]) == []
+    assert capability.harness_flag_value(["-k3"], ("-k",), None) == 3
+    assert capability.harness_flag_value(["--n-concurrent=4", "-n", "6"], ("--n-concurrent", "-n"), None) == 6
