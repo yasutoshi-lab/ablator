@@ -427,3 +427,18 @@ def test_from_another_thread_harbor_stays_in_the_callers_group(tmp_path, monkeyp
     assert seen["isolated"] is False
     capability.run_letting_harbor_stop([sys.executable, "-c", "pass"])
     assert seen["isolated"] is True
+
+
+def test_a_call_that_names_other_weights_under_the_same_alias_is_refused(tmp_path, monkeypatch):
+    """Review round 3: `--server-model` can stay the same while `--model` names other weights."""
+    _call(tmp_path, monkeypatch, Harbor(stop=True), extra=["--server-model", "served"])
+    run_dir = tmp_path / "run"
+    harbor = Harbor()
+    monkeypatch.setattr(subprocess, "run", harbor)
+    code = main(["agentic", "--model", "other-weights", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(tmp_path / "configs"), "--agent", AGENT, "--environment", "docker",
+                 "--trials-per-task", "2", "--n-concurrent", "2", "--agent-kwarg", "max_tokens=1024",
+                 "--server-model", "served", "--resume"])
+    event = yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"][-1]
+    assert code == 1 and "answers of two servers" in event["details"]["error"]
+    assert harbor.calls == []

@@ -8478,7 +8478,11 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              agent=agent, environment=environment, n_attempts=trials_per_task,
                              n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
                              no_timestamp=args.no_timestamp, resume=record["resume"],
-                             resume_retry_errors=record["resume_retry_errors"], server=server)
+                             resume_retry_errors=record["resume_retry_errors"],
+                             # The served name can be an alias, so the weights the call names are part of what a
+                             # resume is compared on, beside the server's own record (PR #906 review round 3).
+                             server={**server, "model": args.model, "revision": getattr(args, "revision", None),
+                                     "model_path": record["model_path"]})
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
