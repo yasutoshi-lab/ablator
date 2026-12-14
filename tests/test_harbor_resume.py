@@ -518,15 +518,19 @@ def test_an_interrupted_resume_is_handed_sigint(tmp_path):
     assert out.read_text(encoding="utf-8") == "closed on SIGINT"
 
 
-def test_a_count_named_again_in_the_harness_args_is_the_one_compared(tmp_path, monkeypatch):
-    """Review round 7: harbor writes the count the harness args named last, so the same call resumes."""
-    extra = ["--harness-args=--n-concurrent 8 -k 3"]
+def test_a_job_started_with_harness_args_resumes_on_the_same_call(tmp_path, monkeypatch):
+    """Review rounds 7 and 8: harness args change fields of the job's config (counts, agent kwargs, task filters) the
+    call's own flags do not name, so the same call is held to the first call's conditions and flags instead."""
+    extra = ["--harness-args=--n-concurrent 8 --agent-kwarg temperature=0.2 -i task-a"]
     _call(tmp_path, monkeypatch, Harbor(stop=True), extra=extra)
     config = json.loads((tmp_path / "run" / "agentic" / STAMP / "config.json").read_text(encoding="utf-8"))
-    assert config["n_concurrent_trials"] == 8 and config["n_samples"] == 3
-    assert capability.harbor_resume_mismatches(
-        config, model_endpoint=ENDPOINT, model_name="edited", agent={"name": AGENT}, environment={"type": "docker"},
-        n_attempts=2, n_concurrent=2, agent_kwargs={"max_tokens": "1024"}, drawn=None,
-        extra_args=["--n-concurrent", "8", "-k", "3"]) == []
-    assert capability.harness_flag_value(["-k3"], ("-k",), None) == 3
-    assert capability.harness_flag_value(["--n-concurrent=4", "-n", "6"], ("--n-concurrent", "-n"), None) == 6
+    assert config["n_concurrent_trials"] == 8
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume", *extra])
+    assert harbor.calls and harbor.calls[0][:3] == ["harbor", "jobs", "resume"], event
+    # another count is still refused, through the first call's own conditions
+    _call(tmp_path, monkeypatch, Harbor(stop=True), name="other", extra=extra)
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, name="other",
+                           extra=["--resume", "--trials-per-task", "3", *extra])
+    assert code == 1 and "trials_per_task" in event["details"]["error"] and harbor.calls == []

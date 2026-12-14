@@ -653,27 +653,13 @@ def full_time_estimate(elapsed: float, read: dict[str, float], drawn: dict, popu
                                              "estimate"}
 
 
-def harness_flag_value(args: list[str] | None, flags: tuple[str, ...], default: Any) -> Any:
-    """The integer the last of ``flags`` in ``args`` names (`-k 3`, `-k=3`, `-k3`, `--n-concurrent 8`), as the CLI parser
-    reads a repeated flag, or ``default`` when none is named or its value is not an integer (PR #906 review round 7)."""
-    value = default
-    items = list(args or [])
-    for i, arg in enumerate(items):
-        for flag in flags:
-            if arg == flag and i + 1 < len(items):
-                text = items[i + 1]
-            elif arg.startswith(flag + "="):
-                text = arg.split("=", 1)[1]
-            elif len(flag) == 2 and flag[1] != "-" and arg.startswith(flag) and not arg.startswith("--") \
-                    and len(arg) > 2:
-                text = arg[2:]
-            else:
-                continue
-            try:
-                value = int(text)
-            except ValueError:
-                pass
-    return value
+def harbor_call_conditions(model_endpoint: str, model_name: str | None, agent: dict[str, Any] | None,
+                           environment: dict[str, Any] | None, n_attempts: int | None, n_concurrent: int | None,
+                           agent_kwargs: dict[str, Any] | None) -> dict[str, Any]:
+    """What a call asked harbor for, as one value a resume is compared with exactly (PR #906 review round 8)."""
+    return {"endpoint": model_endpoint, "model": model_name, "agent": (agent or {}).get("name"),
+            "environment": (environment or {}).get("type"), "trials_per_task": n_attempts,
+            "trials_at_once": n_concurrent, "agent_kwargs": dict(sorted((agent_kwargs or {}).items()))}
 
 
 def harbor_kwarg_value(text: str) -> Any:
@@ -690,8 +676,7 @@ def harbor_kwarg_value(text: str) -> Any:
 def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: str | None,
                              agent: dict[str, Any] | None, environment: dict[str, Any] | None,
                              n_attempts: int | None, n_concurrent: int | None,
-                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None,
-                             extra_args: list[str] | None = None) -> list[str]:
+                             agent_kwargs: dict[str, Any] | None, drawn: list[str] | None) -> list[str]:
     """Where the job's own config and this call disagree, one line each; empty when the call asks for the job the
     config names (issue #905).
 
@@ -705,10 +690,6 @@ def harbor_resume_mismatches(config: dict, *, model_endpoint: str, model_name: s
     dataset = datasets[0] if len(datasets) == 1 else {}
     job_environment = config.get("environment") if isinstance(config.get("environment"), dict) else {}
     job_samples = config.get("n_samples", config.get("n_attempts", HARBOR_CONFIG_DEFAULTS["n_samples"]))
-    # A count the first call named again in --harness-args is the one harbor wrote, read after the run's own flag; the
-    # call names the same flags, so the count is read from them (PR #906 review round 7).
-    n_attempts = harness_flag_value(extra_args, ("-k", "--n-attempts", "--n-samples"), n_attempts)
-    n_concurrent = harness_flag_value(extra_args, ("--n-concurrent", "-n"), n_concurrent)
     job_concurrent = config.get("n_concurrent_trials", HARBOR_CONFIG_DEFAULTS["n_concurrent_trials"])
     asked: list[tuple[str, Any, Any]] = [
         ("agents", len(agents), 1),
@@ -762,7 +743,8 @@ def _now() -> str:
 def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = None,
                          retry_errors: list[str] | None = None, retried_trials: list[str] | None = None,
                          unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None,
-                         share: dict[str, Any] | None = None, harness_args: list[str] | None = None) -> str:
+                         share: dict[str, Any] | None = None, harness_args: list[str] | None = None,
+                         conditions: dict[str, Any] | None = None) -> str:
     """Write down that a call began (`run`) or resumed (`resume`) a job, before harbor is launched, and return the
     entry's id (issue #905).
 
@@ -774,7 +756,9 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
              # the share and the seed the call named: two shares can draw the same tasks (PR #906 review round 4)
              "share": share,
              # the flags the call handed `harbor run` (or named again for a resume) (PR #906 review round 6)
-             "harness_args": list(harness_args or [])}
+             "harness_args": list(harness_args or []),
+             # what the call asked harbor for, compared with exactly on a resume (PR #906 review round 8)
+             "conditions": conditions}
     if kind == "run":
         entry["jobs_before"] = _harbor_jobs(out_dir)
     else:
@@ -836,9 +820,12 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
             # the server each call named, once each: a resume is refused when it names another (review round 1), or
             # when a call named none (review round 2)
             "servers": servers,
-            "server_not_recorded_for": [entry.get("started_at") for entry in mine if entry.get("server") is None],
+            "server_not_recorded_for": [entry.get("started_at") for entry in mine
+                                        if entry.get("server") is None or entry.get("conditions") is None],
             "harness_args": [entry.get("harness_args") for i, entry in enumerate(mine) if "harness_args" in entry
                              and entry.get("harness_args") not in [e.get("harness_args") for e in mine[:i]]],
+            "conditions": [entry.get("conditions") for i, entry in enumerate(mine) if entry.get("conditions")
+                           is not None and entry.get("conditions") not in [e.get("conditions") for e in mine[:i]]],
             "shares": [entry.get("share") for i, entry in enumerate(mine)
                        if "share" in entry and entry.get("share") not in [e.get("share") for e in mine[:i]]],
             "sessions": shown,
@@ -1156,10 +1143,13 @@ def run_agentic(
             if job == out_dir or not (job / "config.json").is_file():
                 raise RuntimeError(f"{out_dir} holds no Harbor job to resume (no stamped job dir with a config.json); "
                                    "run without --resume to start one (issue #905)")
-            mismatches = harbor_resume_mismatches(
+            # The job's config is what harbor runs. A call that named --harness-args changed fields of it the call's own
+            # flags do not name (counts, agent kwargs, task filters), so the config is read against the call only when
+            # it named none; the call is then held to the first call's own conditions and flags, recorded below
+            # (PR #906 review round 8).
+            mismatches = [] if extra_args else harbor_resume_mismatches(
                 _read_json(job / "config.json"), model_endpoint=model_endpoint, model_name=model_name, agent=agent,
                 environment=environment, n_attempts=n_attempts, n_concurrent=n_concurrent, agent_kwargs=agent_kwargs,
-                extra_args=extra_args,
                 drawn=(sample or {}).get("drawn", {}).get(TERMINAL_BENCH["benchmark"]) if shares else None)
             if mismatches:
                 raise RuntimeError(f"the job in {job} ran under other conditions than this call names, so resuming it "
@@ -1169,6 +1159,16 @@ def run_agentic(
             # or flags under the same name and endpoint would answer the rest of the job, so it is compared with the
             # one each earlier call of the job named (review round 1).
             before = harbor_sessions(out_dir, job.name)
+            asked_conditions = harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
+                                                      n_concurrent, agent_kwargs)
+            other_conditions = [named for named in before["conditions"] if named != asked_conditions]
+            if other_conditions:
+                differ = sorted(key for key in asked_conditions if other_conditions[0].get(key) != asked_conditions[key])
+                raise RuntimeError(f"the job in {job} was started with other conditions than this call names ("
+                                   + "; ".join(f"{key}: the job {other_conditions[0].get(key)!r}, this call "
+                                               f"{asked_conditions[key]!r}" for key in differ)
+                                   + "), so resuming it would put the trials of two conditions in one result "
+                                   "(issue #905)")
             if not before["sessions"] or before["server_not_recorded_for"] or server is None:
                 # A call that named no server (one made before resumes were recorded, or with none handed) cannot be
                 # shown to have used the same one, so the resume is not taken as a match (review round 2).
@@ -1229,10 +1229,13 @@ def run_agentic(
     if runner == "harbor":
         session = (harbor_session_start(out_dir, kind="resume", job_name=job.name, retry_errors=retry_errors,
                                         server=server, share=asked_share, harness_args=extra_args,
+                                        conditions=asked_conditions,
                                         retried_trials=harbor_trials_to_retry(job, retry_errors),
                                         unfinished_trials=harbor_unfinished_trials(job))
                    if resume else harbor_session_start(
                        out_dir, kind="run", server=server, harness_args=extra_args,
+                       conditions=harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
+                                                         n_concurrent, agent_kwargs),
                        share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
     proc = None
