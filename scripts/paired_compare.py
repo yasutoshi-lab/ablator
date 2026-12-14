@@ -58,6 +58,7 @@ from ablator.evaluate.capability import (
     per_item_scores,
     read_format,
     run_sample,
+    same_limits,
     same_sample,
     side_timeouts,
     resolve_run_dir,
@@ -533,7 +534,7 @@ def main() -> None:
             # A Harbor trial cut off at another time limit is another measurement, so the two sides are paired only
             # under the same limits: a difference the limits made is not the edit's (PR #913 review round 6).
             arm_timeouts = side_timeouts(read_from, task, no_timestamp)
-            if arm_timeouts != base_cell.get("_timeouts"):
+            if not same_limits(task, base_cell.get("_timeouts"), arm_timeouts):
                 row[task] = {"error": f"the base ran {task} under the time limits {base_cell.get('_timeouts')} and this "
                                       f"arm under {arm_timeouts}, so the two are not one measurement (issue #912)"}
                 _keep_unusable(row, task, unusable)

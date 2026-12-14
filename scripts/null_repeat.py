@@ -95,6 +95,11 @@ def identity_mismatch(first: dict, second: dict) -> list[str]:
     parts = []
     for field in IDENTITY_FIELDS:
         left, right = first.get(field), second.get(field)
+        if field == "timeouts" and left is None and right is None and (first.get("agent") or second.get("agent")):
+            # two Harbor runs whose time limits neither record names are not known to share them (PR #913 review
+            # round 7, issue #912)
+            parts.append(f"{field} is named by neither of the two Harbor records")
+            continue
         if left is None and right is None:
             continue
         if left is None or right is None:

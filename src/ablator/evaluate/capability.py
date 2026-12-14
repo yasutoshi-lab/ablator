@@ -88,8 +88,13 @@ HARBOR_TIMEOUT_PHASES = ("agent", "verifier", "agent_setup", "environment_build"
 def harbor_timeouts(config: dict) -> dict | None:
     """The multiplier each phase's time limit ran under, as Harbor resolves it: a phase's own multiplier, else the
     global one, else 1 (issue #912). Resolved, a run that names `--agent-timeout-multiplier 1` and one that names
-    nothing are one condition (PR #913 review round 1). A config that names none of the fields names no limits."""
-    if not any(field in config for field in HARBOR_TIMEOUT_FIELDS):
+    nothing are one condition (PR #913 review round 1).
+
+    A config that could not be read names no limits: None, which no comparison reads as matching. A readable config
+    that names none of the fields was written by a Harbor without multipliers, whose trials ran under each task's own
+    limits, so it is read as 1 for every phase (assumed from Harbor 0.28's JobConfig, which writes
+    `timeout_multiplier` with its default 1.0 on every job; PR #913 review round 7)."""
+    if not config:
         return None
     overall = config.get("timeout_multiplier")
     overall = 1.0 if overall is None else float(overall)
@@ -2770,6 +2775,15 @@ def side_timeouts(arm_dir: Path | None, task: str, no_timestamp: bool = False) -
     return run_identity(arm_dir, task, no_timestamp, [task]).get("timeouts")
 
 
+def same_limits(task: str, left: dict | None, right: dict | None) -> bool:
+    """Whether two sides of a Harbor benchmark ran under one set of time limits. A side whose limits are not known
+    matches nothing, not even another unknown (PR #913 review round 7); a benchmark not read through Harbor has no
+    limits to compare."""
+    if task not in AGENT_BENCHMARKS:
+        return True
+    return left is not None and left == right
+
+
 def same_sample(left: dict | None, right: dict | None) -> bool:
     """Whether two sides read the same items of a benchmark: both all of it, or the same share of the same subset
     (issue #831). A shuffled share that names no seed names no subset, so it is the same as nothing.
@@ -3215,7 +3229,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             unpaired[task] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                               f"{sample_a or 'all of it'} after, so they did not read the same items (issues #831 "
                               "and #852)")
-        elif limits[task][0] != limits[task][1]:
+        elif not same_limits(task, *limits[task]):
             unpaired[task] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
                               f"{limits[task][1]} after, so they are not one measurement (issue #912)")
         elif key_b != key_a:
@@ -3262,7 +3276,7 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                        f"{sample_a or 'all of it'} after, so they did not read the same items "
                                        "(issue #831)")
             items_b, items_a = {}, {}
-        elif limits[task][0] != limits[task][1]:
+        elif not same_limits(task, *limits[task]):
             entry["delta_pp"] = None
             entry["delta_not_read"] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
                                        f"{limits[task][1]} after, so they are not one measurement (issue #912)")

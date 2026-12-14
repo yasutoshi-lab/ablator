@@ -224,3 +224,22 @@ def test_the_two_sides_are_paired_only_under_the_same_limits(tmp_path, monkeypat
                                                                                               "terminal_bench")}},
                                base_dir=base, edited_dir=edited, seed=0, n_resamples=50)["deltas"]["terminal_bench"]
     assert (entry["delta_pp"] is not None) is paired
+
+
+
+def test_limits_that_are_not_known_match_nothing(tmp_path):
+    """Review round 7: a side whose limits are not known is not paired, not even with another unknown; a readable
+    config that names no multiplier ran under each task's own limits."""
+    assert not capability.same_limits("terminal_bench", None, None)
+    assert capability.same_limits("scicode", None, None)
+    assert capability.harbor_timeouts({}) is None
+    assert capability.harbor_timeouts({"job_name": "j"}) == {
+        "agent": 1.0, "verifier": 1.0, "agent_setup": 1.0, "environment_build": 1.0}
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("null_repeat", Path(__file__).parents[1] / "scripts" / "null_repeat.py")
+    null_repeat = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(null_repeat)
+    assert null_repeat.identity_mismatch({"agent": AGENT}, {"agent": AGENT}) == [
+        "timeouts is named by neither of the two Harbor records"]
+    assert null_repeat.identity_mismatch({"seed": 0}, {"seed": 0}) == []
