@@ -904,3 +904,55 @@ def test_a_port_held_on_one_address_is_not_free_for_a_wildcard_server():
         assert serve_mod.port_free("127.0.0.1", port)
         assert not serve_mod.port_free("0.0.0.0", port)
         assert not serve_mod.port_free("", port)
+
+
+def test_sampling_defaults_are_passed_to_the_server_in_a_fixed_order_and_only_when_given(tmp_path, monkeypatch):
+    """harbor's terminus-2 sends no temperature and no max_tokens, so the server's defaults are what an agentic run is
+    sampled with; the ones given are in server_args, which the record and the run name (issue #908)."""
+    g = tmp_path / "m.gguf"
+    monkeypatch.setattr(serve_mod.shutil, "which", lambda name: "/usr/bin/systemd-run")
+    plain = serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=40 * fit_mod.GIB,
+                           threads=4, unit="u", run=fit_run("-c 8 -ngl 99\n"))
+    given = serve_mod.plan(engine(tmp_path), g, alias="m", ctx_per_slot=8, slots=1, ram_budget=40 * fit_mod.GIB,
+                           threads=4, unit="u", run=fit_run("-c 8 -ngl 99\n"),
+                           sampling={"n_predict": 32768, "presence_penalty": 1.5, "min_p": 0.0, "temp": 1.0,
+                                     "top_k": None})
+    assert given.server_args[:len(plain.server_args)] == plain.server_args
+    assert given.server_args[len(plain.server_args):] == ["--temp", "1.0", "--min-p", "0.0",
+                                                          "--presence-penalty", "1.5", "-n", "32768"]
+    assert "--presence-penalty 1.5" in given.record(engine(tmp_path), g)["server_args"]
+    assert given.argv[-len(given.server_args):] == given.server_args
+    with pytest.raises(ValueError, match="frequency_penalty"):
+        serve_mod.sampling_args({"frequency_penalty": 0.5})
+
+
+def test_the_cli_hands_the_sampling_flags_to_serve(tmp_path, monkeypatch):
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    seen = {}
+    monkeypatch.setattr(cli_mod, "locate", lambda d: engine(tmp_path))
+
+    def serve(*a, **kw):
+        seen.update(kw)
+        return Proc(exits=False), serve_mod.Plan(argv=[], server_args=[], fit=fit_mod.Fit(ctx=8, n_gpu_layers=1),
+                                                 ram_budget=fit_mod.GIB)
+
+    monkeypatch.setattr(cli_mod.serve_mod, "serve", serve)
+    base = ["serve", "--gguf", str(tmp_path / "m.gguf"), "--ctx", "8", "--ram-gib", "1", "--background"]
+    assert cli_mod.main(base + ["--temp", "1", "--top-k", "20", "--top-p", "0.95", "--min-p", "0",
+                                "--presence-penalty", "1.5", "--repeat-penalty", "1", "--n-predict", "32768"]) == 0
+    assert seen["sampling"] == {"temp": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0, "presence_penalty": 1.5,
+                                "repeat_penalty": 1.0, "n_predict": 32768}
+    assert cli_mod.main(base) == 0
+    assert set(seen["sampling"].values()) == {None}
+
+
+@pytest.mark.parametrize("flag,value", [("--temp", "-0.1"), ("--temp", "nan"), ("--top-k", "-1"), ("--top-p", "1.5"),
+                                        ("--min-p", "-0.01"), ("--presence-penalty", "2.5"),
+                                        ("--repeat-penalty", "inf"), ("--n-predict", "0"), ("--n-predict", "-2")])
+def test_a_sampling_value_out_of_range_is_refused_naming_its_flag(flag, value, capsys):
+    from ablator_plugin.llama_cpp import cli as cli_mod
+
+    with pytest.raises(SystemExit):
+        cli_mod.build_parser().parse_args(["serve", "--gguf", "m.gguf", "--ctx", "8", flag, value])
+    assert flag in capsys.readouterr().err
