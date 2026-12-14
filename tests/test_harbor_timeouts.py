@@ -132,3 +132,32 @@ def test_the_jobs_own_limits_decide_after_it_ran(tmp_path, monkeypatch):
 def test_a_reason_for_a_job_that_ran_under_its_own_limits_is_refused(tmp_path, monkeypatch):
     code, event, _, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier 1", REASON)
     assert code == 1 and handed and "its own time limits" in event["details"]["error"]
+
+
+def test_a_flag_that_names_the_benchmarks_own_limit_needs_no_reason(tmp_path, monkeypatch):
+    """Review round 2: `--agent-timeout-multiplier 1` changes nothing, so it runs without a reason."""
+    code, event, _, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier=1.0", None)
+    assert code == 0 and handed, event
+    assert capability.timeout_flags_scaling(["--agent-timeout-multiplier", "1", "--timeout-multiplier=3"]) == [
+        "--timeout-multiplier"]
+    assert capability.timeout_flags_scaling(["--agent-timeout-multiplier", "x"]) == ["--agent-timeout-multiplier"]
+
+
+def test_a_refused_job_leaves_the_record_an_earlier_call_wrote(tmp_path, monkeypatch):
+    """Review round 2: the job's limits are checked before the record is written."""
+    code, _, run_dir, _ = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier 3", REASON)
+    assert code == 0
+    written = run_dir / "agentic" / "agentic_harbor.json"
+    before = written.read_text(encoding="utf-8")
+
+    def scaled_anyway(cmd, **kwargs):
+        if cmd[:2] == ["harbor", "run"]:
+            _job(Path(cmd[cmd.index("--jobs-dir") + 1]), [_trial("task-a", "task-a__1")],
+                 config=_config(agent_timeout_multiplier=3.0))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", scaled_anyway)
+    root = tmp_path / "configs"
+    code = main(["agentic", "--model", "edited", "--run-dir", str(run_dir), "--runner", "harbor",
+                 "--config-root", str(root), "--agent", AGENT, "--environment", "docker", "--trials-per-task", "1"])
+    assert code == 1 and written.read_text(encoding="utf-8") == before

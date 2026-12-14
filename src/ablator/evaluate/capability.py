@@ -103,6 +103,35 @@ def harbor_timeouts(config: dict) -> dict | None:
 def timeouts_scaled(timeouts: dict | None) -> bool:
     """Whether any phase ran under a limit other than the benchmark's own (issue #912)."""
     return any(value != 1.0 for value in (timeouts or {}).values())
+
+
+def timeout_problem(timeouts: dict | None, reason: str | None) -> str | None:
+    """Why a Harbor job's limits and the reason the call named do not go together, or None (issue #912)."""
+    if timeouts_scaled(timeouts) and not reason:
+        return (f"the Harbor job ran under scaled time limits {timeouts}, and the call named no --timeout-reason; "
+                "name why and run it again (issue #912)")
+    if reason and timeouts is not None and not timeouts_scaled(timeouts):
+        return f"--timeout-reason names a reason, but the Harbor job ran under its own time limits {timeouts} (issue #912)"
+    return None
+
+
+def timeout_flags_scaling(args: list[str] | None) -> list[str]:
+    """The time-limit flags an argument list names with a value other than 1, or whose value cannot be read: a flag
+    that names the benchmark's own limit changes nothing (PR #913 review round 2)."""
+    args = list(args or [])
+    scaling = set()
+    for i, arg in enumerate(args):
+        head, sep, attached = arg.partition("=")
+        if head not in HARBOR_TIMEOUT_FLAGS:
+            continue
+        value = attached if sep else (args[i + 1] if i + 1 < len(args) else "")
+        try:
+            if float(value) == 1.0:
+                continue
+        except ValueError:
+            pass
+        scaling.add(head)
+    return sorted(scaling)
 # What harbor 0.28 writes into a job's config when the call named no count: one trial per task (`n_samples`) and four
 # at once (`n_concurrent_trials`), read from `harbor/models/job/config.py` of 0.28.0 (issue #905).
 HARBOR_CONFIG_DEFAULTS = {"n_samples": 1, "n_concurrent_trials": 4}
@@ -987,6 +1016,7 @@ def run_agentic(
     resume_retry_errors: list[str] | None = None,
     server: dict[str, Any] | None = None,
     run: Callable | None = None,
+    timeout_reason: str | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -1463,6 +1493,15 @@ def run_agentic(
         result["items"] = items
         result["checks"] = checks
         result["metrics_named"] = metrics
+    if runner == "harbor":
+        # The limits the job ran under are read from its own config, not only from the flags the call named: the job
+        # is what the record describes, and a resumed job runs what its first call set. Checked before the record is
+        # written, so a refused call leaves the record an earlier call wrote in place (PR #913 review rounds 1 and 2,
+        # issue #912).
+        problem = timeout_problem((result.get("settings") or {}).get("timeouts"), timeout_reason)
+        if problem:
+            raise RuntimeError(problem)
+        result["timeout_reason"] = timeout_reason
 
     with open(out_dir / f"agentic_{runner}.json", "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
