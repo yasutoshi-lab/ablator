@@ -463,3 +463,15 @@ def test_a_share_that_draws_the_same_tasks_under_another_fraction_is_refused(tmp
                            extra=["--resume", "--sample-fraction", "0.7", "--seed", "0"])
     assert code == 1 and "started with the share" in event["details"]["error"]
     assert not any(cmd[:3] == ["harbor", "jobs", "resume"] for cmd in harbor.calls)
+
+
+def test_a_restarted_server_is_the_same_server():
+    """Review round 5: a restart changes the process and the instance id, not what answers."""
+    engine = {"engine": "llama.cpp", "commit": "abc", "gguf": "/m.gguf", "ram_budget_gib": 40}
+    before = {"model_id": "m", "args": ["--ctx", "8192"], "engine_read_from": "/a.json",
+              "engine": {**engine, "process": {"pid": 1, "start_ticks": 10}, "instance_id": "i1"}}
+    after = {"model_id": "m", "args": ["--ctx", "8192"], "engine_read_from": "/b.json",
+             "engine": {**engine, "process": {"pid": 2, "start_ticks": 20}, "instance_id": "i2"}}
+    assert capability.server_identity(before) == capability.server_identity(after)
+    other = {**after, "engine": {**after["engine"], "commit": "def"}}
+    assert capability.server_identity(before) != capability.server_identity(other)

@@ -87,6 +87,9 @@ HARBOR_RESUME_RETRY_ERRORS = ("CancelledError",)
 # the job or resumed it (issue #905). A call that harbor's run was interrupted in writes no record, so the times are
 # kept here as the call goes.
 HARBOR_SESSIONS = "harbor_sessions.json"
+# The fields of a server record (`ablator-llama-cpp serve --record-file`) that name one running process rather than
+# the server's configuration: a restart changes them and nothing that answered (PR #906 review round 5).
+SERVER_PROCESS_KEYS = ("process", "instance_id")
 # How long an interrupted call waits for harbor to close the trials it was running before it kills it (issue #905).
 HARBOR_STOP_GRACE_SECONDS = 600
 # `subprocess.run` as this module was loaded with: a call handed it (no test replaced it) launches harbor through
@@ -818,8 +821,13 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
 
 def server_identity(server: dict[str, Any] | None) -> Any:
     """The part of a server's record that decides what answered: the model, its flags and the engine's own record.
-    Where that record was read from is a path on this machine, not a property of the server (review round 1)."""
-    return {key: value for key, value in (server or {}).items() if key != "engine_read_from"}
+    Where that record was read from is a path on this machine, not a property of the server (review round 1), and the
+    process and instance id name one running server, which a restart between two GPU windows changes while the
+    weights, the engine and the flags stay (PR #906 review round 5)."""
+    out = {key: value for key, value in (server or {}).items() if key != "engine_read_from"}
+    if isinstance(out.get("engine"), dict):
+        out["engine"] = {key: value for key, value in out["engine"].items() if key not in SERVER_PROCESS_KEYS}
+    return out
 
 
 def harbor_unfinished_trials(job: Path) -> list[str]:
