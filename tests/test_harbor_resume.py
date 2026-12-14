@@ -385,3 +385,45 @@ def test_a_call_stopped_by_a_signal_hands_harbor_the_same_stop(tmp_path, signame
     assert out.read_text(encoding="utf-8") == "closed on SIGTERM"
     # the handler is put back once harbor has ended
     assert signal.getsignal(getattr(signal, signame)) is before
+
+
+def test_a_job_whose_earlier_server_is_not_known_is_not_resumed(tmp_path, monkeypatch):
+    """Review round 2: a call that recorded no server cannot be shown to have used this one."""
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    agentic = tmp_path / "run" / "agentic"
+    sessions = capability._read_sessions(agentic)
+    for entry in sessions:
+        entry.pop("server", None)
+    capability._write_sessions(agentic, sessions)
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 1 and "is not known for every call" in event["details"]["error"]
+    assert harbor.calls == []
+
+
+def test_a_job_with_no_recorded_call_is_not_resumed(tmp_path, monkeypatch):
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    (tmp_path / "run" / "agentic" / capability.HARBOR_SESSIONS).unlink()
+    code, event, _ = _call(tmp_path, monkeypatch, Harbor(), extra=["--resume"])
+    assert code == 1 and "no call of this job was recorded" in event["details"]["error"]
+
+
+def test_from_another_thread_harbor_stays_in_the_callers_group(tmp_path, monkeypatch):
+    """Review round 2: no handler can be set off the main thread, so harbor is not put out of reach of a signal."""
+    import sys
+    import threading
+
+    seen = {}
+    real = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        seen["isolated"] = kwargs.get("start_new_session")
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    thread = threading.Thread(target=lambda: capability.run_letting_harbor_stop([sys.executable, "-c", "pass"]))
+    thread.start()
+    thread.join(30)
+    assert seen["isolated"] is False
+    capability.run_letting_harbor_stop([sys.executable, "-c", "pass"])
+    assert seen["isolated"] is True

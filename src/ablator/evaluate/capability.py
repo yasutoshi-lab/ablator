@@ -797,8 +797,10 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
         if entry.get("server") is not None and entry["server"] not in servers:
             servers.append(entry["server"])
     return {"job_name": job_name, "resumed": sum(1 for entry in mine if entry.get("kind") == "resume"),
-            # the server each call named, once each: a resume is refused when it names another (review round 1)
+            # the server each call named, once each: a resume is refused when it names another (review round 1), or
+            # when a call named none (review round 2)
             "servers": servers,
+            "server_not_recorded_for": [entry.get("started_at") for entry in mine if entry.get("server") is None],
             "sessions": shown,
             "elapsed_seconds_total": total(mine),
             "elapsed_seconds_before_resume": total(mine[:first_resume]),
@@ -857,13 +859,16 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt
 
+    # Only the main thread can set a handler. Called from another thread, nothing could hand a signal on, so harbor
+    # stays in this call's process group, where a signal to the group reaches it as it did before (review round 2).
+    isolate = threading.current_thread() is threading.main_thread()
     previous: dict[int, Any] = {}
-    if threading.current_thread() is threading.main_thread():
+    if isolate:
         for signum in (signal.SIGTERM, signal.SIGHUP):
             previous[signum] = signal.signal(signum, interrupted)
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, start_new_session=True)
+                                text=True, start_new_session=isolate)
         try:
             stdout, stderr = proc.communicate()
         except KeyboardInterrupt:
@@ -1108,8 +1113,15 @@ def run_agentic(
             # The server the trials were answered by is not in the job's config: a server restarted with other weights
             # or flags under the same name and endpoint would answer the rest of the job, so it is compared with the
             # one each earlier call of the job named (review round 1).
-            named_before = harbor_sessions(out_dir, job.name)["servers"]
-            other = [named for named in named_before if server_identity(named) != server_identity(server)]
+            before = harbor_sessions(out_dir, job.name)
+            if not before["sessions"] or before["server_not_recorded_for"] or server is None:
+                # A call that named no server (one made before resumes were recorded, or with none handed) cannot be
+                # shown to have used the same one, so the resume is not taken as a match (review round 2).
+                raise RuntimeError(f"the server that answered the job in {job} is not known for every call that ran "
+                                   f"it ({before['server_not_recorded_for'] or 'no call of this job was recorded'}"
+                                   f"{'; this call names none' if server is None else ''}), so resuming it could put "
+                                   "the answers of two servers in one result; start a new job instead (issue #905)")
+            other = [named for named in before["servers"] if server_identity(named) != server_identity(server)]
             if other:
                 raise RuntimeError(f"the job in {job} was answered by the server {other[0]!r}, and this call names "
                                    f"{server!r}; resuming it would put the answers of two servers in one result "
