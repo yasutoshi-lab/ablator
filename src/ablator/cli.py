@@ -8304,28 +8304,28 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         harness_argv = [args.harness_args]
         record_conflict = record_conflict or f"--harness-args the shell cannot split: {exc} (issue #851)"
     # A Harbor time limit scaled away from the benchmark's own is another condition than the published one, so the
-    # run names why, and the record keeps the reason beside the flags (issue #912). A reason with no such flag would
-    # name a change the run did not make.
-    from .evaluate.capability import HARBOR_TIMEOUT_FLAGS, flags_named, timeout_flags_scaling
+    # run names why, and the record keeps the reason beside the flags (issue #912).
+    from .evaluate.capability import timeouts_from_flags, timeouts_scaled
 
-    # Caught before Harbor runs; the job's own config decides again once it has run (PR #913 review round 1).
-    timeout_flags = timeout_flags_scaling(harness_argv) if args.runner == "harbor" else []
+    # Caught before Harbor runs when the flags settle it; the job's own config decides again once it has run, and
+    # decides alone when the call names no time-limit flag (PR #913 review rounds 1 to 5). A job config file, the one
+    # other source of multipliers, is refused with the model flags (`-c`/`--config` in HARBOR_MODEL_FLAGS, #839).
+    named_limits, unreadable = timeouts_from_flags(harness_argv) if args.runner == "harbor" else (None, [])
     timeout_reason = (getattr(args, "timeout_reason", None) or "").strip() or None
-    if timeout_flags and not timeout_reason:
-        record_conflict = record_conflict or (
-            f"--harness-args names {', '.join(timeout_flags)}, which scales the benchmark's time limits; name why "
-            "with --timeout-reason, so the record says why the run's limits are not the benchmark's (issue #912)")
-    elif (timeout_reason and args.runner == "harbor" and not timeout_flags
-          and flags_named(harness_argv, HARBOR_TIMEOUT_FLAGS)):
-        # Every time-limit flag the call named keeps the benchmark's own limit, so the reason names a change the
-        # job will not make: a job config file, the one other source of multipliers, is refused with the model
-        # flags (`-c`/`--config` in HARBOR_MODEL_FLAGS, issue #839). With no such flag the limits are not known from
-        # the arguments, and the job's own config decides (PR #913 review rounds 3 and 4).
-        record_conflict = record_conflict or (
-            "--timeout-reason names a reason, but every Harbor time-limit flag --harness-args names keeps the "
-            "benchmark's own limit (issue #912)")
-    elif timeout_reason and args.runner != "harbor":
+    if timeout_reason and args.runner != "harbor":
         record_conflict = record_conflict or "--timeout-reason is read only by the harbor runner (issue #912)"
+    elif unreadable and not timeout_reason:
+        record_conflict = record_conflict or (
+            f"--harness-args names {', '.join(unreadable)} with a value that is not a number, so the time limits "
+            "may be scaled; name why with --timeout-reason (issue #912)")
+    elif not unreadable and timeouts_scaled(named_limits) and not timeout_reason:
+        record_conflict = record_conflict or (
+            f"--harness-args scales the benchmark's time limits to {named_limits}; name why with --timeout-reason, so "
+            "the record says why the run's limits are not the benchmark's (issue #912)")
+    elif not unreadable and named_limits is not None and not timeouts_scaled(named_limits) and timeout_reason:
+        record_conflict = record_conflict or (
+            f"--timeout-reason names a reason, but the time-limit flags --harness-args names resolve to the "
+            f"benchmark's own limits {named_limits} (issue #912)")
     # The harness takes a benchmark's own options under `extra_params`: a key at the top level names a field of the
     # benchmark's metadata, and one it has no field for is dropped without a word (issue #559). Only the
     # benchmarks the run submits hand theirs over, so a block left off adds nothing to the command.

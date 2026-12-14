@@ -115,23 +115,26 @@ def timeout_problem(timeouts: dict | None, reason: str | None) -> str | None:
     return None
 
 
-def timeout_flags_scaling(args: list[str] | None) -> list[str]:
-    """The time-limit flags an argument list names with a value other than 1, or whose value cannot be read: a flag
-    that names the benchmark's own limit changes nothing (PR #913 review round 2)."""
+def timeouts_from_flags(args: list[str] | None) -> tuple[dict | None, list[str]]:
+    """The limits an argument list's time-limit flags resolve to, as Harbor resolves them (the last value of a flag
+    holds; a phase's own multiplier wins over the global one), and the flags whose value cannot be read (PR #913
+    review rounds 2 and 5). No such flag names no limits: None."""
     args = list(args or [])
-    scaling = set()
+    fields, unreadable = {}, set()
     for i, arg in enumerate(args):
         head, sep, attached = arg.partition("=")
         if head not in HARBOR_TIMEOUT_FLAGS:
             continue
         value = attached if sep else (args[i + 1] if i + 1 < len(args) else "")
+        field = HARBOR_TIMEOUT_FIELDS[HARBOR_TIMEOUT_FLAGS.index(head)]
         try:
-            if float(value) == 1.0:
-                continue
+            fields[field] = float(value)
+            unreadable.discard(head)
         except ValueError:
-            pass
-        scaling.add(head)
-    return sorted(scaling)
+            unreadable.add(head)
+    return (harbor_timeouts(fields) if fields or unreadable else None), sorted(unreadable)
+
+
 # What harbor 0.28 writes into a job's config when the call named no count: one trial per task (`n_samples`) and four
 # at once (`n_concurrent_trials`), read from `harbor/models/job/config.py` of 0.28.0 (issue #905).
 HARBOR_CONFIG_DEFAULTS = {"n_samples": 1, "n_concurrent_trials": 4}

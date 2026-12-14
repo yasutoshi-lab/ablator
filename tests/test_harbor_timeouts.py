@@ -113,7 +113,16 @@ def test_a_reason_with_no_limit_flag_is_left_to_the_jobs_own_config(tmp_path, mo
 def test_a_reason_for_flags_that_change_nothing_is_refused_before_harbor_runs(tmp_path, monkeypatch):
     """Review round 3: a known conflict is caught before the benchmark runs."""
     code, event, _, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier 1", REASON)
-    assert code == 1 and not handed and "keeps the benchmark's own limit" in event["details"]["error"]
+    assert code == 1 and not handed and "benchmark's own limits" in event["details"]["error"]
+
+
+def test_a_global_multiplier_overridden_to_1_in_every_phase_needs_no_reason(tmp_path, monkeypatch):
+    """Review round 5: the flags are resolved together, as Harbor resolves them."""
+    every = " ".join(f"{flag} 1" for flag in ("--agent-timeout-multiplier", "--verifier-timeout-multiplier",
+                                               "--agent-setup-timeout-multiplier",
+                                               "--environment-build-timeout-multiplier"))
+    code, event, _, handed = _call(tmp_path, monkeypatch, f"--timeout-multiplier 3 {every}", None)
+    assert code == 0 and handed, event
 
 
 
@@ -140,9 +149,12 @@ def test_a_flag_that_names_the_benchmarks_own_limit_needs_no_reason(tmp_path, mo
     """Review round 2: `--agent-timeout-multiplier 1` changes nothing, so it runs without a reason."""
     code, event, _, handed = _call(tmp_path, monkeypatch, "--agent-timeout-multiplier=1.0", None)
     assert code == 0 and handed, event
-    assert capability.timeout_flags_scaling(["--agent-timeout-multiplier", "1", "--timeout-multiplier=3"]) == [
-        "--timeout-multiplier"]
-    assert capability.timeout_flags_scaling(["--agent-timeout-multiplier", "x"]) == ["--agent-timeout-multiplier"]
+    limits, unreadable = capability.timeouts_from_flags(["--agent-timeout-multiplier", "1", "--timeout-multiplier=3"])
+    assert limits == {"agent": 1.0, "verifier": 3.0, "agent_setup": 3.0, "environment_build": 3.0} and not unreadable
+    assert capability.timeouts_from_flags(["--agent-timeout-multiplier", "x"])[1] == ["--agent-timeout-multiplier"]
+    # the last value of a flag holds, as the parser reads it
+    assert capability.timeouts_from_flags(["--agent-timeout-multiplier", "3", "--agent-timeout-multiplier=1"])[0][
+        "agent"] == 1.0
 
 
 def test_a_refused_job_leaves_the_record_an_earlier_call_wrote(tmp_path, monkeypatch):
