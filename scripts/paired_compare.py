@@ -58,7 +58,9 @@ from ablator.evaluate.capability import (
     per_item_scores,
     read_format,
     run_sample,
+    same_limits,
     same_sample,
+    side_timeouts,
     resolve_run_dir,
     run_identity,
     subproblem_pairs,
@@ -153,7 +155,10 @@ def run_conditions(args, budget: int | None, tasks: list[str] | None = None,
                   "decoding": identity.get("decoding"),
                   # A share of the benchmark and the subset it drew, so a repeat over the same subset is read as
                   # this run's noise and one over another is not (issue #831).
-                  "sample": identity.get("sample")}
+                  "sample": identity.get("sample"),
+                  # The Harbor time limits the trials ran under: a trial cut off at another limit is another
+                  # measurement (issue #912).
+                  "timeouts": identity.get("timeouts")}
     return {key: value for key, value in conditions.items() if value is not None}
 
 
@@ -487,6 +492,7 @@ def main() -> None:
                 row[task]["_items"] = items
                 row[task]["_format"] = read_format(read_from, task, no_timestamp)
                 row[task]["_sample"] = run_sample(read_from, task, no_timestamp)
+                row[task]["_timeouts"] = side_timeouts(read_from, task, no_timestamp)
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 # The base row is not paired against itself, but its own second-level reading is still the input
@@ -522,6 +528,15 @@ def main() -> None:
                 row[task] = {"error": f"the base read {task} as {base_cell.get('_sample') or 'all of it'} and this "
                                       f"arm as {arm_sample or 'all of it'}, so the two did not read the same items "
                                       "(issue #831)"}
+                _keep_unusable(row, task, unusable)
+                _keep_pairing(row, task, pairing)
+                continue
+            # A Harbor trial cut off at another time limit is another measurement, so the two sides are paired only
+            # under the same limits: a difference the limits made is not the edit's (PR #913 review round 6).
+            arm_timeouts = side_timeouts(read_from, task, no_timestamp)
+            if not same_limits(task, base_cell.get("_timeouts"), arm_timeouts):
+                row[task] = {"error": f"the base ran {task} under the time limits {base_cell.get('_timeouts')} and this "
+                                      f"arm under {arm_timeouts}, so the two are not one measurement (issue #912)"}
                 _keep_unusable(row, task, unusable)
                 _keep_pairing(row, task, pairing)
                 continue
@@ -658,6 +673,7 @@ def main() -> None:
                 cell.pop("_items", None)
                 cell.pop("_format", None)
                 cell.pop("_sample", None)
+                cell.pop("_timeouts", None)
                 cell.pop("_names", None)
         r.pop("_dir", None)
         r.pop("_names", None)

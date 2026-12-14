@@ -8303,6 +8303,29 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     except ValueError as exc:
         harness_argv = [args.harness_args]
         record_conflict = record_conflict or f"--harness-args the shell cannot split: {exc} (issue #851)"
+    # A Harbor time limit scaled away from the benchmark's own is another condition than the published one, so the
+    # run names why, and the record keeps the reason beside the flags (issue #912).
+    from .evaluate.capability import timeouts_from_flags, timeouts_scaled
+
+    # Caught before Harbor runs when the flags settle it; the job's own config decides again once it has run, and
+    # decides alone when the call names no time-limit flag (PR #913 review rounds 1 to 5). A job config file, the one
+    # other source of multipliers, is refused with the model flags (`-c`/`--config` in HARBOR_MODEL_FLAGS, #839).
+    named_limits, unreadable = timeouts_from_flags(harness_argv) if args.runner == "harbor" else (None, [])
+    timeout_reason = (getattr(args, "timeout_reason", None) or "").strip() or None
+    if timeout_reason and args.runner != "harbor":
+        record_conflict = record_conflict or "--timeout-reason is read only by the harbor runner (issue #912)"
+    elif unreadable and not timeout_reason:
+        record_conflict = record_conflict or (
+            f"--harness-args names {', '.join(unreadable)} with a value that is not a number, so the time limits "
+            "may be scaled; name why with --timeout-reason (issue #912)")
+    elif not unreadable and timeouts_scaled(named_limits) and not timeout_reason:
+        record_conflict = record_conflict or (
+            f"--harness-args scales the benchmark's time limits to {named_limits}; name why with --timeout-reason, so "
+            "the record says why the run's limits are not the benchmark's (issue #912)")
+    elif not unreadable and named_limits is not None and not timeouts_scaled(named_limits) and timeout_reason:
+        record_conflict = record_conflict or (
+            f"--timeout-reason names a reason, but the time-limit flags --harness-args names resolve to the "
+            f"benchmark's own limits {named_limits} (issue #912)")
     # The harness takes a benchmark's own options under `extra_params`: a key at the top level names a field of the
     # benchmark's metadata, and one it has no field for is dropped without a word (issue #559). Only the
     # benchmarks the run submits hand theirs over, so a block left off adds nothing to the command.
@@ -8388,6 +8411,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
               # The harness's own flags can change what it scores, so a paired comparison reads them too (PR #556
               # review round 19).
               "harness_args": harness_argv,
+              # Why the run's Harbor time limits are not the benchmark's, as the call named it (issue #912).
+              "timeout_reason": timeout_reason,
               # Whether the call continued the job already in the dir, and the trials' error types it ran again
               # (issue #905).
               "resume": bool(getattr(args, "resume", False)),
@@ -8482,7 +8507,8 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              # The served name can be an alias, so the weights the call names are part of what a
                              # resume is compared on, beside the server's own record (PR #906 review round 3).
                              server={**server, "model": args.model, "revision": getattr(args, "revision", None),
-                                     "model_path": record["model_path"]})
+                                     "model_path": record["model_path"]},
+                             timeout_reason=timeout_reason if args.runner == "harbor" else None)
     except RuntimeError as exc:
         # A harness that is not installed is an error, not a silent skip (docs/evaluation.md 4.3.1). The
         # event still records what was asked for, so a run cannot read as an evaluation that happened.
@@ -10402,6 +10428,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tasks", default="", help="comma list of task ids or categories for the harness")
     p.add_argument("--harness-args", default="",
                    help="extra flags passed to the harness unchanged, as one quoted string")
+    p.add_argument("--timeout-reason", default=None,
+                   help="why --harness-args scales Harbor's time limits (--timeout-multiplier, "
+                        "--agent-timeout-multiplier, ...): required when it does, refused when it does not, and kept "
+                        "in the record, since a run under other limits is another condition than the benchmark's "
+                        "(issue #912)")
     p.add_argument("--resume", action="store_true",
                    help="continue the Harbor job already in the run's agentic dir (`harbor jobs resume`) instead of "
                         "starting a new one. The job runs what its own config names, so the call has to name the same "

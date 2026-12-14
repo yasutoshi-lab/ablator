@@ -77,6 +77,69 @@ HARBOR_MODEL_FLAGS = ("-m", "--model", "--base-url", "--api-format", "--skip-mod
 # after the run's own, so the estimate cannot take the values the run named (issue #866, review round 1). `-n` is
 # taken as harbor's short form of --n-concurrent (assumed, not read from harbor).
 HARBOR_ROUND_FLAGS = ("--n-concurrent", "-n", "-k", "--n-attempts", "--n-samples")
+# The flags that scale a Harbor task's time limits, and the fields the job's config names them under (issue #912).
+HARBOR_TIMEOUT_FLAGS = ("--timeout-multiplier", "--agent-timeout-multiplier", "--verifier-timeout-multiplier",
+                        "--agent-setup-timeout-multiplier", "--environment-build-timeout-multiplier")
+HARBOR_TIMEOUT_FIELDS = ("timeout_multiplier", "agent_timeout_multiplier", "verifier_timeout_multiplier",
+                         "agent_setup_timeout_multiplier", "environment_build_timeout_multiplier")
+HARBOR_TIMEOUT_PHASES = ("agent", "verifier", "agent_setup", "environment_build")
+
+
+def harbor_timeouts(config: dict) -> dict | None:
+    """The multiplier each phase's time limit ran under, as Harbor resolves it: a phase's own multiplier, else the
+    global one, else 1 (issue #912). Resolved, a run that names `--agent-timeout-multiplier 1` and one that names
+    nothing are one condition (PR #913 review round 1).
+
+    A config that could not be read names no limits: None, which no comparison reads as matching. A readable config
+    that names none of the fields was written by a Harbor without multipliers, whose trials ran under each task's own
+    limits, so it is read as 1 for every phase (assumed from Harbor 0.28's JobConfig, which writes
+    `timeout_multiplier` with its default 1.0 on every job; PR #913 review round 7)."""
+    if not config:
+        return None
+    overall = config.get("timeout_multiplier")
+    overall = 1.0 if overall is None else float(overall)
+    resolved = {}
+    for phase in HARBOR_TIMEOUT_PHASES:
+        own = config.get(f"{phase}_timeout_multiplier")
+        resolved[phase] = overall if own is None else float(own)
+    return resolved
+
+
+def timeouts_scaled(timeouts: dict | None) -> bool:
+    """Whether any phase ran under a limit other than the benchmark's own (issue #912)."""
+    return any(value != 1.0 for value in (timeouts or {}).values())
+
+
+def timeout_problem(timeouts: dict | None, reason: str | None) -> str | None:
+    """Why a Harbor job's limits and the reason the call named do not go together, or None (issue #912)."""
+    if timeouts_scaled(timeouts) and not reason:
+        return (f"the Harbor job ran under scaled time limits {timeouts}, and the call named no --timeout-reason; "
+                "name why and run it again (issue #912)")
+    if reason and timeouts is not None and not timeouts_scaled(timeouts):
+        return f"--timeout-reason names a reason, but the Harbor job ran under its own time limits {timeouts} (issue #912)"
+    return None
+
+
+def timeouts_from_flags(args: list[str] | None) -> tuple[dict | None, list[str]]:
+    """The limits an argument list's time-limit flags resolve to, as Harbor resolves them (the last value of a flag
+    holds; a phase's own multiplier wins over the global one), and the flags whose value cannot be read (PR #913
+    review rounds 2 and 5). No such flag names no limits: None."""
+    args = list(args or [])
+    fields, unreadable = {}, set()
+    for i, arg in enumerate(args):
+        head, sep, attached = arg.partition("=")
+        if head not in HARBOR_TIMEOUT_FLAGS:
+            continue
+        value = attached if sep else (args[i + 1] if i + 1 < len(args) else "")
+        field = HARBOR_TIMEOUT_FIELDS[HARBOR_TIMEOUT_FLAGS.index(head)]
+        try:
+            fields[field] = float(value)
+            unreadable.discard(head)
+        except ValueError:
+            unreadable.add(head)
+    return (harbor_timeouts(fields) if fields or unreadable else None), sorted(unreadable)
+
+
 # What harbor 0.28 writes into a job's config when the call named no count: one trial per task (`n_samples`) and four
 # at once (`n_concurrent_trials`), read from `harbor/models/job/config.py` of 0.28.0 (issue #905).
 HARBOR_CONFIG_DEFAULTS = {"n_samples": 1, "n_concurrent_trials": 4}
@@ -961,6 +1024,7 @@ def run_agentic(
     resume_retry_errors: list[str] | None = None,
     server: dict[str, Any] | None = None,
     run: Callable | None = None,
+    timeout_reason: str | None = None,
 ) -> dict[str, Any]:
     """Launch an official Agentic harness (BFCL v3 / tau2-bench) as an external
     process against a local OpenAI-compatible server (docs/evaluation.md 4.3.1).
@@ -1143,6 +1207,11 @@ def run_agentic(
             if job == out_dir or not (job / "config.json").is_file():
                 raise RuntimeError(f"{out_dir} holds no Harbor job to resume (no stamped job dir with a config.json); "
                                    "run without --resume to start one (issue #905)")
+            # The limits a resumed job runs under are its first call's, already in its config, so a reason that does
+            # not go with them is refused before the remaining trials run (PR #913 review round 4, issue #912).
+            problem = timeout_problem(harbor_timeouts(_read_json(job / "config.json")), timeout_reason)
+            if problem:
+                raise RuntimeError(problem)
             # The job's config is what harbor runs. A call that named --harness-args changed fields of it the call's own
             # flags do not name (counts, agent kwargs, task filters), so the config is read against the call only when
             # it named none; the call is then held to the first call's own conditions and flags, recorded below
@@ -1437,6 +1506,15 @@ def run_agentic(
         result["items"] = items
         result["checks"] = checks
         result["metrics_named"] = metrics
+    if runner == "harbor":
+        # The limits the job ran under are read from its own config, not only from the flags the call named: the job
+        # is what the record describes, and a resumed job runs what its first call set. Checked before the record is
+        # written, so a refused call leaves the record an earlier call wrote in place (PR #913 review rounds 1 and 2,
+        # issue #912).
+        problem = timeout_problem((result.get("settings") or {}).get("timeouts"), timeout_reason)
+        if problem:
+            raise RuntimeError(problem)
+        result["timeout_reason"] = timeout_reason
 
     with open(out_dir / f"agentic_{runner}.json", "w", encoding="utf-8") as f:
         json.dump(result, f, ensure_ascii=False, indent=2)
@@ -2391,6 +2469,9 @@ def harbor_settings(arm_dir: Path, benchmark: str = "terminal_bench") -> dict:
             "n_attempts": config.get("n_samples", config.get("n_attempts")),
             "dataset": dataset.get("name"),
             "dataset_ref": dataset.get("ref"),
+            # The time limits the job ran under, each phase's multiplier resolved as Harbor resolves it: a trial cut
+            # off at another limit is not the same measurement (issue #912).
+            "timeouts": harbor_timeouts(config),
             # The filters the job narrowed the tasks with: a run over a share of the benchmark is not one over all of
             # it, and two shares are one condition only when they ran the same tasks (issue #831).
             "sample": {key: (sorted(value) if isinstance(value, list) else value)
@@ -2684,6 +2765,23 @@ def evalscope_sample(snapshot: dict, dataset_args: dict, read_for: list[str]) ->
     if any(shuffle.values()):
         sample["seed"] = snapshot.get("seed")
     return sample
+
+
+def side_timeouts(arm_dir: Path | None, task: str, no_timestamp: bool = False) -> dict | None:
+    """The Harbor time limits a side's trials of ``task`` ran under, or None for a benchmark not read through Harbor
+    or a side with no dir (issue #912)."""
+    if arm_dir is None or task not in AGENT_BENCHMARKS:
+        return None
+    return run_identity(arm_dir, task, no_timestamp, [task]).get("timeouts")
+
+
+def same_limits(task: str, left: dict | None, right: dict | None) -> bool:
+    """Whether two sides of a Harbor benchmark ran under one set of time limits. A side whose limits are not known
+    matches nothing, not even another unknown (PR #913 review round 7); a benchmark not read through Harbor has no
+    limits to compare."""
+    if task not in AGENT_BENCHMARKS:
+        return True
+    return left is not None and left == right
 
 
 def same_sample(left: dict | None, right: dict | None) -> bool:
@@ -3119,6 +3217,10 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
     samples = {task: (run_sample(base_dir, task, no_timestamp) if base_dir else None,
                       run_sample(edited_dir, task, no_timestamp) if edited_dir else None)
                for task in scored}
+    # A Harbor trial cut off at another time limit is another measurement, so the sides are one reading only under
+    # the same limits (PR #913 review round 6, issue #912).
+    limits = {task: (side_timeouts(base_dir, task, no_timestamp), side_timeouts(edited_dir, task, no_timestamp))
+              for task in scored}
     unpaired: dict[str, str] = {}
     for task in judged:
         key_b, key_a = _score_key(before["scores"].get(task, {})), _score_key(after["scores"].get(task, {}))
@@ -3127,6 +3229,9 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             unpaired[task] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                               f"{sample_a or 'all of it'} after, so they did not read the same items (issues #831 "
                               "and #852)")
+        elif not same_limits(task, *limits[task]):
+            unpaired[task] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
+                              f"{limits[task][1]} after, so they are not one measurement (issue #912)")
         elif key_b != key_a:
             unpaired[task] = (f"the sides read their scores on different keys ({key_b} before, {key_a} after), so "
                               "there is no one score's difference to decide (issues #732 and #852)")
@@ -3170,6 +3275,11 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             entry["delta_not_read"] = (f"the sides read {task} as {sample_b or 'all of it'} before and as "
                                        f"{sample_a or 'all of it'} after, so they did not read the same items "
                                        "(issue #831)")
+            items_b, items_a = {}, {}
+        elif not same_limits(task, *limits[task]):
+            entry["delta_pp"] = None
+            entry["delta_not_read"] = (f"the sides ran {task} under the time limits {limits[task][0]} before and "
+                                       f"{limits[task][1]} after, so they are not one measurement (issue #912)")
             items_b, items_a = {}, {}
         common = sorted(set(items_b) & set(items_a))
         # The name and the level the pairing is read on are named whether or not the sample resolved to an
