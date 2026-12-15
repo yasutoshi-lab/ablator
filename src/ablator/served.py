@@ -252,15 +252,33 @@ class ServedGeneration:
         return out
 
     def answers(self) -> bool:
-        """Whether anything still answers on the server's /v1/models."""
+        """Whether the server may still be running: anything but a refused connection reads as running.
+
+        A server that is shutting down can answer an HTTP error (a 503 while its workers still hold the weights), and a
+        request can time out while the process is still alive, so neither is read as stopped. Only a connection the
+        host refuses, or a host name that no longer resolves, says nothing listens there (PR #959 review round 1).
+        """
+        import socket
+        import urllib.error
+        import urllib.request
+
+        request = urllib.request.Request(self.root + "/v1/models", headers=self._headers(), method="GET")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            self.get(self.root + "/v1/models", 5, self._headers())
-        except (OSError, ValueError):
+            with opener.open(request, timeout=5):
+                return True
+        except urllib.error.HTTPError:
+            return True
+        except urllib.error.URLError as exc:
+            return not isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror))
+        except ConnectionRefusedError:
             return False
-        return True
+        except OSError:
+            return True
 
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
-                clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict:
+                clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
+                answers: Callable[[], bool] | None = None) -> dict:
         """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
 
         The weights are loaded on the same card and in the same memory the server held, so a server that still answers
@@ -272,12 +290,13 @@ class ServedGeneration:
         run = run or (lambda cmd: subprocess.run(cmd, shell=True, check=False).returncode)
         clock = clock or time.monotonic
         sleep = sleep or time.sleep
+        answers = answers or self.answers
         start = clock()
         code = run(command)
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")
-        while self.answers():
+        while answers():
             if clock() - start > float(timeout):
                 raise SystemExit(f"the generation server on {self.root} still answered {timeout:g} s after "
                                  f"--generation-server-release {command!r} ran, so the weights were not loaded beside "

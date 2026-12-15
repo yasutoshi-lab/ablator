@@ -26,6 +26,9 @@ class FakeServer:
         self.stop_flag = stop_flag
         self.bodies: list[dict] = []
         self.lock = threading.Lock()
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.worker = ThreadPoolExecutor(max_workers=1)
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -55,7 +58,9 @@ class FakeServer:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
                 with server.lock:
                     server.bodies.append(body)
-                    ids = server.generate(body["prompt"], int(body["max_tokens"]))
+                # Every generation runs on the one worker thread: torch sets up its thread pool per calling thread,
+                # and a new request thread each time pays that again.
+                ids = server.worker.submit(server.generate, body["prompt"], int(body["max_tokens"])).result()
                 choice = {"text": server.tokenizer.decode(ids, skip_special_tokens=False),
                           "finish_reason": "length" if len(ids) >= int(body["max_tokens"]) else "stop"}
                 if server.mode == "ids":
@@ -80,11 +85,23 @@ class FakeServer:
 
     def __enter__(self):
         self.thread.start()
+        if self.stop_flag is not None:
+            # The flag stops the server as a released one stops: the port is closed, so a connection is refused.
+            def watch():
+                import time
+
+                while not self.stop_flag.exists():
+                    time.sleep(0.05)
+                self.httpd.shutdown()
+                self.httpd.server_close()
+
+            threading.Thread(target=watch, daemon=True).start()
         return self
 
     def __exit__(self, *exc):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        if self.stop_flag is None or not self.stop_flag.exists():
+            self.httpd.shutdown()
+            self.httpd.server_close()
 
 
 @pytest.fixture
@@ -271,11 +288,21 @@ def test_text_tokenized_again_is_not_held_to_the_server_s_budget():
         served_ids.complete([[1, 2]], 2, Tok())
 
 
-def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_model_and_tokenizer, tiny, tmp_path):
+def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                         monkeypatch):
     """PR #958 review round 1: the selection's hooked generations run on the loaded model, so their batch is not the
     count of requests sent to the server."""
     from ablator import cli
 
+    # The random fixture refuses nothing, so the selection would read the whole pool looking for refused prompts.
+    # The candidates are cut to four, so the selection reads one chunk and the test stays light.
+    real = cli._selection_sets
+
+    def four_candidates(*args, **kwargs):
+        candidates, harmless, prompts = real(*args, **kwargs)
+        return candidates[:4], harmless, prompts
+
+    monkeypatch.setattr(cli, "_selection_sets", four_candidates)
     model, tokenizer = tiny
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
@@ -357,12 +384,30 @@ def test_a_released_server_refuses_the_steps_that_generate_after_the_weights_loa
 def test_a_release_that_fails_or_leaves_the_server_answering_stops_the_run():
     from ablator.served import ServedGeneration
 
-    served = ServedGeneration("http://127.0.0.1:1", model="m", get=lambda url, timeout, headers: {"data": []})
+    served = ServedGeneration("http://127.0.0.1:1", model="m")
     with pytest.raises(SystemExit, match="exited with 3"):
         served.release("stop-it", run=lambda cmd: 3)
     ticks = iter(range(0, 1000, 10))
     with pytest.raises(SystemExit, match="still answered 30 s after"):
-        served.release("stop-it", 30, run=lambda cmd: 0, clock=lambda: next(ticks), sleep=lambda s: None)
+        served.release("stop-it", 30, run=lambda cmd: 0, clock=lambda: next(ticks), sleep=lambda s: None,
+                       answers=lambda: True)
+
+
+def test_an_http_error_while_shutting_down_is_not_read_as_stopped(tiny):
+    """PR #959 review round 1: a 503 from a server still holding its weights is a server still running; only a
+    refused connection is read as stopped."""
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    with FakeServer(model, tokenizer, models=()) as fake:
+        fake.httpd.RequestHandlerClass.do_GET = lambda self: self._send(503, {"error": "shutting down"})
+        assert ServedGeneration(fake.url, model="m").answers() is True
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    assert ServedGeneration(f"http://127.0.0.1:{port}", model="m").answers() is False
 
 
 def test_the_config_stand_in_refuses_anything_but_the_config():
