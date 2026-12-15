@@ -286,3 +286,11 @@ def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_mod
     batches = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]["batch_search"]
     assert batches["generation"]["used"] == 16
     assert batches["generation_on_the_loaded_model"]["used"] == 3
+
+
+def test_a_filled_id_field_is_read_before_an_empty_one():
+    """PR #958 review round 2: an empty `token_ids` beside a filled `tokens` is not read as an empty generation."""
+    from ablator.served import read_choice
+
+    done = read_choice({"token_ids": [], "tokens": [4, 5, 6], "text": ""}, tokenizer=None)
+    assert done.ids == [4, 5, 6] and done.ids_from == "the server's `tokens`"

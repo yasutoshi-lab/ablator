@@ -1887,8 +1887,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # resolves it (issue #957, PR #958 review round 1).
         local_gen_record = gen_record
         if served is not None:
-            local_gen_record = _resolve_batch(args, model, tokenizer, list(sel_harmful) + list(sel_harmless),
-                                              "generation", "the layer selection's prompts, read on the loaded model",
+            # Searched on the harmful prompts alone: the selection generates on those, and reads the harmless ones
+            # for the first-token KL only (PR #958 review round 2).
+            local_gen_record = _resolve_batch(args, model, tokenizer, list(sel_harmful),
+                                              "generation", "the layer selection's harmful prompts, read on the "
+                                              "loaded model",
                                               args.seed, f"the flag named {args.seed}", run_dir=run_dir,
                                               manifest=manifest, event="extract")
             batch_records["generation_on_the_loaded_model"] = local_gen_record

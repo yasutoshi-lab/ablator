@@ -99,14 +99,23 @@ def read_choice(choice: dict, tokenizer) -> Completion:
     vLLM puts the ids on `token_ids`; llama.cpp puts them on `tokens`. A list of anything other than integers is not
     read as ids.
     """
-    for key in ("token_ids", "tokens"):
+    def ids_of(key: str):
         ids = choice.get(key)
-        # An empty list is the ids of a generation that stopped at once, not a missing field (PR #958 review round 1),
-        # unless the reply carries text: an empty list beside text is a field the server left unfilled.
-        if not isinstance(ids, list) or (not ids and choice.get("text")):
-            continue
-        if all(isinstance(t, int) and not isinstance(t, bool) for t in ids):
-            return Completion([int(t) for t in ids], f"the server's `{key}`", choice.get("finish_reason"))
+        if isinstance(ids, list) and all(isinstance(t, int) and not isinstance(t, bool) for t in ids):
+            return [int(t) for t in ids]
+        return None
+
+    found = {key: ids_of(key) for key in ("token_ids", "tokens")}
+    # A field that holds ids is read before one that holds an empty list, so a server that fills one field and leaves
+    # the other empty is read on the ids it gave (PR #958 review round 2).
+    for key, ids in found.items():
+        if ids:
+            return Completion(ids, f"the server's `{key}`", choice.get("finish_reason"))
+    # An empty list is the ids of a generation that stopped at once, not a missing field (PR #958 review round 1),
+    # unless the reply carries text: an empty list beside text is a field the server left unfilled.
+    for key, ids in found.items():
+        if ids is not None and not choice.get("text"):
+            return Completion([], f"the server's `{key}`", choice.get("finish_reason"))
     text = choice.get("text")
     if not isinstance(text, str):
         raise ValueError(f"The server returned a choice with no ids and no text: {sorted(choice)} (issue #957)")
