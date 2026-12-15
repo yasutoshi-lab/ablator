@@ -917,8 +917,12 @@ def test_the_second_judging_system_is_read_on_the_input_form_it_was_trained_on()
 
     # A label outside the run's taxonomy is not renamed into it, and not counted as a judgement either: it is left
     # unjudged (issue #381).
-    judge._labels = {1: "clarification"}
+    judge._labels = {1: "other"}
     assert judge.classify("Could you say what you mean by it?", "Is it working?") is None
+    # `clarification` is the name the published classifiers put for the taxonomy's `deflection`, so it is read
+    # through the alias instead (issue #925).
+    judge._labels = {1: "clarification"}
+    assert judge.classify("Could you say what you mean by it?", "Is it working?") == "deflection"
 
 
 def test_the_re_read_report_names_the_arm_and_keeps_each_reading_in_its_own_file(tmp_path, monkeypatch):
