@@ -485,15 +485,8 @@ def pad_token_record(tokenizer: Any) -> dict[str, Any]:
     return record
 
 
-def load_model_and_tokenizer(
-    source: str,
-    revision: str | None = None,
-    *,
-    dtype: torch.dtype = BF16,
-    device: str = "cuda" if torch.cuda.is_available() else "cpu",
-    max_memory: dict[Any, Any] | None = None,
-):
-    """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
+def load_tokenizer(source: str, revision: str | None = None):
+    """The tokenizer every load reads, with its pad set, read without the weights (issue #957)."""
     # A local artifact is only read when it is whole: a half-written directory fails here as the
     # file that is short, not as a JSON parse error inside the tokenizer (issue #26).
     artifact = Path(source)
@@ -504,6 +497,40 @@ def load_model_and_tokenizer(
     tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
     # The pad is set before any batch is built, so every step that pads reads the same one (issue #185).
     pad_token_record(tokenizer)
+    return tokenizer
+
+
+class ConfigOnlyModel:
+    """The model's config, standing in for the model until its weights are loaded (issue #957).
+
+    A run that reads its generations on a server it releases before the weights load has only the config until then.
+    Anything but `config` is refused, so a reading that needs the weights cannot run on the stand-in by mistake.
+    """
+
+    def __init__(self, config):
+        self.config = config
+
+    def __getattr__(self, name):
+        raise AttributeError(f"the model's weights are not loaded yet, so `{name}` cannot be read: only its config is "
+                             "held until the generation server is released (issue #957)")
+
+
+def load_config_only(source: str, revision: str | None = None) -> ConfigOnlyModel:
+    from transformers import AutoConfig
+
+    return ConfigOnlyModel(AutoConfig.from_pretrained(source, revision=revision))
+
+
+def load_model_and_tokenizer(
+    source: str,
+    revision: str | None = None,
+    *,
+    dtype: torch.dtype = BF16,
+    device: str = "cuda" if torch.cuda.is_available() else "cpu",
+    max_memory: dict[Any, Any] | None = None,
+):
+    """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
+    tokenizer = load_tokenizer(source, revision)
     kwargs: dict[str, Any] = {"device_map": device}
     cap = max_memory if max_memory is not None else max_memory_for_load()
     if cap:

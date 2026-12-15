@@ -149,6 +149,8 @@ class ServedGeneration:
     server: dict[str, Any] = field(default_factory=dict)
     # The comparison with transformers the call asked for (`--generation-server-check`), or None when it asked none.
     check: dict[str, Any] | None = None
+    # How the server was released before the weights were loaded (`--generation-server-release`), or None.
+    release_record: dict[str, Any] | None = None
 
     def __post_init__(self):
         self.root = endpoint_root(self.url)
@@ -249,6 +251,47 @@ class ServedGeneration:
         self.max_new_tokens_read.add(int(max_new_tokens))
         return out
 
+    def answers(self) -> bool:
+        """Whether anything still answers on the server's /v1/models."""
+        try:
+            self.get(self.root + "/v1/models", 5, self._headers())
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
+                clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None) -> dict:
+        """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
+
+        The weights are loaded on the same card and in the same memory the server held, so a server that still answers
+        after the timeout fails the run instead of being loaded beside. A command that fails is refused the same way.
+        """
+        import subprocess
+        import time
+
+        run = run or (lambda cmd: subprocess.run(cmd, shell=True, check=False).returncode)
+        clock = clock or time.monotonic
+        sleep = sleep or time.sleep
+        start = clock()
+        code = run(command)
+        if code != 0:
+            raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
+                             "hold the card the weights are loaded on (issue #957)")
+        while self.answers():
+            if clock() - start > float(timeout):
+                raise SystemExit(f"the generation server on {self.root} still answered {timeout:g} s after "
+                                 f"--generation-server-release {command!r} ran, so the weights were not loaded beside "
+                                 "it (issue #957)")
+            sleep(1.0)
+        self.release_record = {
+            "command": command,
+            "exit_code": code,
+            "seconds_until_it_stopped_answering": round(clock() - start, 1),
+            "read_as": ("the server was stopped after every generation it served and before the weights were loaded, "
+                        "so the two never held the card or the memory at the same time"),
+        }
+        return self.release_record
+
     @property
     def ids_are_the_models(self) -> bool:
         """Whether every generation so far was read on the ids the server handed back."""
@@ -268,6 +311,9 @@ class ServedGeneration:
             "finish_reasons": dict(self.finish_reasons),
             "checked_against_transformers": (self.check if self.check is not None
                                              else "not checked: the call named no --generation-server-check"),
+            "released_before_the_weights_loaded": (self.release_record if self.release_record is not None else
+                                                   "not released: the call named no --generation-server-release, so "
+                                                   "the weights were loaded with the server still running"),
             "api_key_read_from": (f"the environment ({API_KEY_ENV})" if os.environ.get(API_KEY_ENV)
                                   else "no key was sent"),
         }

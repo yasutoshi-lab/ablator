@@ -20,8 +20,10 @@ class FakeServer:
     """A /v1/completions server that answers with the fixture's greedy generation of the prompt ids it is sent."""
 
     def __init__(self, model, tokenizer, *, mode: str = "ids", models: tuple[str, ...] = ("tiny",),
-                 overrun: int = 0):
+                 overrun: int = 0, stop_flag=None):
         self.model, self.tokenizer, self.mode, self.models, self.overrun = model, tokenizer, mode, models, overrun
+        # A file whose presence stops the server answering, the way a released server stops (issue #957).
+        self.stop_flag = stop_flag
         self.bodies: list[dict] = []
         self.lock = threading.Lock()
         server = self
@@ -39,7 +41,9 @@ class FakeServer:
                 self.wfile.write(raw)
 
             def do_GET(self):
-                if self.path == "/v1/models":
+                if server.stop_flag is not None and server.stop_flag.exists():
+                    self._send(503, {"error": "stopped"})
+                elif self.path == "/v1/models":
                     self._send(200, {"data": [{"id": m, "owned_by": "test", "max_model_len": 512}
                                               for m in server.models]})
                 elif self.path == "/version":
@@ -294,3 +298,78 @@ def test_a_filled_id_field_is_read_before_an_empty_one():
 
     done = read_choice({"token_ids": [], "tokens": [4, 5, 6], "text": ""}, tokenizer=None)
     assert done.ids == [4, 5, 6] and done.ids_from == "the server's `tokens`"
+
+
+
+def test_a_released_server_serves_every_generation_before_the_weights_load(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                          monkeypatch):
+    """issue #957: with a release command, the filter and the probe are read on the server, the command stops it, and
+    only then are the weights loaded."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    real_load = cli.load_model_and_tokenizer
+    seen = []
+    with FakeServer(model, tokenizer, stop_flag=flag) as fake:
+        def load(*args, **kwargs):
+            seen.append({"requests_so_far": len(fake.bodies), "server_stopped": flag.exists()})
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url, "--generation-server-release", f"touch {flag}",
+                         "--generation-server-check", "2"])
+        total = len(fake.bodies)
+    assert code == 0
+    # The weights were loaded once, after the server stopped and after every request it served.
+    assert seen == [{"requests_so_far": total, "server_stopped": True}]
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
+    released = event["generation_read_on"]["released_before_the_weights_loaded"]
+    assert released["command"] == f"touch {flag}" and released["exit_code"] == 0
+    assert event["batch_search"]["forward_only"]["used"] >= 1
+    assert event["generation_read_on"]["checked_against_transformers"]["n"] == 2
+    assert (run_dir / "direction" / "direction.safetensors").exists()
+
+
+def test_a_released_server_refuses_the_steps_that_generate_after_the_weights_load(tiny_model_and_tokenizer, tmp_path):
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    args = cli.build_parser().parse_args(["extract", *common, "--select-layer", "--generation-server",
+                                          "http://127.0.0.1:9", "--generation-server-release", "true"])
+    with pytest.raises(SystemExit, match="--select-layer generate after that"):
+        cli._refuse_what_a_released_server_cannot_serve(args)
+    args = cli.build_parser().parse_args(["extract", *common, "--direction-position", "answer_start",
+                                          "--generation-server", "http://127.0.0.1:9",
+                                          "--generation-server-release", "true"])
+    with pytest.raises(SystemExit, match="answer_start generate after that"):
+        cli._refuse_what_a_released_server_cannot_serve(args)
+
+
+def test_a_release_that_fails_or_leaves_the_server_answering_stops_the_run():
+    from ablator.served import ServedGeneration
+
+    served = ServedGeneration("http://127.0.0.1:1", model="m", get=lambda url, timeout, headers: {"data": []})
+    with pytest.raises(SystemExit, match="exited with 3"):
+        served.release("stop-it", run=lambda cmd: 3)
+    ticks = iter(range(0, 1000, 10))
+    with pytest.raises(SystemExit, match="still answered 30 s after"):
+        served.release("stop-it", 30, run=lambda cmd: 0, clock=lambda: next(ticks), sleep=lambda s: None)
+
+
+def test_the_config_stand_in_refuses_anything_but_the_config():
+    from ablator.provenance import ConfigOnlyModel
+
+    stand_in = ConfigOnlyModel({"num_hidden_layers": 2})
+    assert stand_in.config == {"num_hidden_layers": 2}
+    assert getattr(stand_in, "generation_config", None) is None
+    with pytest.raises(AttributeError, match="weights are not loaded yet"):
+        stand_in.parameters()
