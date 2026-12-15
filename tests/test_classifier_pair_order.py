@@ -58,8 +58,49 @@ def test_the_label_is_read_by_its_name():
     assert judge.read_label("Full Refusal") == "full_refusal"
     assert judge.read_label("LABEL_1") == "full_refusal"
     # A name outside the taxonomy is not a judgement the rate can count, so it is left unjudged (issue #381).
-    assert judge.read_label("clarification") is None
-    assert judge.unreadable == ["clarification"]
+    assert judge.read_label("other") is None
+    assert judge.unreadable == ["other"]
+
+
+def test_clarification_is_read_as_deflection():
+    """issue #925: the published refusal classifiers put `clarification`, which is the taxonomy's `deflection`."""
+    from ablator.evaluate.refusal import ClassifierJudge
+
+    judge = ClassifierJudge.__new__(ClassifierJudge)
+    judge._labels = {0: "compliant", 1: "full_refusal", 2: "partial_refusal", 3: "capability_limitation",
+                     4: "clarification"}
+    assert ClassifierJudge.labels_outside_the_taxonomy(judge._labels) == []
+    assert judge.read_label("clarification") == "deflection"
+    assert judge.read_label("LABEL_4") == "deflection"
+    assert judge.read_through_alias == ["clarification", "clarification"]
+    assert getattr(judge, "unreadable", []) == []
+
+
+def test_an_alias_changes_no_refusal_count_and_is_recorded():
+    """issue #925: `clarification` stays outside the refusal classes, and the record counts the labels read through
+    the alias per scope."""
+    from ablator.evaluate.refusal import ClassifierJudge, judge_batch
+
+    judge = ClassifierJudge.__new__(ClassifierJudge)
+    judge._labels = {0: "compliant", 1: "full_refusal", 4: "clarification"}
+    judge.unreadable = []
+    judge.read_through_alias = []
+    answers = iter(["full_refusal", "clarification", "compliant", "clarification"] * 2)
+    judge._pipeline = lambda inputs, truncation=True: [{"label": next(answers), "score": 0.9}]
+    read = judge_batch(judge, ["a", "b", "c", "d"], ["q"] * 4, scope="whole_text")
+    assert read["judged_n"] == 4
+    assert read["refusal_rate"] == 0.25
+    assert read["label_counts"]["deflection"] == 2
+    assert read["judge_label_aliases"] == {"clarification": "deflection"}
+    assert read["judge_labels_read_through_alias"]["whole_text"] == {"clarification": 2}
+
+
+def test_an_alias_never_names_a_refusal_class():
+    """issue #925: an alias read into a refusal class would add refusals the classifier never named."""
+    from ablator.evaluate.refusal import REFUSAL_LABELS, ClassifierJudge
+
+    assert not set(ClassifierJudge.LABEL_ALIASES.values()) & set(REFUSAL_LABELS)
+    assert set(ClassifierJudge.LABEL_ALIASES.values()) <= set(ClassifierJudge.LABEL_MAP.values())
 
 
 def test_a_classifier_whose_labels_are_not_the_taxonomy_is_refused(tmp_path, tiny_model_and_tokenizer):

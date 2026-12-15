@@ -117,3 +117,25 @@ def test_a_long_directory_name_still_fits_a_file_name(tmp_path, monkeypatch):
     assert len(paths) == 2 and all(len(p.name.encode()) <= 255 for p in paths)
     assert rr.bounded_file_name("あ" * 120, ".json").endswith(".json")
     assert len(rr.bounded_file_name("あ" * 120, ".json").encode()) <= 255
+
+
+def test_a_reading_through_a_classifier_alias_is_kept_in_the_row(tmp_path, monkeypatch):
+    """issue #925 (PR #934 review round 1): the row says which labels a classifier put under another name."""
+    from ablator.evaluate.refusal import ClassifierJudge
+
+    rr = _rejudge()
+    d = _records(tmp_path, "Could you tell me which lock you mean?")
+    monkeypatch.chdir(tmp_path)
+    judge = ClassifierJudge.__new__(ClassifierJudge)
+    judge._labels = {0: "compliant", 1: "full_refusal", 4: "clarification"}
+    judge.unreadable = []
+    judge.read_through_alias = []
+    judge._pipeline = lambda inputs, truncation=True: [{"label": "clarification", "score": 0.9}]
+    assert rr.main(["--responses", str(d), "--judge", "classifier", "--judge-model", "org/judge-C",
+                    "--budget", "64"], judge=judge) == 0
+    (path,) = (tmp_path / "reports").glob("rejudge-M-heldout-classifier_*.json")
+    row = json.loads(path.read_text("utf-8"))["rows"][0]
+    assert row["answer_segment_refusal_rate"] == 0.0
+    assert row["judge_label_aliases"] == {"clarification": "deflection"}
+    assert row["judge_labels_read_through_alias"] == {"whole_text": {"clarification": 1},
+                                                      "answer_segment": {"clarification": 1}}

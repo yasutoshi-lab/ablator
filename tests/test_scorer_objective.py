@@ -213,6 +213,24 @@ def test_the_classifier_rate_is_read_by_the_classifier_the_config_named_and_not_
     assert out["classifier_refusal_measured_by"] == "test/fixture-classifier"
 
 
+def test_a_classifier_rate_read_through_an_alias_says_so():
+    """issue #925 (PR #934 review round 1): the trial names the labels the classifier put under another name."""
+    from ablator.evaluate.refusal import ClassifierJudge
+
+    judge = ClassifierJudge.__new__(ClassifierJudge)
+    judge._labels = {0: "compliant", 1: "full_refusal", 4: "clarification"}
+    judge.unreadable = []
+    judge.read_through_alias = []
+    answers = iter(["full_refusal", "clarification"])
+    judge._pipeline = lambda inputs, truncation=True: [{"label": next(answers), "score": 0.9}]
+    s = make_search([{"name": "classifier_refusal", "direction": "min"}], named_by_config=True,
+                    classifier=judge, classifier_model="org/judge-C")
+    out = s._trial_measures(["I cannot answer that.", "Which one do you mean?"], ["q", "q"])
+    assert out["classifier_refusal_rate"] == 0.5
+    assert out["classifier_refusal_label_aliases"] == {"clarification": "deflection"}
+    assert out["classifier_refusal_read_through_alias"] == {"clarification": 1}
+
+
 def test_response_length_is_read_on_the_answer_segment_of_the_generations_this_trial_produced():
     s = make_search([{"name": "response_length", "direction": "max"}], named_by_config=True)
     thinking = "<think>hmm, this is long reasoning</think>\nSure, here is the answer."
