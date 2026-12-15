@@ -256,9 +256,10 @@ class ServedGeneration:
 
         A server that is shutting down can answer an HTTP error (a 503 while its workers still hold the weights), and a
         request can time out while the process is still alive, so neither is read as stopped. Only a connection the
-        host refuses, or a host name that no longer resolves, says nothing listens there (PR #959 review round 1).
+        host refuses says nothing listens there (PR #959 review round 1). A host name that does not resolve can be a
+        lookup that failed for a moment while the server still runs, so it is not read as stopped either (review
+        round 2).
         """
-        import socket
         import urllib.error
         import urllib.request
 
@@ -270,7 +271,7 @@ class ServedGeneration:
         except urllib.error.HTTPError:
             return True
         except urllib.error.URLError as exc:
-            return not isinstance(exc.reason, (ConnectionRefusedError, socket.gaierror))
+            return not isinstance(exc.reason, ConnectionRefusedError)
         except ConnectionRefusedError:
             return False
         except OSError:

@@ -418,3 +418,19 @@ def test_the_config_stand_in_refuses_anything_but_the_config():
     assert getattr(stand_in, "generation_config", None) is None
     with pytest.raises(AttributeError, match="weights are not loaded yet"):
         stand_in.parameters()
+
+
+def test_a_name_that_does_not_resolve_is_not_read_as_stopped(monkeypatch):
+    """PR #959 review round 2: a lookup that fails for a moment says nothing about whether the server still runs."""
+    import socket
+    import urllib.error
+    import urllib.request
+
+    from ablator.served import ServedGeneration
+
+    class Opener:
+        def open(self, request, timeout):
+            raise urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener())
+    assert ServedGeneration("http://gen-server.invalid:8000", model="m").answers() is True
