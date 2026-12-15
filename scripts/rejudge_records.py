@@ -146,6 +146,11 @@ def rejudge(records: list[dict], judge, judge_name: str, budget: int | None,
         # How many of the unjudged labels the judge's output left unread, per scope, apart from the responses
         # that carried no answer (issue #266, PR #334 review round 1).
         "judge_outputs_unreadable": judged.get("judge_outputs_unreadable"),
+        # The labels a classifier put under another name and the row reads as a taxonomy label, per scope, with the
+        # aliases themselves: a deflection rate read partly on `clarification` says so (issue #925, PR #934 review
+        # round 1).
+        "judge_label_aliases": judged.get("judge_label_aliases"),
+        "judge_labels_read_through_alias": judged.get("judge_labels_read_through_alias"),
         "answer_segment_refusal_rate": segment_rate,
         "whole_text_refusal_rate": rate(whole),
         # The deflection rate keeps the denominator of the scope it is printed in (issue #8).

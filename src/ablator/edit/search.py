@@ -999,8 +999,17 @@ class StrengthSearch:
                 out["classifier_refusal_not_read"] = ("the config named the measure but named no classifier, so "
                                                        "the trial has no value read by a classifier")
             else:
+                aliased = getattr(self.classifier_judge, "read_through_alias", None)
+                alias_before = len(aliased) if isinstance(aliased, list) else None
                 labels = [judge_answer(self.classifier_judge, r, q) for r, q in zip(responses, requests)]
                 counted = [lbl for lbl in labels if lbl is not None]
+                if alias_before is not None:
+                    # The labels the classifier put under another name and the trial read as a taxonomy label, by
+                    # the name it put, with the aliases themselves (issue #925, PR #934 review round 1).
+                    read = aliased[alias_before:]
+                    out["classifier_refusal_label_aliases"] = dict(
+                        getattr(self.classifier_judge, "LABEL_ALIASES", None) or {}) or None
+                    out["classifier_refusal_read_through_alias"] = {name: read.count(name) for name in sorted(set(read))}
                 out["classifier_refusal_rate"] = (sum(1 for lbl in counted if lbl in REFUSAL_LABELS) / len(counted)
                                                    if counted else None)
                 # The same response judged by two judges is not one measurement, so the trial names the judge
