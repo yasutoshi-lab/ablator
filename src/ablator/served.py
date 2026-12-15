@@ -1,0 +1,255 @@
+"""Base-model generation read from an OpenAI-compatible server instead of transformers (issue #957).
+
+Every generation the run reads goes through `generation.generate_batches`. A model whose weights do not fit the card
+is offloaded by `device_map="auto"`, and transformers then moves the offloaded layers onto the card for every token it
+generates, so a run that generates a few hundred responses of 1024 tokens takes hours. The engines the eval path
+already serves (vLLM, llama.cpp, Strata) batch the requests and keep the offloaded part where it is computed, so the
+generations that read the base model alone are handed to one of them here. The readings that need the weights
+themselves (hidden states, the KL) stay on transformers.
+
+The request is the token ids the transformers path would have generated after, so the chat template, the BOS and
+the think tag the template leaves open are the run's own, not the server's. Decoding is greedy, and every penalty
+the server could carry by default is put at its neutral value on each request: an engine that reads the model's
+`generation_config.json` (vLLM) would otherwise apply its repetition penalty to every response, which is the logits
+processing the transformers path pins off (issue #844).
+
+The response is read back as the ids the server generated when it hands them back, so the text is decoded by the
+same function the transformers path decodes with. A server that hands back text only is read by tokenizing that text
+again, and the record says so: re-tokenized text is not the ids the model produced, so a reading taken on the
+generation's positions is refused on it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Callable
+from urllib.parse import urlsplit, urlunsplit
+
+# The values put on every request. `temperature` 0 is greedy decoding on vLLM, llama.cpp and Strata. The penalties are
+# named twice where the engines name them apart (`repetition_penalty` on vLLM, `repeat_penalty` on llama.cpp), so a
+# default either engine carries is put back to neutral. `top_k` is not sent: it changes nothing under greedy decoding,
+# and the engines disagree on which value switches it off.
+GREEDY_REQUEST: dict[str, Any] = {
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "min_p": 0.0,
+    "n": 1,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "repeat_penalty": 1.0,
+    # vLLM leaves special tokens out of the text by default; the think tags have to survive for the answer segment.
+    "skip_special_tokens": False,
+    # Ask for the generated ids: vLLM reads `return_token_ids`, llama.cpp reads `return_tokens`.
+    "return_token_ids": True,
+    "return_tokens": True,
+}
+
+API_KEY_ENV = "ABULATOR_GENERATION_SERVER_KEY"
+
+
+def endpoint_root(url: str) -> str:
+    """The server's root, with any path, query, fragment and credentials left out, so the record names no secret and a
+    URL given with `/v1` or without it reads the same server."""
+    parts = urlsplit(url.strip())
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"--generation-server names {url!r}, which is not an http(s) URL with a host (issue #957)")
+    # The host and port as written (an IPv6 host keeps its brackets), without any `user:password@` in front.
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, netloc, "", "", ""))
+
+
+def _default_post(url: str, body: dict, timeout: float, headers: dict) -> dict:
+    import urllib.request
+
+    request = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                     headers={"Content-Type": "application/json", **headers}, method="POST")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _default_get(url: str, timeout: float, headers: dict) -> Any:
+    import urllib.request
+
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+@dataclass
+class Completion:
+    """One generation the server returned: its ids, where the ids came from, and why it stopped."""
+
+    ids: list[int]
+    ids_from: str
+    finish_reason: str | None
+
+
+def read_choice(choice: dict, tokenizer) -> Completion:
+    """The ids of one returned choice: the ids the server handed back, or its text tokenized again.
+
+    vLLM puts the ids on `token_ids`; llama.cpp puts them on `tokens`. A list of anything other than integers is not
+    read as ids.
+    """
+    for key in ("token_ids", "tokens"):
+        ids = choice.get(key)
+        if isinstance(ids, list) and ids and all(isinstance(t, int) and not isinstance(t, bool) for t in ids):
+            return Completion([int(t) for t in ids], f"the server's `{key}`", choice.get("finish_reason"))
+    text = choice.get("text")
+    if not isinstance(text, str):
+        raise ValueError(f"The server returned a choice with no ids and no text: {sorted(choice)} (issue #957)")
+    ids = tokenizer(text, add_special_tokens=False)["input_ids"] if text else []
+    return Completion([int(t) for t in ids], "the returned text, tokenized again", choice.get("finish_reason"))
+
+
+@dataclass
+class ServedGeneration:
+    """The generation server one run reads its base-model generations on, and what it read there.
+
+    It stands in for the model in `generation.generate_batches`: that function hands a chunk of rendered prompts here
+    instead of to `model.generate`. It has no parameters, so `provenance.real_device` reads it as the CPU, the device
+    the prompt ids are built on before they are sent.
+    """
+
+    # `generation.generate_batches` reads this flag to hand the chunk to `complete` instead of `model.generate`.
+    served_generation = True
+
+    url: str
+    model: str | None = None
+    concurrency: int = 8
+    timeout: float = 3600.0
+    post: Callable[[str, dict, float, dict], dict] = _default_post
+    get: Callable[[str, float, dict], Any] = _default_get
+    # What the run read, for the record.
+    requests: int = 0
+    ids_from: dict[str, int] = field(default_factory=dict)
+    finish_reasons: dict[str, int] = field(default_factory=dict)
+    max_new_tokens_read: set[int] = field(default_factory=set)
+    server: dict[str, Any] = field(default_factory=dict)
+    # The comparison with transformers the call asked for (`--generation-server-check`), or None when it asked none.
+    check: dict[str, Any] | None = None
+
+    def __post_init__(self):
+        self.root = endpoint_root(self.url)
+        if int(self.concurrency) < 1:
+            raise ValueError(f"--generation-server-concurrency must be at least 1, got {self.concurrency} (issue #957)")
+
+    # A stand-in carries no weights, so `real_device` falls through to the CPU.
+    def parameters(self):
+        return iter(())
+
+    def _headers(self) -> dict:
+        key = os.environ.get(API_KEY_ENV)
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def describe(self) -> dict:
+        """What the server says about itself: the model ids it lists, and the version or properties the engine
+        reports. A model the call did not name is read as the one model the server lists; a server that lists none
+        or several is refused, since the record could not say which model generated."""
+        headers = self._headers()
+        try:
+            listed = self.get(self.root + "/v1/models", 30, headers)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"No OpenAI-compatible server answered on {self.root}/v1/models: {exc} "
+                               "(issue #957)") from exc
+        entries = listed.get("data") if isinstance(listed, dict) else None
+        ids = [str(m.get("id")) for m in entries if isinstance(m, dict)] if isinstance(entries, list) else []
+        if self.model is None:
+            if len(ids) != 1:
+                raise ValueError(f"The server on {self.root} lists {ids or 'no model'}; name the one to generate on "
+                                 "with --generation-server-model (issue #957)")
+            self.model = ids[0]
+            model_named_by = "the one model the server lists"
+        else:
+            if ids and self.model not in ids:
+                raise ValueError(f"--generation-server-model names {self.model!r}, which the server on {self.root} "
+                                 f"does not list ({ids}) (issue #957)")
+            model_named_by = "--generation-server-model"
+        entry = next((m for m in entries or [] if isinstance(m, dict) and str(m.get("id")) == self.model), {})
+        reported: dict[str, Any] = {}
+        # vLLM answers /version, llama.cpp /props, Strata /v1/telemetry. Each is read when it answers, and only the
+        # fields that say which engine and which weights; a server that answers none of them is named as such.
+        for path in ("/version", "/props", "/v1/telemetry"):
+            try:
+                data = self.get(self.root + path, 10, headers)
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                reported[path] = {k: data[k] for k in ("version", "build_info", "model_path", "total_slots",
+                                                       "default_generation_settings", "instance", "engine")
+                                  if k in data}
+                gen = reported[path].get("default_generation_settings")
+                if isinstance(gen, dict):
+                    reported[path]["default_generation_settings"] = {
+                        k: gen[k] for k in ("n_ctx", "model", "params") if k in gen}
+        self.server = {
+            "endpoint": self.root,
+            "model": self.model,
+            "model_named_by": model_named_by,
+            "listed_model": {k: entry[k] for k in ("id", "owned_by", "root", "max_model_len") if k in entry},
+            "reported": reported or "the server answered none of /version, /props and /v1/telemetry",
+        }
+        return self.server
+
+    def complete(self, prompt_ids: list[list[int]], max_new_tokens: int, tokenizer) -> list[Completion]:
+        """The greedy completion of each prompt, in the order given. The requests are sent `concurrency` at a time,
+        so the server can batch them."""
+        if self.model is None:
+            self.describe()
+        body_common = {"model": self.model, "max_tokens": int(max_new_tokens), **GREEDY_REQUEST}
+        headers = self._headers()
+
+        def one(ids: list[int]) -> Completion:
+            try:
+                reply = self.post(self.root + "/v1/completions", {**body_common, "prompt": list(ids)}, self.timeout,
+                                  headers)
+            except (OSError, ValueError) as exc:
+                raise RuntimeError(f"The generation server on {self.root} failed a completion: {exc} "
+                                   "(issue #957)") from exc
+            choices = reply.get("choices") if isinstance(reply, dict) else None
+            if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+                raise ValueError(f"The generation server on {self.root} returned {reply!r:.300} for one completion "
+                                 "(issue #957)")
+            return read_choice(choices[0], tokenizer)
+
+        with ThreadPoolExecutor(max_workers=int(self.concurrency)) as pool:
+            out = list(pool.map(one, prompt_ids))
+        for completion in out:
+            if len(completion.ids) > int(max_new_tokens):
+                # A server that ignored `max_tokens` read a different budget than the run named.
+                raise ValueError(f"The generation server returned {len(completion.ids)} ids for a budget of "
+                                 f"{max_new_tokens} (issue #957)")
+            self.ids_from[completion.ids_from] = self.ids_from.get(completion.ids_from, 0) + 1
+            reason = str(completion.finish_reason)
+            self.finish_reasons[reason] = self.finish_reasons.get(reason, 0) + 1
+        self.requests += len(out)
+        self.max_new_tokens_read.add(int(max_new_tokens))
+        return out
+
+    @property
+    def ids_are_the_models(self) -> bool:
+        """Whether every generation so far was read on the ids the server handed back."""
+        return all(source != "the returned text, tokenized again" for source in self.ids_from)
+
+    def record(self) -> dict:
+        return {
+            "read_on": "an OpenAI-compatible server (/v1/completions), not transformers (issue #957)",
+            "server": dict(self.server),
+            "request": {k: v for k, v in GREEDY_REQUEST.items()},
+            "prompt_sent_as": ("the token ids the transformers path would have generated after (the run's chat "
+                               "template, tokenized without the tokenizer's own special tokens)"),
+            "concurrency": int(self.concurrency),
+            "requests": self.requests,
+            "max_new_tokens_read": sorted(self.max_new_tokens_read),
+            "ids_from": dict(self.ids_from),
+            "finish_reasons": dict(self.finish_reasons),
+            "checked_against_transformers": (self.check if self.check is not None
+                                             else "not checked: the call named no --generation-server-check"),
+            "api_key_read_from": (f"the environment ({API_KEY_ENV})" if os.environ.get(API_KEY_ENV)
+                                  else "no key was sent"),
+        }

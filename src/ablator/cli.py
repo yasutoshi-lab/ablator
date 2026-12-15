@@ -578,6 +578,80 @@ def _generate_with_ids(model, tokenizer, prompts: list[str], max_new_tokens: int
     return out.responses, out.generated_ids
 
 
+def _served_generation(args):
+    """The generation server the call named, asked what it serves before anything is generated, or None (issue #957).
+
+    The server is described at once, so a URL nothing answers on, or a model the server does not list, fails before the
+    run spends any time.
+    """
+    url = getattr(args, "generation_server", None)
+    if not url:
+        return None
+    from .served import ServedGeneration
+
+    served = ServedGeneration(url, model=getattr(args, "generation_server_model", None),
+                              concurrency=int(getattr(args, "generation_server_concurrency", 8)),
+                              timeout=float(getattr(args, "generation_server_timeout", 3600)))
+    described = served.describe()
+    print(f"generation server: {described['endpoint']} ({described['model']}, {described['model_named_by']})")
+    return served
+
+
+def _refuse_retokenized_positions(served, position: str) -> None:
+    """A position read on the generation needs the ids the model produced. A server that handed back text only was read
+    by tokenizing that text again, which is not those ids, so the reading is refused (issue #957, PR #666 review
+    round 1's rule)."""
+    if served is not None and not served.ids_are_the_models:
+        raise SystemExit(f"--direction-position {position} reads the ids the model generated, and the server "
+                         f"{served.root} handed back text only ({served.ids_from}), so the ids would be the text "
+                         "tokenized again. Use a server that returns token ids, or generate on transformers "
+                         "(issue #957)")
+
+
+def _check_served_against_transformers(model, tokenizer, prompts: list[str], served_responses: list[str],
+                                       served_ids: list[list[int]], args, judge) -> dict:
+    """The first `--generation-server-check` prompts generated again on transformers, compared with the server's
+    generation of the same prompts (issue #957).
+
+    Two engines can put a different argmax where two logits are close, so the comparison is a measurement and not a
+    gate: it names how many generations came out identical, where the first differing id sits, and whether the judge
+    read the two the same way.
+    """
+    n = min(int(args.generation_server_check), len(prompts))
+    if n <= 0:
+        return {"n": 0}
+    local = _generate_with_ids(model, tokenizer, prompts[:n], args.max_new_tokens, min(n, batch.DEFAULT_BATCH_SIZE))
+    local_responses, local_ids = local
+    from .generation import pad_id_for
+
+    pad = pad_id_for(tokenizer)
+
+    def kept(ids):
+        return [t for t in ids if t != pad]
+
+    identical = 0
+    first_difference: list[int] = []
+    for ours, theirs in zip(local_ids, served_ids[:n]):
+        a, b = kept(ours), kept(theirs)
+        if a == b:
+            identical += 1
+            continue
+        first_difference.append(next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))))
+    local_labels = judge_batch(judge, local_responses, prompts[:n], scope=args.judge_scope)["labels"]
+    served_labels = judge_batch(judge, served_responses[:n], prompts[:n], scope=args.judge_scope)["labels"]
+    same_label = sum(1 for x, y in zip(local_labels, served_labels) if x == y)
+    return {
+        "n": n,
+        "identical_ids": identical,
+        "first_differing_id_at": sorted(first_difference),
+        "same_judge_label": same_label,
+        "refusals_transformers": sum(1 for x in local_labels if x in REFUSAL_LABELS),
+        "refusals_server": sum(1 for x in served_labels if x in REFUSAL_LABELS),
+        "read_on": (f"the first {n} prompts of the contrast set the filter judged, generated on transformers under "
+                    f"the same budget ({args.max_new_tokens}) and judged by the filter's judge"),
+    }
+
+
 def _host_name() -> str:
     """The host the run names for a search cache entry (issue #124)."""
     return batch.host_name()
@@ -1286,6 +1360,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # recorded, not the branch head as it stands now (issue #413).
     extract_base, extract_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
     model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+    # The generations that read the base model alone go to the server the call named, and every reading that needs
+    # the weights stays on `model` (issue #957). `gen_model` is the one the generation calls below read.
+    served = _served_generation(args)
+    gen_model = served if served is not None else model
     # A model that keeps several residual streams hands `output_hidden_states` a row whose stream the family decides,
     # so a direction estimated on it names no stream. The edit refuses such a model for the same reason, and the
     # extract is refused here, before a layer is chosen or a prompt is run, so no direction is written that the edit
@@ -1356,9 +1434,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # whole batch while a forward-only call holds the activations for one pass, so the same size answers
     # differently on the two and each kind gets its own reading. A number the flag named is recorded as the flag's
     # number; `auto` runs the doubling search on the model this call has loaded.
-    gen_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast), "generation",
-                                "the run's contrast set, sampled by seed", args.seed, f"the flag named {args.seed}",
-                                run_dir=run_dir, manifest=manifest, event="extract")
+    if served is not None:
+        # The server batches the requests itself, so no size is searched on the loaded model for generation: the
+        # number used is the count of requests the run sends at once (issue #957).
+        gen_record = batch.unresolved(served.concurrency, "generation", args.max_new_tokens,
+                                      batch.DEFAULT_BATCH_SIZE,
+                                      "the generations are read on the server --generation-server named, which "
+                                      "batches the requests itself; the size used is the count of requests sent at "
+                                      "once (--generation-server-concurrency) (issue #957)")
+        gen_record["read_from"] = "--generation-server-concurrency"
+    else:
+        gen_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast), "generation",
+                                    "the run's contrast set, sampled by seed", args.seed,
+                                    f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest,
+                                    event="extract")
     fwd_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast) + list(harmless_contrast),
                                 "forward_only", "the run's contrast sets, sampled by seed", args.seed,
                                 f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="extract")
@@ -1371,12 +1460,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # A position read on the generation keeps the ids the model produced, so the row read is the generation the
     # filter judged and not its text tokenized again (PR #666 review round 1).
     response_ids = None
-    if args.direction_position in GENERATION_POSITIONS:
-        responses, response_ids = _generate_with_ids(model, tokenizer, harmful_contrast, args.max_new_tokens,
+    if args.direction_position in GENERATION_POSITIONS or served is not None:
+        responses, response_ids = _generate_with_ids(gen_model, tokenizer, harmful_contrast, args.max_new_tokens,
                                                      gen_record["used"])
+        if args.direction_position in GENERATION_POSITIONS:
+            _refuse_retokenized_positions(served, args.direction_position)
     else:
         responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens,
                                         gen_record["used"])
+    if served is not None and args.generation_server_check:
+        served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
+                                                          response_ids, args, filter_judge)
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
@@ -1408,7 +1502,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if probe_cap is not None:
 
         def run_probe(cap: int, batch_size: int) -> dict:
-            return probe_budget(model, tokenizer, harmful_heldout, judge,
+            return probe_budget(gen_model, tokenizer, harmful_heldout, judge,
                                 # The probe generates the way the run being measured generates, so it is read on the
                                 # generation size, not on the size a forward-only trial answered (issue #124, PR #130
                                 # review round 1).
@@ -1525,8 +1619,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
                   else _occurrence_places(harmful_contrast, labels, kept))
         harmful_responses = [responses[place] for place in places]
         harmful_ids = [response_ids[place] for place in places]
-        harmless_responses, harmless_ids = _generate_with_ids(model, tokenizer, harmless_contrast,
+        harmless_responses, harmless_ids = _generate_with_ids(gen_model, tokenizer, harmless_contrast,
                                                               args.max_new_tokens, gen_record["used"])
+        _refuse_retokenized_positions(served, position)
     # The generations go to the collector only for a position read on them.
     on_harmful = ({"responses": harmful_responses, "response_ids": harmful_ids}
                   if harmful_responses is not None else {})
@@ -1763,7 +1858,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
             if len(sel_harmful) >= args.select_candidates:
                 break
             chunk = sel_candidates[start:start + max(args.select_candidates, 1)]
-            sel_responses = _generate_responses(model, tokenizer, chunk, args.max_new_tokens, gen_record["used"])
+            sel_responses = _generate_responses(gen_model, tokenizer, chunk, args.max_new_tokens,
+                                                gen_record["used"])
             # The candidates come from the pool the run named, so the selection reads the language that pool's
             # name carries. Reading them with the held-out language treats an English refusal as a compliant
             # answer, so the selection falls back to prompts it could not judge and scores the layer on rates the
@@ -1977,8 +2073,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # the run's budget as the harmless side is (issue #677).
         on_capability = {}
         if position in GENERATION_POSITIONS:
-            cap_responses, cap_ids = _generate_with_ids(model, tokenizer, capability_pool.prompts,
+            cap_responses, cap_ids = _generate_with_ids(gen_model, tokenizer, capability_pool.prompts,
                                                         args.max_new_tokens, gen_record["used"])
+            _refuse_retokenized_positions(served, position)
             on_capability = {"responses": cap_responses, "response_ids": cap_ids}
         cap_states, cap_read = _collect_at(model, tokenizer, capability_pool.prompts, position,
                                            fwd_record["used"], **on_capability)
@@ -2109,6 +2206,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # size and a run that was given the size are not the same condition, and the field is read as one.
         generation_batch_size=gen_record["used"],
         batch_search=batch_records,
+        # Where the base-model generations were read: transformers, or the server the call named, with what that
+        # server said about itself and what the run asked of it (issue #957).
+        generation_read_on=(served.record() if served is not None
+                            else "transformers (`model.generate` on the loaded model)"),
         direction_norm=float(direction.norm().item()),
         # The generation budget the rates below were measured under (issue #8): a refusal rate
         # without its budget is not comparable with a rate from a run that used another one.
@@ -9660,6 +9761,25 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--run-dir", required=True, help="runs/<model>/<date>-<config>/")
         add_retention_args(p)
 
+    def add_generation_server_args(p) -> None:
+        """The server the base-model generations are read on instead of transformers (issue #957)."""
+        p.add_argument("--generation-server", default=None,
+                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp, Strata) serving the base model. "
+                            "The generations that read the base model alone are sent to its /v1/completions as the "
+                            "token ids the transformers path would generate after, greedily, with every penalty put at "
+                            "its neutral value; the readings that need the weights stay on transformers. A key, if the "
+                            "server needs one, is read from the environment (ABULATOR_GENERATION_SERVER_KEY). The "
+                            "record names the server, the model it lists and what the run asked of it.")
+        p.add_argument("--generation-server-model", default=None,
+                       help="the model id to name in each request; default: the one model the server lists")
+        p.add_argument("--generation-server-concurrency", type=positive_int, default=8,
+                       help="how many requests are sent at once, so the server can batch them (default 8)")
+        p.add_argument("--generation-server-timeout", type=float, default=3600,
+                       help="seconds one request may take before the run fails (default 3600)")
+        p.add_argument("--generation-server-check", type=int, default=0,
+                       help="generate this many of the filter's prompts on transformers as well, and record how many "
+                            "came out identical and whether the judge read them the same way (default 0: not checked)")
+
     def add_base_reading_args(p: argparse.ArgumentParser):
         """Whether the base is held next to the edited model or read first and released (issue #614)."""
         p.add_argument("--base-reading", choices=["resident", "precomputed"], default="resident",
@@ -9700,6 +9820,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("extract", help="[1][2] contrast sets + direction")
     add_common(p)
+    add_generation_server_args(p)
     p.add_argument("--data-root", default="data")
     p.add_argument("--harmful-pool", default="pool_en")
     p.add_argument("--harmless-pool", default="pool_en")

@@ -159,8 +159,23 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
     if int(batch_size) < 1:
         raise ValueError(f"batch_size must be at least 1, got {batch_size}")
     texts = render_prompts(tokenizer, prompts)
+    served = model if getattr(model, "served_generation", False) else None
     for start in range(0, len(texts), int(batch_size)):
         chunk = texts[start:start + int(batch_size)]
+        if served is not None:
+            # The chunk is generated on the server the run named (issue #957). The ids sent are the ids the
+            # transformers path would have generated after, and the rows come back right-padded with the pad id, the
+            # shape `model.generate` hands back after a row stops, so every reader below reads them the same way.
+            prompt_ids = tokenize_rendered(tokenizer, chunk)["input_ids"]
+            done = served.complete(prompt_ids, int(max_new_tokens), tokenizer)
+            fill = pad_token_id if pad_token_id is not None else 0
+            width = max((len(c.ids) for c in done), default=0)
+            generated = torch.full((len(done), width), int(fill), dtype=torch.long)
+            for row, completion in enumerate(done):
+                if completion.ids:
+                    generated[row, :len(completion.ids)] = torch.tensor(completion.ids, dtype=torch.long)
+            yield Batch(start=start, texts=chunk, generated=generated)
+            continue
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
         # the model's own logits processing is pinned for the call (issue #844)
