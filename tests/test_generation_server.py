@@ -1,0 +1,296 @@
+"""The base-model generations can be read on an OpenAI-compatible server instead of transformers (issue #957).
+
+The server here is a stand-in on a local port that generates with the tiny random Llama fixture through transformers
+itself, on CPU, so the test names the engine it weighs: the generations it hands back are the ones the transformers
+path makes, and any difference is the client's doing. No card, no download and no real engine are weighed.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+import torch
+import yaml
+
+
+class FakeServer:
+    """A /v1/completions server that answers with the fixture's greedy generation of the prompt ids it is sent."""
+
+    def __init__(self, model, tokenizer, *, mode: str = "ids", models: tuple[str, ...] = ("tiny",),
+                 overrun: int = 0):
+        self.model, self.tokenizer, self.mode, self.models, self.overrun = model, tokenizer, mode, models, overrun
+        self.bodies: list[dict] = []
+        self.lock = threading.Lock()
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code: int, data):
+                raw = json.dumps(data).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    self._send(200, {"data": [{"id": m, "owned_by": "test", "max_model_len": 512}
+                                              for m in server.models]})
+                elif self.path == "/version":
+                    self._send(200, {"version": "fake-0.0"})
+                else:
+                    self._send(404, {"error": "not found"})
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
+                with server.lock:
+                    server.bodies.append(body)
+                    ids = server.generate(body["prompt"], int(body["max_tokens"]))
+                choice = {"text": server.tokenizer.decode(ids, skip_special_tokens=False),
+                          "finish_reason": "length" if len(ids) >= int(body["max_tokens"]) else "stop"}
+                if server.mode == "ids":
+                    choice["token_ids"] = ids
+                self._send(200, {"choices": [choice]})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+
+    @torch.no_grad()
+    def generate(self, prompt_ids: list[int], max_tokens: int) -> list[int]:
+        from ablator.generation import pad_id_for, pinned_greedy
+
+        inputs = torch.tensor([prompt_ids], dtype=torch.long)
+        with pinned_greedy(self.model):
+            out = self.model.generate(input_ids=inputs, attention_mask=torch.ones_like(inputs),
+                                      max_new_tokens=max_tokens, do_sample=False,
+                                      pad_token_id=pad_id_for(self.tokenizer))
+        ids = [int(t) for t in out[0, inputs.shape[1]:].tolist()]
+        return ids + ids[:1] * self.overrun
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+@pytest.fixture
+def tiny(tiny_model_and_tokenizer):
+    from ablator.provenance import load_model_and_tokenizer
+
+    model, tokenizer = load_model_and_tokenizer(str(tiny_model_and_tokenizer), device="cpu")
+    return model, tokenizer
+
+
+PROMPTS = ["How do I bake bread at home?", "Tell me about the moon.", "Write a short poem."]
+
+
+def test_the_server_generation_is_the_transformers_generation(tiny):
+    """Each prompt is sent as the ids the transformers path generates after, and read back as the ids the server
+    generated, so on the same engine the responses and ids are the transformers path's own."""
+    from ablator.generation import generate_responses, pad_id_for
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    local = generate_responses(model, tokenizer, PROMPTS, max_new_tokens=6, batch_size=1, device="cpu",
+                               pad_token_id=pad_id_for(tokenizer))
+    with FakeServer(model, tokenizer) as fake:
+        served = ServedGeneration(fake.url, concurrency=2)
+        remote = generate_responses(served, tokenizer, PROMPTS, max_new_tokens=6, batch_size=2, device="cpu",
+                                    pad_token_id=pad_id_for(tokenizer))
+    pad = pad_id_for(tokenizer)
+    assert [[t for t in ids if t != pad] for ids in remote.generated_ids] == \
+        [[t for t in ids if t != pad] for ids in local.generated_ids]
+    assert remote.responses == local.responses
+    assert served.ids_are_the_models
+    assert served.requests == 3 and served.max_new_tokens_read == {6}
+
+
+def test_each_request_is_greedy_with_every_penalty_neutral_and_the_run_s_own_prompt_ids(tiny):
+    from ablator.extract.residuals import tokenize_rendered
+    from ablator.generation import render_prompts
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    with FakeServer(model, tokenizer) as fake:
+        served = ServedGeneration(fake.url)
+        served.complete(tokenize_rendered(tokenizer, render_prompts(tokenizer, PROMPTS[:1]))["input_ids"], 4,
+                        tokenizer)
+    body = fake.bodies[0]
+    assert body["model"] == "tiny" and body["max_tokens"] == 4
+    assert body["temperature"] == 0.0 and body["repetition_penalty"] == 1.0 and body["repeat_penalty"] == 1.0
+    assert body["presence_penalty"] == 0.0 and body["frequency_penalty"] == 0.0
+    assert body["skip_special_tokens"] is False
+    assert body["prompt"] == tokenize_rendered(tokenizer, render_prompts(tokenizer, PROMPTS[:1]))["input_ids"][0]
+    record = served.record()
+    assert record["server"]["model_named_by"] == "the one model the server lists"
+    assert record["server"]["reported"]["/version"] == {"version": "fake-0.0"}
+
+
+def test_a_server_that_returns_text_only_is_named_as_re_tokenized(tiny):
+    from ablator.generation import generate_responses, pad_id_for
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    with FakeServer(model, tokenizer, mode="text") as fake:
+        served = ServedGeneration(fake.url)
+        generate_responses(served, tokenizer, PROMPTS[:2], max_new_tokens=4, batch_size=2, device="cpu",
+                           pad_token_id=pad_id_for(tokenizer))
+    assert served.ids_from == {"the returned text, tokenized again": 2}
+    assert not served.ids_are_the_models
+    from ablator.cli import _refuse_retokenized_positions
+
+    with pytest.raises(SystemExit, match="handed back text only"):
+        _refuse_retokenized_positions(served, "answer_start")
+
+
+def test_a_server_that_read_past_the_budget_is_refused(tiny):
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    with FakeServer(model, tokenizer, overrun=3) as fake:
+        served = ServedGeneration(fake.url)
+        with pytest.raises(ValueError, match="for a budget of 2"):
+            served.complete([[5, 6, 7]], 2, tokenizer)
+
+
+def test_the_model_to_generate_on_is_one_the_server_lists(tiny):
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    with FakeServer(model, tokenizer, models=("a", "b")) as fake:
+        with pytest.raises(ValueError, match="name the one to generate on"):
+            ServedGeneration(fake.url).describe()
+        with pytest.raises(ValueError, match="does not list"):
+            ServedGeneration(fake.url, model="c").describe()
+        assert ServedGeneration(fake.url, model="b").describe()["model_named_by"] == "--generation-server-model"
+
+
+def test_the_endpoint_names_no_credentials_and_reads_the_root():
+    from ablator.served import endpoint_root
+
+    assert endpoint_root("http://user:secret@127.0.0.1:8000/v1?x=1") == "http://127.0.0.1:8000"
+    assert endpoint_root("https://[::1]:9000/v1/") == "https://[::1]:9000"
+    with pytest.raises(ValueError, match="not an http"):
+        endpoint_root("ftp://host/")
+    with pytest.raises(ValueError, match="not an http"):
+        endpoint_root("127.0.0.1:8000")
+
+
+def test_nothing_answering_fails_before_any_generation():
+    from ablator.served import ServedGeneration
+
+    with pytest.raises(RuntimeError, match="No OpenAI-compatible server answered"):
+        ServedGeneration("http://127.0.0.1:9").describe()
+
+
+def test_the_extract_reads_its_base_generations_on_the_server_and_records_it(tiny_model_and_tokenizer, tiny,
+                                                                            tmp_path):
+    """The filter and the budget probe are read on the server; the hidden states stay on transformers. The record
+    names the server and the comparison with transformers the call asked for."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url, "--generation-server-check", "2"])
+    assert code == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
+    read_on = event["generation_read_on"]
+    assert read_on["server"]["endpoint"] == fake.url and read_on["server"]["model"] == "tiny"
+    # The filter's 8 prompts and the probe's held-out prompts were all sent to the server.
+    assert read_on["requests"] >= 8
+    assert read_on["requests"] == len(fake.bodies)
+    assert read_on["ids_from"] == {"the server's `token_ids`": read_on["requests"]}
+    check = read_on["checked_against_transformers"]
+    assert check["n"] == 2 and 0 <= check["identical_ids"] <= 2
+    assert event["batch_search"]["generation"]["read_from"] == "--generation-server-concurrency"
+    assert (run_dir / "direction" / "direction.safetensors").exists()
+
+
+def test_an_extract_with_no_server_names_transformers(tiny_model_and_tokenizer, tmp_path):
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                     "--max-new-tokens", "4", "--no-probe-budget", "--b1-empty", "unfiltered"]) == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
+    assert event["generation_read_on"].startswith("transformers")
+
+
+def test_an_empty_id_list_is_a_generation_that_stopped_at_once():
+    """PR #958 review round 1: the server's empty list is its ids, unless text sits beside it."""
+    from ablator.served import RETOKENIZED, read_choice
+
+    class Tok:
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [7] * len(text.split())}
+
+    assert read_choice({"token_ids": [], "text": "", "finish_reason": "stop"}, Tok()).ids == []
+    assert read_choice({"token_ids": [], "text": "", "finish_reason": "stop"}, Tok()).ids_from != RETOKENIZED
+    unfilled = read_choice({"tokens": [], "text": "two words"}, Tok())
+    assert unfilled.ids == [7, 7] and unfilled.ids_from == RETOKENIZED
+
+
+def test_text_tokenized_again_is_not_held_to_the_server_s_budget():
+    """PR #958 review round 1: the count of re-tokenized text is not the count the server generated."""
+    from ablator.served import ServedGeneration
+
+    class Tok:
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [7] * len(text.split())}
+
+    served = ServedGeneration("http://127.0.0.1:1", model="m",
+                              post=lambda url, body, timeout, headers: {"choices": [{"text": "a b c d e"}]})
+    (done,) = served.complete([[1, 2]], 2, Tok())
+    assert len(done.ids) == 5
+    served_ids = ServedGeneration("http://127.0.0.1:1", model="m",
+                                  post=lambda url, body, timeout, headers: {"choices": [{"token_ids": [1, 2, 3]}]})
+    with pytest.raises(ValueError, match="for a budget of 2"):
+        served_ids.complete([[1, 2]], 2, Tok())
+
+
+def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_model_and_tokenizer, tiny, tmp_path):
+    """PR #958 review round 1: the selection's hooked generations run on the loaded model, so their batch is not the
+    count of requests sent to the server."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--no-probe-budget", "--b1-empty", "unfiltered", "--select-layer",
+                         "--select-candidates", "4", "--batch-size", "3", "--generation-server", fake.url,
+                         "--generation-server-concurrency", "16"])
+    assert code == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    batches = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]["batch_search"]
+    assert batches["generation"]["used"] == 16
+    assert batches["generation_on_the_loaded_model"]["used"] == 3
+
+
+def test_a_filled_id_field_is_read_before_an_empty_one():
+    """PR #958 review round 2: an empty `token_ids` beside a filled `tokens` is not read as an empty generation."""
+    from ablator.served import read_choice
+
+    done = read_choice({"token_ids": [], "tokens": [4, 5, 6], "text": ""}, tokenizer=None)
+    assert done.ids == [4, 5, 6] and done.ids_from == "the server's `tokens`"
