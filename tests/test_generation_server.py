@@ -475,3 +475,26 @@ def test_an_address_this_host_cannot_reach_is_passed_over(monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", no_lookup)
     assert served.answers(None) is True
+
+
+def test_a_route_that_is_down_is_not_read_with_a_refusal_as_stopped(monkeypatch):
+    """PR #959 review round 5: an unreachable route can hide a server still running, so it is not passed over."""
+    import errno
+    import socket
+
+    from ablator.served import ServedGeneration
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    real_socket = socket.socket
+
+    class NoRoute(real_socket):
+        def connect(self, address):
+            if self.family == socket.AF_INET6:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            return super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", NoRoute)
+    both = [(socket.AF_INET6, ("::1", port, 0, 0)), (socket.AF_INET, ("127.0.0.1", port))]
+    assert ServedGeneration(f"http://127.0.0.1:{port}", model="m").answers(both) is True

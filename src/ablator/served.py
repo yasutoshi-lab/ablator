@@ -269,8 +269,8 @@ class ServedGeneration:
         moment is not read as stopped (review round 2) and a name taken out with the server is not read as running
         (review round 3). A server that is shutting down can still accept a connection and answer an HTTP error, and a
         connection can time out while the process is alive, so only a refused connection is read as nothing listening
-        there (review round 1). An address of a family this host cannot reach (IPv6 switched off) is passed over, and
-        the reading is "stopped" only when at least one address refused and none answered (review round 4). With no
+        there (review round 1). An address of a family this host does not support is passed over, and the reading is
+        "stopped" only when at least one address refused and none answered (review rounds 4 and 5). With no
         addresses read before the release, the name is resolved now, and a lookup that fails is read as running.
         """
         import errno
@@ -281,7 +281,10 @@ class ServedGeneration:
                 addresses = self.addresses()
             except OSError:
                 return True
-        unusable = {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENETUNREACH, errno.EADDRNOTAVAIL}
+        # Only a family the host does not support at all is passed over. A route that is down (`ENETUNREACH`) can be
+        # a moment's failure on the way to a server still running, so it is read as running (review round 5); a host
+        # that reaches the server's name on such a route is named by its address in the URL instead.
+        unusable = {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT}
         refused = 0
         for family, address in addresses:
             try:
