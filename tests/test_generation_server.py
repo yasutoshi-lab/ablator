@@ -420,17 +420,26 @@ def test_the_config_stand_in_refuses_anything_but_the_config():
         stand_in.parameters()
 
 
-def test_a_name_that_does_not_resolve_is_not_read_as_stopped(monkeypatch):
-    """PR #959 review round 2: a lookup that fails for a moment says nothing about whether the server still runs."""
+def test_the_port_is_probed_on_the_addresses_read_before_the_release(monkeypatch):
+    """PR #959 review rounds 2 and 3: a lookup that fails after the release is neither read as stopped nor as running;
+    the check reads the addresses the name resolved to before the command ran."""
     import socket
-    import urllib.error
-    import urllib.request
 
     from ablator.served import ServedGeneration
 
-    class Opener:
-        def open(self, request, timeout):
-            raise urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution"))
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    served = ServedGeneration(f"http://gen-server.invalid:{port}", model="m")
+    resolved = [(socket.AF_INET, ("127.0.0.1", port))]
 
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: Opener())
-    assert ServedGeneration("http://gen-server.invalid:8000", model="m").answers() is True
+    def no_lookup(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_lookup)
+    # Nothing listens on the port: stopped, though the name no longer resolves.
+    assert served.answers(resolved) is False
+    with socket.socket() as listening:
+        listening.bind(("127.0.0.1", port))
+        listening.listen()
+        assert served.answers(resolved) is True

@@ -251,31 +251,39 @@ class ServedGeneration:
         self.max_new_tokens_read.add(int(max_new_tokens))
         return out
 
-    def answers(self) -> bool:
-        """Whether the server may still be running: anything but a refused connection reads as running.
+    def addresses(self) -> list[tuple]:
+        """The socket addresses the server's host resolves to now, read before the release command runs, so the check
+        after it does not depend on the name still resolving (PR #959 review round 3): a release that removes a
+        container can take its name out of the resolver together with the server."""
+        import socket
 
-        A server that is shutting down can answer an HTTP error (a 503 while its workers still hold the weights), and a
-        request can time out while the process is still alive, so neither is read as stopped. Only a connection the
-        host refuses says nothing listens there (PR #959 review round 1). A host name that does not resolve can be a
-        lookup that failed for a moment while the server still runs, so it is not read as stopped either (review
-        round 2).
+        parts = urlsplit(self.root)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        infos = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
+        return [(family, address) for family, _, _, _, address in infos]
+
+    def answers(self, addresses: list[tuple] | None = None) -> bool:
+        """Whether the server may still be running: anything but every address refusing the connection reads as running.
+
+        The port is probed on the addresses read before the release, not through the name, so a lookup that fails for a
+        moment is not read as stopped (review round 2) and a name taken out with the server is not read as running
+        (review round 3). A server that is shutting down can still accept a connection and answer an HTTP error, and a
+        connection can time out while the process is alive, so only a refused connection on every address is read as
+        nothing listening there (review round 1).
         """
-        import urllib.error
-        import urllib.request
+        import socket
 
-        request = urllib.request.Request(self.root + "/v1/models", headers=self._headers(), method="GET")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(request, timeout=5):
+        for family, address in addresses if addresses is not None else self.addresses():
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(5)
+                    probe.connect(address)
                 return True
-        except urllib.error.HTTPError:
-            return True
-        except urllib.error.URLError as exc:
-            return not isinstance(exc.reason, ConnectionRefusedError)
-        except ConnectionRefusedError:
-            return False
-        except OSError:
-            return True
+            except ConnectionRefusedError:
+                continue
+            except OSError:
+                return True
+        return False
 
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
@@ -291,7 +299,9 @@ class ServedGeneration:
         run = run or (lambda cmd: subprocess.run(cmd, shell=True, check=False).returncode)
         clock = clock or time.monotonic
         sleep = sleep or time.sleep
-        answers = answers or self.answers
+        if answers is None:
+            resolved = self.addresses()
+            answers = lambda: self.answers(resolved)  # noqa: E731
         start = clock()
         code = run(command)
         if code != 0:
