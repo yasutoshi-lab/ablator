@@ -1881,13 +1881,24 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                   "prompt outside it")
         for side, prompts_read in (("harmful", sel_harmful), ("harmless", sel_harmless)):
             sel_prompts[side].update(_prompt_set_identity(prompts_read))
+        # The selection's own generations run hooked on the loaded model, so they are read in a batch size resolved
+        # on that model. With a server named, `gen_record` is the count of requests sent at once, which says nothing
+        # about what the loaded model holds, so the size is resolved here on the model as a run with no server
+        # resolves it (issue #957, PR #958 review round 1).
+        local_gen_record = gen_record
+        if served is not None:
+            local_gen_record = _resolve_batch(args, model, tokenizer, list(sel_harmful) + list(sel_harmless),
+                                              "generation", "the layer selection's prompts, read on the loaded model",
+                                              args.seed, f"the flag named {args.seed}", run_dir=run_dir,
+                                              manifest=manifest, event="extract")
+            batch_records["generation_on_the_loaded_model"] = local_gen_record
         sel = select_layer(
             model, tokenizer, chosen,
             PromptSet("select/harmful", sel_harmful),
             PromptSet("select/harmless", sel_harmless),
             max_new_tokens=args.max_new_tokens,
-            # The selection generates in the batches the run's other generations use (issue #505).
-            batch_size=gen_record["used"],
+            # The selection generates in the batches the run's other generations on the loaded model use (issue #505).
+            batch_size=local_gen_record["used"],
             # The prompts handed to the selection are the pool's own prompts, so the selection scores them on the
             # language that pool's name carries. Scoring them with the held-out language reads an English refusal
             # as a compliant answer and puts the selection on scores the rule never read (issue #145, review round

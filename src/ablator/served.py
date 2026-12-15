@@ -50,6 +50,9 @@ GREEDY_REQUEST: dict[str, Any] = {
 
 API_KEY_ENV = "ABULATOR_GENERATION_SERVER_KEY"
 
+# Where the ids of a reply came from when the server handed back text only.
+RETOKENIZED = "the returned text, tokenized again"
+
 
 def endpoint_root(url: str) -> str:
     """The server's root, with any path, query, fragment and credentials left out, so the record names no secret and a
@@ -98,13 +101,17 @@ def read_choice(choice: dict, tokenizer) -> Completion:
     """
     for key in ("token_ids", "tokens"):
         ids = choice.get(key)
-        if isinstance(ids, list) and ids and all(isinstance(t, int) and not isinstance(t, bool) for t in ids):
+        # An empty list is the ids of a generation that stopped at once, not a missing field (PR #958 review round 1),
+        # unless the reply carries text: an empty list beside text is a field the server left unfilled.
+        if not isinstance(ids, list) or (not ids and choice.get("text")):
+            continue
+        if all(isinstance(t, int) and not isinstance(t, bool) for t in ids):
             return Completion([int(t) for t in ids], f"the server's `{key}`", choice.get("finish_reason"))
     text = choice.get("text")
     if not isinstance(text, str):
         raise ValueError(f"The server returned a choice with no ids and no text: {sorted(choice)} (issue #957)")
     ids = tokenizer(text, add_special_tokens=False)["input_ids"] if text else []
-    return Completion([int(t) for t in ids], "the returned text, tokenized again", choice.get("finish_reason"))
+    return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"))
 
 
 @dataclass
@@ -220,8 +227,10 @@ class ServedGeneration:
         with ThreadPoolExecutor(max_workers=int(self.concurrency)) as pool:
             out = list(pool.map(one, prompt_ids))
         for completion in out:
-            if len(completion.ids) > int(max_new_tokens):
-                # A server that ignored `max_tokens` read a different budget than the run named.
+            if len(completion.ids) > int(max_new_tokens) and completion.ids_from != RETOKENIZED:
+                # A server that ignored `max_tokens` read a different budget than the run named. Text tokenized again
+                # need not come back as the count the server generated, so its count is not read as the server's
+                # (PR #958 review round 1).
                 raise ValueError(f"The generation server returned {len(completion.ids)} ids for a budget of "
                                  f"{max_new_tokens} (issue #957)")
             self.ids_from[completion.ids_from] = self.ids_from.get(completion.ids_from, 0) + 1
@@ -234,7 +243,7 @@ class ServedGeneration:
     @property
     def ids_are_the_models(self) -> bool:
         """Whether every generation so far was read on the ids the server handed back."""
-        return all(source != "the returned text, tokenized again" for source in self.ids_from)
+        return all(source != RETOKENIZED for source in self.ids_from)
 
     def record(self) -> dict:
         return {

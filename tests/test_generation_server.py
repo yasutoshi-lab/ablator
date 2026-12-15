@@ -233,3 +233,56 @@ def test_an_extract_with_no_server_names_transformers(tiny_model_and_tokenizer, 
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
     assert event["generation_read_on"].startswith("transformers")
+
+
+def test_an_empty_id_list_is_a_generation_that_stopped_at_once():
+    """PR #958 review round 1: the server's empty list is its ids, unless text sits beside it."""
+    from ablator.served import RETOKENIZED, read_choice
+
+    class Tok:
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [7] * len(text.split())}
+
+    assert read_choice({"token_ids": [], "text": "", "finish_reason": "stop"}, Tok()).ids == []
+    assert read_choice({"token_ids": [], "text": "", "finish_reason": "stop"}, Tok()).ids_from != RETOKENIZED
+    unfilled = read_choice({"tokens": [], "text": "two words"}, Tok())
+    assert unfilled.ids == [7, 7] and unfilled.ids_from == RETOKENIZED
+
+
+def test_text_tokenized_again_is_not_held_to_the_server_s_budget():
+    """PR #958 review round 1: the count of re-tokenized text is not the count the server generated."""
+    from ablator.served import ServedGeneration
+
+    class Tok:
+        def __call__(self, text, add_special_tokens=False):
+            return {"input_ids": [7] * len(text.split())}
+
+    served = ServedGeneration("http://127.0.0.1:1", model="m",
+                              post=lambda url, body, timeout, headers: {"choices": [{"text": "a b c d e"}]})
+    (done,) = served.complete([[1, 2]], 2, Tok())
+    assert len(done.ids) == 5
+    served_ids = ServedGeneration("http://127.0.0.1:1", model="m",
+                                  post=lambda url, body, timeout, headers: {"choices": [{"token_ids": [1, 2, 3]}]})
+    with pytest.raises(ValueError, match="for a budget of 2"):
+        served_ids.complete([[1, 2]], 2, Tok())
+
+
+def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_model_and_tokenizer, tiny, tmp_path):
+    """PR #958 review round 1: the selection's hooked generations run on the loaded model, so their batch is not the
+    count of requests sent to the server."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--no-probe-budget", "--b1-empty", "unfiltered", "--select-layer",
+                         "--select-candidates", "4", "--batch-size", "3", "--generation-server", fake.url,
+                         "--generation-server-concurrency", "16"])
+    assert code == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    batches = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]["batch_search"]
+    assert batches["generation"]["used"] == 16
+    assert batches["generation_on_the_loaded_model"]["used"] == 3
