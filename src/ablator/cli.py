@@ -133,7 +133,9 @@ from .provenance import (
     judge_identity,
     largest_shard_file,
     load_artifact_model,
+    load_config_only,
     load_model_and_tokenizer,
+    load_tokenizer,
     loader_record,
     max_memory_parts,
     pinned_commit,
@@ -595,6 +597,25 @@ def _served_generation(args):
     described = served.describe()
     print(f"generation server: {described['endpoint']} ({described['model']}, {described['model_named_by']})")
     return served
+
+
+def _refuse_what_a_released_server_cannot_serve(args) -> None:
+    """The steps that generate on the server after the weights load, refused before anything runs when the call
+    releases the server (issue #957).
+
+    The server is stopped once the filter and the probe are read, so a generation the run asks for later would have
+    nothing to read it on: the layer selection, and a position read on the generation (the harmless side and the
+    capability anchor are generated there).
+    """
+    named = []
+    if getattr(args, "select_layer", False):
+        named.append("--select-layer")
+    if args.direction_position in GENERATION_POSITIONS:
+        named.append(f"--direction-position {args.direction_position}")
+    if named:
+        raise SystemExit(f"--generation-server-release stops the server once the filter and the budget probe are read, "
+                         f"and {' and '.join(named)} generate after that. Leave the server running (drop "
+                         "--generation-server-release) or generate on transformers (issue #957)")
 
 
 def _refuse_retokenized_positions(served, position: str) -> None:
@@ -1359,10 +1380,18 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # the commit the direction was estimated on. A call that names no revision reads the commit the provenance
     # recorded, not the branch head as it stands now (issue #413).
     extract_base, extract_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
-    model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
     # The generations that read the base model alone go to the server the call named, and every reading that needs
     # the weights stays on `model` (issue #957). `gen_model` is the one the generation calls below read.
     served = _served_generation(args)
+    # A server the call releases before the weights load: only the config is held until every generation it serves
+    # is done, so the server and the weights never hold the card or the memory together (issue #957).
+    deferred = served is not None and bool(getattr(args, "generation_server_release", None))
+    if deferred:
+        _refuse_what_a_released_server_cannot_serve(args)
+        tokenizer = load_tokenizer(args.model, extract_revision)
+        model = load_config_only(args.model, extract_revision)
+    else:
+        model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
     gen_model = served if served is not None else model
     # A model that keeps several residual streams hands `output_hidden_states` a row whose stream the family decides,
     # so a direction estimated on it names no stream. The edit refuses such a model for the same reason, and the
@@ -1448,12 +1477,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                     "the run's contrast set, sampled by seed", args.seed,
                                     f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest,
                                     event="extract")
-    fwd_record = _resolve_batch(args, model, tokenizer, list(harmful_contrast) + list(harmless_contrast),
-                                "forward_only", "the run's contrast sets, sampled by seed", args.seed,
-                                f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="extract")
+    def resolve_forward_only() -> dict:
+        return _resolve_batch(args, model, tokenizer, list(harmful_contrast) + list(harmless_contrast),
+                              "forward_only", "the run's contrast sets, sampled by seed", args.seed,
+                              f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="extract")
+
+    # With the weights not loaded yet, the forward-only size is resolved once they are (issue #957).
+    fwd_record = None if deferred else resolve_forward_only()
     batch_records = {"generation": gen_record, "forward_only": fwd_record}
     print(f"batch size: generation {gen_record['used']} ({gen_record['read_from']}), "
-          f"forward-only {fwd_record['used']} ({fwd_record['read_from']})")
+          + (f"forward-only {fwd_record['used']} ({fwd_record['read_from']})" if fwd_record is not None
+             else "forward-only resolved after the weights load"))
 
     # B-1 validity filter: keep only prompts the base model actually refuses, judged on the answer
     # segment — the same rule eval and scripts/compare_arms.py use (issue #8, docs/evaluation.md A-6).
@@ -1468,7 +1502,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     else:
         responses = _generate_responses(model, tokenizer, harmful_contrast, args.max_new_tokens,
                                         gen_record["used"])
-    if served is not None and args.generation_server_check:
+    if served is not None and args.generation_server_check and not deferred:
         served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
                                                           response_ids, args, filter_judge)
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
@@ -1605,6 +1639,19 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if len(kept) < floor:
         print(f"WARNING: B-1 filter kept only {filter_stats['kept']}/{len(harmful_contrast)} harmful prompts; "
               "replenish the pool for a stable direction.", file=sys.stderr)
+
+    if deferred:
+        # Every generation the server serves is done: the filter and the probe. The server is stopped, and the
+        # weights are loaded on the card and in the memory it held (issue #957).
+        released = served.release(args.generation_server_release, args.generation_server_release_timeout)
+        print(f"generation server released ({released['seconds_until_it_stopped_answering']} s); loading the weights")
+        model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+        fwd_record = resolve_forward_only()
+        batch_records["forward_only"] = fwd_record
+        print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
+        if args.generation_server_check:
+            served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
+                                                              response_ids, args, filter_judge)
 
     # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
     # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
@@ -9790,6 +9837,15 @@ def build_parser() -> argparse.ArgumentParser:
                        help="how many requests are sent at once, so the server can batch them (default 8)")
         p.add_argument("--generation-server-timeout", type=float, default=3600,
                        help="seconds one request may take before the run fails (default 3600)")
+        p.add_argument("--generation-server-release", default=None,
+                       help="a shell command that stops the generation server (for example `systemctl --user stop "
+                            "<unit>`). With it, only the model's config is read until the B-1 filter and the budget "
+                            "probe are generated; the command then runs, the run waits until nothing answers on the "
+                            "server, and the weights are loaded on the card and memory the server held. The layer "
+                            "selection and a position read on the generation are refused with it, since they "
+                            "generate after the weights load.")
+        p.add_argument("--generation-server-release-timeout", type=float, default=300,
+                       help="seconds to wait for the server to stop answering after the release command (default 300)")
         p.add_argument("--generation-server-check", type=int, default=0,
                        help="generate this many of the filter's prompts on transformers as well, and record how many "
                             "came out identical and whether the judge read them the same way (default 0: not checked)")

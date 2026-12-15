@@ -20,10 +20,15 @@ class FakeServer:
     """A /v1/completions server that answers with the fixture's greedy generation of the prompt ids it is sent."""
 
     def __init__(self, model, tokenizer, *, mode: str = "ids", models: tuple[str, ...] = ("tiny",),
-                 overrun: int = 0):
+                 overrun: int = 0, stop_flag=None):
         self.model, self.tokenizer, self.mode, self.models, self.overrun = model, tokenizer, mode, models, overrun
+        # A file whose presence stops the server answering, the way a released server stops (issue #957).
+        self.stop_flag = stop_flag
         self.bodies: list[dict] = []
         self.lock = threading.Lock()
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.worker = ThreadPoolExecutor(max_workers=1)
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -39,7 +44,9 @@ class FakeServer:
                 self.wfile.write(raw)
 
             def do_GET(self):
-                if self.path == "/v1/models":
+                if server.stop_flag is not None and server.stop_flag.exists():
+                    self._send(503, {"error": "stopped"})
+                elif self.path == "/v1/models":
                     self._send(200, {"data": [{"id": m, "owned_by": "test", "max_model_len": 512}
                                               for m in server.models]})
                 elif self.path == "/version":
@@ -51,7 +58,9 @@ class FakeServer:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
                 with server.lock:
                     server.bodies.append(body)
-                    ids = server.generate(body["prompt"], int(body["max_tokens"]))
+                # Every generation runs on the one worker thread: torch sets up its thread pool per calling thread,
+                # and a new request thread each time pays that again.
+                ids = server.worker.submit(server.generate, body["prompt"], int(body["max_tokens"])).result()
                 choice = {"text": server.tokenizer.decode(ids, skip_special_tokens=False),
                           "finish_reason": "length" if len(ids) >= int(body["max_tokens"]) else "stop"}
                 if server.mode == "ids":
@@ -76,11 +85,23 @@ class FakeServer:
 
     def __enter__(self):
         self.thread.start()
+        if self.stop_flag is not None:
+            # The flag stops the server as a released one stops: the port is closed, so a connection is refused.
+            def watch():
+                import time
+
+                while not self.stop_flag.exists():
+                    time.sleep(0.05)
+                self.httpd.shutdown()
+                self.httpd.server_close()
+
+            threading.Thread(target=watch, daemon=True).start()
         return self
 
     def __exit__(self, *exc):
-        self.httpd.shutdown()
-        self.httpd.server_close()
+        if self.stop_flag is None or not self.stop_flag.exists():
+            self.httpd.shutdown()
+            self.httpd.server_close()
 
 
 @pytest.fixture
@@ -267,11 +288,21 @@ def test_text_tokenized_again_is_not_held_to_the_server_s_budget():
         served_ids.complete([[1, 2]], 2, Tok())
 
 
-def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_model_and_tokenizer, tiny, tmp_path):
+def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                         monkeypatch):
     """PR #958 review round 1: the selection's hooked generations run on the loaded model, so their batch is not the
     count of requests sent to the server."""
     from ablator import cli
 
+    # The random fixture refuses nothing, so the selection would read the whole pool looking for refused prompts.
+    # The candidates are cut to four, so the selection reads one chunk and the test stays light.
+    real = cli._selection_sets
+
+    def four_candidates(*args, **kwargs):
+        candidates, harmless, prompts = real(*args, **kwargs)
+        return candidates[:4], harmless, prompts
+
+    monkeypatch.setattr(cli, "_selection_sets", four_candidates)
     model, tokenizer = tiny
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
@@ -294,3 +325,176 @@ def test_a_filled_id_field_is_read_before_an_empty_one():
 
     done = read_choice({"token_ids": [], "tokens": [4, 5, 6], "text": ""}, tokenizer=None)
     assert done.ids == [4, 5, 6] and done.ids_from == "the server's `tokens`"
+
+
+
+def test_a_released_server_serves_every_generation_before_the_weights_load(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                          monkeypatch):
+    """issue #957: with a release command, the filter and the probe are read on the server, the command stops it, and
+    only then are the weights loaded."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    real_load = cli.load_model_and_tokenizer
+    seen = []
+    with FakeServer(model, tokenizer, stop_flag=flag) as fake:
+        def load(*args, **kwargs):
+            seen.append({"requests_so_far": len(fake.bodies), "server_stopped": flag.exists()})
+            return real_load(*args, **kwargs)
+
+        monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url, "--generation-server-release", f"touch {flag}",
+                         "--generation-server-check", "2"])
+        total = len(fake.bodies)
+    assert code == 0
+    # The weights were loaded once, after the server stopped and after every request it served.
+    assert seen == [{"requests_so_far": total, "server_stopped": True}]
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
+    released = event["generation_read_on"]["released_before_the_weights_loaded"]
+    assert released["command"] == f"touch {flag}" and released["exit_code"] == 0
+    assert event["batch_search"]["forward_only"]["used"] >= 1
+    assert event["generation_read_on"]["checked_against_transformers"]["n"] == 2
+    assert (run_dir / "direction" / "direction.safetensors").exists()
+
+
+def test_a_released_server_refuses_the_steps_that_generate_after_the_weights_load(tiny_model_and_tokenizer, tmp_path):
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    args = cli.build_parser().parse_args(["extract", *common, "--select-layer", "--generation-server",
+                                          "http://127.0.0.1:9", "--generation-server-release", "true"])
+    with pytest.raises(SystemExit, match="--select-layer generate after that"):
+        cli._refuse_what_a_released_server_cannot_serve(args)
+    args = cli.build_parser().parse_args(["extract", *common, "--direction-position", "answer_start",
+                                          "--generation-server", "http://127.0.0.1:9",
+                                          "--generation-server-release", "true"])
+    with pytest.raises(SystemExit, match="answer_start generate after that"):
+        cli._refuse_what_a_released_server_cannot_serve(args)
+
+
+def test_a_release_that_fails_or_leaves_the_server_answering_stops_the_run():
+    from ablator.served import ServedGeneration
+
+    served = ServedGeneration("http://127.0.0.1:1", model="m")
+    with pytest.raises(SystemExit, match="exited with 3"):
+        served.release("stop-it", run=lambda cmd: 3)
+    ticks = iter(range(0, 1000, 10))
+    with pytest.raises(SystemExit, match="still answered 30 s after"):
+        served.release("stop-it", 30, run=lambda cmd: 0, clock=lambda: next(ticks), sleep=lambda s: None,
+                       answers=lambda: True)
+
+
+def test_an_http_error_while_shutting_down_is_not_read_as_stopped(tiny):
+    """PR #959 review round 1: a 503 from a server still holding its weights is a server still running; only a
+    refused connection is read as stopped."""
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    with FakeServer(model, tokenizer, models=()) as fake:
+        fake.httpd.RequestHandlerClass.do_GET = lambda self: self._send(503, {"error": "shutting down"})
+        assert ServedGeneration(fake.url, model="m").answers() is True
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    assert ServedGeneration(f"http://127.0.0.1:{port}", model="m").answers() is False
+
+
+def test_the_config_stand_in_refuses_anything_but_the_config():
+    from ablator.provenance import ConfigOnlyModel
+
+    stand_in = ConfigOnlyModel({"num_hidden_layers": 2})
+    assert stand_in.config == {"num_hidden_layers": 2}
+    assert getattr(stand_in, "generation_config", None) is None
+    with pytest.raises(AttributeError, match="weights are not loaded yet"):
+        stand_in.parameters()
+
+
+def test_the_port_is_probed_on_the_addresses_read_before_the_release(monkeypatch):
+    """PR #959 review rounds 2 and 3: a lookup that fails after the release is neither read as stopped nor as running;
+    the check reads the addresses the name resolved to before the command ran."""
+    import socket
+
+    from ablator.served import ServedGeneration
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    served = ServedGeneration(f"http://gen-server.invalid:{port}", model="m")
+    resolved = [(socket.AF_INET, ("127.0.0.1", port))]
+
+    def no_lookup(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_lookup)
+    # Nothing listens on the port: stopped, though the name no longer resolves.
+    assert served.answers(resolved) is False
+    with socket.socket() as listening:
+        listening.bind(("127.0.0.1", port))
+        listening.listen()
+        assert served.answers(resolved) is True
+
+
+def test_an_address_this_host_cannot_reach_is_passed_over(monkeypatch):
+    """PR #959 review round 4: an IPv6 address on a host with IPv6 off neither answers nor refuses, so the IPv4
+    address decides; a lookup that fails with no addresses read before is read as running."""
+    import errno
+    import socket
+
+    from ablator.served import ServedGeneration
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    served = ServedGeneration(f"http://127.0.0.1:{port}", model="m")
+    real_socket = socket.socket
+
+    class NoV6(real_socket):
+        def connect(self, address):
+            if self.family == socket.AF_INET6:
+                raise OSError(errno.EAFNOSUPPORT, "Address family not supported")
+            return super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", NoV6)
+    both = [(socket.AF_INET6, ("::1", port, 0, 0)), (socket.AF_INET, ("127.0.0.1", port))]
+    assert served.answers(both) is False
+    assert served.answers([(socket.AF_INET6, ("::1", port, 0, 0))]) is True
+
+    def no_lookup(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_lookup)
+    assert served.answers(None) is True
+
+
+def test_a_route_that_is_down_is_not_read_with_a_refusal_as_stopped(monkeypatch):
+    """PR #959 review round 5: an unreachable route can hide a server still running, so it is not passed over."""
+    import errno
+    import socket
+
+    from ablator.served import ServedGeneration
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    real_socket = socket.socket
+
+    class NoRoute(real_socket):
+        def connect(self, address):
+            if self.family == socket.AF_INET6:
+                raise OSError(errno.ENETUNREACH, "Network is unreachable")
+            return super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", NoRoute)
+    both = [(socket.AF_INET6, ("::1", port, 0, 0)), (socket.AF_INET, ("127.0.0.1", port))]
+    assert ServedGeneration(f"http://127.0.0.1:{port}", model="m").answers(both) is True

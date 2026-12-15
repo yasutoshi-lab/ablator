@@ -149,6 +149,8 @@ class ServedGeneration:
     server: dict[str, Any] = field(default_factory=dict)
     # The comparison with transformers the call asked for (`--generation-server-check`), or None when it asked none.
     check: dict[str, Any] | None = None
+    # How the server was released before the weights were loaded (`--generation-server-release`), or None.
+    release_record: dict[str, Any] | None = None
 
     def __post_init__(self):
         self.root = endpoint_root(self.url)
@@ -249,6 +251,100 @@ class ServedGeneration:
         self.max_new_tokens_read.add(int(max_new_tokens))
         return out
 
+    def addresses(self) -> list[tuple]:
+        """The socket addresses the server's host resolves to now, read before the release command runs, so the check
+        after it does not depend on the name still resolving (PR #959 review round 3): a release that removes a
+        container can take its name out of the resolver together with the server."""
+        import socket
+
+        parts = urlsplit(self.root)
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        infos = socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)
+        return [(family, address) for family, _, _, _, address in infos]
+
+    def answers(self, addresses: list[tuple] | None = None) -> bool:
+        """Whether the server may still be running: anything but a refused connection reads as running.
+
+        The port is probed on the addresses read before the release, not through the name, so a lookup that fails for a
+        moment is not read as stopped (review round 2) and a name taken out with the server is not read as running
+        (review round 3). A server that is shutting down can still accept a connection and answer an HTTP error, and a
+        connection can time out while the process is alive, so only a refused connection is read as nothing listening
+        there (review round 1). An address of a family this host does not support is passed over, and the reading is
+        "stopped" only when at least one address refused and none answered (review rounds 4 and 5). With no
+        addresses read before the release, the name is resolved now, and a lookup that fails is read as running.
+        """
+        import errno
+        import socket
+
+        if addresses is None:
+            try:
+                addresses = self.addresses()
+            except OSError:
+                return True
+        # Only a family the host does not support at all is passed over. A route that is down (`ENETUNREACH`) can be
+        # a moment's failure on the way to a server still running, so it is read as running (review round 5); a host
+        # that reaches the server's name on such a route is named by its address in the URL instead.
+        unusable = {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT}
+        refused = 0
+        for family, address in addresses:
+            try:
+                with socket.socket(family, socket.SOCK_STREAM) as probe:
+                    probe.settimeout(5)
+                    probe.connect(address)
+                return True
+            except ConnectionRefusedError:
+                refused += 1
+            except OSError as exc:
+                if exc.errno in unusable:
+                    continue
+                return True
+        return refused == 0
+
+    def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
+                clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
+                answers: Callable[[], bool] | None = None) -> dict:
+        """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
+
+        The weights are loaded on the same card and in the same memory the server held, so a server that still answers
+        after the timeout fails the run instead of being loaded beside. A command that fails is refused the same way.
+        """
+        import subprocess
+        import time
+
+        run = run or (lambda cmd: subprocess.run(cmd, shell=True, check=False).returncode)
+        clock = clock or time.monotonic
+        sleep = sleep or time.sleep
+        if answers is None:
+            # Read before the command runs; a lookup that keeps failing does not stop the command from running, and the
+            # check after it then resolves the name each time and reads a failed lookup as running (review round 4).
+            resolved = None
+            for _ in range(10):
+                try:
+                    resolved = self.addresses()
+                    break
+                except OSError:
+                    sleep(1.0)
+            answers = lambda: self.answers(resolved)  # noqa: E731
+        start = clock()
+        code = run(command)
+        if code != 0:
+            raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
+                             "hold the card the weights are loaded on (issue #957)")
+        while answers():
+            if clock() - start > float(timeout):
+                raise SystemExit(f"the generation server on {self.root} still answered {timeout:g} s after "
+                                 f"--generation-server-release {command!r} ran, so the weights were not loaded beside "
+                                 "it (issue #957)")
+            sleep(1.0)
+        self.release_record = {
+            "command": command,
+            "exit_code": code,
+            "seconds_until_it_stopped_answering": round(clock() - start, 1),
+            "read_as": ("the server was stopped after every generation it served and before the weights were loaded, "
+                        "so the two never held the card or the memory at the same time"),
+        }
+        return self.release_record
+
     @property
     def ids_are_the_models(self) -> bool:
         """Whether every generation so far was read on the ids the server handed back."""
@@ -268,6 +364,9 @@ class ServedGeneration:
             "finish_reasons": dict(self.finish_reasons),
             "checked_against_transformers": (self.check if self.check is not None
                                              else "not checked: the call named no --generation-server-check"),
+            "released_before_the_weights_loaded": (self.release_record if self.release_record is not None else
+                                                   "not released: the call named no --generation-server-release, so "
+                                                   "the weights were loaded with the server still running"),
             "api_key_read_from": (f"the environment ({API_KEY_ENV})" if os.environ.get(API_KEY_ENV)
                                   else "no key was sent"),
         }
