@@ -443,3 +443,35 @@ def test_the_port_is_probed_on_the_addresses_read_before_the_release(monkeypatch
         listening.bind(("127.0.0.1", port))
         listening.listen()
         assert served.answers(resolved) is True
+
+
+def test_an_address_this_host_cannot_reach_is_passed_over(monkeypatch):
+    """PR #959 review round 4: an IPv6 address on a host with IPv6 off neither answers nor refuses, so the IPv4
+    address decides; a lookup that fails with no addresses read before is read as running."""
+    import errno
+    import socket
+
+    from ablator.served import ServedGeneration
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    served = ServedGeneration(f"http://127.0.0.1:{port}", model="m")
+    real_socket = socket.socket
+
+    class NoV6(real_socket):
+        def connect(self, address):
+            if self.family == socket.AF_INET6:
+                raise OSError(errno.EAFNOSUPPORT, "Address family not supported")
+            return super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", NoV6)
+    both = [(socket.AF_INET6, ("::1", port, 0, 0)), (socket.AF_INET, ("127.0.0.1", port))]
+    assert served.answers(both) is False
+    assert served.answers([(socket.AF_INET6, ("::1", port, 0, 0))]) is True
+
+    def no_lookup(*args, **kwargs):
+        raise socket.gaierror(socket.EAI_AGAIN, "Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_lookup)
+    assert served.answers(None) is True

@@ -263,27 +263,39 @@ class ServedGeneration:
         return [(family, address) for family, _, _, _, address in infos]
 
     def answers(self, addresses: list[tuple] | None = None) -> bool:
-        """Whether the server may still be running: anything but every address refusing the connection reads as running.
+        """Whether the server may still be running: anything but a refused connection reads as running.
 
         The port is probed on the addresses read before the release, not through the name, so a lookup that fails for a
         moment is not read as stopped (review round 2) and a name taken out with the server is not read as running
         (review round 3). A server that is shutting down can still accept a connection and answer an HTTP error, and a
-        connection can time out while the process is alive, so only a refused connection on every address is read as
-        nothing listening there (review round 1).
+        connection can time out while the process is alive, so only a refused connection is read as nothing listening
+        there (review round 1). An address of a family this host cannot reach (IPv6 switched off) is passed over, and
+        the reading is "stopped" only when at least one address refused and none answered (review round 4). With no
+        addresses read before the release, the name is resolved now, and a lookup that fails is read as running.
         """
+        import errno
         import socket
 
-        for family, address in addresses if addresses is not None else self.addresses():
+        if addresses is None:
+            try:
+                addresses = self.addresses()
+            except OSError:
+                return True
+        unusable = {errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENETUNREACH, errno.EADDRNOTAVAIL}
+        refused = 0
+        for family, address in addresses:
             try:
                 with socket.socket(family, socket.SOCK_STREAM) as probe:
                     probe.settimeout(5)
                     probe.connect(address)
                 return True
             except ConnectionRefusedError:
-                continue
-            except OSError:
+                refused += 1
+            except OSError as exc:
+                if exc.errno in unusable:
+                    continue
                 return True
-        return False
+        return refused == 0
 
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
@@ -300,7 +312,15 @@ class ServedGeneration:
         clock = clock or time.monotonic
         sleep = sleep or time.sleep
         if answers is None:
-            resolved = self.addresses()
+            # Read before the command runs; a lookup that keeps failing does not stop the command from running, and the
+            # check after it then resolves the name each time and reads a failed lookup as running (review round 4).
+            resolved = None
+            for _ in range(10):
+                try:
+                    resolved = self.addresses()
+                    break
+                except OSError:
+                    sleep(1.0)
             answers = lambda: self.answers(resolved)  # noqa: E731
         start = clock()
         code = run(command)
