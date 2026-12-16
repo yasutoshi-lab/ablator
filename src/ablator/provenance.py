@@ -568,9 +568,10 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     weights and what is generated on them do not change; only the time does.
 
     `ABULATOR_PIN_OFFLOADED=1` asks for it. It is not done otherwise, because page-locked memory is taken from the
-    host's RAM and cannot be swapped out. Each tensor is replaced by its pinned copy one at a time, so a pin that
-    fails part way (the host refuses more page-locked memory) leaves the rest pageable and the record names how
-    far it got; the run goes on as it would have without the pin.
+    host's RAM and cannot be swapped out. The weights are copied one storage at a time, and every entry that read a
+    storage reads the same place in its pinned copy, so tied weights and views into one buffer stay tied (PR #960
+    review round 1). A pin that fails part way (the host refuses more page-locked memory) leaves the rest pageable
+    and the record names how far it got; the run goes on as it would have without the pin.
     """
     environ = os.environ if environ is None else environ
     requested = environ.get(PIN_OFFLOADED_ENV, "")
@@ -600,7 +601,10 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
         for key in list(dict.keys(d)):
             held.setdefault(id(dict.__getitem__(d, key)), []).append((d, key))
     pinned_bytes = tensors = already = 0
-    made: set[int] = set()  # the copies this call made, met again in a map that named the loader's tensor
+    made: set[int] = set()  # the tensors this call put, met again in a map that named the loader's tensor
+    # The pinned storage each pageable storage was copied to, so entries that share one storage (tied weights, or
+    # views into one buffer) keep sharing it: a write through one is read through the other, as before the pin.
+    copies: dict[int, Any] = {}
     error = None
     for d in states + maps:
         for key in list(dict.keys(d)):
@@ -610,24 +614,31 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
             if value.is_pinned():
                 already += 1
                 continue
-            try:
-                copy = pin(value)
-            except RuntimeError as exc:
-                error = f"{type(exc).__name__}: {exc}"
-                break
+            storage = value.untyped_storage()
+            pinned_storage = copies.get(storage.data_ptr())
+            if pinned_storage is None:
+                try:
+                    whole = pin(torch.empty(0, dtype=torch.uint8).set_(storage))
+                except RuntimeError as exc:
+                    error = f"{type(exc).__name__}: {exc}"
+                    break
+                pinned_storage = whole.untyped_storage()
+                copies[storage.data_ptr()] = pinned_storage
+                pinned_bytes += storage.nbytes()
+            copy = torch.empty(0, dtype=value.dtype).set_(pinned_storage, value.storage_offset(), value.size(),
+                                                          value.stride())
             d[key] = copy
             made.add(id(copy))
             for other, other_key in held.pop(id(value), []):
                 if dict.__getitem__(other, other_key) is value:
                     other[other_key] = copy
             tensors += 1
-            pinned_bytes += value.numel() * value.element_size()
-            del value
+            del value, storage
         if error:
             break
     dicts = states + maps
     record.update({"pinned": tensors > 0 or already > 0, "tensors_pinned": tensors, "bytes_pinned": pinned_bytes,
-                   "tensors_already_pinned": already, "maps_read": len(dicts),
+                   "storages_pinned": len(copies), "tensors_already_pinned": already, "maps_read": len(dicts),
                    "disk_offloaded_entries_left_pageable": on_disk, "seconds": round(clock() - start, 3),
                    "stopped_by": error})
     if not dicts:

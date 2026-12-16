@@ -27,8 +27,9 @@ def _tiny(tiny_model_and_tokenizer):
     return model
 
 
-def _offloaded(tiny_model_and_tokenizer, *, loader: bool):
-    """The tiny model with every module's weights held by accelerate's offload hooks, and the dict they read."""
+def _offloaded(tiny_model_and_tokenizer, *, loader: bool, tie: bool = False):
+    """The tiny model with every module's weights held by accelerate's offload hooks, and the dict they read.
+    `tie` puts the input embedding and the head on one tensor, as a model with tied weights holds them."""
     from accelerate.hooks import (
         AlignDevicesHook,
         add_hook_to_module,
@@ -38,6 +39,8 @@ def _offloaded(tiny_model_and_tokenizer, *, loader: bool):
 
     model = _tiny(tiny_model_and_tokenizer)
     state = {name: p.detach().to("cpu").clone() for name, p in model.state_dict().items()}
+    if tie:
+        state["lm_head.weight"] = state["model.embed_tokens.weight"]
     weights_map = OffloadedWeightsLoader(state_dict=state) if loader else state
     add_hook_to_module(model, AlignDevicesHook(io_same_device=True), append=True)
     attach_align_device_hook(model, execution_device=torch.device("cpu"), offload=True, weights_map=weights_map)
@@ -45,7 +48,8 @@ def _offloaded(tiny_model_and_tokenizer, *, loader: bool):
 
 
 class FakePin:
-    """A pin that copies, and remembers each copy it made, so the test can ask which entries hold one."""
+    """A pin that copies, and remembers the storage of each copy it made, so the test can ask which entries read
+    one."""
 
     def __init__(self, fail_after: int | None = None):
         self.made: list[torch.Tensor] = []
@@ -59,7 +63,7 @@ class FakePin:
         return copy
 
     def holds(self, t) -> bool:
-        return any(t is m for m in self.made)
+        return any(t.untyped_storage().data_ptr() == m.untyped_storage().data_ptr() for m in self.made)
 
 
 def _logits(model):
@@ -102,8 +106,8 @@ def test_every_offloaded_tensor_is_replaced_and_the_model_reads_the_same(tiny_mo
     record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=pin)
     assert all(pin.holds(state[k]) for k in state)
     assert record["pinned"] is True and record["tensors_pinned"] == len(state)
-    assert record["bytes_pinned"] == sum(t.numel() * t.element_size() for t in state.values())
-    assert record["maps_read"] == 1 and record["stopped_by"] is None
+    assert record["bytes_pinned"] == sum(t.untyped_storage().nbytes() for t in state.values())
+    assert record["storages_pinned"] == len(state) and record["maps_read"] == 1 and record["stopped_by"] is None
     assert torch.equal(_logits(model), expected)
 
 
@@ -132,6 +136,8 @@ def test_a_map_an_edit_put_over_the_loader_follows_the_pinned_copy(tiny_model_an
     held = dict.__getitem__(overlay, "weight")
     assert held is state[f"{name}.weight"] and pin.holds(held)
     assert record["tensors_pinned"] == len(state) == len(pin.made)
+    assert dict.__getitem__(overlay, "weight").untyped_storage().data_ptr() == \
+        state[f"{name}.weight"].untyped_storage().data_ptr()
     assert torch.equal(_logits(model), edited)
     # A trial's write after the pin lands in the pinned copy the forward reads.
     edit_tensor(model, name).zero_()
@@ -175,3 +181,35 @@ def test_extract_and_edit_records_name_the_pin(tiny_model_and_tokenizer, tmp_pat
             assert "=\'1\'" in record["requested_by"] and "no CUDA device" in record["reason"]
         else:
             assert record["requested_by"].startswith("no one")
+
+
+def test_tied_weights_stay_tied_after_the_pin(tiny_model_and_tokenizer):
+    """PR #960 review round 1: two entries on one tensor are copied once, and a write through one is read through
+    the other, as before the pin."""
+    from ablator.edit.weights import edit_tensor
+
+    model, state = _offloaded(tiny_model_and_tokenizer, loader=True, tie=True)
+    pin = FakePin()
+    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=pin)
+    embed, head = state["model.embed_tokens.weight"], state["lm_head.weight"]
+    assert pin.holds(embed) and embed.untyped_storage().data_ptr() == head.untyped_storage().data_ptr()
+    assert record["tensors_pinned"] == len(state) and record["storages_pinned"] == len(state) - 1
+    edit_tensor(model, "lm_head").zero_()
+    assert torch.count_nonzero(state["model.embed_tokens.weight"]) == 0
+
+
+def test_views_into_one_buffer_keep_their_place_in_the_pinned_copy():
+    """Entries that are views into one buffer read the same offsets of one pinned copy."""
+    from accelerate.hooks import attach_align_device_hook
+
+    buffer = torch.arange(24, dtype=torch.float32)
+    model = torch.nn.Sequential(torch.nn.Linear(3, 2, bias=False), torch.nn.Linear(2, 3, bias=False))
+    state = {"0.weight": buffer[:6].view(2, 3), "1.weight": buffer[6:12].view(3, 2)}
+    attach_align_device_hook(model, execution_device=torch.device("cpu"), offload=True, weights_map=state)
+    pin = FakePin()
+    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=pin)
+    a, b = state["0.weight"], state["1.weight"]
+    assert record["storages_pinned"] == 1 and record["bytes_pinned"] == 24 * 4 and len(pin.made) == 1
+    assert a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr() and pin.holds(a)
+    assert a.storage_offset() == 0 and b.storage_offset() == 6
+    assert torch.equal(a, torch.arange(6.0).view(2, 3)) and torch.equal(b, torch.arange(6.0, 12.0).view(3, 2))
