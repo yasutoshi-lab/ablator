@@ -521,6 +521,136 @@ def load_config_only(source: str, revision: str | None = None) -> ConfigOnlyMode
     return ConfigOnlyModel(AutoConfig.from_pretrained(source, revision=revision))
 
 
+PIN_OFFLOADED_ENV = "ABULATOR_PIN_OFFLOADED"
+
+
+def _offloaded_state_dicts(model) -> tuple[list[dict], list[dict], int]:
+    """The dicts in RAM the offload hooks read a CPU-offloaded module's weights from, each once: the loaders'
+    `state_dict`s, the plain maps the hooks hold over them, and the number of entries the hooks read from disk
+    instead (issue #957).
+
+    accelerate keeps a CPU-offloaded module's parameters on `meta` and hands each forward the tensors in its hook's
+    map: a prefixed view over one loader whose `state_dict` holds the CPU tensors of every offloaded module (or
+    over a plain dict, as `accelerate.cpu_offload` builds it). An edit
+    puts a plain dict over that view (`edit.weights._plain_weights_map`) holding the very tensors it took from the
+    loader, so a map and a loader can name one tensor. Disk-offloaded entries live in the loader's index and are read
+    from their files per lookup, so they are counted and left as they are.
+    """
+    states, maps, seen, on_disk = [], [], set(), 0
+    for module in model.modules():
+        weights_map = getattr(getattr(module, "_hf_hook", None), "weights_map", None)
+        if weights_map is None:
+            continue
+        if isinstance(weights_map, dict):
+            if id(weights_map) not in seen:
+                seen.add(id(weights_map))
+                maps.append(weights_map)
+            weights_map = getattr(weights_map, "base", None)  # the loader's view an edit's overlay reads through
+        # The view reads a loader (a `device_map` load) or the dict `accelerate.cpu_offload` hands it.
+        loader = getattr(weights_map, "dataset", None)
+        state = loader if isinstance(loader, dict) else getattr(loader, "state_dict", None)
+        if isinstance(state, dict) and id(state) not in seen:
+            seen.add(id(state))
+            states.append(state)
+            if state is not loader:
+                on_disk += len(getattr(loader, "index", None) or {})
+    return states, maps, on_disk
+
+
+def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None, clock=None) -> dict[str, Any]:
+    """Put the weights of the CPU-offloaded modules in page-locked memory when the environment asks, and say what was
+    done (issue #957).
+
+    With `device_map="auto"` a module placed on the CPU has its weights copied to the card on every forward, so an
+    offloaded generation spends most of each step on that copy. A copy from page-locked memory is faster than one
+    from pageable memory: on ws2-arc (A6000, Qwen/Qwen3.6-35B-A3B with 27 of 44 modules offloaded) a generation step
+    went from 3.4 s to 2.4 s at batch 32. The tensors are the same bytes in another kind of host memory, so the
+    weights and what is generated on them do not change; only the time does.
+
+    `ABULATOR_PIN_OFFLOADED=1` asks for it. It is not done otherwise, because page-locked memory is taken from the
+    host's RAM and cannot be swapped out. The weights are copied one storage at a time, and every entry that read a
+    storage reads the same place in its pinned copy, so tied weights and views into one buffer stay tied (PR #960
+    review round 1). A pin that fails part way (the host refuses more page-locked memory) leaves the rest pageable
+    and the record names how far it got; the run goes on as it would have without the pin.
+    """
+    environ = os.environ if environ is None else environ
+    requested = environ.get(PIN_OFFLOADED_ENV, "")
+    record: dict[str, Any] = {"requested_by": f"the environment ({PIN_OFFLOADED_ENV}={requested!r})"
+                              if requested else f"no one: the environment did not set {PIN_OFFLOADED_ENV}",
+                              "pinned": False}
+    if requested not in ("", "0", "1"):
+        raise SystemExit(f"REFUSED: {PIN_OFFLOADED_ENV}={requested!r}; give 1 to pin the offloaded weights or 0 to "
+                         "leave them (issue #957)")
+    if requested != "1":
+        model._ablator_offload_pin = record
+        return record
+    if not (torch.cuda.is_available() if cuda_available is None else cuda_available):
+        record["reason"] = "no CUDA device: page-locked memory is a CUDA allocation, so nothing was pinned"
+        model._ablator_offload_pin = record
+        return record
+    import time
+
+    pin = pin or (lambda t: t.pin_memory())
+    clock = clock or time.monotonic
+    start = clock()
+    states, maps, on_disk = _offloaded_state_dicts(model)
+    # Every entry that reads a pageable storage, grouped by the storage, so all of them are moved to the pinned copy
+    # together: entries that share one storage (tied weights, views into one buffer, an edit's map naming the
+    # loader's tensor) keep sharing it, and a pin that stops part way leaves no group half moved (PR #960 review
+    # rounds 1 and 2).
+    groups: dict[int, list[tuple[dict, Any]]] = {}
+    already: set[int] = set()
+    for d in states + maps:
+        for key in list(dict.keys(d)):
+            value = dict.__getitem__(d, key)
+            if not isinstance(value, torch.Tensor) or value.device.type != "cpu":
+                continue
+            if value.is_pinned():
+                already.add(id(value))
+                continue
+            groups.setdefault(value.untyped_storage().data_ptr(), []).append((d, key))
+    pinned_bytes = tensors = storages = entries_moved = 0
+    error = None
+    for entries in groups.values():
+        first = dict.__getitem__(*entries[0])
+        storage = first.untyped_storage()
+        try:
+            pinned_storage = pin(torch.empty(0, dtype=torch.uint8).set_(storage)).untyped_storage()
+        except RuntimeError as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            break
+        views: dict[int, torch.Tensor] = {}  # one new tensor per old tensor, so an object two maps named stays one
+        for d, key in entries:
+            value = dict.__getitem__(d, key)
+            if id(value) not in views:
+                views[id(value)] = torch.empty(0, dtype=value.dtype).set_(
+                    pinned_storage, value.storage_offset(), value.size(), value.stride())
+                tensors += 1
+            d[key] = views[id(value)]
+            entries_moved += 1
+        storages += 1
+        pinned_bytes += storage.nbytes()
+        del first, storage, value, views
+    dicts = states + maps
+    record.update({"pinned": tensors > 0 or bool(already), "tensors_pinned": tensors, "bytes_pinned": pinned_bytes,
+                   "storages_pinned": storages, "map_entries_moved": entries_moved,
+                   "tensors_already_pinned": len(already), "maps_read": len(dicts),
+                   "disk_offloaded_entries_left_pageable": on_disk, "seconds": round(clock() - start, 3),
+                   "stopped_by": error})
+    if not dicts:
+        record["reason"] = "no module was offloaded to the CPU, so there was nothing to pin"
+    elif error:
+        record["reason"] = ("the host refused more page-locked memory part way; the tensors not reached stay "
+                            "pageable and are read the way an unpinned run reads them")
+    model._ablator_offload_pin = record
+    return record
+
+
+def offload_pin_record(model) -> dict[str, Any] | None:
+    """The pin record `pin_offloaded_weights` left on the model, or None when it was not asked of this model."""
+    return getattr(model, "_ablator_offload_pin", None)
+
+
 def load_model_and_tokenizer(
     source: str,
     revision: str | None = None,

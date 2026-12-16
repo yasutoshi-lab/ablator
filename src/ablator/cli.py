@@ -138,6 +138,8 @@ from .provenance import (
     load_tokenizer,
     loader_record,
     max_memory_parts,
+    offload_pin_record,
+    pin_offloaded_weights,
     pinned_commit,
     real_device,
     same_base_as_recorded,
@@ -1392,6 +1394,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         model = load_config_only(args.model, extract_revision)
     else:
         model, tokenizer = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+        # The offloaded weights in page-locked memory when the environment asks (issue #957).
+        pin_offloaded_weights(model)
     gen_model = served if served is not None else model
     # A model that keeps several residual streams hands `output_hidden_states` a row whose stream the family decides,
     # so a direction estimated on it names no stream. The edit refuses such a model for the same reason, and the
@@ -1646,6 +1650,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         released = served.release(args.generation_server_release, args.generation_server_release_timeout)
         print(f"generation server released ({released['seconds_until_it_stopped_answering']} s); loading the weights")
         model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
+        pin_offloaded_weights(model)
         fwd_record = resolve_forward_only()
         batch_records["forward_only"] = fwd_record
         print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
@@ -2271,6 +2276,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # server said about itself and what the run asked of it (issue #957).
         generation_read_on=(served.record() if served is not None
                             else "transformers (`model.generate` on the loaded model)"),
+        # Whether the CPU-offloaded weights were put in page-locked memory, and how far that got (issue #957). The
+        # bytes are the same, so it changes the time a step takes and not what is read.
+        offload_pin=offload_pin_record(model),
         direction_norm=float(direction.norm().item()),
         # The generation budget the rates below were measured under (issue #8): a refusal rate
         # without its budget is not comparable with a rate from a run that used another one.
@@ -2940,6 +2948,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         base_model, tokenizer = load_model_and_tokenizer(args.model, load_revision, device=args.device)
         model, _ = load_model_and_tokenizer(args.model, load_revision,
                                             device=args.edited_device or args.device)
+        pin_offloaded_weights(base_model)
+    # The offloaded weights in page-locked memory when the environment asks, before a trial writes a weight, so the
+    # edits land in the pinned tensors (issue #957).
+    pin_offloaded_weights(model)
 
     # The expert count the statistics were sized by, against the one this model's config puts (issue #680).
     if statistics_base:
@@ -4138,6 +4150,10 @@ def cmd_edit(args: argparse.Namespace) -> int:
         layers_named_by=layers_named_by,
         generation_batch_size=gen_record["used"],
         batch_search=gen_record,
+        # Whether the CPU-offloaded weights of each loaded model were put in page-locked memory (issue #957).
+        offload_pin={"edited": offload_pin_record(model),
+                     "base": offload_pin_record(base_model) if not base_first else
+                     "no resident base: the base was read before the first trial (issue #614)"},
         # The operation this arm performed, so the card can say which side of the claim the run read (issue
         # #70). The projection takes the basis rows out of the weights, which is the necessity side; an arm that
         # put the same direction back in at the same alpha would record its own operation here, and that is the
