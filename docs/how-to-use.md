@@ -74,6 +74,16 @@ GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はし�
 
 ステップ固有のオプションは `--<ステップ名>-args "<args>"` で、そのステップへそのまま渡すことができます。
 
+重みの一部を CPU に置いて（オフロードして）extract や edit を動かすときは、環境変数 `ABULATOR_PIN_OFFLOADED=1` を設定すると、CPU に置いた重みを page-locked memory に移します。
+生成の 1 ステップごとに行う GPU への転送が速くなります。
+重みの値は変わらないので、生成される内容も変わりません。
+ただし、移した分の RAM はスワップに出せなくなります。
+移したかどうかと移した量は、extract と edit の record の `offload_pin` に残ります。
+オフロードしているときは、生成の batch を大きくする（`--batch-size`）ほうが大きく効きます。
+1 ステップの時間は batch の大きさにほとんどよらないためです。
+batch を大きくするには、`ABULATOR_MAX_MEMORY` で GPU に置く重みを減らして、空いたメモリを batch に回します。
+関連:（[#957](https://github.com/yasutoshi-lab/ablator/issues/957)）
+
 ### eval が不合格だったとき
 
 不合格の run も比較には使用可能なので、既定では不合格でも export と report へ進みます。
