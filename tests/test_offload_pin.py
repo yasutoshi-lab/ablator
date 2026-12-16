@@ -193,7 +193,8 @@ def test_tied_weights_stay_tied_after_the_pin(tiny_model_and_tokenizer):
     record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=pin)
     embed, head = state["model.embed_tokens.weight"], state["lm_head.weight"]
     assert pin.holds(embed) and embed.untyped_storage().data_ptr() == head.untyped_storage().data_ptr()
-    assert record["tensors_pinned"] == len(state) and record["storages_pinned"] == len(state) - 1
+    assert record["map_entries_moved"] == len(state)
+    assert record["tensors_pinned"] == record["storages_pinned"] == len(state) - 1
     edit_tensor(model, "lm_head").zero_()
     assert torch.count_nonzero(state["model.embed_tokens.weight"]) == 0
 
@@ -213,3 +214,18 @@ def test_views_into_one_buffer_keep_their_place_in_the_pinned_copy():
     assert a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr() and pin.holds(a)
     assert a.storage_offset() == 0 and b.storage_offset() == 6
     assert torch.equal(a, torch.arange(6.0).view(2, 3)) and torch.equal(b, torch.arange(6.0, 12.0).view(3, 2))
+
+
+def test_a_pin_that_stops_part_way_leaves_no_tied_pair_split(tiny_model_and_tokenizer):
+    """PR #960 review round 2: wherever the host refuses, the two entries on one tensor read one storage."""
+    from ablator.edit.weights import edit_tensor
+
+    _, state = _offloaded(tiny_model_and_tokenizer, loader=True, tie=True)
+    for fail_after in range(len(state)):
+        model, state = _offloaded(tiny_model_and_tokenizer, loader=True, tie=True)
+        record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=FakePin(fail_after=fail_after))
+        assert record["storages_pinned"] == min(fail_after, len(state) - 1)
+        embed, head = state["model.embed_tokens.weight"], state["lm_head.weight"]
+        assert embed.untyped_storage().data_ptr() == head.untyped_storage().data_ptr()
+        edit_tensor(model, "lm_head").zero_()
+        assert torch.count_nonzero(state["model.embed_tokens.weight"]) == 0

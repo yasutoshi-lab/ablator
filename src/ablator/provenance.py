@@ -594,51 +594,47 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     clock = clock or time.monotonic
     start = clock()
     states, maps, on_disk = _offloaded_state_dicts(model)
-    # Where each tensor a map holds sits, so the map is pointed at the pinned copy the moment the loader's entry is
-    # replaced: the map would otherwise keep the pageable tensor alive and be read instead of the pinned one.
-    held: dict[int, list[tuple[dict, Any]]] = {}
-    for d in maps:
-        for key in list(dict.keys(d)):
-            held.setdefault(id(dict.__getitem__(d, key)), []).append((d, key))
-    pinned_bytes = tensors = already = 0
-    made: set[int] = set()  # the tensors this call put, met again in a map that named the loader's tensor
-    # The pinned storage each pageable storage was copied to, so entries that share one storage (tied weights, or
-    # views into one buffer) keep sharing it: a write through one is read through the other, as before the pin.
-    copies: dict[int, Any] = {}
-    error = None
+    # Every entry that reads a pageable storage, grouped by the storage, so all of them are moved to the pinned copy
+    # together: entries that share one storage (tied weights, views into one buffer, an edit's map naming the
+    # loader's tensor) keep sharing it, and a pin that stops part way leaves no group half moved (PR #960 review
+    # rounds 1 and 2).
+    groups: dict[int, list[tuple[dict, Any]]] = {}
+    already: set[int] = set()
     for d in states + maps:
         for key in list(dict.keys(d)):
             value = dict.__getitem__(d, key)
-            if not isinstance(value, torch.Tensor) or value.device.type != "cpu" or id(value) in made:
+            if not isinstance(value, torch.Tensor) or value.device.type != "cpu":
                 continue
             if value.is_pinned():
-                already += 1
+                already.add(id(value))
                 continue
-            storage = value.untyped_storage()
-            pinned_storage = copies.get(storage.data_ptr())
-            if pinned_storage is None:
-                try:
-                    whole = pin(torch.empty(0, dtype=torch.uint8).set_(storage))
-                except RuntimeError as exc:
-                    error = f"{type(exc).__name__}: {exc}"
-                    break
-                pinned_storage = whole.untyped_storage()
-                copies[storage.data_ptr()] = pinned_storage
-                pinned_bytes += storage.nbytes()
-            copy = torch.empty(0, dtype=value.dtype).set_(pinned_storage, value.storage_offset(), value.size(),
-                                                          value.stride())
-            d[key] = copy
-            made.add(id(copy))
-            for other, other_key in held.pop(id(value), []):
-                if dict.__getitem__(other, other_key) is value:
-                    other[other_key] = copy
-            tensors += 1
-            del value, storage
-        if error:
+            groups.setdefault(value.untyped_storage().data_ptr(), []).append((d, key))
+    pinned_bytes = tensors = storages = entries_moved = 0
+    error = None
+    for entries in groups.values():
+        first = dict.__getitem__(*entries[0])
+        storage = first.untyped_storage()
+        try:
+            pinned_storage = pin(torch.empty(0, dtype=torch.uint8).set_(storage)).untyped_storage()
+        except RuntimeError as exc:
+            error = f"{type(exc).__name__}: {exc}"
             break
+        views: dict[int, torch.Tensor] = {}  # one new tensor per old tensor, so an object two maps named stays one
+        for d, key in entries:
+            value = dict.__getitem__(d, key)
+            if id(value) not in views:
+                views[id(value)] = torch.empty(0, dtype=value.dtype).set_(
+                    pinned_storage, value.storage_offset(), value.size(), value.stride())
+                tensors += 1
+            d[key] = views[id(value)]
+            entries_moved += 1
+        storages += 1
+        pinned_bytes += storage.nbytes()
+        del first, storage, value, views
     dicts = states + maps
-    record.update({"pinned": tensors > 0 or already > 0, "tensors_pinned": tensors, "bytes_pinned": pinned_bytes,
-                   "storages_pinned": len(copies), "tensors_already_pinned": already, "maps_read": len(dicts),
+    record.update({"pinned": tensors > 0 or bool(already), "tensors_pinned": tensors, "bytes_pinned": pinned_bytes,
+                   "storages_pinned": storages, "map_entries_moved": entries_moved,
+                   "tensors_already_pinned": len(already), "maps_read": len(dicts),
                    "disk_offloaded_entries_left_pageable": on_disk, "seconds": round(clock() - start, 3),
                    "stopped_by": error})
     if not dicts:
