@@ -285,7 +285,7 @@ def eval_decision(run_dir: Path, manifest: dict, arm: str | None = None) -> dict
         # run.sh read it, so a pass inside that spread is not one the gate lets through (issue #696).
         # Each seed is read on the side the gate reads: its nested edited side when its record holds one, whatever
         # section it is and whichever shape this run's record has (PR #768 review rounds 5 and 6).
-        pool = seed_pool(run_dir, name, stored_key, EVALUATED_SIDE)
+        pool = seed_pool(run_dir, name, stored_key, EVALUATED_SIDE, edit_arm=arm)
         d = decision_fields(read_on, criterion, pool["values"], pool["conditions"])
         if not d:
             # A rate withheld for missing answers is named as such, not as a missing count (PR #666 review round 4).

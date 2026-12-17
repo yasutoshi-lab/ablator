@@ -150,6 +150,7 @@ from .report import (
     claim_types,
     comparison_table,
     load_eval_results,
+    current_eval_results,
     plot_tradeoff,
     render_model_card,
 )
@@ -9052,7 +9053,9 @@ def cmd_report(args: argparse.Namespace) -> int:
         # side of the claim this run read, and the side it read nothing on stays unmeasured there too
         # (issue #70).
         manifest_mod.append_event(run_dir, manifest, "report", arm=arm, out=args.out,
-                                  claim_types=claim_types(manifest, arm, load_eval_results(run_dir),
+                                  claim_types=claim_types(manifest, arm,
+                                                          # The sections of the current weights only (issue #964).
+                                                          current_eval_results(run_dir, manifest, arm)[0],
                                                           (run_dir / "artifacts").exists()))
     print(text)
     return 0
