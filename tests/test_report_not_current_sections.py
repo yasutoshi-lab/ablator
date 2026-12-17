@@ -114,3 +114,14 @@ def test_the_seed_pool_reads_a_sibling_on_the_arm_the_report_reads(tmp_path):
     seed_dir("cfg-seed2", 0.2, "a")
     seed_dir("cfg-seed3", 0.9, "b")
     assert sorted(seed_pool(own, "harmfulness", "harmful_rate", edit_arm="a")["values"]) == [0.1, 0.2]
+
+
+def test_a_section_an_eval_before_the_sections_were_named_wrote_is_kept(tmp_path):
+    """PR review round 3: a later eval that names other sections does not hide what an older eval of the same
+    weights wrote."""
+    d = run_dir(tmp_path, [edit("t1"), {"event": "eval", "status": "ok", "time": "t2", "details": {}},
+                           evaluation("t3", ["refusal"])])
+    assert sorted(report.summarize(d)["metrics"]) == ["harmfulness", "refusal"]
+    d2 = run_dir(tmp_path / "2", [edit("t1"), {"event": "eval", "status": "ok", "time": "t2", "details": {}},
+                                  edit("t3"), evaluation("t4", ["refusal"])])
+    assert sorted(report.summarize(d2)["metrics"]) == ["refusal"]

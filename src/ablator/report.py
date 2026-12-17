@@ -1217,6 +1217,10 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     for section, file_name in SECTION_FILES.items():
         producer = section_producer(evals, section)
         if producer is None:
+            # An eval written before events named their sections may have written the file; the last such eval is
+            # read as its producer, so a later eval that names other sections does not hide it (PR review round 3).
+            producer = next((e for e in reversed(evals) if "sections" not in (e.get("details") or {})), None)
+        if producer is None:
             reason = "no eval event names this section as one it computed, so the file is an earlier call's"
         elif arm is not None and (producer.get("details") or {}).get("arm") not in (None, arm):
             # An eval of another arm's weights is not this arm's result, whatever order it ran in (PR review round 1).
