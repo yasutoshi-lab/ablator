@@ -1182,6 +1182,58 @@ def load_eval_results(run_dir: Path) -> dict[str, Any]:
     return results
 
 
+def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None) -> dict[str, str]:
+    """The eval section files on disk that the eval of the current weights did not write, keyed as
+    `load_eval_results` keys them, with the reason (issue #964).
+
+    An eval writes only the sections its flags activate and leaves the others' files where an earlier call wrote them,
+    so an eval run without `--asr-judge-model` after a new edit leaves the harmfulness of the previous weights on disk.
+    A section is the current one when the eval event that names it as computed (`section_producer`, which the publish
+    gate reads) measured the current edit's weights. A record whose eval events name no computed sections, written
+    before they did, is read as before: every file is the current one.
+    """
+    from .publish import measured_the_edit, section_producer
+    from .retention import SECTION_FILES
+
+    all_events = manifest.get("events") or []
+    evals = [e for e in all_events if e.get("event") == "eval" and e.get("status") == "ok"]
+    if not any("sections" in (e.get("details") or {}) for e in evals):
+        return {}
+    current_edit = current_edit_event(manifest, arm, artifact_present)
+    out: dict[str, str] = {}
+    for section, file_name in SECTION_FILES.items():
+        producer = section_producer(evals, section)
+        if producer is None:
+            reason = "no eval event names this section as one it computed, so the file is an earlier call's"
+        elif current_edit is not None and not measured_the_edit(producer, current_edit, all_events):
+            reason = (f"the eval that wrote it ({producer.get('time')}) measured other weights than the current edit "
+                      f"({current_edit.get('time')})")
+        else:
+            continue
+        stem = file_name.rsplit(".", 1)[0]
+        # A block written inside the section's own directory (`eval/paired/...`) is read with the section.
+        for key in {stem, section}:
+            out[key] = reason
+            out[f"{key}."] = reason
+    return out
+
+
+def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
+    """The eval results of the current weights, and the section files left out of them with the reason (issue #964)."""
+    evals = load_eval_results(run_dir)
+    stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir))
+    if not stale:
+        return evals, {}
+    left_out: dict[str, str] = {}
+    for key in list(evals):
+        reason = stale.get(key) or next((r for prefix, r in stale.items()
+                                         if prefix.endswith(".") and key.startswith(prefix)), None)
+        if reason is not None:
+            left_out[key] = reason
+            del evals[key]
+    return evals, left_out
+
+
 def section_decision(run_dir: Path, key: str, payload: dict, crit: dict) -> dict:
     """The pass decision on one section, read on the edited model's reading with the seed spread the card reads
     (issue #585).
@@ -1201,7 +1253,9 @@ def section_decision(run_dir: Path, key: str, payload: dict, crit: dict) -> dict
 def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
     """Aggregate one run into a summary dict (the model-card data source)."""
     manifest = load_manifest(run_dir)
-    evals = load_eval_results(run_dir)
+    # Only the sections the eval of the current weights wrote are the run's results; a file an earlier eval left is
+    # named apart (issue #964).
+    evals, left_out = current_eval_results(run_dir, manifest, arm)
     summary: dict[str, Any] = {
         "run": str(run_dir),
         "arm": arm,
@@ -1212,6 +1266,8 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         "edit": edit_record(manifest, arm, artifact_on_disk(run_dir)),
         "metrics": {},
     }
+    if left_out:
+        summary["not_current_sections"] = left_out
     crit = criteria(manifest, arm, artifact_on_disk(run_dir))
     for key, payload in evals.items():
         if isinstance(payload, dict):
@@ -1301,7 +1357,8 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     did not judge is not a pass the run earned (issue #303).
     """
     manifest = load_manifest(run_dir)
-    evals = load_eval_results(run_dir)
+    # A section file an earlier eval left is not printed as this run's result (issue #964).
+    evals, left_out = current_eval_results(run_dir, manifest, arm)
     prov = manifest.get("provenance", {})
     edit = edit_record(manifest, arm, artifact_on_disk(run_dir))
     ext = extract_record(manifest)
@@ -1464,6 +1521,10 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         "",
         "## Evaluation",
     ]
+    for key, reason in left_out.items():
+        # Named, not printed: the numbers were read on other weights or by a call that did not compute them (issue
+        # #964).
+        lines.append(f"- **{key}**: not shown, not a result of the current weights ({reason})")
     for key, payload in evals.items():
         if isinstance(payload, dict):
             # A section record is read under the name its file carries, so `paired_metrics` is the record the
