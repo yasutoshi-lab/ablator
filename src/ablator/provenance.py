@@ -713,8 +713,13 @@ def quantized_files(source: str, revision: str | None = None) -> str | None:
     for shard in pickled:
         try:
             state = torch.load(where / shard, map_location="cpu", mmap=True, weights_only=True)
-        except Exception:  # noqa: BLE001 - a file that cannot be read this way is left to the load
-            continue
+        except Exception:  # noqa: BLE001 - a legacy file cannot be memory-mapped
+            # The legacy serialization is read onto the meta device, which keeps the names and dtypes and drops the
+            # values (PR review round 4).
+            try:
+                state = torch.load(where / shard, map_location="meta", weights_only=True)
+            except Exception:  # noqa: BLE001 - a file that cannot be read at all is left to the load
+                continue
         for name, tensor in state.items():
             if name.endswith(QUANTIZED_TENSOR_SUFFIXES):
                 return f"the checkpoint holds {name}, a quantization tensor"

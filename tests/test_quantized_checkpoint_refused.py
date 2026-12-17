@@ -158,3 +158,14 @@ def test_an_expert_weight_named_without_proj_and_an_indexed_pickled_shard_are_re
     (base / "pytorch_model.bin.index.json").write_text(json.dumps({"weight_map": {
         "model.layers.0.block_sparse_moe.experts.0.w2.weight": "pytorch_model-00001-of-00001.bin"}}))
     assert "stored as torch.int8" in (quantized_files(str(base)) or "")
+
+
+def test_a_legacy_pickled_checkpoint_is_read_too(tmp_path):
+    """PR review round 4: the legacy serialization cannot be memory-mapped."""
+    from ablator.provenance import quantized_files
+
+    base = tmp_path / "legacy"
+    base.mkdir()
+    torch.save({"model.layers.0.self_attn.o_proj.weight": torch.zeros(4, 4, dtype=torch.int8)},
+               base / "pytorch_model.bin", _use_new_zipfile_serialization=False)
+    assert "stored as torch.int8" in (quantized_files(str(base)) or "")
