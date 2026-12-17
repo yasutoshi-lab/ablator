@@ -280,7 +280,9 @@ def quantized_checkpoint(artifact: Path, mapping: dict[str, str]) -> str | None:
         except Exception:  # noqa: BLE001 - a header that cannot be read is named where the shard is read
             continue
         for name, dtype in dtypes.items():
-            if name.endswith(".weight") and "proj" in name and dtype not in EDITABLE_HEADER_DTYPES:
+            # A projection's weight, and a fused expert parameter (`experts.down_proj`, `down_proj_weight`), which
+            # carries no `.weight` suffix (PR review round 1).
+            if "proj" in name and not name.endswith(".bias") and dtype not in EDITABLE_HEADER_DTYPES:
                 return f"{name} is stored as {dtype}"
     return None
 

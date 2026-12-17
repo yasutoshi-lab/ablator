@@ -678,6 +678,35 @@ def quantization_named_by(config: Any) -> str | None:
     return None
 
 
+def checkpoint_dir(source: str, revision: str | None = None) -> Path | None:
+    """The directory the checkpoint's files are read from: the path itself, or the Hub cache's snapshot when the files
+    are there already, or None (issue #965)."""
+    if Path(source).is_dir():
+        return Path(source)
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(source, revision=revision, local_files_only=True))
+    except Exception:  # noqa: BLE001 - nothing in the cache is read as nothing to check
+        return None
+
+
+def quantized_files(source: str, revision: str | None = None) -> str | None:
+    """Where the checkpoint's files name a quantization: a scale or packed tensor, or a projection weight stored as
+    float8 or integers, read from the headers (issue #965, PR review round 1). A checkpoint whose config names no
+    quantization loads its float8 values cast to BF16, without their scales."""
+    from .shard_export import quantized_checkpoint, shard_map
+
+    where = checkpoint_dir(source, revision)
+    if where is None:
+        return None
+    try:
+        mapping, _, _ = shard_map(where)
+    except Exception:  # noqa: BLE001 - files that cannot be listed are left to the load, which names them
+        return None
+    return quantized_checkpoint(where, mapping) if mapping else None
+
+
 def refuse_quantized(source: str, named_by: str) -> None:
     """Stop on a quantized checkpoint: the edit reads the weights, and a quantized tensor is not them (issue #965)."""
     raise ValueError(f"{source} is a quantized checkpoint ({named_by}). Ablator reads and edits the BF16 weights: a "
@@ -703,7 +732,8 @@ def load_model_and_tokenizer(
     # The tokenizer is read first: it checks the artifact's files, so a partial artifact is named as the short file
     # rather than as the config's parse error.
     tokenizer = load_tokenizer(source, revision)
-    named_by = quantization_named_by(AutoConfig.from_pretrained(source, revision=revision))
+    named_by = (quantization_named_by(AutoConfig.from_pretrained(source, revision=revision))
+                or quantized_files(source, revision))
     if named_by:
         refuse_quantized(source, named_by)
     kwargs: dict[str, Any] = {"device_map": device}
@@ -715,8 +745,10 @@ def load_model_and_tokenizer(
     )
     model.eval()
     # A quantization the config did not name (a loader that quantizes on its own) is read on the model it loaded.
+    # A Hub checkpoint's files are in the cache once the load read them, so they are read here too.
     named_by = quantization_named_by(getattr(model, "config", None)) or (
-        "the loaded model's quantization_method" if getattr(model, "quantization_method", None) else None)
+        "the loaded model's quantization_method" if getattr(model, "quantization_method", None) else None) or (
+        None if Path(source).is_dir() else quantized_files(source, revision))
     if named_by:
         refuse_quantized(source, named_by)
     return model, tokenizer

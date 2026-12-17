@@ -72,3 +72,32 @@ def test_the_shard_path_refuses_a_quantized_checkpoint(tmp_path, case):
     info = export_by_shard(tmp_path / "base", tmp_path / "out", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "llama")
     assert not info["streamed"] and "issue #965" in info["reason"], info
     assert not (tmp_path / "out" / "model.safetensors").exists()
+
+
+def test_a_fused_expert_tensor_stored_as_float8_is_refused(tmp_path):
+    """PR review round 1: a fused expert parameter carries no `.weight` suffix."""
+    tensors = {"model.layers.0.self_attn.o_proj.weight": torch.randn(4, 4).to(torch.bfloat16),
+               "model.layers.0.mlp.experts.down_proj": torch.randn(2, 4, 8).to(torch.float8_e4m3fn)}
+    _checkpoint(tmp_path / "base", tensors, {"model_type": "llama"})
+    info = export_by_shard(tmp_path / "base", tmp_path / "out", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "llama")
+    assert not info["streamed"] and "experts.down_proj is stored as F8_E4M3" in info["reason"], info
+
+
+def test_the_loader_reads_the_files_when_the_config_names_no_quantization(tiny_model_and_tokenizer, tmp_path,
+                                                                          monkeypatch):
+    """PR review round 1: float8 values with scale tensors beside them, and no quantization_config."""
+    from safetensors.torch import load_file
+
+    from ablator import provenance
+
+    source = tmp_path / "fp8-no-config"
+    shutil.copytree(tiny_model_and_tokenizer, source)
+    tensors = load_file(source / "model.safetensors")
+    name = next(k for k in tensors if k.endswith("o_proj.weight"))
+    tensors[name] = tensors[name].to(torch.float8_e4m3fn)
+    tensors[name + "_scale_inv"] = torch.ones(1, 1)
+    save_file(tensors, source / "model.safetensors", metadata={"format": "pt"})
+    monkeypatch.setattr(provenance.AutoModelForCausalLM, "from_pretrained",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded anyway")))
+    with pytest.raises(ValueError, match="quantization tensor"):
+        provenance.load_model_and_tokenizer(str(source), device="cpu")
