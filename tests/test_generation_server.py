@@ -627,10 +627,6 @@ def test_a_server_named_with_its_model_is_described_before_the_first_request():
 def test_a_server_that_names_other_weights_is_refused_unless_the_call_vouches(tiny_model_and_tokenizer, tiny,
                                                                              tmp_path):
     """Issue #967: the filter and the probe are read on the server, the direction on the local weights."""
-
-def test_the_budget_probe_is_not_run_on_a_server_that_returns_text_only(tiny_model_and_tokenizer, tiny, tmp_path):
-    """Issue #966: the probe counts the cap and the marker's position on ids, and text tokenized again is not the ids
-    the model generated."""
     from ablator import cli
 
     model, tokenizer = tiny
@@ -650,6 +646,30 @@ def test_the_budget_probe_is_not_run_on_a_server_that_returns_text_only(tiny_mod
     assert match["matched"] is False and "--generation-server-trust-model" in match["named_by"]
 
 
+def test_the_budget_probe_is_not_run_on_a_server_that_returns_text_only(tiny_model_and_tokenizer, tiny, tmp_path):
+    """Issue #966: the probe counts the cap and the marker's position on ids, and text tokenized again is not the ids
+    the model generated."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer, mode="text", root=str(tiny_model_and_tokenizer)) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url])
+        sent = len(fake.bodies)
+    assert code == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
+    # Only the filter's 8 prompts were sent: the probe did not run on the server.
+    assert sent == 8
+    b1 = manifest["contrast_set"]["b1_filter"]
+    assert "issue #966" in b1["budget_probe_not_run"]
+    assert not b1.get("budget_probe")
+
+
 def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
     """Issue #967: the listed id, vLLM's root, a path to the same directory, the Hub cache's snapshot at the run's
     commit; never a GGUF."""
@@ -658,25 +678,27 @@ def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
     def server(reported=None, **listed):
         return {"model": listed.get("id", "x"), "listed_model": listed, "reported": reported or {}}
 
-    assert served_weights_match(server(id="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B")[0]
-    assert served_weights_match(server(id="served-name", root="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B")[0]
     snapshot = "/cache/hub/models--Qwen--Qwen3-4B/snapshots/abc123"
-    assert served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B")[0]
+    assert served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B", "abc123")[0]
     local = tmp_path / "weights"
     local.mkdir()
     assert served_weights_match(server(id="x", root=str(local) + "/"), str(local))[0]
+    assert served_weights_match(server(id=str(local)), str(local))[0]
     assert not served_weights_match(server(id="Qwen/Qwen3-8B"), "Qwen/Qwen3-4B")[0]
     matched, read_as = served_weights_match(server(id="Qwen/Qwen3-4B", reported={
         "/props": {"model_path": "/models/Qwen3-4B-Q4_K_M.gguf"}}), "Qwen/Qwen3-4B")
     assert not matched and "GGUF" in read_as
-    # PR review round 1: the commit the run reads is matched on the snapshot, and a bare Hub id names none.
-    assert served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B", "abc123")[0]
+    # PR review rounds 1 and 2: a Hub id is matched only on a snapshot at the commit the run reads.
     matched, read_as = served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B", "def456")
     assert not matched and "not the commit the run reads" in read_as
-    matched, read_as = served_weights_match(server(id="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B", "def456")
-    assert not matched and "cannot be established" in read_as
-    # A listed id that matches as an alias does not stand against a weights path naming other weights.
-    assert not served_weights_match(server(id="Qwen/Qwen3-4B", root="/models/other"), "Qwen/Qwen3-4B")[0]
+    assert not served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B")[0]
+    for revision in ("def456", None):
+        matched, read_as = served_weights_match(server(id="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B", revision)
+        assert not matched and "cannot be established" in read_as
+    # A listed id that matches as an alias does not stand against a weights path naming other weights, and a root
+    # that matches does not stand against a model_path naming other weights.
+    assert not served_weights_match(server(id=str(local), root="/models/other"), str(local))[0]
+    assert not served_weights_match(server(id="x", root=str(local), reported={"/props": {"model_path": "/m/other"}}),
+                                    str(local))[0]
     # An id the server did not list (the call named it) confirms nothing.
-    assert not served_weights_match({"model": "Qwen/Qwen3-4B", "listed_model": {}, "reported": {}},
-                                    "Qwen/Qwen3-4B")[0]
+    assert not served_weights_match({"model": str(local), "listed_model": {}, "reported": {}}, str(local))[0]

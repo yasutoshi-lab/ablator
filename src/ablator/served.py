@@ -200,27 +200,39 @@ def served_weights_match(server: dict, model: str, revision: str | None = None) 
     weights = [str(n) for n in (listed.get("root"), *paths) if n]
     names = weights or ([str(listed["id"])] if listed.get("id") else [])
     named_by = "the weights path the server reports" if weights else "the id the server lists"
+    if not names:
+        return False, f"the server names nothing for what it loaded, so it does not name the run's {model!r}"
     model_path = Path(model).expanduser()
     cache_name = "models--" + model.strip("/").replace("/", "--")
-    for name in names:
+
+    def one(name: str) -> tuple[bool, str]:
         candidate = Path(name).expanduser()
         if model_path.exists() and candidate.exists() and candidate.resolve() == model_path.resolve():
-            return True, f"{named_by} ({name!r}) is the directory the run's --model names"
+            return True, f"{name!r} is the directory the run's --model names"
         parts = candidate.parts
         if cache_name in parts:
             commit = parts[parts.index("snapshots") + 1] if "snapshots" in parts[:-1] else None
-            if revision and commit and commit != revision:
-                return False, (f"{named_by} ({name!r}) is the Hub cache's snapshot {commit}, not the commit the run "
-                               f"reads ({revision})")
-            if revision and not commit:
-                continue
-            return True, f"{named_by} ({name!r}) is the Hub cache's snapshot of the run's --model at {commit}"
+            if commit and revision and commit == revision:
+                return True, f"{name!r} is the Hub cache's snapshot of the run's --model at the commit it reads"
+            if commit and revision:
+                return False, f"{name!r} is the snapshot {commit}, not the commit the run reads ({revision})"
+            return False, (f"{name!r} is a snapshot of the run's --model, but the commit "
+                           f"{'it holds' if not commit else 'the run reads'} is not named, so the two cannot be "
+                           "compared (PR review round 2)")
+        if name.rstrip("/") == model.rstrip("/") and model_path.exists():
+            return True, f"{name!r} is the run's --model"
         if name.rstrip("/") == model.rstrip("/"):
-            if model_path.exists() or not revision:
-                return True, f"{named_by} ({name!r}) is the run's --model"
-            return False, (f"{named_by} ({name!r}) is the run's Hub id, but names no commit, so whether it serves "
-                           f"the commit the run reads ({revision}) cannot be established")
-    return False, f"{named_by} ({names or 'nothing'}) does not name the run's {model!r}"
+            return False, (f"{name!r} is the run's Hub id, but names no commit, so whether it serves the commit the "
+                           f"run reads ({revision or 'not resolved'}) cannot be established")
+        return False, f"{name!r} does not name the run's {model!r}"
+
+    # Every name the server reports has to agree: a root that matches does not stand against a model_path naming
+    # other weights (PR review round 2).
+    readings = [one(name) for name in names]
+    failed = next((why for ok, why in readings if not ok), None)
+    if failed:
+        return False, f"{named_by}: {failed}"
+    return True, f"{named_by}: " + "; ".join(why for _, why in readings)
 
 
 @dataclass
