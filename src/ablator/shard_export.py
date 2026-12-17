@@ -24,7 +24,7 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from .artifacts import artifact_hashes
-from .provenance import CHECKPOINT_ORDER
+from .provenance import CHECKPOINT_ORDER, QUANTIZED_TENSOR_SUFFIXES, quantization_named_by
 from .edit.weights import (
     ATTENTION_SUFFIXES,
     INPUT_ATTENTION_SUFFIXES,
@@ -259,6 +259,42 @@ def stored_dtypes(artifact: Path, shard: str) -> dict[str, str]:
         return {k: str(f.get_slice(k).get_dtype()) for k in sorted(f.keys())}
 
 
+def quantized_checkpoint(artifact: Path, mapping: dict[str, str]) -> str | None:
+    """Where the checkpoint names a quantization, or None (issue #965): its config, a scale or packed tensor beside the
+    weights, or a projection weight stored in float8 or as integers. The headers are read, not the tensors."""
+    config_path = Path(artifact) / "config.json"
+    if config_path.exists():
+        named_by = quantization_named_by(json.loads(config_path.read_text(encoding="utf-8")))
+        if named_by:
+            return named_by
+    scale = next((name for name in sorted(mapping) if name.endswith(QUANTIZED_TENSOR_SUFFIXES)), None)
+    if scale:
+        return f"the checkpoint holds {scale}, a quantization tensor"
+    for shard in sorted(set(mapping.values())):
+        if shard.endswith(".bin"):
+            continue
+        try:
+            dtypes = stored_dtypes(Path(artifact), shard)
+        except Exception:  # noqa: BLE001 - a header that cannot be read is named where the shard is read
+            continue
+        for name, dtype in dtypes.items():
+            if quantized_dtype(name, dtype):
+                return f"{name} is stored as {dtype}"
+    return None
+
+
+def quantized_dtype(name: str, dtype: str) -> bool:
+    """Whether a tensor's stored dtype names a quantized value (issue #965, PR review rounds 1 to 3): any float8 tensor,
+    and an integer weight (`*.weight`, a fused expert parameter, or a Mixtral `w2.weight`). The dtype is the
+    safetensors header's (`F8_E4M3`, `I8`) or torch's (`torch.float8_e4m3fn`, `torch.int8`)."""
+    spelled = dtype.lower().replace("torch.", "")
+    if spelled.startswith(("f8", "float8")):
+        return True
+    integer = spelled.startswith(("i", "u")) and not spelled.startswith("bool")
+    return integer and not name.endswith(".bias") and (name.endswith("weight") or "proj" in name
+                                                        or ".experts." in name)
+
+
 def is_floating_dtype(name: str) -> bool:
     """Whether a safetensors header dtype is a floating one (F8_*, F16, BF16, F32, F64)."""
     return name.startswith("F") or name == "BF16"
@@ -345,6 +381,14 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
     if not mapping:
         return {"path": str(out), "streamed": False,
                 "reason": "the checkpoint names no shard the path can read one at a time"}
+
+    quantized = quantized_checkpoint(artifact, mapping)
+    if quantized:
+        # The shard path writes the stored values as BF16: a quantized tensor's values without its scales are not the
+        # weights, and the config would still name the quantization (issue #965).
+        return {"path": str(out), "streamed": False,
+                "reason": f"the checkpoint is quantized ({quantized}); ablator reads and writes the BF16 weights, so "
+                          "pass the unquantized checkpoint (issue #965)"}
 
     prefix = decoder_prefix(mapping)
     if prefix is None:

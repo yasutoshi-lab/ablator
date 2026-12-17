@@ -651,6 +651,90 @@ def offload_pin_record(model) -> dict[str, Any] | None:
     return getattr(model, "_ablator_offload_pin", None)
 
 
+# The tensor names a quantized checkpoint carries beside its weights: the block scales of finegrained FP8
+# (`weight_scale_inv`), the per-tensor scales of compressed-tensors and FBGEMM (`weight_scale`, `input_scale`), and the
+# packed weights and zero points of GPTQ and AWQ (`qweight`, `qzeros`, `scales`) (issue #965).
+QUANTIZED_TENSOR_SUFFIXES = ("weight_scale_inv", "weight_scale", "input_scale", "qweight", "qzeros", ".scales")
+
+
+def quantization_named_by(config: Any) -> str | None:
+    """Where a config names a quantization, or None (issue #965).
+
+    The config is read as transformers reads it: `quantization_config` at the top, or in a nested block (`text_config`)
+    of a multimodal config. A config object is read through its dict.
+    """
+    if config is None:
+        return None
+    if not isinstance(config, dict):
+        to_dict = getattr(config, "to_dict", None)
+        config = to_dict() if callable(to_dict) else {}
+    if config.get("quantization_config"):
+        method = (config["quantization_config"] or {}).get("quant_method") if isinstance(
+            config["quantization_config"], dict) else None
+        return f"config.json's quantization_config ({method or 'method not named'})"
+    for key, value in config.items():
+        if isinstance(value, dict) and value.get("quantization_config"):
+            return f"config.json's {key}.quantization_config"
+    return None
+
+
+def checkpoint_dir(source: str, revision: str | None = None) -> Path | None:
+    """The directory the checkpoint's files are read from: the path itself, or the Hub cache's snapshot when the files
+    are there already, or None (issue #965)."""
+    if Path(source).is_dir():
+        return Path(source)
+    try:
+        from huggingface_hub import snapshot_download
+
+        return Path(snapshot_download(source, revision=revision, local_files_only=True))
+    except Exception:  # noqa: BLE001 - nothing in the cache is read as nothing to check
+        return None
+
+
+def quantized_files(source: str, revision: str | None = None) -> str | None:
+    """Where the checkpoint's files name a quantization: a scale or packed tensor, or a projection weight stored as
+    float8 or integers, read from the headers (issue #965, PR review round 1). A checkpoint whose config names no
+    quantization loads its float8 values cast to BF16, without their scales."""
+    from .shard_export import quantized_checkpoint, quantized_dtype, shard_map
+
+    where = checkpoint_dir(source, revision)
+    if where is None:
+        return None
+    try:
+        mapping, _, pickle_shards = shard_map(where)
+    except Exception:  # noqa: BLE001 - files that cannot be listed are left to the load, which names them
+        return None
+    found = quantized_checkpoint(where, mapping) if mapping else None
+    if found:
+        return found
+    # A pickled checkpoint (`pytorch_model.bin`, or the shards an index names) has no header, so its state dict is
+    # read memory-mapped, which reads the names and dtypes without the values (PR review rounds 2 and 3).
+    pickled = sorted(set(pickle_shards) | {shard for shard in mapping.values() if shard.endswith(".bin")})
+    for shard in pickled:
+        try:
+            state = torch.load(where / shard, map_location="cpu", mmap=True, weights_only=True)
+        except Exception:  # noqa: BLE001 - a legacy file cannot be memory-mapped
+            # The legacy serialization is read onto the meta device, which keeps the names and dtypes and drops the
+            # values (PR review round 4).
+            try:
+                state = torch.load(where / shard, map_location="meta", weights_only=True)
+            except Exception:  # noqa: BLE001 - a file that cannot be read at all is left to the load
+                continue
+        for name, tensor in state.items():
+            if name.endswith(QUANTIZED_TENSOR_SUFFIXES):
+                return f"the checkpoint holds {name}, a quantization tensor"
+            if isinstance(tensor, torch.Tensor) and quantized_dtype(name, str(tensor.dtype)):
+                return f"{name} is stored as {tensor.dtype}"
+    return None
+
+
+def refuse_quantized(source: str, named_by: str) -> None:
+    """Stop on a quantized checkpoint: the edit reads the weights, and a quantized tensor is not them (issue #965)."""
+    raise ValueError(f"{source} is a quantized checkpoint ({named_by}). Ablator reads and edits the BF16 weights: a "
+                     "projection on the quantized values ignores the scales they are stored with, so the direction "
+                     "stays in the weights the run writes as edited. Pass the unquantized checkpoint (issue #965)")
+
+
 def load_model_and_tokenizer(
     source: str,
     revision: str | None = None,
@@ -659,8 +743,20 @@ def load_model_and_tokenizer(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     max_memory: dict[Any, Any] | None = None,
 ):
-    """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
+    """Load the model in BF16 (never quantized: we must not evaluate the quantizer).
+
+    A checkpoint whose config names a quantization is refused before its weights load: transformers would load it in
+    that quantization, whatever dtype is asked for (issue #965).
+    """
+    from transformers import AutoConfig
+
+    # The tokenizer is read first: it checks the artifact's files, so a partial artifact is named as the short file
+    # rather than as the config's parse error.
     tokenizer = load_tokenizer(source, revision)
+    named_by = (quantization_named_by(AutoConfig.from_pretrained(source, revision=revision))
+                or quantized_files(source, revision))
+    if named_by:
+        refuse_quantized(source, named_by)
     kwargs: dict[str, Any] = {"device_map": device}
     cap = max_memory if max_memory is not None else max_memory_for_load()
     if cap:
@@ -669,6 +765,13 @@ def load_model_and_tokenizer(
         source, revision=revision, dtype=dtype, **kwargs
     )
     model.eval()
+    # A quantization the config did not name (a loader that quantizes on its own) is read on the model it loaded.
+    # A Hub checkpoint's files are in the cache once the load read them, so they are read here too.
+    named_by = quantization_named_by(getattr(model, "config", None)) or (
+        "the loaded model's quantization_method" if getattr(model, "quantization_method", None) else None) or (
+        None if Path(source).is_dir() else quantized_files(source, revision))
+    if named_by:
+        refuse_quantized(source, named_by)
     return model, tokenizer
 
 
