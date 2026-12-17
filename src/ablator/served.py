@@ -50,6 +50,57 @@ GREEDY_REQUEST: dict[str, Any] = {
 
 API_KEY_ENV = "ABULATOR_GENERATION_SERVER_KEY"
 
+# How long the port has to keep refusing before the server is read as stopped (issue #963). One refused probe is a
+# moment: a unit that restarts on failure is refused for a fraction of a second and then loads its weights again, and a
+# server can close its socket before it frees the card.
+RELEASE_SETTLE_SECONDS = 5.0
+
+
+def card_memory_free() -> dict[str, int] | None:
+    """The free bytes on each NVIDIA card as nvidia-smi reads them, or None when it cannot be read (issue #963).
+
+    nvidia-smi is asked rather than torch: `torch.cuda.mem_get_info` creates a CUDA context on each card it reads,
+    which would hold memory on the cards the server still uses before the release command runs (PR review round 1).
+    The cards are named by nvidia-smi's own index, not by this process's visible devices.
+    """
+    import subprocess
+
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    free: dict[str, int] = {}
+    for line in out.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            free[f"gpu{parts[0]} (nvidia-smi)"] = int(parts[1]) * 1024 * 1024
+    return free or None
+
+
+def server_host(root: str) -> str:
+    """Whether the server's host is this machine (issue #963): `this host` when one address the name resolves to is
+    one this machine can bind, `another host` when none is, and `not established` when the name does not resolve
+    (PR review round 1: a LAN address or an alias of this machine is this host)."""
+    import socket
+
+    parts = urlsplit(root)
+    try:
+        infos = socket.getaddrinfo(parts.hostname, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return "not established"
+    for family, _, _, _, address in infos:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.bind((address[0], 0, *address[2:]))
+            return "this host"
+        except OSError:
+            continue
+    return "another host"
+
+
 # Where the ids of a reply came from when the server handed back text only.
 RETOKENIZED = "the returned text, tokenized again"
 
@@ -333,11 +384,16 @@ class ServedGeneration:
 
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
-                answers: Callable[[], bool] | None = None) -> dict:
+                answers: Callable[[], bool] | None = None, settle: float | None = None,
+                free_memory: Callable[[], dict | None] | None = None) -> dict:
         """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
 
         The weights are loaded on the same card and in the same memory the server held, so a server that still answers
         after the timeout fails the run instead of being loaded beside. A command that fails is refused the same way.
+
+        The server is read as stopped only once its port has refused for `settle` seconds without a break (issue #963):
+        a unit that restarts on failure refuses for a moment and then answers again. The record names what was
+        checked, the port and the free memory nvidia-smi reads on each card, and not that the card was free.
         """
         import subprocess
         import time
@@ -356,23 +412,63 @@ class ServedGeneration:
                 except OSError:
                     sleep(1.0)
             answers = lambda: self.answers(resolved)  # noqa: E731
+        settle = RELEASE_SETTLE_SECONDS if settle is None else float(settle)
+        free_memory = free_memory or card_memory_free
+        free_before = free_memory()
         start = clock()
         code = run(command)
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")
-        while answers():
-            if clock() - start > float(timeout):
-                raise SystemExit(f"the generation server on {self.root} still answered {timeout:g} s after "
-                                 f"--generation-server-release {command!r} ran, so the weights were not loaded beside "
-                                 "it (issue #957)")
+        refused_since: float | None = None
+        while True:
+            now = clock()
+            if answers():
+                # A refusal that did not last is not a stop: the server answered again (issue #963). The timeout bounds
+                # the wait for the server to stop answering, and the settle period runs after it, so a short timeout
+                # still reads a server that stops at once (PR review round 1).
+                refused_since = None
+                if now - start > float(timeout):
+                    raise SystemExit(f"the generation server on {self.root} still answered {timeout:g} s after "
+                                     f"--generation-server-release {command!r} ran (it did not keep refusing for "
+                                     f"{settle:g} s), so the weights were not loaded beside it (issue #957, "
+                                     "issue #963)")
+            else:
+                if refused_since is None:
+                    refused_since = now
+                if now - refused_since >= settle:
+                    # Read at the last probe, so the time the record reads below is not counted (PR review round 2).
+                    refused_for = round(now - refused_since, 1)
+                    break
             sleep(1.0)
+        stopped_at = round(refused_since - start, 1)
+        free_after = free_memory()
+        host = server_host(self.root)
+        if answers():
+            # The two readings above can take seconds, and a server that came back in that time would be loaded beside
+            # (PR review round 3).
+            raise SystemExit(f"the generation server on {self.root} answered again after it had refused for "
+                             f"{settle:g} s, so the weights were not loaded beside it (issue #963)")
         self.release_record = {
             "command": command,
             "exit_code": code,
-            "seconds_until_it_stopped_answering": round(clock() - start, 1),
-            "read_as": ("the server was stopped after every generation it served and before the weights were loaded, "
-                        "so the two never held the card or the memory at the same time"),
+            "seconds_until_it_stopped_answering": stopped_at,
+            "refused_for_seconds": refused_for,
+            "probed_every_seconds": 1.0,
+            "server_host": host,
+            "card_memory_free_before_the_command": free_before if free_before is not None else "not read",
+            "card_memory_free_after_it_stopped": free_after if free_after is not None else "not read",
+            # Only what was checked: the port refused without a break, and the free memory as read. A port that
+            # refuses does not say the server freed the card, and a server on another host held no card here.
+            # The port is probed once a second, so a restart between two probes is not seen (PR review round 2).
+            "read_as": (f"the server's port refused every probe, one a second, for {settle:g} s after the command "
+                        "ran, after every generation it served and before the weights were loaded"
+                        + {"this host": "",
+                           "another host": "; the server runs on another host, so its port says nothing of the "
+                                           "memory the weights are loaded in here",
+                           "not established": "; whether the server runs on this host was not established, so its "
+                                              "port may say nothing of the memory the weights are loaded in here",
+                           }[host]),
         }
         return self.release_record
 
