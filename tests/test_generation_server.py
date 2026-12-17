@@ -617,3 +617,27 @@ def test_a_server_named_with_its_model_is_described_before_the_first_request():
     with pytest.raises(ValueError, match="lists a context of 50 tokens"):
         served.complete([[1] * 45], 8, tokenizer=None)
     assert sent == []
+
+
+def test_the_budget_probe_is_not_run_on_a_server_that_returns_text_only(tiny_model_and_tokenizer, tiny, tmp_path):
+    """Issue #966: the probe counts the cap and the marker's position on ids, and text tokenized again is not the ids
+    the model generated."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer, mode="text") as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url])
+        sent = len(fake.bodies)
+    assert code == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
+    # Only the filter's 8 prompts were sent: the probe did not run on the server.
+    assert sent == 8
+    b1 = manifest["contrast_set"]["b1_filter"]
+    assert "issue #966" in b1["budget_probe_not_run"]
+    assert not b1.get("budget_probe")
