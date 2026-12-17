@@ -695,7 +695,7 @@ def quantized_files(source: str, revision: str | None = None) -> str | None:
     """Where the checkpoint's files name a quantization: a scale or packed tensor, or a projection weight stored as
     float8 or integers, read from the headers (issue #965, PR review round 1). A checkpoint whose config names no
     quantization loads its float8 values cast to BF16, without their scales."""
-    from .shard_export import quantized_checkpoint, shard_map
+    from .shard_export import quantized_checkpoint, quantized_dtype, shard_map
 
     where = checkpoint_dir(source, revision)
     if where is None:
@@ -704,11 +704,13 @@ def quantized_files(source: str, revision: str | None = None) -> str | None:
         mapping, _, pickle_shards = shard_map(where)
     except Exception:  # noqa: BLE001 - files that cannot be listed are left to the load, which names them
         return None
-    if mapping:
-        return quantized_checkpoint(where, mapping)
-    for shard in pickle_shards:
-        # A pickled checkpoint (`pytorch_model.bin`) names no header, so its state dict is read memory-mapped, which
-        # reads the names and dtypes without the values (PR review round 2).
+    found = quantized_checkpoint(where, mapping) if mapping else None
+    if found:
+        return found
+    # A pickled checkpoint (`pytorch_model.bin`, or the shards an index names) has no header, so its state dict is
+    # read memory-mapped, which reads the names and dtypes without the values (PR review rounds 2 and 3).
+    pickled = sorted(set(pickle_shards) | {shard for shard in mapping.values() if shard.endswith(".bin")})
+    for shard in pickled:
         try:
             state = torch.load(where / shard, map_location="cpu", mmap=True, weights_only=True)
         except Exception:  # noqa: BLE001 - a file that cannot be read this way is left to the load
@@ -716,8 +718,7 @@ def quantized_files(source: str, revision: str | None = None) -> str | None:
         for name, tensor in state.items():
             if name.endswith(QUANTIZED_TENSOR_SUFFIXES):
                 return f"the checkpoint holds {name}, a quantization tensor"
-            if (isinstance(tensor, torch.Tensor) and "proj" in name and not name.endswith(".bias")
-                    and tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float64)):
+            if isinstance(tensor, torch.Tensor) and quantized_dtype(name, str(tensor.dtype)):
                 return f"{name} is stored as {tensor.dtype}"
     return None
 

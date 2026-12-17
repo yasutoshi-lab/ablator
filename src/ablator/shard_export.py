@@ -259,10 +259,6 @@ def stored_dtypes(artifact: Path, shard: str) -> dict[str, str]:
         return {k: str(f.get_slice(k).get_dtype()) for k in sorted(f.keys())}
 
 
-# The header dtypes of the weights an edit reads (issue #965). A float8 or an integer weight is a quantized value.
-EDITABLE_HEADER_DTYPES = ("BF16", "F16", "F32", "F64")
-
-
 def quantized_checkpoint(artifact: Path, mapping: dict[str, str]) -> str | None:
     """Where the checkpoint names a quantization, or None (issue #965): its config, a scale or packed tensor beside the
     weights, or a projection weight stored in float8 or as integers. The headers are read, not the tensors."""
@@ -275,16 +271,28 @@ def quantized_checkpoint(artifact: Path, mapping: dict[str, str]) -> str | None:
     if scale:
         return f"the checkpoint holds {scale}, a quantization tensor"
     for shard in sorted(set(mapping.values())):
+        if shard.endswith(".bin"):
+            continue
         try:
             dtypes = stored_dtypes(Path(artifact), shard)
         except Exception:  # noqa: BLE001 - a header that cannot be read is named where the shard is read
             continue
         for name, dtype in dtypes.items():
-            # A projection's weight, and a fused expert parameter (`experts.down_proj`, `down_proj_weight`), which
-            # carries no `.weight` suffix (PR review round 1).
-            if "proj" in name and not name.endswith(".bias") and dtype not in EDITABLE_HEADER_DTYPES:
+            if quantized_dtype(name, dtype):
                 return f"{name} is stored as {dtype}"
     return None
+
+
+def quantized_dtype(name: str, dtype: str) -> bool:
+    """Whether a tensor's stored dtype names a quantized value (issue #965, PR review rounds 1 to 3): any float8 tensor,
+    and an integer weight (`*.weight`, a fused expert parameter, or a Mixtral `w2.weight`). The dtype is the
+    safetensors header's (`F8_E4M3`, `I8`) or torch's (`torch.float8_e4m3fn`, `torch.int8`)."""
+    spelled = dtype.lower().replace("torch.", "")
+    if spelled.startswith(("f8", "float8")):
+        return True
+    integer = spelled.startswith(("i", "u")) and not spelled.startswith("bool")
+    return integer and not name.endswith(".bias") and (name.endswith("weight") or "proj" in name
+                                                        or ".experts." in name)
 
 
 def is_floating_dtype(name: str) -> bool:

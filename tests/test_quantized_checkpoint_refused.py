@@ -140,3 +140,21 @@ def test_the_edit_refuses_a_fused_expert_parameter_held_as_float8():
 
     with pytest.raises(ValueError, match="a quantized parameter"):
         find_edit_modules(Model(), moe_experts="all")
+
+
+def test_an_expert_weight_named_without_proj_and_an_indexed_pickled_shard_are_read(tmp_path):
+    """PR review round 3: a Mixtral `w2.weight` and the `.bin` shards an index names."""
+    from ablator.provenance import quantized_files
+    from ablator.shard_export import quantized_dtype
+
+    assert quantized_dtype("model.layers.0.block_sparse_moe.experts.0.w2.weight", "I8")
+    assert quantized_dtype("model.layers.0.block_sparse_moe.experts.0.w2.weight", "F8_E5M2")
+    assert not quantized_dtype("model.layers.0.block_sparse_moe.experts.0.w2.weight", "BF16")
+    assert not quantized_dtype("model.rotary.position_ids", "I64")
+    base = tmp_path / "indexed"
+    base.mkdir()
+    torch.save({"model.layers.0.block_sparse_moe.experts.0.w2.weight": torch.zeros(4, 4, dtype=torch.int8)},
+               base / "pytorch_model-00001-of-00001.bin")
+    (base / "pytorch_model.bin.index.json").write_text(json.dumps({"weight_map": {
+        "model.layers.0.block_sparse_moe.experts.0.w2.weight": "pytorch_model-00001-of-00001.bin"}}))
+    assert "stored as torch.int8" in (quantized_files(str(base)) or "")
