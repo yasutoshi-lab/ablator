@@ -539,7 +539,7 @@ def test_the_release_record_names_only_what_was_checked():
     assert record["server_host"] == "this host"
     assert record["card_memory_free_before_the_command"] == {"cuda:0": 1024}
     assert record["card_memory_free_after_it_stopped"] == {"cuda:0": 1024}
-    assert "refused every connection for 3 s" in record["read_as"] and "never held" not in record["read_as"]
+    assert "refused every probe, one a second, for 3 s" in record["read_as"] and "never held" not in record["read_as"]
     record, _ = _release_on([False] * 10, host="http://192.0.2.7:8000")
     assert record["server_host"] == "another host"
     # An address this machine binds is this host, whatever it is named (PR review round 1).

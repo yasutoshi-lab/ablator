@@ -406,6 +406,8 @@ class ServedGeneration:
                 if refused_since is None:
                     refused_since = now
                 if now - refused_since >= settle:
+                    # Read at the last probe, so the time the record reads below is not counted (PR review round 2).
+                    refused_for = round(now - refused_since, 1)
                     break
             sleep(1.0)
         stopped_at = round(refused_since - start, 1)
@@ -415,14 +417,16 @@ class ServedGeneration:
             "command": command,
             "exit_code": code,
             "seconds_until_it_stopped_answering": stopped_at,
-            "refused_for_seconds": round(clock() - refused_since, 1),
+            "refused_for_seconds": refused_for,
+            "probed_every_seconds": 1.0,
             "server_host": host,
             "card_memory_free_before_the_command": free_before if free_before is not None else "not read",
             "card_memory_free_after_it_stopped": free_after if free_after is not None else "not read",
             # Only what was checked: the port refused without a break, and the free memory as read. A port that
             # refuses does not say the server freed the card, and a server on another host held no card here.
-            "read_as": (f"the server's port refused every connection for {settle:g} s without a break after the "
-                        "command ran, after every generation it served and before the weights were loaded"
+            # The port is probed once a second, so a restart between two probes is not seen (PR review round 2).
+            "read_as": (f"the server's port refused every probe, one a second, for {settle:g} s after the command "
+                        "ran, after every generation it served and before the weights were loaded"
                         + {"this host": "",
                            "another host": "; the server runs on another host, so its port says nothing of the "
                                            "memory the weights are loaded in here",
