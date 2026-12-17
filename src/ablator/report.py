@@ -322,6 +322,14 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
             entries.append({"run": sibling.name, "value": None, "conditions": {},
                             "unreadable": f"{type(exc).__name__}: {exc}"})
             continue
+        # A sibling's file that the eval of its current weights did not write is not that seed's reading, so it is
+        # left out of the pool the way its own summary leaves it out (issue #964, PR review round 1).
+        manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
+        stale = _not_current_reason(sections_not_of_the_current_edit(manifest, None, artifact_on_disk(sibling)), key)
+        if stale is not None and value is not None:
+            entries.append({"run": sibling.name, "value": None, "conditions": conditions,
+                            "not_current": stale})
+            continue
         entries.append({"run": sibling.name, "value": value, "conditions": conditions})
     return pool_runs(entries, key, arm=arm)
 
@@ -354,6 +362,8 @@ def pool_runs(entries: list[dict], key: str, reference: dict | None = None, arm:
             left_out.append({"run": name,
                              "reason": (f"the run's record could not be read ({entry['unreadable']})"
                                         if entry.get("unreadable") else
+                                        f"the file is not a result of the run's current weights ({entry['not_current']})"
+                                        if entry.get("not_current") else
                                         "the run named no read on this key, or measured nothing on this metric")})
             continue
         if name != own["run"] and _experiment(name) != _experiment(own["run"]):
@@ -1205,6 +1215,10 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
         producer = section_producer(evals, section)
         if producer is None:
             reason = "no eval event names this section as one it computed, so the file is an earlier call's"
+        elif arm is not None and (producer.get("details") or {}).get("arm") not in (None, arm):
+            # An eval of another arm's weights is not this arm's result, whatever order it ran in (PR review round 1).
+            reason = (f"the eval that wrote it ({producer.get('time')}) named the arm "
+                      f"{(producer.get('details') or {}).get('arm')!r}, not {arm!r}")
         elif current_edit is not None and not measured_the_edit(producer, current_edit, all_events):
             reason = (f"the eval that wrote it ({producer.get('time')}) measured other weights than the current edit "
                       f"({current_edit.get('time')})")
@@ -1218,6 +1232,12 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     return out
 
 
+def _not_current_reason(stale: dict[str, str], key: str) -> str | None:
+    """The reason a key `load_eval_results` names is not a result of the current weights, or None (issue #964)."""
+    return stale.get(key) or next((r for prefix, r in stale.items()
+                                   if prefix.endswith(".") and key.startswith(prefix)), None)
+
+
 def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     """The eval results of the current weights, and the section files left out of them with the reason (issue #964)."""
     evals = load_eval_results(run_dir)
@@ -1226,8 +1246,7 @@ def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) 
         return evals, {}
     left_out: dict[str, str] = {}
     for key in list(evals):
-        reason = stale.get(key) or next((r for prefix, r in stale.items()
-                                         if prefix.endswith(".") and key.startswith(prefix)), None)
+        reason = _not_current_reason(stale, key)
         if reason is not None:
             left_out[key] = reason
             del evals[key]

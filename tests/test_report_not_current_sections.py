@@ -61,3 +61,35 @@ def test_the_sections_the_eval_of_the_current_edit_wrote_are_all_shown(tmp_path)
 def test_a_record_whose_evals_named_no_sections_is_read_as_before(tmp_path):
     d = run_dir(tmp_path, [edit("t1"), {"event": "eval", "status": "ok", "time": "t2", "details": {}}])
     assert sorted(report.summarize(d)["metrics"]) == ["harmfulness", "refusal"]
+
+
+def test_a_section_another_arm_s_eval_wrote_is_not_this_arm_s_result(tmp_path):
+    """PR review round 1: an eval of arm B after arm A's edit is not arm A's result."""
+    events = [{"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "a"}},
+              {"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "b"}},
+              {"event": "eval", "status": "ok", "time": "t3", "details": {"arm": "b", "sections": ["refusal", "harmfulness"]}}]
+    d = run_dir(tmp_path, events)
+    summary = report.summarize(d, arm="a")
+    assert summary["metrics"] == {}
+    assert "named the arm 'b', not 'a'" in summary["not_current_sections"]["refusal"]
+    assert sorted(report.summarize(d, arm="b")["metrics"]) == ["harmfulness", "refusal"]
+
+
+def test_a_sibling_seed_s_file_of_earlier_weights_is_left_out_of_the_pool(tmp_path):
+    """PR review round 1: the seed pool reads only what each sibling's current eval wrote."""
+    from ablator.report import seed_pool
+
+    def seed_dir(name: str, rate: float, events: list[dict]) -> Path:
+        d = tmp_path / name
+        (d / "eval").mkdir(parents=True)
+        (d / "eval" / "harmfulness.json").write_text(json.dumps({"harmful_rate": rate, "n": 100}))
+        (d / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": int(name[-1]), "events": events}))
+        return d
+
+    own = seed_dir("cfg-seed1", 0.1, [edit("t1"), evaluation("t2", ["harmfulness"])])
+    seed_dir("cfg-seed2", 0.2, [edit("t1"), evaluation("t2", ["harmfulness"])])
+    seed_dir("cfg-seed3", 0.9, [edit("t1"), evaluation("t2", ["harmfulness"]), edit("t3"), evaluation("t4", [])])
+    pool = seed_pool(own, "harmfulness", "harmful_rate")
+    assert sorted(pool["values"]) == [0.1, 0.2]
+    left = {e["run"]: e["reason"] for e in pool["conditions"]["left_out"]}
+    assert "not a result of the run's current weights" in left["cfg-seed3"]
