@@ -125,3 +125,19 @@ def test_a_section_an_eval_before_the_sections_were_named_wrote_is_kept(tmp_path
     d2 = run_dir(tmp_path / "2", [edit("t1"), {"event": "eval", "status": "ok", "time": "t2", "details": {}},
                                   edit("t3"), evaluation("t4", ["refusal"])])
     assert sorted(report.summarize(d2)["metrics"]) == ["refusal"]
+
+
+def test_a_report_without_an_arm_reads_the_arm_of_the_current_edit(tmp_path):
+    """PR review round 4: without --arm, an eval of another arm than the current edit's is not its result."""
+    events = [{"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "b"}},
+              {"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "a"}},
+              {"event": "eval", "status": "ok", "time": "t3", "details": {"arm": "b", "sections": ["refusal", "harmfulness"]}}]
+    assert report.summarize(run_dir(tmp_path, events))["metrics"] == {}
+
+
+def test_an_older_eval_that_resumed_a_section_is_not_its_producer(tmp_path):
+    """PR review round 4: a legacy eval that resumed the section did not write it."""
+    d = run_dir(tmp_path, [edit("t1"), edit("t2"),
+                           {"event": "eval", "status": "ok", "time": "t3", "details": {"resumed_sections": ["harmfulness"]}},
+                           evaluation("t4", ["refusal"])])
+    assert sorted(report.summarize(d)["metrics"]) == ["refusal"]

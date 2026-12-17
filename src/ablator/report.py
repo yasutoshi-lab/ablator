@@ -1213,19 +1213,24 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     if not any("sections" in (e.get("details") or {}) for e in evals):
         return {}
     current_edit = current_edit_event(manifest, arm, artifact_present)
+    wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     out: dict[str, str] = {}
     for section, file_name in SECTION_FILES.items():
         producer = section_producer(evals, section)
         if producer is None:
             # An eval written before events named their sections may have written the file; the last such eval is
             # read as its producer, so a later eval that names other sections does not hide it (PR review round 3).
-            producer = next((e for e in reversed(evals) if "sections" not in (e.get("details") or {})), None)
+            # An eval that resumed the section read the file an earlier call wrote, so it is not its producer (PR review
+            # round 4).
+            producer = next((e for e in reversed(evals) if "sections" not in (e.get("details") or {})
+                             and section not in ((e.get("details") or {}).get("resumed_sections") or [])), None)
         if producer is None:
             reason = "no eval event names this section as one it computed, so the file is an earlier call's"
-        elif arm is not None and (producer.get("details") or {}).get("arm") not in (None, arm):
+        elif wanted_arm is not None and (producer.get("details") or {}).get("arm") not in (None, wanted_arm):
             # An eval of another arm's weights is not this arm's result, whatever order it ran in (PR review round 1).
+            # A report that names no arm reads the arm of the current edit (PR review round 4).
             reason = (f"the eval that wrote it ({producer.get('time')}) named the arm "
-                      f"{(producer.get('details') or {}).get('arm')!r}, not {arm!r}")
+                      f"{(producer.get('details') or {}).get('arm')!r}, not {wanted_arm!r}")
         elif current_edit is not None and not measured_the_edit(producer, current_edit, all_events):
             reason = (f"the eval that wrote it ({producer.get('time')}) measured other weights than the current edit "
                       f"({current_edit.get('time')})")
