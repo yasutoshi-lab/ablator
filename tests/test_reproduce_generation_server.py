@@ -15,6 +15,7 @@ from ablator import reproduce as reproduce_mod
 from ablator.cli import build_parser
 
 RECORDED = {"generation_server": "http://u:p@h:8000/?key=s",
+            "generation_server_model": "served-id",
             "generation_server_release": "touch /tmp/pwned",
             "generation_server_release_timeout": 300,
             "judge_language": "ja"}
@@ -50,14 +51,17 @@ def test_the_plan_runs_the_parser_default_unless_the_reproducing_call_names_them
     plan = reproduce_mod.resolve(manifest(), "extract", caller, used_by_extract())
     assert plan["values"]["generation_server"] == {"value": "http://localhost:9000", "named_by": "the call"}
     assert plan["values"]["generation_server_release"]["value"] == "echo stop"
+    # The id the recorded server listed is not put back: the server this call names lists its own.
+    assert "generation_server_model" in plan["read_the_parser_default"]
     assert "generation_server_release_timeout" in plan["read_the_parser_default"]
 
 
 def test_the_reproduce_call_takes_the_server_flags():
     ns = build_parser().parse_args(["reproduce", "--run-dir", "r", "--generation-server", "http://localhost:9000",
+                                    "--generation-server-model", "other-id",
                                     "--generation-server-release", "echo stop",
                                     "--generation-server-release-timeout", "5"])
-    assert ns.generation_server == "http://localhost:9000"
+    assert ns.generation_server == "http://localhost:9000" and ns.generation_server_model == "other-id"
     assert ns.generation_server_release == "echo stop" and ns.generation_server_release_timeout == 5.0
     ns = build_parser().parse_args(["reproduce", "--run-dir", "r"])
     assert ns.generation_server is None and ns.generation_server_release is None

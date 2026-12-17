@@ -220,7 +220,9 @@ NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir",
 # whatever answers on that URL now: a record handed to another user would run its command on that user's machine,
 # and an old record of one's own would stop a server now held for something else (issue #961). Only the
 # reproducing call names them (`ablator reproduce --generation-server ...`).
-NAMED_BY_THE_REPRODUCING_CALL = ("generation_server", "generation_server_release",
+# The model id the server lists goes with the server: the record's id names what the recorded server listed, and a
+# server this call names may list the same base under another id (PR review round 1).
+NAMED_BY_THE_REPRODUCING_CALL = ("generation_server", "generation_server_model", "generation_server_release",
                                  "generation_server_release_timeout")
 
 

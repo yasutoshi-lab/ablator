@@ -10932,6 +10932,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--generation-server", default=None,
                    help="the generation server the reproduced extract reads the base model's generations on. The "
                         "record's server is not put back: without this flag the steps generate on transformers")
+    p.add_argument("--generation-server-model", default=None,
+                   help="the model id to name on that server; default: the one model the server lists. The "
+                        "record's id names what the recorded server listed, so it is not put back")
     p.add_argument("--generation-server-release", default=None,
                    help="a shell command that stops that server before the weights load. The record's command is "
                         "never run; only the one this call names is")
