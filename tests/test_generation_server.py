@@ -670,7 +670,7 @@ def test_the_budget_probe_is_not_run_on_a_server_that_returns_text_only(tiny_mod
     assert not b1.get("budget_probe")
 
 
-def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
+def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path, monkeypatch):
     """Issue #967: the listed id, vLLM's root, a path to the same directory, the Hub cache's snapshot at the run's
     commit; never a GGUF."""
     from ablator.served import served_weights_match
@@ -710,6 +710,9 @@ def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
     assert served_weights_match(server(id="x", root=snapshot, endpoint="http://192.0.2.7:8000"), "Qwen/Qwen3-4B",
                                 "abc123")[0]
     assert not served_weights_match(server(id="x", root=snapshot + "/sub-model"), "Qwen/Qwen3-4B", "abc123")[0]
+    # PR review round 5: a relative path is the server's working directory's.
+    monkeypatch.chdir(tmp_path)
+    assert not served_weights_match(server(id="x", root="weights"), "weights")[0]
     # PR review round 4: the snapshot sits directly under the model's cache directory.
     assert not served_weights_match(server(id="x", root="/cache/models--Qwen--Qwen3-4B/other/snapshots/abc123"),
                                     "Qwen/Qwen3-4B", "abc123")[0]

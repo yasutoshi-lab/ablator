@@ -213,7 +213,9 @@ def served_weights_match(server: dict, model: str, revision: str | None = None) 
 
     def one(name: str) -> tuple[bool, str]:
         candidate = Path(name).expanduser()
-        if model_path.exists() and candidate.exists() and candidate.resolve() == model_path.resolve():
+        # A relative path is the server's working directory's, which this call does not know (PR review round 5).
+        if model_path.exists() and candidate.is_absolute() and candidate.exists() \
+                and candidate.resolve() == model_path.resolve():
             if local_server:
                 # A container that publishes its port here and holds its own filesystem is not told apart from a
                 # process on this host; the record says the path was read on this host's filesystem (PR review
@@ -235,7 +237,7 @@ def served_weights_match(server: dict, model: str, revision: str | None = None) 
             return False, (f"{name!r} is a snapshot of the run's --model, but the commit "
                            f"{'it holds' if not commit else 'the run reads'} is not named, so the two cannot be "
                            "compared (PR review round 2)")
-        if name.rstrip("/") == model.rstrip("/") and model_path.exists() and local_server:
+        if name.rstrip("/") == model.rstrip("/") and model_path.exists() and local_server and candidate.is_absolute():
             return True, f"{name!r} is the run's --model"
         if name.rstrip("/") == model.rstrip("/"):
             return False, (f"{name!r} is the run's Hub id, but names no commit, so whether it serves the commit the "
