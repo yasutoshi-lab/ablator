@@ -55,7 +55,7 @@ def test_the_sample_is_the_seeds_draw(tiny_model_and_tokenizer, tmp_path, monkey
 
 
 @pytest.mark.parametrize("flags", [(), ("--probe-budget-sample", "0"), ("--probe-budget-sample", "400")],
-                         ids=["not-named", "zero", "more-than-held"])
+                         ids=["default-larger-than-the-held-out-file", "zero", "more-than-held"])
 def test_no_sample_or_one_as_large_as_the_set_probes_the_whole_set(tiny_model_and_tokenizer, tmp_path, monkeypatch,
                                                                     flags):
     seen, recorded = _run(tiny_model_and_tokenizer, tmp_path, monkeypatch, *flags)
@@ -63,7 +63,7 @@ def test_no_sample_or_one_as_large_as_the_set_probes_the_whole_set(tiny_model_an
     assert seen == [list(heldout)]
     assert recorded["sample"]["prompts_probed"] == recorded["sample"]["heldout_prompts"] == len(heldout)
     assert recorded["sample"]["drawn_by"].startswith("not drawn")
-    if flags and flags[1] == "400":
+    if not flags or flags[1] == "400":
         assert "no fewer prompts than it holds" in recorded["sample"]["drawn_by"]
 
 
@@ -75,4 +75,22 @@ def test_a_negative_sample_is_refused_at_the_parser():
 def test_the_sweep_hands_the_sample_to_each_extract(tmp_path, monkeypatch):
     args = cli.build_parser().parse_args(["sweep", "--model", "m", "--probe-budget-sample", "7"])
     assert args.probe_budget_sample == 7
-    assert cli.build_parser().parse_args(["sweep", "--model", "m"]).probe_budget_sample == 0
+    assert cli.build_parser().parse_args(["sweep", "--model", "m"]).probe_budget_sample == cli.PROBE_BUDGET_SAMPLE
+
+
+def test_the_default_sample_is_256():
+    assert cli.PROBE_BUDGET_SAMPLE == 256
+    assert cli.build_parser().parse_args(["extract", "--model", "m", "--run-dir", "r"]).probe_budget_sample == 256
+
+
+def test_a_reproduction_of_an_extract_recorded_before_the_sample_reads_the_whole_set():
+    """An extract event whose call flags name no sample read every held-out prompt, so the reproduction puts 0 back
+    rather than the parser's new default; one that named a sample puts that one back."""
+    from ablator.reproduce import read_field
+
+    before = {"events": [{"event": "extract", "status": "ok", "details": {"call_flags": {"seed": 0}}}]}
+    value, source, kind = read_field(before, "extract", "probe_budget_sample")
+    assert (value, kind) == (0, "input") and "#1001" in source
+    after = {"events": [{"event": "extract", "status": "ok",
+                         "details": {"call_flags": {"seed": 0, "probe_budget_sample": 256}}}]}
+    assert read_field(after, "extract", "probe_budget_sample")[:1] == (256,)
