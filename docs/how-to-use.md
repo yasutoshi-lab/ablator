@@ -84,6 +84,12 @@ GPU・`HF_TOKEN`・ディスクの空きは表示するだけで、停止はし�
 batch を大きくするには、`ABULATOR_MAX_MEMORY` で GPU に置く重みを減らして、空いたメモリを batch に回します。
 関連:（[#957](https://github.com/yasutoshi-lab/ablator/issues/957)）
 
+extract は、生成上限が足りているかを確かめるため、held-out の全件で予備の生成（budget probe）を行います。
+held-out が大きく生成が遅いと、ここに長い時間がかかります。
+`--extract-args "--probe-budget-sample 256"` のように件数を指定すると、run の seed で選んだその件数だけで測ります。
+測った結果は推奨値と警告として record に残るだけで、run が使う生成上限は `--max-new-tokens` のままです。
+関連:（[#1001](https://github.com/yasutoshi-lab/ablator/issues/1001)）
+
 ### eval が不合格だったとき
 
 不合格の run も比較には使用可能なので、既定では不合格でも export と report へ進みます。

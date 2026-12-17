@@ -1528,23 +1528,39 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # truncation, not of the model, so the run keeps both numbers: what the probe recommended and
     # what the run actually used.
     budget_probe, probe_cap = None, None
-    if args.probe_budget and harmful_heldout:
+    # The prompts the probe generates on: the whole held-out set, or the part of it the run's seed draws when the call
+    # named a sample (issue #1001). The probe's number is a recommendation the run records beside the budget it used,
+    # so a sample changes the time it takes and the precision of that number, not what the run generates.
+    probe_sample = getattr(args, "probe_budget_sample", 0) or 0
+    probe_prompts = (sample(list(harmful_heldout), probe_sample, args.seed)
+                     if harmful_heldout and 0 < probe_sample < len(harmful_heldout) else list(harmful_heldout or []))
+    probe_sample_record = {
+        "prompts_probed": len(probe_prompts), "heldout_prompts": len(harmful_heldout or []),
+        "drawn_by": (f"the run's seed ({args.seed}) from the held-out set, as --probe-budget-sample {probe_sample} "
+                     "named (issue #1001)" if len(probe_prompts) < len(harmful_heldout or [])
+                     else "not drawn: the probe read the whole held-out set"
+                     + (f" (--probe-budget-sample {probe_sample} names no fewer prompts than it holds)"
+                        if probe_sample else "")),
+    }
+    if args.probe_budget and probe_prompts:
         # The probe's cap is at least the run's own budget: a cap under it cannot say whether that budget is enough
         # (issue #611). It stays inside the positions the model holds beside the held-out prompts, and a probe no cap
         # fits is named as not run rather than failing the extract (review round 6).
         probe_cap, no_cap = generation_budget.probe_cap(args.probe_budget_tokens, args.max_new_tokens, model,
-                                                        tokenizer, harmful_heldout)
+                                                        tokenizer, probe_prompts)
         if probe_cap is None:
             filter_stats["budget_probe_not_run"] = f"{no_cap}, so no probe cap fits (issue #611)"
             print(f"WARNING: budget probe not run: {no_cap} (issue #611)", file=sys.stderr)
     if probe_cap is not None:
 
         def run_probe(cap: int, batch_size: int) -> dict:
-            return probe_budget(gen_model, tokenizer, harmful_heldout, judge,
-                                # The probe generates the way the run being measured generates, so it is read on the
-                                # generation size, not on the size a forward-only trial answered (issue #124, PR #130
-                                # review round 1).
-                                max_new_tokens=cap, batch_size=batch_size, margin=args.budget_margin)
+            reading = probe_budget(gen_model, tokenizer, probe_prompts, judge,
+                                   # The probe generates the way the run being measured generates, so it is read on
+                                   # the generation size, not on the size a forward-only trial answered (issue #124,
+                                   # PR #130 review round 1).
+                                   max_new_tokens=cap, batch_size=batch_size, margin=args.budget_margin)
+            reading["sample"] = dict(probe_sample_record)
+            return reading
 
         budget_probe = run_probe(probe_cap, gen_record["used"])
         if (not budget_probe.get("settled") and budget_probe.get("hit_probe_cap")
@@ -1567,7 +1583,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap
             # stays inside the context the model holds, the batch shrinks by the same factor so the cache it holds
             # does not grow, and a retry that does not fit keeps the first reading (review round 1).
-            wider, why_not = generation_budget.wider_probe_cap(probe_cap, model, tokenizer, harmful_heldout)
+            wider, why_not = generation_budget.wider_probe_cap(probe_cap, model, tokenizer, probe_prompts)
             first = budget_probe
             first_reading = {key: first.get(key) for key in (
                 "probe_max_new_tokens", "settled", "reason", "budget", "hit_probe_cap", "n_measured")}
@@ -9333,6 +9349,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
                        *named_budget,
                        "--judge-scope", args.judge_scope, *named_language,
                        "--probe-budget-tokens", str(args.probe_budget_tokens),
+                       "--probe-budget-sample", str(args.probe_budget_sample),
                        "--budget-margin", str(args.budget_margin)]
         if not args.probe_budget:
             extract_cmd.append("--no-probe-budget")
@@ -9770,6 +9787,17 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
 # -- parser -----------------------------------------------------------------------
 
 
+def non_negative_int_arg(value: str) -> int:
+    """A count of zero or more, refused at the parser otherwise (issue #1001)."""
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value} is not a whole number") from None
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"{value} is negative; give 0 or more")
+    return n
+
+
 def nonnegative_ridge(value: str) -> float:
     """A covariance ridge, as a fraction of the mean variance. A negative one is no regularization the whitened
     reading can apply, so it is refused at the parser (issue #250, PR #317 review round 5)."""
@@ -9979,6 +10007,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the budget the probe itself generates under, raised to the run's own budget when that is "
                         "larger; a probe whose generations reach the cap is read once more under four times it, up "
                         f"to {PROBE_CAP_CEILING} (issue #611)")
+    p.add_argument("--probe-budget-sample", type=non_negative_int_arg, default=0,
+                   help="probe this many held-out prompts, drawn by the run's seed, instead of the whole held-out "
+                        "set; 0 (the default) probes them all (issue #1001)")
     p.add_argument("--budget-margin", type=int, default=16,
                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
@@ -10812,6 +10843,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--probe-budget-tokens", type=int, default=256,
                     help="the budget the probe generates under; it costs one generation pass per "
                         "held-out prompt, so it is the sweep's cost knob")
+    p.add_argument("--probe-budget-sample", type=non_negative_int_arg, default=0,
+                   help="how many held-out prompts each run's probe reads, drawn by that run's seed; 0 reads them "
+                        "all (issue #1001)")
     p.add_argument("--budget-margin", type=int, default=16,
                     help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--iterations", type=int, default=6,
