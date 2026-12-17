@@ -25,6 +25,7 @@ class FakeServer:
         # A file whose presence stops the server answering, the way a released server stops (issue #957).
         self.stop_flag = stop_flag
         self.bodies: list[dict] = []
+        self.checks: list[dict] = []
         self.lock = threading.Lock()
         from concurrent.futures import ThreadPoolExecutor
 
@@ -57,10 +58,16 @@ class FakeServer:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode("utf-8"))
                 with server.lock:
-                    server.bodies.append(body)
+                    # The one-token check (a text prompt) is kept apart from the generations the run reads (issue
+                    # #968).
+                    (server.checks if isinstance(body["prompt"], str) else server.bodies).append(body)
                 # Every generation runs on the one worker thread: torch sets up its thread pool per calling thread,
                 # and a new request thread each time pays that again.
-                ids = server.worker.submit(server.generate, body["prompt"], int(body["max_tokens"])).result()
+                prompt = body["prompt"]
+                if isinstance(prompt, str):
+                    # The one-token check the run sends before it reads anything (issue #968).
+                    prompt = server.tokenizer(prompt, add_special_tokens=False)["input_ids"]
+                ids = server.worker.submit(server.generate, prompt, int(body["max_tokens"])).result()
                 choice = {"text": server.tokenizer.decode(ids, skip_special_tokens=False),
                           "finish_reason": "length" if len(ids) >= int(body["max_tokens"]) else "stop"}
                 if server.mode == "ids":
@@ -641,3 +648,33 @@ def test_the_budget_probe_is_not_run_on_a_server_that_returns_text_only(tiny_mod
     b1 = manifest["contrast_set"]["b1_filter"]
     assert "issue #966" in b1["budget_probe_not_run"]
     assert not b1.get("budget_probe")
+
+
+def test_a_server_with_no_completions_endpoint_is_refused_before_the_weights_load(tiny_model_and_tokenizer, tiny,
+                                                                                  tmp_path, monkeypatch):
+    """Issue #968: Strata's server lists its model but answers chat completions only."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    monkeypatch.setattr(cli, "load_model_and_tokenizer",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded anyway")))
+    with FakeServer(model, tokenizer) as fake:
+        fake.httpd.RequestHandlerClass.do_POST = lambda self: self._send(404, {"detail": "Not Found"})
+        with pytest.raises(RuntimeError, match="did not answer a completion on /v1/completions"):
+            cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--max-new-tokens", "4",
+                      "--generation-server", fake.url])
+
+
+def test_a_server_that_answers_a_completion_passes_the_check(tiny):
+    """Issue #968: the check is one completion of a single token, not counted as a request the run read."""
+    from ablator.served import ServedGeneration
+
+    model, tokenizer = tiny
+    with FakeServer(model, tokenizer) as fake:
+        served = ServedGeneration(fake.url)
+        served.accepts_completions()
+        assert len(fake.checks) == 1 and fake.checks[0]["max_tokens"] == 1
+        assert fake.bodies == [] and served.requests == 0
