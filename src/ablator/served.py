@@ -57,29 +57,49 @@ RELEASE_SETTLE_SECONDS = 5.0
 
 
 def card_memory_free() -> dict[str, int] | None:
-    """The free bytes on each CUDA card this process sees, or None when it sees none (issue #963)."""
+    """The free bytes on each NVIDIA card as nvidia-smi reads them, or None when it cannot be read (issue #963).
+
+    nvidia-smi is asked rather than torch: `torch.cuda.mem_get_info` creates a CUDA context on each card it reads,
+    which would hold memory on the cards the server still uses before the release command runs (PR review round 1).
+    The cards are named by nvidia-smi's own index, not by this process's visible devices.
+    """
+    import subprocess
+
     try:
-        import torch
-
-        if not torch.cuda.is_available():
-            return None
-        return {f"cuda:{i}": int(torch.cuda.mem_get_info(i)[0]) for i in range(torch.cuda.device_count())}
-    except Exception:  # noqa: BLE001 - a card that cannot be read is named as not read, not a failed run
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
         return None
+    if out.returncode != 0:
+        return None
+    free: dict[str, int] = {}
+    for line in out.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            free[f"gpu{parts[0]} (nvidia-smi)"] = int(parts[1]) * 1024 * 1024
+    return free or None
 
 
-def on_this_host(root: str) -> bool:
-    """Whether the server's host is this machine: a loopback address, or this machine's own name (issue #963)."""
-    import ipaddress
+def server_host(root: str) -> str:
+    """Whether the server's host is this machine (issue #963): `this host` when one address the name resolves to is
+    one this machine can bind, `another host` when none is, and `not established` when the name does not resolve
+    (PR review round 1: a LAN address or an alias of this machine is this host)."""
     import socket
 
-    host = urlsplit(root).hostname or ""
-    if host == "localhost" or host in (socket.gethostname(), socket.getfqdn()):
-        return True
+    parts = urlsplit(root)
     try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+        infos = socket.getaddrinfo(parts.hostname, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return "not established"
+    for family, _, _, _, address in infos:
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                sock.bind((address[0], 0, *address[2:]))
+            return "this host"
+        except OSError:
+            continue
+    return "another host"
+
 
 # Where the ids of a reply came from when the server handed back text only.
 RETOKENIZED = "the returned text, tokenized again"
@@ -342,7 +362,7 @@ class ServedGeneration:
 
         The server is read as stopped only once its port has refused for `settle` seconds without a break (issue #963):
         a unit that restarts on failure refuses for a moment and then answers again. The record names what was
-        checked, the port and the free memory on the cards this process sees, and not that the card was free.
+        checked, the port and the free memory nvidia-smi reads on each card, and not that the card was free.
         """
         import subprocess
         import time
@@ -373,35 +393,42 @@ class ServedGeneration:
         while True:
             now = clock()
             if answers():
-                # A refusal that did not last is not a stop: the server answered again (issue #963).
+                # A refusal that did not last is not a stop: the server answered again (issue #963). The timeout bounds
+                # the wait for the server to stop answering, and the settle period runs after it, so a short timeout
+                # still reads a server that stops at once (PR review round 1).
                 refused_since = None
+                if now - start > float(timeout):
+                    raise SystemExit(f"the generation server on {self.root} still answered {timeout:g} s after "
+                                     f"--generation-server-release {command!r} ran (it did not keep refusing for "
+                                     f"{settle:g} s), so the weights were not loaded beside it (issue #957, "
+                                     "issue #963)")
             else:
                 if refused_since is None:
                     refused_since = now
                 if now - refused_since >= settle:
                     break
-            if now - start > float(timeout):
-                raise SystemExit(f"the generation server on {self.root} still answered, or did not keep refusing for "
-                                 f"{settle:g} s, {timeout:g} s after --generation-server-release {command!r} ran, so "
-                                 "the weights were not loaded beside it (issue #957, issue #963)")
             sleep(1.0)
         stopped_at = round(refused_since - start, 1)
         free_after = free_memory()
-        same_host = on_this_host(self.root)
+        host = server_host(self.root)
         self.release_record = {
             "command": command,
             "exit_code": code,
             "seconds_until_it_stopped_answering": stopped_at,
             "refused_for_seconds": round(clock() - refused_since, 1),
-            "server_host": "this host" if same_host else "another host",
+            "server_host": host,
             "card_memory_free_before_the_command": free_before if free_before is not None else "not read",
             "card_memory_free_after_it_stopped": free_after if free_after is not None else "not read",
             # Only what was checked: the port refused without a break, and the free memory as read. A port that
             # refuses does not say the server freed the card, and a server on another host held no card here.
             "read_as": (f"the server's port refused every connection for {settle:g} s without a break after the "
                         "command ran, after every generation it served and before the weights were loaded"
-                        + ("" if same_host else "; the server runs on another host, so its port says nothing of "
-                           "the memory the weights are loaded in here")),
+                        + {"this host": "",
+                           "another host": "; the server runs on another host, so its port says nothing of the "
+                                           "memory the weights are loaded in here",
+                           "not established": "; whether the server runs on this host was not established, so its "
+                                              "port may say nothing of the memory the weights are loaded in here",
+                           }[host]),
         }
         return self.release_record
 

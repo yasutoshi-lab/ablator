@@ -524,6 +524,9 @@ def test_a_refusal_that_does_not_last_is_not_read_as_stopped():
     """Issue #963: a unit that restarts refuses for a moment and then answers; the run keeps waiting."""
     with pytest.raises(SystemExit, match="did not keep refusing for 3 s"):
         _release_on([False] + [True] * 100, timeout=10)
+    # A timeout shorter than the settle period still reads a server that stops at once (PR review round 1).
+    record, _ = _release_on([False] * 10, timeout=1)
+    assert record["refused_for_seconds"] >= 3.0
     # A refusal broken by an answer starts the count again.
     record, seen = _release_on([True, False, False, True, False, False, False, False, False])
     assert seen == [True, False, False, True, False, False, False, False]
@@ -537,6 +540,13 @@ def test_the_release_record_names_only_what_was_checked():
     assert record["card_memory_free_before_the_command"] == {"cuda:0": 1024}
     assert record["card_memory_free_after_it_stopped"] == {"cuda:0": 1024}
     assert "refused every connection for 3 s" in record["read_as"] and "never held" not in record["read_as"]
+    record, _ = _release_on([False] * 10, host="http://192.0.2.7:8000")
+    assert record["server_host"] == "another host"
+    # An address this machine binds is this host, whatever it is named (PR review round 1).
+    from ablator.served import server_host
+
+    assert server_host("http://localhost:8000") == "this host"
+    assert server_host("http://no-such-host.invalid:8000") == "not established"
     record, _ = _release_on([False] * 10, host="http://192.0.2.7:8000")
     assert record["server_host"] == "another host" and "another host" in record["read_as"]
     assert record["card_memory_free_after_it_stopped"] == "not read"
