@@ -268,8 +268,21 @@ class ServedGeneration:
     def complete(self, prompt_ids: list[list[int]], max_new_tokens: int, tokenizer) -> list[Completion]:
         """The greedy completion of each prompt, in the order given. The requests are sent `concurrency` at a time,
         so the server can batch them."""
-        if self.model is None:
+        # The server is described before the first request even when the call named the model, so the context it
+        # lists is read below (PR review round 1).
+        if self.model is None or not self.server:
             self.describe()
+        context = self.context_length()
+        if context is not None:
+            # vLLM cuts `max_tokens` down to what is left of the context without saying so, and answers `length` at a
+            # count shorter than the run asked for. A prompt that leaves less than the budget is refused before it is
+            # sent, so no reading is taken on a budget other than the one the record names (issue #962).
+            longest = max((len(ids) for ids in prompt_ids), default=0)
+            if longest + int(max_new_tokens) > context:
+                raise ValueError(f"The generation server on {self.root} lists a context of {context} tokens "
+                                 f"(max_model_len), and a prompt of {longest} tokens leaves "
+                                 f"{max(context - longest, 0)} of the {max_new_tokens} the run asks for; start the "
+                                 "server with a longer context, or ask for a smaller budget (issue #962)")
         body_common = {"model": self.model, "max_tokens": int(max_new_tokens), **GREEDY_REQUEST}
         headers = self._headers()
 
@@ -295,12 +308,30 @@ class ServedGeneration:
                 # (PR #958 review round 1).
                 raise ValueError(f"The generation server returned {len(completion.ids)} ids for a budget of "
                                  f"{max_new_tokens} (issue #957)")
+            if (completion.finish_reason == "length" and completion.ids_from != RETOKENIZED
+                    and len(completion.ids) < int(max_new_tokens)):
+                # A reply that stopped on its length short of the budget was cut by the server (its context, or a cap
+                # of its own), not by the run's budget: the probe would not count it as reaching the cap, and the
+                # record would name a budget the generation did not read (issue #962). Text tokenized again need not
+                # come back as the count the server generated, so its count is not read here.
+                raise ValueError(f"The generation server stopped a generation on its length after "
+                                 f"{len(completion.ids)} ids, short of the budget of {max_new_tokens}, so it read a "
+                                 "budget other than the one the run named; start the server with a longer context "
+                                 "(issue #962)")
             self.ids_from[completion.ids_from] = self.ids_from.get(completion.ids_from, 0) + 1
             reason = str(completion.finish_reason)
             self.finish_reasons[reason] = self.finish_reasons.get(reason, 0) + 1
         self.requests += len(out)
         self.max_new_tokens_read.add(int(max_new_tokens))
         return out
+
+    def context_length(self) -> int | None:
+        """The context the server lists for the model (`max_model_len` on vLLM's /v1/models), or None when it lists
+        none (issue #962)."""
+        value = (self.server.get("listed_model") or {}).get("max_model_len")
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            return value
+        return None
 
     def addresses(self) -> list[tuple]:
         """The socket addresses the server's host resolves to now, read before the release command runs, so the check
