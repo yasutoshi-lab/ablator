@@ -498,3 +498,52 @@ def test_a_route_that_is_down_is_not_read_with_a_refusal_as_stopped(monkeypatch)
     monkeypatch.setattr(socket, "socket", NoRoute)
     both = [(socket.AF_INET6, ("::1", port, 0, 0)), (socket.AF_INET, ("127.0.0.1", port))]
     assert ServedGeneration(f"http://127.0.0.1:{port}", model="m").answers(both) is True
+
+
+def _stub(reply_ids, finish, *, max_model_len=4096):
+    """A server stub that lists `max_model_len` and answers every request with `reply_ids` (issue #962)."""
+    from ablator.served import ServedGeneration
+
+    sent = []
+
+    def post(url, body, timeout, headers):
+        sent.append(body)
+        return {"choices": [{"token_ids": list(reply_ids), "text": "x", "finish_reason": finish}]}
+
+    def get(url, timeout, headers):
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": "m", "max_model_len": max_model_len}]}
+        raise OSError("no")
+
+    served = ServedGeneration("http://127.0.0.1:8000", post=post, get=get, concurrency=1)
+    served.describe()
+    return served, sent
+
+
+def test_a_reply_the_server_cut_short_on_its_length_is_refused():
+    """Issue #962: a `length` stop short of the budget is the server's own cap, not the run's."""
+    served, _ = _stub(range(40), "length")
+    with pytest.raises(ValueError, match="short of the budget of 256"):
+        served.complete([[1, 2, 3]], 256, tokenizer=None)
+    # A `length` stop at the budget, and a `stop` short of it, are the run's own.
+    served, _ = _stub(range(8), "length")
+    assert len(served.complete([[1, 2, 3]], 8, tokenizer=None)[0].ids) == 8
+    served, _ = _stub(range(3), "stop")
+    assert len(served.complete([[1, 2, 3]], 8, tokenizer=None)[0].ids) == 3
+
+
+def test_a_budget_the_server_context_cannot_hold_is_refused_before_anything_is_sent():
+    """Issue #962: the prompt and the budget are read against the context the server lists."""
+    served, sent = _stub(range(8), "length", max_model_len=100)
+    with pytest.raises(ValueError, match="lists a context of 100 tokens"):
+        served.complete([[1] * 10, [1] * 95], 8, tokenizer=None)
+    assert sent == []
+    assert len(served.complete([[1] * 92], 8, tokenizer=None)[0].ids) == 8
+    # A server that lists no context is not read against one.
+    from ablator.served import ServedGeneration
+
+    unlisted = ServedGeneration("http://127.0.0.1:8000", model="m",
+                                post=lambda url, body, timeout, headers: {"choices": [{"token_ids": [1] * 8,
+                                                                                       "finish_reason": "length"}]})
+    assert unlisted.context_length() is None
+    assert len(unlisted.complete([[1] * 5000], 8, tokenizer=None)[0].ids) == 8
