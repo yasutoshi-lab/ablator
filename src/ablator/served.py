@@ -174,13 +174,18 @@ def read_choice(choice: dict, tokenizer) -> Completion:
     return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"))
 
 
-def served_weights_match(server: dict, model: str) -> tuple[bool, str]:
+def served_weights_match(server: dict, model: str, revision: str | None = None) -> tuple[bool, str]:
     """Whether the server names the weights the run's `--model` names, and what it was read on (issue #967).
 
-    The names the server gives for what it loaded are read: the id `/v1/models` lists, the `root` vLLM puts beside it
-    (the path or Hub id `vllm serve` was given), and the `model_path` llama.cpp reports on `/props`. One of them has to
-    be the run's `--model`, a path that resolves to the same directory, or the Hub cache's snapshot of that id. A GGUF
-    file is never the run's weights: it is another format, and most often quantized.
+    What the server reports for the weights it loaded is read first: the `root` vLLM puts beside the listed id (the
+    path or Hub id `vllm serve` was given) and the `model_path` llama.cpp reports on `/props`. When it reports one, the
+    decision is read on it alone, so a listed id that matches as an alias does not stand against a path naming other
+    weights (PR review round 1). Only without such a path is the id the server lists read; an id the call named and
+    the server did not list confirms nothing.
+
+    A path matches when it is the run's `--model` directory, or the Hub cache's snapshot of the run's id at the commit
+    the run reads (`revision`). A Hub id with no snapshot path names no commit, so it matches only a run that reads no
+    pinned commit. A GGUF file is never the run's weights: it is another format, and most often quantized.
     """
     from pathlib import Path
 
@@ -192,19 +197,30 @@ def served_weights_match(server: dict, model: str) -> tuple[bool, str]:
     if gguf:
         return False, (f"the server reports a GGUF file ({gguf}), which is not the run's {model!r}: another format, "
                        "and most often quantized")
-    names = [str(n) for n in (listed.get("id"), listed.get("root"), server.get("model"), *paths) if n]
+    weights = [str(n) for n in (listed.get("root"), *paths) if n]
+    names = weights or ([str(listed["id"])] if listed.get("id") else [])
+    named_by = "the weights path the server reports" if weights else "the id the server lists"
     model_path = Path(model).expanduser()
     cache_name = "models--" + model.strip("/").replace("/", "--")
     for name in names:
-        if name == model or name.rstrip("/") == model.rstrip("/"):
-            return True, f"the server names {name!r}, the run's --model"
-        if model_path.exists() and Path(name).expanduser().exists() and \
-                Path(name).expanduser().resolve() == model_path.resolve():
-            return True, f"the server names {name!r}, the directory the run's --model names"
-        if cache_name in Path(name).parts:
-            return True, f"the server names {name!r}, the Hub cache's snapshot of the run's --model"
-    return False, (f"the server names {names or 'nothing'} for what it loaded, and none of them is the run's "
-                   f"{model!r}")
+        candidate = Path(name).expanduser()
+        if model_path.exists() and candidate.exists() and candidate.resolve() == model_path.resolve():
+            return True, f"{named_by} ({name!r}) is the directory the run's --model names"
+        parts = candidate.parts
+        if cache_name in parts:
+            commit = parts[parts.index("snapshots") + 1] if "snapshots" in parts[:-1] else None
+            if revision and commit and commit != revision:
+                return False, (f"{named_by} ({name!r}) is the Hub cache's snapshot {commit}, not the commit the run "
+                               f"reads ({revision})")
+            if revision and not commit:
+                continue
+            return True, f"{named_by} ({name!r}) is the Hub cache's snapshot of the run's --model at {commit}"
+        if name.rstrip("/") == model.rstrip("/"):
+            if model_path.exists() or not revision:
+                return True, f"{named_by} ({name!r}) is the run's --model"
+            return False, (f"{named_by} ({name!r}) is the run's Hub id, but names no commit, so whether it serves "
+                           f"the commit the run reads ({revision}) cannot be established")
+    return False, f"{named_by} ({names or 'nothing'}) does not name the run's {model!r}"
 
 
 @dataclass

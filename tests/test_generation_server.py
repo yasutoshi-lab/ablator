@@ -627,6 +627,10 @@ def test_a_server_named_with_its_model_is_described_before_the_first_request():
 def test_a_server_that_names_other_weights_is_refused_unless_the_call_vouches(tiny_model_and_tokenizer, tiny,
                                                                              tmp_path):
     """Issue #967: the filter and the probe are read on the server, the direction on the local weights."""
+
+def test_the_budget_probe_is_not_run_on_a_server_that_returns_text_only(tiny_model_and_tokenizer, tiny, tmp_path):
+    """Issue #966: the probe counts the cap and the marker's position on ids, and text tokenized again is not the ids
+    the model generated."""
     from ablator import cli
 
     model, tokenizer = tiny
@@ -636,7 +640,7 @@ def test_a_server_that_names_other_weights_is_refused_unless_the_call_vouches(ti
     extract = ["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered"]
     with FakeServer(model, tokenizer, root="Org/another-model") as fake:
-        with pytest.raises(SystemExit, match="none of them is the run's"):
+        with pytest.raises(SystemExit, match="does not name the run's"):
             cli.main([*extract, "--generation-server", fake.url])
         assert fake.bodies == []
         assert cli.main([*extract, "--generation-server", fake.url, "--generation-server-trust-model"]) == 0
@@ -647,11 +651,12 @@ def test_a_server_that_names_other_weights_is_refused_unless_the_call_vouches(ti
 
 
 def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
-    """Issue #967: the listed id, vLLM's root, a path to the same directory, the Hub cache's snapshot; never a GGUF."""
+    """Issue #967: the listed id, vLLM's root, a path to the same directory, the Hub cache's snapshot at the run's
+    commit; never a GGUF."""
     from ablator.served import served_weights_match
 
-    def server(**listed):
-        return {"model": listed.get("id", "x"), "listed_model": listed, "reported": {}}
+    def server(reported=None, **listed):
+        return {"model": listed.get("id", "x"), "listed_model": listed, "reported": reported or {}}
 
     assert served_weights_match(server(id="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B")[0]
     assert served_weights_match(server(id="served-name", root="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B")[0]
@@ -661,7 +666,17 @@ def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
     local.mkdir()
     assert served_weights_match(server(id="x", root=str(local) + "/"), str(local))[0]
     assert not served_weights_match(server(id="Qwen/Qwen3-8B"), "Qwen/Qwen3-4B")[0]
-    gguf = {"model": "Qwen/Qwen3-4B", "listed_model": {"id": "Qwen/Qwen3-4B"},
-            "reported": {"/props": {"model_path": "/models/Qwen3-4B-Q4_K_M.gguf"}}}
-    matched, read_as = served_weights_match(gguf, "Qwen/Qwen3-4B")
+    matched, read_as = served_weights_match(server(id="Qwen/Qwen3-4B", reported={
+        "/props": {"model_path": "/models/Qwen3-4B-Q4_K_M.gguf"}}), "Qwen/Qwen3-4B")
     assert not matched and "GGUF" in read_as
+    # PR review round 1: the commit the run reads is matched on the snapshot, and a bare Hub id names none.
+    assert served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B", "abc123")[0]
+    matched, read_as = served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B", "def456")
+    assert not matched and "not the commit the run reads" in read_as
+    matched, read_as = served_weights_match(server(id="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B", "def456")
+    assert not matched and "cannot be established" in read_as
+    # A listed id that matches as an alias does not stand against a weights path naming other weights.
+    assert not served_weights_match(server(id="Qwen/Qwen3-4B", root="/models/other"), "Qwen/Qwen3-4B")[0]
+    # An id the server did not list (the call named it) confirms nothing.
+    assert not served_weights_match({"model": "Qwen/Qwen3-4B", "listed_model": {}, "reported": {}},
+                                    "Qwen/Qwen3-4B")[0]

@@ -583,7 +583,7 @@ def _generate_with_ids(model, tokenizer, prompts: list[str], max_new_tokens: int
     return out.responses, out.generated_ids
 
 
-def _served_generation(args):
+def _served_generation(args, revision: str | None = None):
     """The generation server the call named, asked what it serves before anything is generated, or None (issue #957).
 
     The server is described at once, so a URL nothing answers on, or a model the server does not list, fails before the
@@ -603,7 +603,7 @@ def _served_generation(args):
     # the same weights: a quantized GGUF or another revision would mix two models in one run (issue #967).
     from .served import served_weights_match
 
-    matched, read_as = served_weights_match(described, str(args.model))
+    matched, read_as = served_weights_match(described, str(args.model), revision)
     trusted = bool(getattr(args, "generation_server_trust_model", False))
     if not matched and not trusted:
         raise SystemExit(f"--generation-server: {read_as}, so its generations would read other weights than the "
@@ -1400,7 +1400,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     extract_base, extract_revision = pinned_commit({}, manifest.get("provenance", {}), args.model, args.revision)
     # The generations that read the base model alone go to the server the call named, and every reading that needs
     # the weights stays on `model` (issue #957). `gen_model` is the one the generation calls below read.
-    served = _served_generation(args)
+    served = _served_generation(args, extract_revision)
     # A server the call releases before the weights load: only the config is held until every generation it serves
     # is done, so the server and the weights never hold the card or the memory together (issue #957).
     deferred = served is not None and bool(getattr(args, "generation_server_release", None))
@@ -1558,7 +1558,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
                      + (f" (--probe-budget-sample {probe_sample} names no fewer prompts than it holds)"
                         if probe_sample else "")),
     }
-    if args.probe_budget and probe_prompts:
+    # A server that hands back text only is read by tokenizing that text again, which is not the ids the model
+    # produced: the probe counts the cap and the marker's position on ids, so it is not run on such a server (issue
+    # #966). The filter has already been read on the server, so whether its replies carried ids is known here.
+    retokenized_server = served is not None and served.requests > 0 and not served.ids_are_the_models
+    if args.probe_budget and probe_prompts and retokenized_server:
+        filter_stats["budget_probe_not_run"] = (
+            "the generation server handed back text only, and that text tokenized again is not the ids the model "
+            "generated, so the probe's cap and marker positions would be counted on other tokens (issue #966)")
+        print("WARNING: budget probe not run: the generation server returned text only, so the probe cannot count "
+              "the ids the model generated (issue #966)", file=sys.stderr)
+    elif args.probe_budget and probe_prompts:
         # The probe's cap is at least the run's own budget: a cap under it cannot say whether that budget is enough
         # (issue #611). It stays inside the positions the model holds beside the held-out prompts, and a probe no cap
         # fits is named as not run rather than failing the extract (review round 6).
@@ -1579,6 +1589,17 @@ def cmd_extract(args: argparse.Namespace) -> int:
             return reading
 
         budget_probe = run_probe(probe_cap, gen_record["used"])
+        if served is not None and not served.ids_are_the_models:
+            # The probe's own replies came back as text only, so its counts were read on re-tokenized ids and are not
+            # kept (issue #966).
+            filter_stats["budget_probe_not_run"] = (
+                "not kept: the generation server handed back text only for the probe's generations, so its cap and "
+                "marker positions were counted on that text tokenized again, not on the ids the model generated "
+                "(issue #966)")
+            print("WARNING: budget probe not kept: the generation server returned text only (issue #966)",
+                  file=sys.stderr)
+            budget_probe, probe_cap = None, None
+    if probe_cap is not None:
         if (not budget_probe.get("settled") and budget_probe.get("hit_probe_cap")
                 and not budget_probe.get("answer_segment_missing") and not budget_probe.get("n_measured")
                 and not budget_probe.get("marker_inside_think")):
