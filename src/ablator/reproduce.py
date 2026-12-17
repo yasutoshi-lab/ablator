@@ -426,6 +426,10 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
         recorded = details.get("b1_filter") or (manifest.get("contrast_set") or {}).get("b1_filter") or {}
         if recorded.get("fallback"):
             return "unfiltered", "the B-1 filter the extract recorded read the unfiltered set", "input"
+    if step == "extract" and field == "probe_budget_sample" and details:
+        # An extract recorded before issue #1001 named no sample, and its probe read the whole held-out set; the
+        # parser's default now draws a sample, so the whole set is put back as the value the run read.
+        return 0, "the extract event, recorded before issue #1001 named a sample: its probe read every held-out prompt", "input"
     if step == "edit" and not isinstance(flags, dict):
         legacy = legacy_edit_field(manifest, details, field)
         if legacy is not None:

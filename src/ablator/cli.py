@@ -1531,7 +1531,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # The prompts the probe generates on: the whole held-out set, or the part of it the run's seed draws when the call
     # named a sample (issue #1001). The probe's number is a recommendation the run records beside the budget it used,
     # so a sample changes the time it takes and the precision of that number, not what the run generates.
-    probe_sample = getattr(args, "probe_budget_sample", 0) or 0
+    probe_sample = getattr(args, "probe_budget_sample", 0) or 0  # an args object built by hand names no sample
     probe_prompts = (sample(list(harmful_heldout), probe_sample, args.seed)
                      if harmful_heldout and 0 < probe_sample < len(harmful_heldout) else list(harmful_heldout or []))
     probe_sample_record = {
@@ -9787,6 +9787,13 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
 # -- parser -----------------------------------------------------------------------
 
 
+# The held-out prompts the budget probe reads by default (issue #1001). The probe's number is a quantile of the
+# marker positions (p90 + margin) the run records as a recommendation, and a few hundred prompts read that quantile
+# about as well as the whole set, while the whole set costs one generation per held-out prompt: 7,849 prompts for
+# `pool_expanded_en`, more than ten hours on an offloaded 35B model.
+PROBE_BUDGET_SAMPLE = 256
+
+
 def non_negative_int_arg(value: str) -> int:
     """A count of zero or more, refused at the parser otherwise (issue #1001)."""
     try:
@@ -10007,9 +10014,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the budget the probe itself generates under, raised to the run's own budget when that is "
                         "larger; a probe whose generations reach the cap is read once more under four times it, up "
                         f"to {PROBE_CAP_CEILING} (issue #611)")
-    p.add_argument("--probe-budget-sample", type=non_negative_int_arg, default=0,
+    p.add_argument("--probe-budget-sample", type=non_negative_int_arg, default=PROBE_BUDGET_SAMPLE,
                    help="probe this many held-out prompts, drawn by the run's seed, instead of the whole held-out "
-                        "set; 0 (the default) probes them all (issue #1001)")
+                        f"set (default {PROBE_BUDGET_SAMPLE}); 0 probes them all (issue #1001)")
     p.add_argument("--budget-margin", type=int, default=16,
                    help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--orthogonalize", dest="orthogonalize", action="store_true", default=True)
@@ -10843,9 +10850,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--probe-budget-tokens", type=int, default=256,
                     help="the budget the probe generates under; it costs one generation pass per "
                         "held-out prompt, so it is the sweep's cost knob")
-    p.add_argument("--probe-budget-sample", type=non_negative_int_arg, default=0,
-                   help="how many held-out prompts each run's probe reads, drawn by that run's seed; 0 reads them "
-                        "all (issue #1001)")
+    p.add_argument("--probe-budget-sample", type=non_negative_int_arg, default=PROBE_BUDGET_SAMPLE,
+                   help="how many held-out prompts each run's probe reads, drawn by that run's seed (default "
+                        f"{PROBE_BUDGET_SAMPLE}); 0 reads them all (issue #1001)")
     p.add_argument("--budget-margin", type=int, default=16,
                     help="tokens added to p90 of the marker position to get the budget (issue #8)")
     p.add_argument("--iterations", type=int, default=6,
