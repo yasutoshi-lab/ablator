@@ -214,6 +214,14 @@ EVAL_CONDITIONS_ONLY_IN_CALL_FLAGS = frozenset({"harmless_pool", "benign_set", "
 NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir", "overwrite_cited",
                             "cost_per_million_tokens", "batch_size", "batch_search_limit", "batch_search_warmup",
                             "batch_search_sample", "batch_search_cache", "save", "edited_device"})
+# The generation server, the shell command that stops it, and how long the run waits for it: what the machine the
+# run read on held, not a condition of the reading. The record keeps them as the facts of that run, but a
+# reproduction does not put them back, because the command is a shell command the record carries and the server is
+# whatever answers on that URL now: a record handed to another user would run its command on that user's machine,
+# and an old record of one's own would stop a server now held for something else (issue #961). Only the
+# reproducing call names them (`ablator reproduce --generation-server ...`).
+NAMED_BY_THE_REPRODUCING_CALL = ("generation_server", "generation_server_release",
+                                 "generation_server_release_timeout")
 
 
 def _plain(value: Any) -> Any:
@@ -396,6 +404,9 @@ def read_field(manifest: dict[str, Any], step: str, field: str) -> tuple[Any, st
     The value is read from the step's own event, then from the block that belongs to that step. A name another
     step put is not read here, so the extraction record keeps its own rank (issue #150, PR #161 review round 5).
     """
+    if field in NAMED_BY_THE_REPRODUCING_CALL:
+        # Not read from the record, whatever it put: only the reproducing call names it (issue #961).
+        return UNSET, "", "not_named"
     details = last_event(manifest, step)
     # The flags the call parsed are read first: they are the value the flag carried, under the flag's own name. A
     # call field is the reproducing call's to name (issue #473).

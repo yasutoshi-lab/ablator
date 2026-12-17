@@ -9696,7 +9696,8 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
     manifest_mod.init_manifest(out_dir, model=original.get("model"), config=original.get("config"),
                                seed=original.get("seed"), environment=env)
     severity = environment.diff(original.get("environment") or {}, env)
-    caller = {f: getattr(args, f, None) for f in reproduce_mod.CALL_FIELDS}
+    caller = {f: getattr(args, f, None)
+              for f in (*reproduce_mod.CALL_FIELDS, *reproduce_mod.NAMED_BY_THE_REPRODUCING_CALL)}
     parser = build_parser()
 
     steps: list[dict] = []
@@ -10925,6 +10926,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the card the reproduce run reads on. The original run's card is in its record, so a "
                         "different card here is read as a different environment")
     p.add_argument("--suite", default=None, help="the eval tier the original run named")
+    # The generation server and the command that stops it are not read from the record, which would run a shell
+    # command the record carries on this machine (issue #961). The steps generate on transformers unless this call
+    # names a server.
+    p.add_argument("--generation-server", default=None,
+                   help="the generation server the reproduced extract reads the base model's generations on. The "
+                        "record's server is not put back: without this flag the steps generate on transformers")
+    p.add_argument("--generation-server-release", default=None,
+                   help="a shell command that stops that server before the weights load. The record's command is "
+                        "never run; only the one this call names is")
+    p.add_argument("--generation-server-release-timeout", type=float, default=None,
+                   help="seconds to wait for the server to stop answering (default: the extract step's own)")
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
