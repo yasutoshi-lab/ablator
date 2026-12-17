@@ -101,3 +101,42 @@ def test_the_loader_reads_the_files_when_the_config_names_no_quantization(tiny_m
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded anyway")))
     with pytest.raises(ValueError, match="quantization tensor"):
         provenance.load_model_and_tokenizer(str(source), device="cpu")
+
+
+def test_a_pickled_checkpoint_with_float8_projections_is_refused(tmp_path):
+    """PR review round 2: `pytorch_model.bin` names no header, so its state dict is read."""
+    from ablator.provenance import quantized_files
+
+    base = tmp_path / "bin"
+    base.mkdir()
+    torch.save({"model.layers.0.self_attn.o_proj.weight": torch.randn(4, 4).to(torch.float8_e4m3fn)},
+               base / "pytorch_model.bin")
+    assert "stored as torch.float8_e4m3fn" in quantized_files(str(base))
+    torch.save({"model.layers.0.self_attn.o_proj.weight": torch.randn(4, 4)}, base / "pytorch_model.bin")
+    assert quantized_files(str(base)) is None
+
+
+def test_the_edit_refuses_a_fused_expert_parameter_held_as_float8():
+    """PR review round 2: the fused-parameter scan refuses a float8 tensor too."""
+    from ablator.edit.weights import find_edit_modules
+
+    class Experts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = torch.nn.Parameter(torch.zeros(2, 4, 8).to(torch.float8_e4m3fn), requires_grad=False)
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = torch.nn.Module()
+            self.mlp.experts = Experts()
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([Layer()])
+            self.config = {"num_experts": 2, "hidden_size": 4}
+
+    with pytest.raises(ValueError, match="a quantized parameter"):
+        find_edit_modules(Model(), moe_experts="all")

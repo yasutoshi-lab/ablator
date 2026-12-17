@@ -472,6 +472,10 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
                 continue
             if decoder_prefix and not name.startswith(decoder_prefix):
                 continue
+            if param.dtype not in EDITABLE_WEIGHT_DTYPES:
+                # A fused expert tensor held as float8 or integers is quantized the same way (PR review round 2).
+                raise ValueError(f"{name} holds its weight as {param.dtype}, a quantized parameter. Ablator edits "
+                                 "the BF16 weights; pass the unquantized checkpoint (issue #965)")
             kind = classify_expert(name)
             if not reaches(kind, moe_experts):
                 # A fused parameter is excluded by the scope the run named, not by the fact that it is not an
