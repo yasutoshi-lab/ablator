@@ -528,9 +528,12 @@ def test_a_refusal_that_does_not_last_is_not_read_as_stopped():
     record, _ = _release_on([False] * 10, timeout=1)
     assert record["refused_for_seconds"] >= 3.0
     # A refusal broken by an answer starts the count again.
-    record, seen = _release_on([True, False, False, True, False, False, False, False, False])
-    assert seen == [True, False, False, True, False, False, False, False]
+    record, seen = _release_on([True, False, False, True, False, False, False, False, False, False])
+    assert seen == [True, False, False, True, False, False, False, False, False]
     assert record["seconds_until_it_stopped_answering"] == 5.0 and record["refused_for_seconds"] >= 3.0
+    # A server that answers again once the record is read is not loaded beside (PR review round 3).
+    with pytest.raises(SystemExit, match="answered again after it had refused"):
+        _release_on([False, False, False, False, True])
 
 
 def test_the_release_record_names_only_what_was_checked():

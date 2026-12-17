@@ -413,6 +413,11 @@ class ServedGeneration:
         stopped_at = round(refused_since - start, 1)
         free_after = free_memory()
         host = server_host(self.root)
+        if answers():
+            # The two readings above can take seconds, and a server that came back in that time would be loaded beside
+            # (PR review round 3).
+            raise SystemExit(f"the generation server on {self.root} answered again after it had refused for "
+                             f"{settle:g} s, so the weights were not loaded beside it (issue #963)")
         self.release_record = {
             "command": command,
             "exit_code": code,
