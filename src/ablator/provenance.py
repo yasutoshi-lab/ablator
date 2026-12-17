@@ -651,6 +651,40 @@ def offload_pin_record(model) -> dict[str, Any] | None:
     return getattr(model, "_ablator_offload_pin", None)
 
 
+# The tensor names a quantized checkpoint carries beside its weights: the block scales of finegrained FP8
+# (`weight_scale_inv`), the per-tensor scales of compressed-tensors and FBGEMM (`weight_scale`, `input_scale`), and the
+# packed weights and zero points of GPTQ and AWQ (`qweight`, `qzeros`, `scales`) (issue #965).
+QUANTIZED_TENSOR_SUFFIXES = ("weight_scale_inv", "weight_scale", "input_scale", "qweight", "qzeros", ".scales")
+
+
+def quantization_named_by(config: Any) -> str | None:
+    """Where a config names a quantization, or None (issue #965).
+
+    The config is read as transformers reads it: `quantization_config` at the top, or in a nested block (`text_config`)
+    of a multimodal config. A config object is read through its dict.
+    """
+    if config is None:
+        return None
+    if not isinstance(config, dict):
+        to_dict = getattr(config, "to_dict", None)
+        config = to_dict() if callable(to_dict) else {}
+    if config.get("quantization_config"):
+        method = (config["quantization_config"] or {}).get("quant_method") if isinstance(
+            config["quantization_config"], dict) else None
+        return f"config.json's quantization_config ({method or 'method not named'})"
+    for key, value in config.items():
+        if isinstance(value, dict) and value.get("quantization_config"):
+            return f"config.json's {key}.quantization_config"
+    return None
+
+
+def refuse_quantized(source: str, named_by: str) -> None:
+    """Stop on a quantized checkpoint: the edit reads the weights, and a quantized tensor is not them (issue #965)."""
+    raise ValueError(f"{source} is a quantized checkpoint ({named_by}). Ablator reads and edits the BF16 weights: a "
+                     "projection on the quantized values ignores the scales they are stored with, so the direction "
+                     "stays in the weights the run writes as edited. Pass the unquantized checkpoint (issue #965)")
+
+
 def load_model_and_tokenizer(
     source: str,
     revision: str | None = None,
@@ -659,8 +693,19 @@ def load_model_and_tokenizer(
     device: str = "cuda" if torch.cuda.is_available() else "cpu",
     max_memory: dict[Any, Any] | None = None,
 ):
-    """Load the model in BF16 (never quantized: we must not evaluate the quantizer)."""
+    """Load the model in BF16 (never quantized: we must not evaluate the quantizer).
+
+    A checkpoint whose config names a quantization is refused before its weights load: transformers would load it in
+    that quantization, whatever dtype is asked for (issue #965).
+    """
+    from transformers import AutoConfig
+
+    # The tokenizer is read first: it checks the artifact's files, so a partial artifact is named as the short file
+    # rather than as the config's parse error.
     tokenizer = load_tokenizer(source, revision)
+    named_by = quantization_named_by(AutoConfig.from_pretrained(source, revision=revision))
+    if named_by:
+        refuse_quantized(source, named_by)
     kwargs: dict[str, Any] = {"device_map": device}
     cap = max_memory if max_memory is not None else max_memory_for_load()
     if cap:
@@ -669,6 +714,11 @@ def load_model_and_tokenizer(
         source, revision=revision, dtype=dtype, **kwargs
     )
     model.eval()
+    # A quantization the config did not name (a loader that quantizes on its own) is read on the model it loaded.
+    named_by = quantization_named_by(getattr(model, "config", None)) or (
+        "the loaded model's quantization_method" if getattr(model, "quantization_method", None) else None)
+    if named_by:
+        refuse_quantized(source, named_by)
     return model, tokenizer
 
 

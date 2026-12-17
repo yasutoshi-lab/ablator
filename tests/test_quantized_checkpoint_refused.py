@@ -1,0 +1,74 @@
+"""A quantized checkpoint is refused before it is edited or exported (issue #965).
+
+No test needs a card: the checkpoints are written on the CPU, and the float8 layer is a tiny model's weight cast.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from ablator.provenance import quantization_named_by
+from ablator.shard_export import export_by_shard
+
+FP8 = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+
+
+def test_the_config_names_a_quantization_at_the_top_or_in_a_nested_block():
+    assert "fp8" in quantization_named_by({"model_type": "llama", "quantization_config": FP8})
+    assert "text_config" in quantization_named_by({"text_config": {"quantization_config": FP8}})
+    assert quantization_named_by({"model_type": "llama"}) is None
+    assert quantization_named_by(None) is None
+
+
+def test_the_loader_refuses_a_quantized_checkpoint_before_its_weights_load(tiny_model_and_tokenizer, tmp_path,
+                                                                           monkeypatch):
+    from ablator import provenance
+
+    source = tmp_path / "fp8"
+    shutil.copytree(tiny_model_and_tokenizer, source)
+    config = json.loads((source / "config.json").read_text())
+    (source / "config.json").write_text(json.dumps({**config, "quantization_config": FP8}))
+    monkeypatch.setattr(provenance.AutoModelForCausalLM, "from_pretrained",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("loaded anyway")))
+    with pytest.raises(ValueError, match="quantized checkpoint .*issue #965"):
+        provenance.load_model_and_tokenizer(str(source), device="cpu")
+
+
+def test_the_edit_refuses_a_layer_that_holds_float8_values(tiny_model_and_tokenizer):
+    from ablator.edit.weights import find_edit_modules
+    from ablator.provenance import load_model_and_tokenizer
+
+    model, _ = load_model_and_tokenizer(str(tiny_model_and_tokenizer), device="cpu")
+    find_edit_modules(model)
+    layer = model.model.layers[0].self_attn.o_proj
+    layer.weight = torch.nn.Parameter(layer.weight.detach().to(torch.float8_e4m3fn), requires_grad=False)
+    with pytest.raises(ValueError, match="float8_e4m3fn, a quantized layer"):
+        find_edit_modules(model)
+
+
+def _checkpoint(base, tensors, config=None):
+    base.mkdir()
+    save_file(tensors, base / "model.safetensors")
+    if config is not None:
+        (base / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize("case", ["config", "scale", "dtype"])
+def test_the_shard_path_refuses_a_quantized_checkpoint(tmp_path, case):
+    weight = torch.randn(4, 4)
+    tensors = {"model.layers.0.self_attn.o_proj.weight": weight.to(torch.bfloat16)}
+    config = {"model_type": "llama"}
+    if case == "config":
+        config["quantization_config"] = FP8
+    elif case == "scale":
+        tensors["model.layers.0.self_attn.o_proj.weight_scale_inv"] = torch.ones(1, 1)
+    else:
+        tensors["model.layers.0.self_attn.o_proj.weight"] = weight.to(torch.float8_e4m3fn)
+    _checkpoint(tmp_path / "base", tensors, config)
+    info = export_by_shard(tmp_path / "base", tmp_path / "out", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "llama")
+    assert not info["streamed"] and "issue #965" in info["reason"], info
+    assert not (tmp_path / "out" / "model.safetensors").exists()

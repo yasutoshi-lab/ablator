@@ -22,6 +22,10 @@ from typing import Any
 
 import torch
 
+# The weight dtypes an edit projects on. A float8 or an integer weight holds a quantized checkpoint's values, not the
+# weights, so a projection on it ignores the scales they are stored with (issue #965).
+EDITABLE_WEIGHT_DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.float64)
+
 # `out_proj` is the output projection of linear-attention (gated delta rule / SSM)
 # blocks in hybrid models; it is a plain nn.Linear, so the same projection applies.
 ATTENTION_SUFFIXES = ("o_proj", "out_proj")
@@ -388,6 +392,13 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
             continue
         if decoder_prefix and not name.startswith(decoder_prefix):
             continue
+        weight = getattr(module, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.dtype not in EDITABLE_WEIGHT_DTYPES:
+            # A quantized layer (`FP8Linear` is an `nn.Linear`) holds the quantized values, not the weights: a
+            # projection on them ignores the scales, so the direction stays (issue #965).
+            raise ValueError(f"{name} holds its weight as {weight.dtype}, a quantized layer "
+                             f"({type(module).__name__}). Ablator edits the BF16 weights; pass the unquantized "
+                             "checkpoint (issue #965)")
         leaf = name.split(".")[-1]
         if leaf in ATTENTION_SUFFIXES:
             attn.append(name)
