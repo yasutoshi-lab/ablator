@@ -273,7 +273,9 @@ class ServedGeneration:
             self.describe()
         body = {"model": self.model, "prompt": "Hello", "max_tokens": 1, "temperature": 0.0}
         try:
-            reply = self.post(self.root + "/v1/completions", body, min(float(self.timeout), 120.0), self._headers())
+            # The run's own request timeout: a server's first inference can take long while it warms up (PR review
+            # round 1).
+            reply = self.post(self.root + "/v1/completions", body, float(self.timeout), self._headers())
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"The server on {self.root} did not answer a completion on /v1/completions ({exc}); "
                                "the generation path sends token ids there, so a server that answers chat completions "
