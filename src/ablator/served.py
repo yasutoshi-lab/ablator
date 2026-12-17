@@ -205,13 +205,24 @@ def served_weights_match(server: dict, model: str, revision: str | None = None) 
     model_path = Path(model).expanduser()
     cache_name = "models--" + model.strip("/").replace("/", "--")
 
+    # A path is read on this machine's filesystem, so it names the server's weights only when the server runs here:
+    # on another host or in a container the same path can hold other weights (PR review round 3). A Hub snapshot names
+    # its commit in the path, so it is read wherever the server runs.
+    endpoint = server.get("endpoint")
+    local_server = bool(endpoint) and server_host(str(endpoint)) == "this host"
+
     def one(name: str) -> tuple[bool, str]:
         candidate = Path(name).expanduser()
         if model_path.exists() and candidate.exists() and candidate.resolve() == model_path.resolve():
-            return True, f"{name!r} is the directory the run's --model names"
+            if local_server:
+                return True, f"{name!r} is the directory the run's --model names"
+            return False, (f"{name!r} is the run's --model as a path, but the server does not run on this host, so "
+                           "the path may hold other weights there")
         parts = candidate.parts
         if cache_name in parts:
-            commit = parts[parts.index("snapshots") + 1] if "snapshots" in parts[:-1] else None
+            # The snapshot directory itself, not a directory under it, which can hold another model (PR review
+            # round 3).
+            commit = parts[-1] if len(parts) >= 2 and parts[-2] == "snapshots" else None
             if commit and revision and commit == revision:
                 return True, f"{name!r} is the Hub cache's snapshot of the run's --model at the commit it reads"
             if commit and revision:
@@ -219,7 +230,7 @@ def served_weights_match(server: dict, model: str, revision: str | None = None) 
             return False, (f"{name!r} is a snapshot of the run's --model, but the commit "
                            f"{'it holds' if not commit else 'the run reads'} is not named, so the two cannot be "
                            "compared (PR review round 2)")
-        if name.rstrip("/") == model.rstrip("/") and model_path.exists():
+        if name.rstrip("/") == model.rstrip("/") and model_path.exists() and local_server:
             return True, f"{name!r} is the run's --model"
         if name.rstrip("/") == model.rstrip("/"):
             return False, (f"{name!r} is the run's Hub id, but names no commit, so whether it serves the commit the "

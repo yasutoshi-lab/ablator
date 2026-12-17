@@ -675,8 +675,9 @@ def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
     commit; never a GGUF."""
     from ablator.served import served_weights_match
 
-    def server(reported=None, **listed):
-        return {"model": listed.get("id", "x"), "listed_model": listed, "reported": reported or {}}
+    def server(reported=None, endpoint="http://127.0.0.1:8000", **listed):
+        return {"endpoint": endpoint, "model": listed.get("id", "x"), "listed_model": listed,
+                "reported": reported or {}}
 
     snapshot = "/cache/hub/models--Qwen--Qwen3-4B/snapshots/abc123"
     assert served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B", "abc123")[0]
@@ -702,3 +703,10 @@ def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
                                     str(local))[0]
     # An id the server did not list (the call named it) confirms nothing.
     assert not served_weights_match({"model": str(local), "listed_model": {}, "reported": {}}, str(local))[0]
+    # PR review round 3: a path names the server's weights only on this host, and a snapshot only as itself.
+    matched, read_as = served_weights_match(server(id="x", root=str(local), endpoint="http://192.0.2.7:8000"),
+                                            str(local))
+    assert not matched and "does not run on this host" in read_as
+    assert served_weights_match(server(id="x", root=snapshot, endpoint="http://192.0.2.7:8000"), "Qwen/Qwen3-4B",
+                                "abc123")[0]
+    assert not served_weights_match(server(id="x", root=snapshot + "/sub-model"), "Qwen/Qwen3-4B", "abc123")[0]
