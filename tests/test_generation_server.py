@@ -710,3 +710,6 @@ def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
     assert served_weights_match(server(id="x", root=snapshot, endpoint="http://192.0.2.7:8000"), "Qwen/Qwen3-4B",
                                 "abc123")[0]
     assert not served_weights_match(server(id="x", root=snapshot + "/sub-model"), "Qwen/Qwen3-4B", "abc123")[0]
+    # PR review round 4: the snapshot sits directly under the model's cache directory.
+    assert not served_weights_match(server(id="x", root="/cache/models--Qwen--Qwen3-4B/other/snapshots/abc123"),
+                                    "Qwen/Qwen3-4B", "abc123")[0]

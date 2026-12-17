@@ -215,14 +215,19 @@ def served_weights_match(server: dict, model: str, revision: str | None = None) 
         candidate = Path(name).expanduser()
         if model_path.exists() and candidate.exists() and candidate.resolve() == model_path.resolve():
             if local_server:
-                return True, f"{name!r} is the directory the run's --model names"
+                # A container that publishes its port here and holds its own filesystem is not told apart from a
+                # process on this host; the record says the path was read on this host's filesystem (PR review
+                # round 4).
+                return True, (f"{name!r} is the directory the run's --model names, read on this host's filesystem "
+                              "(a container with its own filesystem behind a local port is not told apart)")
             return False, (f"{name!r} is the run's --model as a path, but the server does not run on this host, so "
                            "the path may hold other weights there")
         parts = candidate.parts
         if cache_name in parts:
             # The snapshot directory itself, not a directory under it, which can hold another model (PR review
-            # round 3).
-            commit = parts[-1] if len(parts) >= 2 and parts[-2] == "snapshots" else None
+            # round 3), and directly under the model's cache directory (round 4).
+            commit = (parts[-1] if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3] == cache_name
+                      else None)
             if commit and revision and commit == revision:
                 return True, f"{name!r} is the Hub cache's snapshot of the run's --model at the commit it reads"
             if commit and revision:
