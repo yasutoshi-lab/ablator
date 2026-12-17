@@ -217,7 +217,9 @@ class ServedGeneration:
     def complete(self, prompt_ids: list[list[int]], max_new_tokens: int, tokenizer) -> list[Completion]:
         """The greedy completion of each prompt, in the order given. The requests are sent `concurrency` at a time,
         so the server can batch them."""
-        if self.model is None:
+        # The server is described before the first request even when the call named the model, so the context it
+        # lists is read below (PR review round 1).
+        if self.model is None or not self.server:
             self.describe()
         context = self.context_length()
         if context is not None:

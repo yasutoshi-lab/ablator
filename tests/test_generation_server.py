@@ -278,11 +278,12 @@ def test_text_tokenized_again_is_not_held_to_the_server_s_budget():
         def __call__(self, text, add_special_tokens=False):
             return {"input_ids": [7] * len(text.split())}
 
-    served = ServedGeneration("http://127.0.0.1:1", model="m",
+    lists_m = lambda url, timeout, headers: {"data": [{"id": "m"}]}  # noqa: E731
+    served = ServedGeneration("http://127.0.0.1:1", model="m", get=lists_m,
                               post=lambda url, body, timeout, headers: {"choices": [{"text": "a b c d e"}]})
     (done,) = served.complete([[1, 2]], 2, Tok())
     assert len(done.ids) == 5
-    served_ids = ServedGeneration("http://127.0.0.1:1", model="m",
+    served_ids = ServedGeneration("http://127.0.0.1:1", model="m", get=lists_m,
                                   post=lambda url, body, timeout, headers: {"choices": [{"token_ids": [1, 2, 3]}]})
     with pytest.raises(ValueError, match="for a budget of 2"):
         served_ids.complete([[1, 2]], 2, Tok())
@@ -543,7 +544,22 @@ def test_a_budget_the_server_context_cannot_hold_is_refused_before_anything_is_s
     from ablator.served import ServedGeneration
 
     unlisted = ServedGeneration("http://127.0.0.1:8000", model="m",
+                                get=lambda url, timeout, headers: {"data": [{"id": "m"}]},
                                 post=lambda url, body, timeout, headers: {"choices": [{"token_ids": [1] * 8,
                                                                                        "finish_reason": "length"}]})
-    assert unlisted.context_length() is None
     assert len(unlisted.complete([[1] * 5000], 8, tokenizer=None)[0].ids) == 8
+    assert unlisted.context_length() is None
+
+
+def test_a_server_named_with_its_model_is_described_before_the_first_request():
+    """PR review round 1: a call that named the model still reads the context the server lists."""
+    from ablator.served import ServedGeneration
+
+    sent = []
+    served = ServedGeneration("http://127.0.0.1:8000", model="m",
+                              get=lambda url, timeout, headers: ({"data": [{"id": "m", "max_model_len": 50}]}
+                                                                 if url.endswith("/v1/models") else {}),
+                              post=lambda url, body, timeout, headers: sent.append(body))
+    with pytest.raises(ValueError, match="lists a context of 50 tokens"):
+        served.complete([[1] * 45], 8, tokenizer=None)
+    assert sent == []
