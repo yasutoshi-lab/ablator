@@ -316,6 +316,14 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None, 
             continue
         try:
             value, conditions = _seed_read(sibling, key, metric_key, arm)
+            # A sibling's file that the eval of its current weights did not write is not that seed's reading, so it
+            # is left out of the pool the way its own summary leaves it out (issue #964, PR review round 1).
+            # `edit_arm` is the arm the report reads, apart from `arm`, the side of a nested section (PR review
+            # round 2). The check is read inside the guard, so a malformed record is left out as unreadable (PR
+            # review round 5).
+            manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
+            stale = _not_current_reason(
+                sections_not_of_the_current_edit(manifest, edit_arm, artifact_on_disk(sibling)), key)
         except (OSError, ValueError, yaml.YAMLError, AttributeError, TypeError) as exc:
             # A sibling whose record cannot be read (one half written, one not shaped as a record, or another
             # experiment's) is left out with the reason, rather than failing the read of this run (PR #768 review
@@ -323,12 +331,6 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None, 
             entries.append({"run": sibling.name, "value": None, "conditions": {},
                             "unreadable": f"{type(exc).__name__}: {exc}"})
             continue
-        # A sibling's file that the eval of its current weights did not write is not that seed's reading, so it is
-        # left out of the pool the way its own summary leaves it out (issue #964, PR review round 1).
-        manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
-        # `edit_arm` is the arm the report reads, apart from `arm`, the side of a nested section (PR review round 2).
-        stale = _not_current_reason(sections_not_of_the_current_edit(manifest, edit_arm, artifact_on_disk(sibling)),
-                                    key)
         if stale is not None and value is not None:
             entries.append({"run": sibling.name, "value": None, "conditions": conditions,
                             "not_current": stale})

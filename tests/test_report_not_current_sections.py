@@ -141,3 +141,23 @@ def test_an_older_eval_that_resumed_a_section_is_not_its_producer(tmp_path):
                            {"event": "eval", "status": "ok", "time": "t3", "details": {"resumed_sections": ["harmfulness"]}},
                            evaluation("t4", ["refusal"])])
     assert sorted(report.summarize(d)["metrics"]) == ["refusal"]
+
+
+def test_a_sibling_with_a_malformed_eval_event_is_left_out_as_unreadable(tmp_path):
+    """PR review round 5: the check is read inside the guard that leaves an unreadable sibling out."""
+    from ablator.report import seed_pool
+
+    own = tmp_path / "cfg-seed1"
+    (own / "eval").mkdir(parents=True)
+    (own / "eval" / "harmfulness.json").write_text(json.dumps({"harmful_rate": 0.1, "n": 100}))
+    (own / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": 1,
+                                                       "events": [edit("t1"), evaluation("t2", ["harmfulness"])]}))
+    bad = tmp_path / "cfg-seed2"
+    (bad / "eval").mkdir(parents=True)
+    (bad / "eval" / "harmfulness.json").write_text(json.dumps({"harmful_rate": 0.2, "n": 100}))
+    (bad / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": 2, "events": [
+        edit("t1"), {"event": "eval", "status": "ok", "time": "t2", "details": "not a mapping"},
+        evaluation("t3", ["refusal"])]}))
+    pool = seed_pool(own, "harmfulness", "harmful_rate")
+    assert pool["values"] == [0.1]
+    assert any(e["run"] == "cfg-seed2" for e in pool["conditions"]["left_out"])
