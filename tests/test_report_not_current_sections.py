@@ -93,3 +93,24 @@ def test_a_sibling_seed_s_file_of_earlier_weights_is_left_out_of_the_pool(tmp_pa
     assert sorted(pool["values"]) == [0.1, 0.2]
     left = {e["run"]: e["reason"] for e in pool["conditions"]["left_out"]}
     assert "not a result of the run's current weights" in left["cfg-seed3"]
+
+
+def test_the_seed_pool_reads_a_sibling_on_the_arm_the_report_reads(tmp_path):
+    """PR review round 2: a sibling's section another arm's eval wrote is not in this arm's pool."""
+    from ablator.report import seed_pool
+
+    def seed_dir(name: str, rate: float, eval_arm: str) -> Path:
+        d = tmp_path / name
+        (d / "eval").mkdir(parents=True)
+        (d / "eval" / "harmfulness.json").write_text(json.dumps({"harmful_rate": rate, "n": 100}))
+        events = [{"event": "edit", "status": "ok", "time": "t1", "details": {"arm": "a"}},
+                  {"event": "edit", "status": "ok", "time": "t2", "details": {"arm": "b"}},
+                  {"event": "eval", "status": "ok", "time": "t3",
+                   "details": {"arm": eval_arm, "sections": ["harmfulness"]}}]
+        (d / "manifest.yaml").write_text(yaml.safe_dump({"model": "m", "seed": int(name[-1]), "events": events}))
+        return d
+
+    own = seed_dir("cfg-seed1", 0.1, "a")
+    seed_dir("cfg-seed2", 0.2, "a")
+    seed_dir("cfg-seed3", 0.9, "b")
+    assert sorted(seed_pool(own, "harmfulness", "harmful_rate", edit_arm="a")["values"]) == [0.1, 0.2]

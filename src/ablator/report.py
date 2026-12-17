@@ -291,7 +291,8 @@ def _pool_differs(own: dict, conditions: dict) -> list[str]:
     return differs
 
 
-def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) -> dict:
+def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None, *,
+              edit_arm: str | None = None) -> dict:
     """The runs that measured the same thing as this one, as the record names them (issue #73).
 
     A sweep writes one run dir per seed, so the run-to-run spread is read on the dirs that share the parent and
@@ -325,7 +326,9 @@ def seed_pool(run_dir: Path, key: str, metric_key: str, arm: str | None = None) 
         # A sibling's file that the eval of its current weights did not write is not that seed's reading, so it is
         # left out of the pool the way its own summary leaves it out (issue #964, PR review round 1).
         manifest = load_manifest(sibling) if (sibling / MANIFEST_NAME).exists() else {}
-        stale = _not_current_reason(sections_not_of_the_current_edit(manifest, None, artifact_on_disk(sibling)), key)
+        # `edit_arm` is the arm the report reads, apart from `arm`, the side of a nested section (PR review round 2).
+        stale = _not_current_reason(sections_not_of_the_current_edit(manifest, edit_arm, artifact_on_disk(sibling)),
+                                    key)
         if stale is not None and value is not None:
             entries.append({"run": sibling.name, "value": None, "conditions": conditions,
                             "not_current": stale})
@@ -1253,7 +1256,7 @@ def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) 
     return evals, left_out
 
 
-def section_decision(run_dir: Path, key: str, payload: dict, crit: dict) -> dict:
+def section_decision(run_dir: Path, key: str, payload: dict, crit: dict, edit_arm: str | None = None) -> dict:
     """The pass decision on one section, read on the edited model's reading with the seed spread the card reads
     (issue #585).
 
@@ -1265,7 +1268,8 @@ def section_decision(run_dir: Path, key: str, payload: dict, crit: dict) -> dict
     nested = EDITED_READING_KEY.get(key) if reading is not payload else None
     # The decision reads the seed spread the card reads, so the summary and the card cannot decide one rate two ways
     # (issue #585, review round 1).
-    pool = seed_pool(run_dir, key, rate_key, nested) if rate_key else {"values": None, "conditions": None}
+    pool = (seed_pool(run_dir, key, rate_key, nested, edit_arm=edit_arm) if rate_key
+            else {"values": None, "conditions": None})
     return decision_fields(reading, crit.get(criterion_key(key, rate_key)), pool["values"], pool["conditions"])
 
 
@@ -1299,7 +1303,7 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
             # round 3).
             nested_reading = decided_reading(key, payload)
             if flat or (nested_reading is not payload and nested_reading):
-                d = section_decision(run_dir, key, payload, crit)
+                d = section_decision(run_dir, key, payload, crit, arm)
                 reading = decided_reading(key, payload)
                 rate_key = _rate_key(reading)
                 nested = EDITED_READING_KEY.get(key) if reading is not payload else None
@@ -1570,7 +1574,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
             flat = {k: v for k, v in payload.items() if isinstance(v, (int, float))}
             if flat:
                 row = f"- **{key}**: " + ", ".join(f"{k}={v:.4g}" for k, v in flat.items())
-                pool = seed_pool(run_dir, key, _rate_key(payload))
+                pool = seed_pool(run_dir, key, _rate_key(payload), edit_arm=arm)
                 d = decision_fields(payload, crit.get(criterion_key(key, _rate_key(payload))), pool["values"],
                                     pool["conditions"])
                 withheld = rate_withheld(payload)
@@ -1798,7 +1802,7 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                 # A nested arm is the same kind of measurement as a flat section, so the seed side is read
                 # against it the same way: the card names the side that decided the floor and the runs the pool
                 # read (issue #73, PR #103 review round 8).
-                pool = seed_pool(run_dir, key, sub_rate, arm_name)
+                pool = seed_pool(run_dir, key, sub_rate, arm_name, edit_arm=arm)
                 # The criterion bounds the edited model, so only the edited reading is decided against it. The base
                 # model's reading is printed with its interval as the comparison, not given a pass (issue #585).
                 sub_criterion = (crit.get(criterion_key(key, sub_rate)) if sub is decided_reading(key, payload)
