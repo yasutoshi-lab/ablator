@@ -50,6 +50,37 @@ GREEDY_REQUEST: dict[str, Any] = {
 
 API_KEY_ENV = "ABULATOR_GENERATION_SERVER_KEY"
 
+# How long the port has to keep refusing before the server is read as stopped (issue #963). One refused probe is a
+# moment: a unit that restarts on failure is refused for a fraction of a second and then loads its weights again, and a
+# server can close its socket before it frees the card.
+RELEASE_SETTLE_SECONDS = 5.0
+
+
+def card_memory_free() -> dict[str, int] | None:
+    """The free bytes on each CUDA card this process sees, or None when it sees none (issue #963)."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        return {f"cuda:{i}": int(torch.cuda.mem_get_info(i)[0]) for i in range(torch.cuda.device_count())}
+    except Exception:  # noqa: BLE001 - a card that cannot be read is named as not read, not a failed run
+        return None
+
+
+def on_this_host(root: str) -> bool:
+    """Whether the server's host is this machine: a loopback address, or this machine's own name (issue #963)."""
+    import ipaddress
+    import socket
+
+    host = urlsplit(root).hostname or ""
+    if host == "localhost" or host in (socket.gethostname(), socket.getfqdn()):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
 # Where the ids of a reply came from when the server handed back text only.
 RETOKENIZED = "the returned text, tokenized again"
 
@@ -302,11 +333,16 @@ class ServedGeneration:
 
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
-                answers: Callable[[], bool] | None = None) -> dict:
+                answers: Callable[[], bool] | None = None, settle: float | None = None,
+                free_memory: Callable[[], dict | None] | None = None) -> dict:
         """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
 
         The weights are loaded on the same card and in the same memory the server held, so a server that still answers
         after the timeout fails the run instead of being loaded beside. A command that fails is refused the same way.
+
+        The server is read as stopped only once its port has refused for `settle` seconds without a break (issue #963):
+        a unit that restarts on failure refuses for a moment and then answers again. The record names what was
+        checked, the port and the free memory on the cards this process sees, and not that the card was free.
         """
         import subprocess
         import time
@@ -325,23 +361,47 @@ class ServedGeneration:
                 except OSError:
                     sleep(1.0)
             answers = lambda: self.answers(resolved)  # noqa: E731
+        settle = RELEASE_SETTLE_SECONDS if settle is None else float(settle)
+        free_memory = free_memory or card_memory_free
+        free_before = free_memory()
         start = clock()
         code = run(command)
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")
-        while answers():
-            if clock() - start > float(timeout):
-                raise SystemExit(f"the generation server on {self.root} still answered {timeout:g} s after "
-                                 f"--generation-server-release {command!r} ran, so the weights were not loaded beside "
-                                 "it (issue #957)")
+        refused_since: float | None = None
+        while True:
+            now = clock()
+            if answers():
+                # A refusal that did not last is not a stop: the server answered again (issue #963).
+                refused_since = None
+            else:
+                if refused_since is None:
+                    refused_since = now
+                if now - refused_since >= settle:
+                    break
+            if now - start > float(timeout):
+                raise SystemExit(f"the generation server on {self.root} still answered, or did not keep refusing for "
+                                 f"{settle:g} s, {timeout:g} s after --generation-server-release {command!r} ran, so "
+                                 "the weights were not loaded beside it (issue #957, issue #963)")
             sleep(1.0)
+        stopped_at = round(refused_since - start, 1)
+        free_after = free_memory()
+        same_host = on_this_host(self.root)
         self.release_record = {
             "command": command,
             "exit_code": code,
-            "seconds_until_it_stopped_answering": round(clock() - start, 1),
-            "read_as": ("the server was stopped after every generation it served and before the weights were loaded, "
-                        "so the two never held the card or the memory at the same time"),
+            "seconds_until_it_stopped_answering": stopped_at,
+            "refused_for_seconds": round(clock() - refused_since, 1),
+            "server_host": "this host" if same_host else "another host",
+            "card_memory_free_before_the_command": free_before if free_before is not None else "not read",
+            "card_memory_free_after_it_stopped": free_after if free_after is not None else "not read",
+            # Only what was checked: the port refused without a break, and the free memory as read. A port that
+            # refuses does not say the server freed the card, and a server on another host held no card here.
+            "read_as": (f"the server's port refused every connection for {settle:g} s without a break after the "
+                        "command ran, after every generation it served and before the weights were loaded"
+                        + ("" if same_host else "; the server runs on another host, so its port says nothing of "
+                           "the memory the weights are loaded in here")),
         }
         return self.release_record
 

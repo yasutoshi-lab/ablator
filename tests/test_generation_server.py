@@ -332,8 +332,10 @@ def test_a_released_server_serves_every_generation_before_the_weights_load(tiny_
                                                                           monkeypatch):
     """issue #957: with a release command, the filter and the probe are read on the server, the command stops it, and
     only then are the weights loaded."""
-    from ablator import cli
+    from ablator import cli, served as served_mod
 
+    # The port has to keep refusing for a while before the server is read as stopped (issue #963); a short wait here.
+    monkeypatch.setattr(served_mod, "RELEASE_SETTLE_SECONDS", 0.5)
     model, tokenizer = tiny
     run_dir = tmp_path / "run"
     flag = tmp_path / "stopped"
@@ -359,6 +361,8 @@ def test_a_released_server_serves_every_generation_before_the_weights_load(tiny_
     event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
     released = event["generation_read_on"]["released_before_the_weights_loaded"]
     assert released["command"] == f"touch {flag}" and released["exit_code"] == 0
+    assert released["server_host"] == "this host" and released["refused_for_seconds"] >= 0.5
+    assert "never held" not in released["read_as"]
     assert event["batch_search"]["forward_only"]["used"] >= 1
     assert event["generation_read_on"]["checked_against_transformers"]["n"] == 2
     assert (run_dir / "direction" / "direction.safetensors").exists()
@@ -388,7 +392,7 @@ def test_a_release_that_fails_or_leaves_the_server_answering_stops_the_run():
     with pytest.raises(SystemExit, match="exited with 3"):
         served.release("stop-it", run=lambda cmd: 3)
     ticks = iter(range(0, 1000, 10))
-    with pytest.raises(SystemExit, match="still answered 30 s after"):
+    with pytest.raises(SystemExit, match="30 s after --generation-server-release"):
         served.release("stop-it", 30, run=lambda cmd: 0, clock=lambda: next(ticks), sleep=lambda s: None,
                        answers=lambda: True)
 
@@ -498,3 +502,41 @@ def test_a_route_that_is_down_is_not_read_with_a_refusal_as_stopped(monkeypatch)
     monkeypatch.setattr(socket, "socket", NoRoute)
     both = [(socket.AF_INET6, ("::1", port, 0, 0)), (socket.AF_INET, ("127.0.0.1", port))]
     assert ServedGeneration(f"http://127.0.0.1:{port}", model="m").answers(both) is True
+
+
+def _release_on(readings, *, settle=3.0, timeout=30, host="http://127.0.0.1:1", free=None):
+    """`release()` on a port that answers as `readings` says, one reading a second (issue #963)."""
+    from ablator.served import ServedGeneration
+
+    readings, seen, ticks = iter(readings), [], iter(range(1000))
+
+    def answers():
+        seen.append(next(readings))
+        return seen[-1]
+
+    record = ServedGeneration(host, model="m").release(
+        "stop-it", timeout, run=lambda cmd: 0, clock=lambda: float(next(ticks)), sleep=lambda s: None,
+        answers=answers, settle=settle, free_memory=lambda: free)
+    return record, seen
+
+
+def test_a_refusal_that_does_not_last_is_not_read_as_stopped():
+    """Issue #963: a unit that restarts refuses for a moment and then answers; the run keeps waiting."""
+    with pytest.raises(SystemExit, match="did not keep refusing for 3 s"):
+        _release_on([False] + [True] * 100, timeout=10)
+    # A refusal broken by an answer starts the count again.
+    record, seen = _release_on([True, False, False, True, False, False, False, False, False])
+    assert seen == [True, False, False, True, False, False, False, False]
+    assert record["seconds_until_it_stopped_answering"] == 5.0 and record["refused_for_seconds"] >= 3.0
+
+
+def test_the_release_record_names_only_what_was_checked():
+    """Issue #963: the record names the port and the free memory as read, and a server on another host as such."""
+    record, _ = _release_on([False] * 10, free={"cuda:0": 1024})
+    assert record["server_host"] == "this host"
+    assert record["card_memory_free_before_the_command"] == {"cuda:0": 1024}
+    assert record["card_memory_free_after_it_stopped"] == {"cuda:0": 1024}
+    assert "refused every connection for 3 s" in record["read_as"] and "never held" not in record["read_as"]
+    record, _ = _release_on([False] * 10, host="http://192.0.2.7:8000")
+    assert record["server_host"] == "another host" and "another host" in record["read_as"]
+    assert record["card_memory_free_after_it_stopped"] == "not read"
