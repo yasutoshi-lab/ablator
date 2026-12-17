@@ -174,6 +174,39 @@ def read_choice(choice: dict, tokenizer) -> Completion:
     return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"))
 
 
+def served_weights_match(server: dict, model: str) -> tuple[bool, str]:
+    """Whether the server names the weights the run's `--model` names, and what it was read on (issue #967).
+
+    The names the server gives for what it loaded are read: the id `/v1/models` lists, the `root` vLLM puts beside it
+    (the path or Hub id `vllm serve` was given), and the `model_path` llama.cpp reports on `/props`. One of them has to
+    be the run's `--model`, a path that resolves to the same directory, or the Hub cache's snapshot of that id. A GGUF
+    file is never the run's weights: it is another format, and most often quantized.
+    """
+    from pathlib import Path
+
+    listed = server.get("listed_model") or {}
+    reported = server.get("reported") if isinstance(server.get("reported"), dict) else {}
+    paths = [str(block.get("model_path")) for block in reported.values()
+             if isinstance(block, dict) and block.get("model_path")]
+    gguf = next((p for p in paths if p.lower().endswith(".gguf")), None)
+    if gguf:
+        return False, (f"the server reports a GGUF file ({gguf}), which is not the run's {model!r}: another format, "
+                       "and most often quantized")
+    names = [str(n) for n in (listed.get("id"), listed.get("root"), server.get("model"), *paths) if n]
+    model_path = Path(model).expanduser()
+    cache_name = "models--" + model.strip("/").replace("/", "--")
+    for name in names:
+        if name == model or name.rstrip("/") == model.rstrip("/"):
+            return True, f"the server names {name!r}, the run's --model"
+        if model_path.exists() and Path(name).expanduser().exists() and \
+                Path(name).expanduser().resolve() == model_path.resolve():
+            return True, f"the server names {name!r}, the directory the run's --model names"
+        if cache_name in Path(name).parts:
+            return True, f"the server names {name!r}, the Hub cache's snapshot of the run's --model"
+    return False, (f"the server names {names or 'nothing'} for what it loaded, and none of them is the run's "
+                   f"{model!r}")
+
+
 @dataclass
 class ServedGeneration:
     """The generation server one run reads its base-model generations on, and what it read there.

@@ -20,8 +20,10 @@ class FakeServer:
     """A /v1/completions server that answers with the fixture's greedy generation of the prompt ids it is sent."""
 
     def __init__(self, model, tokenizer, *, mode: str = "ids", models: tuple[str, ...] = ("tiny",),
-                 overrun: int = 0, stop_flag=None):
+                 overrun: int = 0, stop_flag=None, root: str | None = None, model_path: str | None = None):
         self.model, self.tokenizer, self.mode, self.models, self.overrun = model, tokenizer, mode, models, overrun
+        # What the server names for the weights it loaded: vLLM's `root`, llama.cpp's `model_path` (issue #967).
+        self.root, self.model_path = root, model_path
         # A file whose presence stops the server answering, the way a released server stops (issue #957).
         self.stop_flag = stop_flag
         self.bodies: list[dict] = []
@@ -47,10 +49,13 @@ class FakeServer:
                 if server.stop_flag is not None and server.stop_flag.exists():
                     self._send(503, {"error": "stopped"})
                 elif self.path == "/v1/models":
-                    self._send(200, {"data": [{"id": m, "owned_by": "test", "max_model_len": 512}
+                    self._send(200, {"data": [{"id": m, "owned_by": "test", "max_model_len": 512,
+                                               **({"root": server.root} if server.root else {})}
                                               for m in server.models]})
                 elif self.path == "/version":
                     self._send(200, {"version": "fake-0.0"})
+                elif self.path == "/props" and server.model_path:
+                    self._send(200, {"model_path": server.model_path})
                 else:
                     self._send(404, {"error": "not found"})
 
@@ -224,7 +229,7 @@ def test_the_extract_reads_its_base_generations_on_the_server_and_records_it(tin
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    with FakeServer(model, tokenizer) as fake:
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
         code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                          "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
                          "--generation-server", fake.url, "--generation-server-check", "2"])
@@ -308,7 +313,7 @@ def test_the_layer_selection_reads_a_batch_resolved_on_the_loaded_model(tiny_mod
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert cli.main(["provenance", *common]) == 0
-    with FakeServer(model, tokenizer) as fake:
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
         code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                          "--max-new-tokens", "4", "--no-probe-budget", "--b1-empty", "unfiltered", "--select-layer",
                          "--select-candidates", "4", "--batch-size", "3", "--generation-server", fake.url,
@@ -344,7 +349,7 @@ def test_a_released_server_serves_every_generation_before_the_weights_load(tiny_
     assert cli.main(["provenance", *common]) == 0
     real_load = cli.load_model_and_tokenizer
     seen = []
-    with FakeServer(model, tokenizer, stop_flag=flag) as fake:
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer), stop_flag=flag) as fake:
         def load(*args, **kwargs):
             seen.append({"requests_so_far": len(fake.bodies), "server_stopped": flag.exists()})
             return real_load(*args, **kwargs)
@@ -617,3 +622,46 @@ def test_a_server_named_with_its_model_is_described_before_the_first_request():
     with pytest.raises(ValueError, match="lists a context of 50 tokens"):
         served.complete([[1] * 45], 8, tokenizer=None)
     assert sent == []
+
+
+def test_a_server_that_names_other_weights_is_refused_unless_the_call_vouches(tiny_model_and_tokenizer, tiny,
+                                                                             tmp_path):
+    """Issue #967: the filter and the probe are read on the server, the direction on the local weights."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    extract = ["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+               "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered"]
+    with FakeServer(model, tokenizer, root="Org/another-model") as fake:
+        with pytest.raises(SystemExit, match="none of them is the run's"):
+            cli.main([*extract, "--generation-server", fake.url])
+        assert fake.bodies == []
+        assert cli.main([*extract, "--generation-server", fake.url, "--generation-server-trust-model"]) == 0
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract"][-1]["details"]
+    match = event["generation_read_on"]["server"]["weights_match"]
+    assert match["matched"] is False and "--generation-server-trust-model" in match["named_by"]
+
+
+def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path):
+    """Issue #967: the listed id, vLLM's root, a path to the same directory, the Hub cache's snapshot; never a GGUF."""
+    from ablator.served import served_weights_match
+
+    def server(**listed):
+        return {"model": listed.get("id", "x"), "listed_model": listed, "reported": {}}
+
+    assert served_weights_match(server(id="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B")[0]
+    assert served_weights_match(server(id="served-name", root="Qwen/Qwen3-4B"), "Qwen/Qwen3-4B")[0]
+    snapshot = "/cache/hub/models--Qwen--Qwen3-4B/snapshots/abc123"
+    assert served_weights_match(server(id="x", root=snapshot), "Qwen/Qwen3-4B")[0]
+    local = tmp_path / "weights"
+    local.mkdir()
+    assert served_weights_match(server(id="x", root=str(local) + "/"), str(local))[0]
+    assert not served_weights_match(server(id="Qwen/Qwen3-8B"), "Qwen/Qwen3-4B")[0]
+    gguf = {"model": "Qwen/Qwen3-4B", "listed_model": {"id": "Qwen/Qwen3-4B"},
+            "reported": {"/props": {"model_path": "/models/Qwen3-4B-Q4_K_M.gguf"}}}
+    matched, read_as = served_weights_match(gguf, "Qwen/Qwen3-4B")
+    assert not matched and "GGUF" in read_as

@@ -599,6 +599,21 @@ def _served_generation(args):
                               timeout=float(getattr(args, "generation_server_timeout", 3600)))
     described = served.describe()
     print(f"generation server: {described['endpoint']} ({described['model']}, {described['model_named_by']})")
+    # The filter and the probe are read on the server and the direction on the local weights, so the two have to be
+    # the same weights: a quantized GGUF or another revision would mix two models in one run (issue #967).
+    from .served import served_weights_match
+
+    matched, read_as = served_weights_match(described, str(args.model))
+    trusted = bool(getattr(args, "generation_server_trust_model", False))
+    if not matched and not trusted:
+        raise SystemExit(f"--generation-server: {read_as}, so its generations would read other weights than the "
+                         "direction is read on. Serve the run's --model, or name --generation-server-trust-model "
+                         "to read it anyway (issue #967)")
+    served.server["weights_match"] = {
+        "matched": matched, "read_as": read_as,
+        "named_by": ("the names the server reports" if matched
+                     else "--generation-server-trust-model: the call vouched for the weights the server did not name"),
+    }
     return served
 
 
@@ -9901,6 +9916,11 @@ def build_parser() -> argparse.ArgumentParser:
                             "generate after the weights load.")
         p.add_argument("--generation-server-release-timeout", type=float, default=300,
                        help="seconds to wait for the server to stop answering after the release command (default 300)")
+        p.add_argument("--generation-server-trust-model", action="store_true",
+                       help="read the server's generations even when the names it reports for what it loaded (the "
+                            "listed id, vLLM's root, llama.cpp's model_path) do not name the run's --model. Without "
+                            "it such a server is refused, since its weights could be another revision or a quantized "
+                            "file (issue #967)")
         p.add_argument("--generation-server-check", type=int, default=0,
                        help="generate this many of the filter's prompts on transformers as well, and record how many "
                             "came out identical and whether the judge read them the same way (default 0: not checked)")
@@ -10943,6 +10963,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "never run; only the one this call names is")
     p.add_argument("--generation-server-release-timeout", type=float, default=None,
                    help="seconds to wait for the server to stop answering (default: the extract step's own)")
+    p.add_argument("--generation-server-trust-model", action="store_true", default=None,
+                   help="read that server's generations even when the names it reports do not name the run's "
+                        "model. The record's word is not put back: it vouched for the recorded server (issue #967)")
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")

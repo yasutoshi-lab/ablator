@@ -222,8 +222,10 @@ NOT_CONDITIONS = frozenset({"fn", "config", "command", "run_dir", "reports_dir",
 # reproducing call names them (`ablator reproduce --generation-server ...`).
 # The model id the server lists goes with the server: the record's id names what the recorded server listed, and a
 # server this call names may list the same base under another id (PR review round 1).
+# The call's word that the server serves the run's weights goes with the server too: it vouched for the recorded
+# server, not for one this call names (issue #967).
 NAMED_BY_THE_REPRODUCING_CALL = ("generation_server", "generation_server_model", "generation_server_release",
-                                 "generation_server_release_timeout")
+                                 "generation_server_release_timeout", "generation_server_trust_model")
 
 
 def _plain(value: Any) -> Any:
