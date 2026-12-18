@@ -70,6 +70,8 @@ def test_the_weight_copy_is_taken_once_and_the_trials_restore_from_it(tiny_model
     copies: list[int] = []
     real_save = search._save
     search._save = lambda: (copies.append(1), real_save())[1]
+    before = {name: t.detach().clone() for name in search._editable_names()
+              if (t := search._weight_of(name)) is not None}
 
     first = search._evaluate_trial(0.2, 0.0, alpha_in=0.0)
     second = search._evaluate_trial(0.4, 0.0, alpha_in=0.0)
@@ -80,10 +82,9 @@ def test_the_weight_copy_is_taken_once_and_the_trials_restore_from_it(tiny_model
     # A trial holds its own edit until the next trial restores from the copy. After the restore the model holds the
     # weights the copy holds, which are the weights the run's first trial started from (issue #194).
     search._restore()
-    for name, held in search._snapshot.items():
-        t = search._weight_of(name)
-        if t is not None:
-            assert torch.allclose(t.cpu().float(), held.float()), name
+    # The record holds the changes, not the weights, and puts the weights back bit for bit (issue #1046).
+    for name, held in before.items():
+        assert torch.equal(search._weight_of(name), held), name
     assert search._base_cache_reads == {"batches_forwarded": 1, "batches_read_from_cache": 1}, search._base_cache_reads
 
 

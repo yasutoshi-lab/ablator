@@ -980,7 +980,7 @@ def bias_energy_by_row(b: torch.Tensor, rows: torch.Tensor, alpha: float, gamma:
 
 
 def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tensor, r: torch.Tensor,
-                          alpha: float, gain: torch.Tensor | None) -> dict | None:
+                          alpha: float, gain: torch.Tensor | None, undo=None) -> dict | None:
     """Project each expert's bias a fused parameter carries, and say how it was read (issue #262).
 
     The bias is `(experts, hidden)`: the axis that holds the expert count is the expert axis and the other has to
@@ -1002,6 +1002,9 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
     axis = axes[0]
     b_gain = gain.to(device=b.device) if gain is not None else None
     energy = [0.0] * rows.shape[0]
+    if undo is not None:
+        # The bias is written one expert at a time, so the record keeps it whole first (issue #1046).
+        undo.hold(b)
     with torch.no_grad():
         moved = torch.moveaxis(b, axis, 0)
         for i in range(moved.shape[0]):
@@ -1502,6 +1505,9 @@ def apply_edit(
     # The classification entry the record puts per input-side module (issue #508), so the number the edit ran on is
     # named from the reading that decided it.
     input_gain_by_name: dict[str, dict] | None = None,
+    # The record a caller puts its weights back from (issue #1046): every weight this call writes is handed to it
+    # before the write, with the value it takes. None writes without keeping anything.
+    undo=None,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1693,7 +1699,14 @@ def apply_edit(
                 # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
                 # not edited by a different reading than the dense path (issue #151, #132).
                 W_new, W_base, _, factor = edit_one_tensor(W_orig, r_read, alpha, gain, norm_mode)
-                moved[i].copy_((W_new.T if side == "last" else W_new).to(param.dtype))
+                written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                if undo is not None:
+                    # The change is `D⁻¹ Rᵀ (...)` on the slice's output side, so that is the basis it is read on:
+                    # the columns of a slice stored output-first, the rows of one stored output-last (issue #1046).
+                    basis = left_all.reshape(-1, left_all.shape[-1])
+                    written = undo.record(moved[i], written, **({"right": basis} if side == "last"
+                                                                 else {"left": basis.T}))
+                moved[i].copy_(written)
                 # A row's contribution is read as the product of two squared vector norms, the same way the
                 # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
                 # slice is a matrix, so squaring the elementwise product would sum a different object and
@@ -1717,7 +1730,7 @@ def apply_edit(
         # The bias is read against the rows its weight is read against: under a per-layer stack that is the layer's
         # own row, not every row of a stack that is not orthonormal (issue #713).
         bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
-                                          r if rows_by_layer is None else read_rows, alpha, gain)
+                                          r if rows_by_layer is None else read_rows, alpha, gain, undo=undo)
         if bias_read is not None and bias_read.get("projected"):
             bias_read["rows"] = list(row_numbers)
         for j, row in enumerate(row_numbers):
@@ -1787,8 +1800,18 @@ def apply_edit(
             W_new, W_base, col_norms, factor = edit_one_tensor(
                 W_orig, r_read, alpha, (None if side == "in" else gain), norm_mode, side=side,
                 input_gain=(gain if side == "in" else None))
+            written = W_new.to(W.dtype)
+            if undo is not None:
+                # The edit's own basis, on the side it acts on: `D⁻¹ Rᵀ` over the output side, `R` (or `R diag(1/g)`
+                # under a gain) over the input side (issue #1046).
+                rows2d = r_read.reshape(-1, r_read.shape[-1])
+                if side == "in":
+                    basis = {"right": rows2d / safe_gain(gain_read) if gain_read is not None else rows2d}
+                else:
+                    basis = {"left": (rows2d / safe_gain(gain_read) if gain_read is not None else rows2d).T}
+                written = undo.record(W, written, **basis)
             with torch.no_grad():
-                W.copy_(W_new.to(W.dtype))
+                W.copy_(written)
             # The projection is measured on the base the edit actually used, at the precision the edit computes
             # in and on the weight's device: `r_j^T D W_base` is the same vector as `(D r_j)^T W_base`, so the
             # gain can sit on the row instead of copying the whole weight. The gain and the rescale stay
@@ -1906,6 +1929,8 @@ def apply_edit(
                 # layer's own row, not every row of a stack that is not orthonormal (issue #713).
                 bias_rows = r if rows_by_layer is None else read_rows
                 taken_b = bias_energy_by_row(b, read_rows, alpha, b_gain)
+                if undo is not None:
+                    undo.hold(b)
                 with torch.no_grad():
                     b.copy_(project_out_vector(b.detach(), bias_rows.to(device=b.device), alpha, b_gain).to(b.dtype))
                 stats[kind][name]["bias_projected"] = True
