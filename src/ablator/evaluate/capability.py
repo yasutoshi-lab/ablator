@@ -3428,6 +3428,12 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         if is_judged and entry.get("not_decided_because"):
             entry["decidable"] = None
             entry["decided_on"] = "not decided: " + entry.pop("not_decided_because")
+        elif is_judged and not decided_interval:
+            # No interval was read, so nothing was decided on one: the record says so and why, rather than naming an
+            # interval it did not read (issue #981). The paired-arms script reads a degenerate pair set the same way.
+            entry["decidable"] = None
+            entry["decided_on"] = ("not decided: no corrected interval was read"
+                                   + (f" ({entry['ci_read_as']})" if entry.get("ci_read_as") else ""))
         elif is_judged:
             # The decision is read on the interval corrected for the rows decided on, not on the 95% one printed
             # beside it (issue #692, as stats.py reads a run that makes m tests).

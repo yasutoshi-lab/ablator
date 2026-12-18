@@ -648,7 +648,19 @@ def main() -> None:
                                        dict(conditions, names=cell.get("_names"),
                                             **({"dataset_format": fmt} if fmt else {})))
             cell["noise_repeat"] = noise
-            if "mcnemar_exact_p" in cell:
+            if "mcnemar_exact_p" in cell and cell.get("ci_read_as"):
+                # Pairs that all differ by one value read no interval, and the capability comparison decides nothing
+                # on them, so neither does this one: the p is kept as read, and the record says why nothing was
+                # decided (issue #981).
+                cell["bonferroni_threshold"] = threshold
+                cell["decidable_after_correction"] = None
+                decision = difference_decision(cell["delta_pp"], None, noise)
+                cell["difference_after_correction"] = decision["difference"]
+                cell["noise_floor_pp"] = decision["noise_floor_pp"]
+                cell["floor_decided_by"] = (f"not decided: {cell['ci_read_as']}, and the capability comparison "
+                                            "decides nothing on such pairs, so the exact p is not read as a "
+                                            "decision either (issue #981)")
+            elif "mcnemar_exact_p" in cell:
                 cell["bonferroni_threshold"] = threshold
                 cell["decidable_after_correction"] = cell["mcnemar_exact_p"] < threshold
                 decision = difference_decision(cell["delta_pp"], cell["decidable_after_correction"], noise)
