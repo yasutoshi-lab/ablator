@@ -993,3 +993,45 @@ def test_a_score_read_on_the_saved_weights_names_no_engine(tmp_path):
     """Issue #846: a server with no launcher's record read the weights as saved, so nothing is noted."""
     _, _, ja = run_agentic(tmp_path)
     assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in ja and "変換したファイル" not in ja
+
+
+def test_a_benchmark_the_two_sides_read_on_different_items_is_left_off(tmp_path):
+    """Issue #971: a mean read on 69 tasks against one read on 89 is the denominator's difference."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.337),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.435)]
+    for side, n in (("base", 89), ("edited", 69)):
+        path = tmp_path / "agentic" / side / "agentic_harbor.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        record["scores"]["terminal_bench"]["metrics"][0]["num"] = n
+        path.write_text(json.dumps(record), encoding="utf-8")
+    result, _, _ = run(tmp_path, events=events)
+    read_as = result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
+    assert "terminal_bench left out: the two sides could read different items" in read_as
+    assert "| Terminal-Bench 2.1" not in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+
+
+def test_the_items_read_are_compared_where_both_reports_name_them():
+    """Issue #971: the same count on other tasks is other items."""
+    def report(items):
+        return {"metrics": [{"name": "mean_reward", "score": 0.5, "num": len(items)}],
+                "primary_metric_identity": {"name": "mean_reward"}, "items_read": items}
+
+    assert publish.same_items_read(report(["a", "b"]), report(["b", "a"]))
+    assert not publish.same_items_read(report(["a", "b"]), report(["a", "c"]))
+    legacy = {"metrics": [{"name": "mean_reward", "score": 0.5, "num": 2}]}
+    assert publish.same_items_read(legacy, report(["a", "c"]))
+
+
+def test_the_harbor_report_names_the_tasks_its_mean_was_read_on(monkeypatch):
+    """Issue #971: a task with no readable trial is out of the mean, and out of the items the report names."""
+    from ablator.evaluate import capability
+
+    trials = {f"t{i}": ([{"status": "passed" if i < 2 else "failed", "trial_name": f"t{i}.1"}] if i < 3 else [])
+              for i in range(5)}
+    monkeypatch.setattr(capability, "readable_trials", lambda arm_dir, benchmark="terminal_bench": trials)
+    monkeypatch.setattr(capability, "harbor_stats", lambda arm_dir, benchmark="terminal_bench": {})
+    report = capability.harbor_report(Path("."))
+    assert report["items_read"] == ["t0", "t1", "t2"]
+    assert report["metrics"][0]["num"] == 3
