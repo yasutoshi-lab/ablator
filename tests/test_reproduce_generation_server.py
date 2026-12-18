@@ -18,6 +18,7 @@ RECORDED = {"generation_server": "http://u:p@h:8000/?key=s",
             "generation_server_model": "served-id",
             "generation_server_release": "touch /tmp/pwned",
             "generation_server_release_timeout": 300,
+            "generation_server_trust_model": True,
             "judge_language": "ja"}
 
 

@@ -174,6 +174,85 @@ def read_choice(choice: dict, tokenizer) -> Completion:
     return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"))
 
 
+def served_weights_match(server: dict, model: str, revision: str | None = None) -> tuple[bool, str]:
+    """Whether the server names the weights the run's `--model` names, and what it was read on (issue #967).
+
+    What the server reports for the weights it loaded is read first: the `root` vLLM puts beside the listed id (the
+    path or Hub id `vllm serve` was given) and the `model_path` llama.cpp reports on `/props`. When it reports one, the
+    decision is read on it alone, so a listed id that matches as an alias does not stand against a path naming other
+    weights (PR review round 1). Only without such a path is the id the server lists read; an id the call named and
+    the server did not list confirms nothing.
+
+    A path matches when it is the run's `--model` directory, or the Hub cache's snapshot of the run's id at the commit
+    the run reads (`revision`). A Hub id with no snapshot path names no commit, so it matches only a run that reads no
+    pinned commit. A GGUF file is never the run's weights: it is another format, and most often quantized.
+    """
+    from pathlib import Path
+
+    listed = server.get("listed_model") or {}
+    reported = server.get("reported") if isinstance(server.get("reported"), dict) else {}
+    paths = [str(block.get("model_path")) for block in reported.values()
+             if isinstance(block, dict) and block.get("model_path")]
+    gguf = next((p for p in paths if p.lower().endswith(".gguf")), None)
+    if gguf:
+        return False, (f"the server reports a GGUF file ({gguf}), which is not the run's {model!r}: another format, "
+                       "and most often quantized")
+    weights = [str(n) for n in (listed.get("root"), *paths) if n]
+    names = weights or ([str(listed["id"])] if listed.get("id") else [])
+    named_by = "the weights path the server reports" if weights else "the id the server lists"
+    if not names:
+        return False, f"the server names nothing for what it loaded, so it does not name the run's {model!r}"
+    model_path = Path(model).expanduser()
+    cache_name = "models--" + model.strip("/").replace("/", "--")
+
+    # A path is read on this machine's filesystem, so it names the server's weights only when the server runs here:
+    # on another host or in a container the same path can hold other weights (PR review round 3). A Hub snapshot names
+    # its commit in the path, so it is read wherever the server runs.
+    endpoint = server.get("endpoint")
+    local_server = bool(endpoint) and server_host(str(endpoint)) == "this host"
+
+    def one(name: str) -> tuple[bool, str]:
+        candidate = Path(name).expanduser()
+        # A relative path is the server's working directory's, which this call does not know (PR review round 5).
+        if model_path.exists() and candidate.is_absolute() and candidate.exists() \
+                and candidate.resolve() == model_path.resolve():
+            if local_server:
+                # A container that publishes its port here and holds its own filesystem is not told apart from a
+                # process on this host; the record says the path was read on this host's filesystem (PR review
+                # round 4).
+                return True, (f"{name!r} is the directory the run's --model names, read on this host's filesystem "
+                              "(a container with its own filesystem behind a local port is not told apart)")
+            return False, (f"{name!r} is the run's --model as a path, but the server does not run on this host, so "
+                           "the path may hold other weights there")
+        parts = candidate.parts
+        if cache_name in parts:
+            # The snapshot directory itself, not a directory under it, which can hold another model (PR review
+            # round 3), and directly under the model's cache directory (round 4).
+            commit = (parts[-1] if len(parts) >= 3 and parts[-2] == "snapshots" and parts[-3] == cache_name
+                      else None)
+            if commit and revision and commit == revision:
+                return True, f"{name!r} is the Hub cache's snapshot of the run's --model at the commit it reads"
+            if commit and revision:
+                return False, f"{name!r} is the snapshot {commit}, not the commit the run reads ({revision})"
+            return False, (f"{name!r} is a snapshot of the run's --model, but the commit "
+                           f"{'it holds' if not commit else 'the run reads'} is not named, so the two cannot be "
+                           "compared (PR review round 2)")
+        if name.rstrip("/") == model.rstrip("/") and model_path.exists() and local_server and candidate.is_absolute():
+            return True, f"{name!r} is the run's --model"
+        if name.rstrip("/") == model.rstrip("/"):
+            return False, (f"{name!r} is the run's Hub id, but names no commit, so whether it serves the commit the "
+                           f"run reads ({revision or 'not resolved'}) cannot be established")
+        return False, f"{name!r} does not name the run's {model!r}"
+
+    # Every name the server reports has to agree: a root that matches does not stand against a model_path naming
+    # other weights (PR review round 2).
+    readings = [one(name) for name in names]
+    failed = next((why for ok, why in readings if not ok), None)
+    if failed:
+        return False, f"{named_by}: {failed}"
+    return True, f"{named_by}: " + "; ".join(why for _, why in readings)
+
+
 @dataclass
 class ServedGeneration:
     """The generation server one run reads its base-model generations on, and what it read there.
