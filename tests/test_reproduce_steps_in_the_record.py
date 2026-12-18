@@ -77,3 +77,16 @@ def test_a_step_that_raised_is_recorded_as_stopped_before_the_error_goes_on(tmp_
     assert event["details"]["stopped_at"] == "eval"
     eval_step = [s for s in event["details"]["steps"] if s["step"] == "eval"][0]
     assert "RuntimeError" in eval_step["reason"] and "export" not in dict(calls)
+
+
+def test_a_save_after_the_recorded_eval_does_not_count():
+    """PR review round 1: the eval ran on rebuilt weights, and a later call saved them."""
+    manifest = {"events": [{"event": "edit", "status": "ok"},
+                           {"event": "eval", "status": "ok", "details": {"weights_source": "reconstruction"}},
+                           {"event": "save", "status": "ok"}]}
+    assert reproduce_mod.saved_after_the_edit(manifest) is False
+    manifest["events"].insert(1, {"event": "save", "status": "ok"})
+    manifest["events"][2]["details"]["weights_source"] = "artifact"
+    assert reproduce_mod.saved_after_the_edit(manifest) is True
+    manifest["events"][2]["details"]["weights_source"] = "reconstruction"
+    assert reproduce_mod.saved_after_the_edit(manifest) is False
