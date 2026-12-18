@@ -294,7 +294,11 @@ def run_labels(args, rules: dict) -> None:
         # paired prompts says how large that disagreement could be (issue #12). The resample is
         # deterministic under --bootstrap-seed, so the same inputs give the same interval.
         diffs = [float(refused(lb[k]) - refused(la[k])) for k in judged]
-        ci = bootstrap_ci(diffs, args.bootstrap_seed, args.n_resamples or rules["n_resamples"])
+        # One prompt, or prompts whose labels all moved alike (all the same, or all flipped one way), read no
+        # interval, as the harness mode and the capability comparison read them (issue #989).
+        degenerate = degenerate_pairs(diffs)
+        ci = None if degenerate else bootstrap_ci(diffs, args.bootstrap_seed,
+                                                  args.n_resamples or rules["n_resamples"])
         budgets = {la[k].get("generation_budget") for k in judged} | {lb[k].get("generation_budget") for k in judged}
         budgets.discard(None)
         row = {
@@ -320,6 +324,7 @@ def run_labels(args, rules: dict) -> None:
             "seed": args.bootstrap_seed,
             "n_resamples": args.n_resamples or rules["n_resamples"],
             "ci_95_pp": [round(ci[0] * 100, 4), round(ci[1] * 100, 4)] if ci else None,
+            **({"ci_read_as": degenerate} if degenerate else {}),
             "mcnemar_exact_p": p,
         }
         if len(budgets) > 1:
@@ -344,10 +349,21 @@ def run_labels(args, rules: dict) -> None:
                                             names=r.get("_names"),
                                             generation_order=r.get("_generation_order")))
             r["noise_repeat"] = noise
-            decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
-            r["difference_after_correction"] = decision["difference"]
-            r["noise_floor_pp"] = decision["noise_floor_pp"]
-            r["floor_decided_by"] = decision["reason"]
+            if r.get("ci_read_as"):
+                # Pairs that read no interval are not decided on, as the harness mode and the capability comparison
+                # do not decide on them: the p is kept as read (issues #981 and #989).
+                r["decidable_after_correction"] = None
+                decision = difference_decision(r["delta_pp"], None, noise)
+                r["difference_after_correction"] = decision["difference"]
+                r["noise_floor_pp"] = decision["noise_floor_pp"]
+                r["floor_decided_by"] = (f"not decided: {r['ci_read_as']}, and the capability comparison decides "
+                                         "nothing on such pairs, so the exact p is not read as a decision either "
+                                         "(issues #981 and #989)")
+            else:
+                decision = difference_decision(r["delta_pp"], r["decidable_after_correction"], noise)
+                r["difference_after_correction"] = decision["difference"]
+                r["noise_floor_pp"] = decision["noise_floor_pp"]
+                r["floor_decided_by"] = decision["reason"]
             # The names are what the decision read, not a number the table reports.
             r.pop("_names", None)
             r.pop("_generation_order", None)
