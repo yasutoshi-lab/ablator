@@ -1290,6 +1290,13 @@ def run_agentic(
                 raise RuntimeError(f"the harbor that ran the job in {job} is not known for every call that ran it "
                                    f"({before['harness_version_not_recorded_for']}), so resuming it could put the "
                                    "trials of two versions in one result; start a new job instead (issue #987)")
+            # A version that was not read is not one two calls can be shown to share (review round 1).
+            unread = [named.get("version") for named in [*before["harness_versions"], harbor_version]
+                      if named.get("version") in (None, "unknown", "not-installed")]
+            if unread:
+                raise RuntimeError(f"the version of the harbor that ran the job in {job}, or of the one this call "
+                                   f"launches, was not read ({harbor_version.get('read_from')}), so the calls are not "
+                                   "shown to run under one harbor; start a new job instead (issue #987)")
             other_version = [named for named in before["harness_versions"]
                              if named.get("version") != harbor_version.get("version")]
             if other_version:

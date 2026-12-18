@@ -87,6 +87,13 @@ class Harbor:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
 
+@pytest.fixture(autouse=True)
+def _harbor_version(monkeypatch):
+    """The harbor the test names, so a resume reads a version the runner's PATH does not decide (issue #987)."""
+    monkeypatch.setattr(capability, "command_version", lambda command: {
+        "version": "0.28.0", "command": f"/usr/bin/{command}", "read_from": "the test"})
+
+
 def _call(tmp_path, monkeypatch, harbor, name="run", extra=()):
     root = tmp_path / "configs"
     if not root.exists():
@@ -634,4 +641,15 @@ def test_a_job_whose_earlier_harbor_is_not_known_is_not_resumed(tmp_path, monkey
     harbor = Harbor()
     code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
     assert code == 1 and "harbor that ran the job" in event["details"]["error"]
+    assert harbor.calls == []
+
+
+def test_a_resume_whose_harbor_version_was_not_read_is_refused(tmp_path, monkeypatch):
+    """Issue #987 (review round 1): two versions that were not read are not shown to be one."""
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    monkeypatch.setattr(capability, "command_version", lambda command: {
+        "version": "unknown", "command": f"/usr/bin/{command}", "read_from": "`harbor --version` named no version"})
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 1 and "was not read" in event["details"]["error"]
     assert harbor.calls == []
