@@ -948,7 +948,7 @@ def test_an_evalscope_share_against_all_of_it_is_not_shown(tmp_path):
     base["details"].update(sample_fraction="0.1", sample=share)
     evidence = publish.agentic_evidence(tmp_path, {"events": events}, "org/base", "f" * 40)
     assert evidence["rows"] == [("aa_lcr", 0.4, 0.7, {"fraction": 0.1, "seed": 0, "drawn": None,
-                                                      "population": None}, None)]
+                                                      "population": None}, None, None)]
     ja = hub_card.render_parts("ja", title="t", metadata="", manifest={}, arm=None, refusal=None, capability=None,
                                weights={}, records=[], license={}, base_card=None, agentic=evidence["rows"])[0]
     assert "| AA-LCR（一部） | 40.0% | 70.0% | +30.0 |" in ja
@@ -1176,3 +1176,52 @@ def test_the_harness_args_that_narrow_the_items_are_read_in_every_spelling():
     assert publish.narrowed_by_harness_args("harbor", {}) == []
     # PR review round 1: a seed or a repeat count alone reads every item.
     assert publish.narrowed_by_harness_args("evalscope", {"harness_args": ["--seed", "1", "--repeats", "3"]}) == []
+
+
+def _scale_limits(tmp_path, side, multiplier, reason):
+    path = tmp_path / "agentic" / side / "agentic_harbor.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    record["settings"]["timeouts"] = {"agent": multiplier, "verifier": 1.0, "agent_setup": 1.0,
+                                      "environment_build": 1.0}
+    record["timeout_reason"] = reason
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_a_row_read_under_extended_limits_is_named_on_the_card(tmp_path):
+    """Issue #988: both sides ran under the same scaled limits, so the row is shown, marked, and the multipliers and
+    the reason are named in a note; a row under the benchmark's own limits carries neither."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35)]
+    for side in ("base", "edited"):
+        _scale_limits(tmp_path, side, 3.0, "the host is slow")
+    result, _, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
+    ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "| Terminal-Bench 2.1（制限時間を変更） | 40.0% | 35.0% | -5.0 |" in ja
+    assert "agent ×3" in ja and "理由: the host is slow" in ja
+    assert "| Terminal-Bench 2.1 (changed time limits) | 40.0% | 35.0% | -5.0 |" in en
+    assert "agent ×3; reason: the host is slow" in en
+
+
+def test_a_row_under_the_benchmarks_own_limits_carries_no_limits_note(tmp_path):
+    _, _, ja = run_agentic(tmp_path)
+    assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in ja and "制限時間" not in ja
+    assert publish.scaled_limits({"settings": {"timeouts": {"agent": 1.0, "verifier": 1.0}}}) is None
+    assert publish.scaled_limits({"settings": {"timeouts": {"agent": 3.0, "verifier": 1.0}},
+                                  "timeout_reason": "slow"}) == {"multipliers": {"agent": 3.0}, "reason": "slow"}
+
+
+def test_a_row_read_under_shorter_limits_is_not_named_as_extended(tmp_path):
+    """Issue #988 (review round 1): a multiplier under 1 is a changed limit, not an extended one."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35)]
+    for side in ("base", "edited"):
+        _scale_limits(tmp_path, side, 0.5, "a quick look")
+    run(tmp_path, events=events)
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "agent ×0.5" in en and "extended" not in en

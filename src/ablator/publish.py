@@ -1048,9 +1048,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The engine and the type the servers read, checked above to be one on both sides, go with the row: the
             # card's column names the published weights, and a score read on a converted file is not theirs (#846).
             served = served_as(e_details)
+            # Limits scaled past the benchmark's own go with the row, with the reason the call named: the two sides
+            # were checked above to run under the same ones, and a score read under longer limits is not one under
+            # the benchmark's (issue #988).
+            scaled = scaled_limits(records["edited"])
             for task in order:
                 rows.append((task, report_score(before[task]), report_score(after[task]),
-                             sample_of(sample, task), served))
+                             sample_of(sample, task), served, scaled))
             read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
             if apart:
                 read_as[runner] += ("; " if order else " and format; ") + (
@@ -1153,6 +1157,18 @@ def served_as(details: dict) -> dict | None:
         return None
     source = engine.get("source") if isinstance(engine.get("source"), dict) else {}
     return {"engine": engine.get("engine"), "outtype": source.get("outtype")}
+
+
+def scaled_limits(record: dict) -> dict | None:
+    """The time limits a Harbor record ran under past the benchmark's own, each phase's multiplier that is not 1, and
+    the reason the call named; None when every phase ran under its own limit (issue #988)."""
+    from .evaluate.capability import timeouts_scaled
+
+    limits = (record.get("settings") or {}).get("timeouts")
+    if not timeouts_scaled(limits):
+        return None
+    return {"multipliers": {phase: value for phase, value in limits.items() if value != 1.0},
+            "reason": record.get("timeout_reason")}
 
 
 def sample_of(sample: dict | None, task: str) -> dict | None:
