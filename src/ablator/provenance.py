@@ -691,6 +691,32 @@ def _file_mapped_ranges(maps: Path = Path("/proc/self/maps")) -> list[tuple[int,
     return sorted(ranges)
 
 
+def _resident_bytes(address: int, nbytes: int, pagemap: Path = Path("/proc/self/pagemap")) -> int | None:
+    """How many bytes of the range are in RAM now, read page by page from the process's pagemap (bit 63, present);
+    None where it cannot be read (issue #980, review round 3). A page swapped out is not counted."""
+    import mmap
+    import struct
+
+    if nbytes <= 0:
+        return 0
+    page = mmap.PAGESIZE
+    first, last = address // page, (address + nbytes - 1) // page
+    present = 0
+    chunk = 1 << 16
+    try:
+        with open(pagemap, "rb") as f:
+            for at in range(first, last + 1, chunk):
+                count = min(chunk, last + 1 - at)
+                f.seek(at * 8)
+                data = f.read(count * 8)
+                if len(data) != count * 8:
+                    return None
+                present += sum(1 for (entry,) in struct.iter_unpack("<Q", data) if entry >> 63)
+    except OSError:
+        return None
+    return min(int(nbytes), present * page)
+
+
 def _in_ranges(address: int, ranges: list[tuple[int, int]]) -> bool:
     import bisect
 
@@ -803,11 +829,17 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     # A storage mapped from a file is page cache the host already reads as available, so dropping it frees no room
     # the pin can use: it counts as held (review round 2).
     mapped = _file_mapped_ranges()
-    freed = [_held_only_by(entries)
-             and not _in_ranges(dict.__getitem__(*entries[0]).untyped_storage().data_ptr(), mapped)
-             for entries in groups.values()]
-    growth = (sum((a - n) if f else a for a, n, f in zip(allocated, sizes, freed))
-              + max((a for a, f in zip(allocated, freed) if f), default=0))
+    freed = []
+    for entries in groups.values():
+        storage = dict.__getitem__(*entries[0]).untyped_storage()
+        if not _held_only_by(entries) or _in_ranges(storage.data_ptr(), mapped):
+            freed.append(0)
+            continue
+        # Only the pages resident in RAM are given back when the storage is dropped: a page swapped out frees
+        # nothing in memory, and the pin reads it back in (review round 3). Unread residency frees nothing.
+        freed.append(_resident_bytes(storage.data_ptr(), storage.nbytes()) or 0)
+    storage = None
+    growth = sum(allocated) - sum(freed) + max(freed, default=0)
     room = (headroom or host_memory_headroom)()
     record["allocation"] = {
         "bytes_to_pin": sum(sizes),
@@ -818,12 +850,13 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                              "allocator settings that can leave a size unrounded"),
         "allocator_settings_named": rounding,
         "host_memory_growth_estimate": growth,
-        "growth_read_as": ("the rounding of every storage the offload maps alone hold, the whole allocation of one "
-                           "something else still holds, and the largest allocation once while its pageable copy is "
-                           "still held"),
+        "growth_read_as": ("every allocation, less the resident pages of each storage the offload maps alone hold "
+                           "(freed once its entries read the pinned copy), and the largest of those once while its "
+                           "pageable copy is still held"),
+        "bytes_freed_estimate": sum(freed),
         "storages_held_elsewhere": sum(1 for f in freed if not f),
-        "held_read_as": ("held by something besides the offload maps, or mapped from a file, whose pages the host "
-                         "already counts as available"),
+        "held_read_as": ("held by something besides the offload maps, mapped from a file, whose pages the host "
+                         "already counts as available, or with no page resident in RAM to give back"),
         "host_headroom": room,
     }
     if groups and room.get("headroom_bytes") is not None and growth > int(room["headroom_bytes"]):

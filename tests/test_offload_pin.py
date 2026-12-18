@@ -357,3 +357,20 @@ def test_a_storage_mapped_from_a_file_is_not_read_as_freed(tmp_path):
     assert _held_only_by([(held, "w")])
     anonymous = {"w": torch.zeros(1 << 16, dtype=torch.uint8)}
     assert not _in_ranges(anonymous["w"].untyped_storage().data_ptr(), ranges)
+
+
+def test_only_the_resident_pages_are_read_as_freed(tmp_path):
+    """Issue #980 (review round 3): a page swapped out frees nothing in RAM, so only present pages are counted."""
+    import mmap
+    import struct
+
+    from ablator.provenance import _resident_bytes
+
+    page = mmap.PAGESIZE
+    base = 1000 * page
+    present, swapped = 1 << 63, 1 << 62
+    (tmp_path / "pagemap").write_bytes(bytes(8 * 1000) + struct.pack("<4Q", present, swapped, present, 0))
+    assert _resident_bytes(base, 4 * page, tmp_path / "pagemap") == 2 * page
+    assert _resident_bytes(base, 4 * page, tmp_path / "missing") is None
+    touched = torch.ones(1 << 20, dtype=torch.uint8)
+    assert _resident_bytes(touched.data_ptr(), touched.numel()) in (None, touched.numel())
