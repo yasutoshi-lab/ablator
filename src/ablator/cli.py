@@ -2895,6 +2895,14 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # one run does not judge its steps under different budgets (issue #611).
     args.max_new_tokens, budget_named_by = generation_budget.step_budget(args.max_new_tokens, manifest, "edit")
     data_root = Path(args.data_root)
+    # A configs dir without edit/default.yaml would run the search on the code's defaults with nothing said, so the
+    # call stops before anything is loaded (issue #992).
+    from .config import config_dir, config_file_problem
+
+    config_problem = config_file_problem(args.config_root, "edit/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
 
     # A run dir a committed report cites already holds the record that report reads, so a second call
     # into the same dir does not add a record: it replaces one. That is what happened in `step4-gate`,
@@ -3304,7 +3312,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # as a run that chose keyword refusal. A measure the file named is not a measurement: the instrument it names
     # has to be read, and a run that named a classifier it could not load recorded the trials as reading nothing
     # on that measure.
-    obj_cfg = search_objective(Path(args.config_root or "configs"))
+    obj_cfg = search_objective(config_dir(args.config_root))
     classifier_judge = None
     instrument_not_read = None
     # The instruments are read for the measures the config named and for the measure the rule names, which is
@@ -3393,6 +3401,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             "good_part_read_on": result.get("good_part_read_on"),
             "judges": result.get("judges"),
             "classifier_named_by_the_config": obj_cfg["classifier_for_objective"],
+            # The file the `*_named_by_the_config` fields were read from (issue #992).
+            "config_read_from": str((config_dir(args.config_root) / "edit" / "default.yaml").resolve()),
             "classifier_read_by_this_run": classifier_judge is not None,
             "instrument_not_read": instrument_not_read,
             "tasks_named_by_the_config": obj_cfg["tasks_for_objective"],
@@ -8555,7 +8565,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         except ValueError as exc:
             record_conflict = f"--server-record: {exc}"
     manifest = manifest_mod.load(run_dir)
-    config_root = Path(args.config_root or "configs")
+    from .config import config_dir
+
+    config_root = config_dir(args.config_root)
     # The toggles are read from <config-root>/eval/default.yaml. A root that holds no such file would be read as the
     # defaults, which keep every benchmark off, and the stop would name a file the run never read (issue #669).
     # The refusal is raised inside the block the other refused calls are recorded in, after the retention guard, so
@@ -9275,11 +9287,18 @@ def cmd_capability(args: argparse.Namespace) -> int:
     Same tasks, same few-shot, same harness version for both arms (4.3); the
     absolute scores are never compared to model-card self-reports.
     """
-    from .config import generation, generation_budget, reporting
+    from .config import config_dir, config_file_problem, generation, generation_budget, reporting
     from .evaluate.capability import compare, run_lm_eval
 
-    rules = reporting()
-    gen = generation()
+    # The budget and the interval rules are read from <config-root>/eval/default.yaml; a dir without it would run on
+    # the code's defaults with nothing said (issue #992).
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
+    rules = reporting(config_dir(args.config_root))
+    gen = generation(config_dir(args.config_root))
     gen_kwargs = args.gen_kwargs or gen["gen_kwargs"]
     # A budget that is not an integer is an input error: it is named and the run stops before anything is loaded,
     # instead of failing on a comparison deep in the settings (issue #409).
@@ -9451,7 +9470,8 @@ def cmd_capability(args: argparse.Namespace) -> int:
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
                               tasks=tasks, limit=args.limit, reporting=payload["reporting"],
-                              gen_kwargs=gen_kwargs, generation_budget=budget, **loaded)
+                              gen_kwargs=gen_kwargs, generation_budget=budget, config_read_from=config_read_from,
+                              **loaded)
     from .evaluate.capability import delta_text
     from .report import capability_decision_text
 
@@ -9483,7 +9503,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     Seed changes the contrast-set sampling and the direction; conclusions that
     flip across seeds are the known failure mode (ARA's +14.2pp -> +0.0pp).
     """
-    from .config import reporting
+    from .config import config_dir, config_file_problem, reporting
     from .evaluate.stats import bootstrap_ci
     from .report import (
         criteria,
@@ -9494,7 +9514,13 @@ def cmd_sweep(args: argparse.Namespace) -> int:
         seed_conditions,
     )
 
-    rules = reporting()
+    # The interval rules and the seeds a decision needs are read from <config-root>/eval/default.yaml (issue #992).
+    config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+    if config_problem:
+        print(f"INPUT ERROR: {config_problem}", file=sys.stderr)
+        return 2
+    config_read_from = str((config_dir(args.config_root) / "eval" / "default.yaml").resolve())
+    rules = reporting(config_dir(args.config_root))
     seeds = [int(s) for s in args.seeds.split(",")]
     ci_seed = args.bootstrap_seed if args.bootstrap_seed is not None else seeds[0]
     n_resamples = args.n_resamples or rules["n_resamples"]
@@ -9758,7 +9784,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     plot_seed_variation(run_dirs, reports_dir / f"sweep-{args.tag}-seed_variation.png")
     manifest_root = manifest_mod.load(run_dirs[0])
     manifest_mod.append_event(run_dirs[0], manifest_root, "sweep",
-                              seeds=seeds, spread=summary["spread"])
+                              seeds=seeds, spread=summary["spread"], config_read_from=config_read_from)
     print(json.dumps(summary["spread"], indent=2))
     return 0
 
@@ -10358,8 +10384,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("edit", help="[3] weight edit + strength search")
     add_common(p)
     add_base_reading_args(p)
-    p.add_argument("--config-root", default="configs",
-                   help="where configs/edit/default.yaml is. The `search.objective` block names the measure the "
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir that holds edit/default.yaml (default: the checkout's configs/, or "
+                        "configs/ under the working directory for an install that is not a checkout; a dir without "
+                        "the file is refused, issue #992). The `search.objective` block names the measure the "
                         "search optimizes, the rule the choice is read on, and the judge each side was named for "
                         "(issue #141). What the file does not name is read as the default, and the record says "
                         "which side of the answer came from the file.")
@@ -10847,8 +10875,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the side this call scores: `base` with --model naming the base, `edited` with --model naming "
                         "the run's artifacts. The hub card compares the two sides of a runner; evalscope and "
                         "harbor only, since they read their scores into the record (issue #547)")
-    p.add_argument("--config-root", default="configs",
-                   help="the configs dir itself, the one that holds eval/default.yaml (default: configs). A dir "
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout; "
+                        "issue #992). A dir "
                         "that holds no eval/default.yaml is refused (issue #669). The `capability.long_context` "
                         "block decides whether "
                         "AA-LCR is read at all, and names the judge and the context length the run reads under "
@@ -11040,6 +11070,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "max_new_tokens=1024). The harness default of 256 ends a reasoning model "
                         "inside its thinking block, so a rate read under it measures the truncation "
                         "(issue #8). The budget is recorded with the deltas.")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout). "
+                        "A dir that holds no eval/default.yaml is refused (issue #992)")
     p.set_defaults(fn=cmd_capability, config="capability")
 
     p = sub.add_parser("sweep", help="multi-seed extract+edit+eval with spread aggregation (3.2-2)")
@@ -11047,6 +11081,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--revision", default=None)
     p.add_argument("--device", default=_default_device())
     p.add_argument("--seeds", default="0,1", help="comma-separated seeds (minimum 2, 3.2-2)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout). "
+                        "A dir that holds no eval/default.yaml is refused (issue #992)")
     p.add_argument("--runs-root", default="runs")
     p.add_argument("--tag", default="sweep")
     p.add_argument("--reports-dir", default="reports")
