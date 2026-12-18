@@ -539,9 +539,12 @@ class ServedGeneration:
         free_memory = free_memory or card_memory_free
         free_before = free_memory()
         start = clock()
-        self.release_attempt = {"command": command, "ran": True, "exit_code": None}
+        # `ran` is None while the launch has not returned: a launch that raises may not have started the command
+        # (a shell that could not be started) or may have (an interrupt while it ran), so it is not read as either
+        # (PR review round 1).
+        self.release_attempt = {"command": command, "launch_tried": True, "ran": None, "exit_code": None}
         code = run(command)
-        self.release_attempt["exit_code"] = code
+        self.release_attempt.update(ran=True, exit_code=code)
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")

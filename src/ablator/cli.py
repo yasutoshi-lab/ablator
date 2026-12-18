@@ -1845,7 +1845,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             attempt = getattr(served, "release_attempt", None)
             manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="error",
                                       server=served.root, attempt=attempt,
-                                      command_ran=bool(attempt and attempt.get("ran")),
+                                      command_ran=(attempt or {}).get("ran") if attempt else False,
                                       error=f"{type(exc).__name__}: {str(exc)[:500]}")
             raise
         manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="ok", server=served.root,

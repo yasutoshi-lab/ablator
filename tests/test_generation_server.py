@@ -1027,3 +1027,17 @@ def test_a_release_is_recorded_even_when_the_extract_fails_after_it(tiny_model_a
         assert events[0]["status"] == "error" and events[0]["details"]["attempt"]["exit_code"] == 3
         assert "exited with 3" in events[0]["details"]["error"]
     assert not [e for e in manifest["events"] if e["event"] == "extract" and e.get("status") == "ok"]
+
+
+def test_a_launch_that_raises_is_not_read_as_a_command_that_ran():
+    """Issue #1000, PR review round 1: a shell that could not be started may not have run the command."""
+    def cannot_start(cmd):
+        raise OSError(11, "Resource temporarily unavailable")
+
+    from ablator.served import ServedGeneration
+
+    served = ServedGeneration.__new__(ServedGeneration)
+    served.root = "http://127.0.0.1:1"
+    with pytest.raises(OSError):
+        served.release("stop-it", run=cannot_start, answers=lambda: True, free_memory=lambda: None)
+    assert served.release_attempt == {"command": "stop-it", "launch_tried": True, "ran": None, "exit_code": None}
