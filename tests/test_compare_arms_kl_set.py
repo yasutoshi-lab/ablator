@@ -19,7 +19,8 @@ def test_the_kl_set_leaves_out_every_arms_contrast(tmp_path):
     prompts, record = ca.kl_prompt_set(pool, arms, 0)
     assert prompts == pool[5:] and record["kl_contrast_left_out"] == 5
     assert record["kl_contrast_read_as"][arms[0]].startswith("3 left out")
-    assert record["kl_contrast_read_as"][arms[1]].startswith("2 left out")
+    # Each arm counts its own contrast on the whole pool; the overlap is counted once in the total.
+    assert record["kl_contrast_read_as"][arms[1]].startswith("3 left out")
     assert "no run record" in record["kl_contrast_read_as"]["org/hub-model"]
 
     subset, _ = ca.kl_prompt_set(pool, arms, 4)
