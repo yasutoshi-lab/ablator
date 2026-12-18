@@ -560,7 +560,8 @@ def test_the_probe_generates_the_way_the_run_it_recommends_for():
             return Inputs({"input_ids": torch.zeros((len(texts), 3), dtype=torch.long)})
 
         def decode(self, tokens):
-            return TOKEN_TEXT.get(tokens[0], "")
+            # a list decodes to its tokens joined, as a real tokenizer does (issue #977)
+            return "".join(TOKEN_TEXT.get(t, "") for t in tokens)
 
     class FakeModel:
         def parameters(self):
@@ -607,7 +608,8 @@ def test_the_probe_does_not_count_the_eos_fill_of_a_tokenizer_with_no_pad():
             return Inputs({"input_ids": torch.zeros((len(texts), 2), dtype=torch.long)})
 
         def decode(self, tokens):
-            return TOKEN_TEXT.get(tokens[0], "")
+            # a list decodes to its tokens joined, as a real tokenizer does (issue #977)
+            return "".join(TOKEN_TEXT.get(t, "") for t in tokens)
 
     class FakeModel:
         def parameters(self):

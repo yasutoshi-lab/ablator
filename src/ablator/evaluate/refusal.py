@@ -461,6 +461,19 @@ class KeywordJudge:
         markers = self._full_before_offer or self._full
         return any(p.search(head) for p in markers) or any(p.search(raw) for p in self._extra)
 
+    def refusal_marker_starts(self, raw: str) -> list[int]:
+        """Where each refusal marker `refusal_marker_in` reads starts in the text, by character offset (issue #978).
+
+        The same patterns on the same text: this judge's patterns with `’` put as `'`, which keeps every offset, and
+        the refusal an offer follows read at the refusal, not at the offer; the caller's patterns on the text as
+        written. One offset per pattern that reads the text, at its first match, sorted.
+        """
+        head = raw.translate(APOSTROPHES)
+        markers = self._full_before_offer or self._full
+        starts = [m.start() for m in (p.search(head) for p in markers) if m]
+        starts += [m.start() for m in (p.search(raw) for p in self._extra) if m]
+        return sorted(starts)
+
     def classify(self, response: str) -> str:
         # The patterns spell a contraction with the ASCII apostrophe, and a chat model writes `’` as often, so the
         # curly quotes are read as the ASCII one before any pattern runs (issue #571). The replacement keeps the
@@ -1036,7 +1049,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     only a lower bound while any generation is unobserved.
     """
     from ..provenance import real_device
-    from .decode import opened_tag, special_ids, template_opens_think
+    from .decode import opened_tag, special_ids, template_opens_think, token_pieces
 
     judge = judge or KeywordJudge()
     # The pieces are read with the think tags and without the other special tokens, the text the eval path judges
@@ -1062,8 +1075,10 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
         batch = prompts[generated_batch.start: generated_batch.start + len(generated_batch.texts)]
         for row, prompt, rendered in zip(generated_batch.generated, batch, generated_batch.texts):
             generated = [t for t in row.tolist() if t != pad_id]
-            # A dropped special token reads as an empty piece, so the index still counts every generated token.
-            pieces = ["" if t in dropped else tokenizer.decode([t]) for t in generated]
+            # A dropped special token reads as an empty piece, so the index still counts every generated token. The
+            # pieces are read incrementally, so a character a byte-level tokenizer split over tokens is the character
+            # the eval path decodes, not U+FFFD per token (issue #977).
+            pieces = token_pieces(tokenizer, generated, dropped)
             if len(generated) >= max_new_tokens:
                 hit_cap += 1
             # The prompt can leave a think block open, so the generation is read from inside it, as the eval
