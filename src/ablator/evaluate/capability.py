@@ -1558,8 +1558,9 @@ def run_agentic(
             raise RuntimeError(problem)
         result["timeout_reason"] = timeout_reason
 
-    with open(out_dir / f"agentic_{runner}.json", "w", encoding="utf-8") as f:
-        json.dump(result, f, ensure_ascii=False, indent=2)
+    # Staged and renamed, so a write that stops part way leaves no cut record (issue #991).
+    from ..manifest import write_json
+    write_json(out_dir / f"agentic_{runner}.json", result, ensure_ascii=False, indent=2)
     return result
 
 

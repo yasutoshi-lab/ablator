@@ -1,0 +1,46 @@
+"""Result JSONs are written staged and renamed, and a file a write cut short is named and left out instead of
+stopping a resume or a report (issue #991). CPU only."""
+
+import json
+
+import pytest
+
+from ablator import manifest as manifest_mod
+from ablator import report
+
+
+def test_a_write_that_stops_part_way_leaves_the_earlier_file(tmp_path, monkeypatch):
+    target = tmp_path / "refusal.json"
+    manifest_mod.write_json(target, {"refusal_rate": 0.5}, indent=2)
+
+    class Unserialisable:
+        pass
+
+    with pytest.raises(TypeError):
+        manifest_mod.write_json(target, {"refusal_rate": Unserialisable()}, indent=2)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"refusal_rate": 0.5}
+
+    def disk_full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(manifest_mod.os, "fsync", disk_full)
+    with pytest.raises(OSError):
+        manifest_mod.write_json(target, {"refusal_rate": 0.9}, indent=2)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"refusal_rate": 0.5}
+    assert [p.name for p in tmp_path.iterdir()] == ["refusal.json"]
+
+
+def test_a_cut_file_is_named_and_left_out_of_the_results(tmp_path, capsys):
+    eval_dir = tmp_path / "eval"
+    eval_dir.mkdir()
+    (eval_dir / "refusal.json").write_text(json.dumps({"refusal_rate": 0.5}), encoding="utf-8")
+    (eval_dir / "divergence.json").write_text('{"kl": 0.0', encoding="utf-8")
+    unreadable: dict = {}
+    results = report.load_eval_results(tmp_path, unreadable)
+    assert results == {"refusal": {"refusal_rate": 0.5}}
+    assert "eval/divergence.json" in unreadable["divergence"] and "JSONDecodeError" in unreadable["divergence"]
+    assert report.load_eval_results(tmp_path) == {"refusal": {"refusal_rate": 0.5}}
+    assert "eval/divergence.json" in capsys.readouterr().err
+
+    evals, left_out = report.current_eval_results(tmp_path, {"events": []})
+    assert "divergence" not in evals and "divergence" in left_out

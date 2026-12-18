@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime
+import json
 import os
 import shutil
 import stat
@@ -332,6 +333,14 @@ def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dic
         _take_merged(manifest, merged)
         _remember(manifest)
     return True
+
+
+def write_json(target: Path, data: Any, **dump_kwargs: Any) -> None:
+    """Write a result JSON as the record is written: rendered whole first, then staged and renamed, so a write that
+    stops part way (a full disk, a killed process) leaves the earlier file or the new one, never a cut one (issue
+    #991). The keyword arguments go to `json.dumps`."""
+    text = json.dumps(data, **dump_kwargs)
+    _write_text(Path(target), text)
 
 
 def _write_text(target: Path, text: str) -> None:
