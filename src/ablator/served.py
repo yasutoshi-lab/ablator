@@ -292,6 +292,9 @@ class ServedGeneration:
     check: dict[str, Any] | None = None
     # How the server was released before the weights were loaded (`--generation-server-release`), or None.
     release_record: dict[str, Any] | None = None
+    # What the release command did, set as soon as it has run, so a run that fails after it can still name it (issue
+    # #1000).
+    release_attempt: dict[str, Any] | None = None
     # The release command the call named, held until it runs: a run that stops before it is recorded as stopped
     # before the release, not as one that loaded the weights with the server running (issue #979).
     release_named: str | None = None
@@ -536,7 +539,9 @@ class ServedGeneration:
         free_memory = free_memory or card_memory_free
         free_before = free_memory()
         start = clock()
+        self.release_attempt = {"command": command, "ran": True, "exit_code": None}
         code = run(command)
+        self.release_attempt["exit_code"] = code
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")

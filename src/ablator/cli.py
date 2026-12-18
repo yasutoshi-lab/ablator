@@ -1835,7 +1835,21 @@ def cmd_extract(args: argparse.Namespace) -> int:
     if deferred:
         # Every generation the server serves is done: the filter and the probe. The server is stopped, and the
         # weights are loaded on the card and in the memory it held (issue #957).
-        released = served.release(args.generation_server_release, args.generation_server_release_timeout)
+        # The release changes a state outside the run, a server others may read, so it is recorded the moment it has
+        # been tried, before the weights load: a run that fails after it still names that the server was stopped, or
+        # that the command ran and the server did not stop (issue #1000). The command is not a condition
+        # `reproduce` restores (issue #961).
+        try:
+            released = served.release(args.generation_server_release, args.generation_server_release_timeout)
+        except BaseException as exc:
+            attempt = getattr(served, "release_attempt", None)
+            manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="error",
+                                      server=served.root, attempt=attempt,
+                                      command_ran=bool(attempt and attempt.get("ran")),
+                                      error=f"{type(exc).__name__}: {str(exc)[:500]}")
+            raise
+        manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="ok", server=served.root,
+                                  command_ran=True, release=released)
         print(f"generation server released ({released['seconds_until_it_stopped_answering']} s); loading the weights")
         model, _ = load_model_and_tokenizer(args.model, extract_revision, device=args.device)
         pin_offloaded_weights(model)
