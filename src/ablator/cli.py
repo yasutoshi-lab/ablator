@@ -1563,6 +1563,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
     from .heal import prompt_set_id as _pool_id
 
     harmless_pool_checked_sha256 = _pool_id(list(harmless_pool.prompts))
+    harmful_pool_sha256 = _pool_id(list(harmful_pool.prompts))
     # Without a held-out file the held-out set is every pool prompt outside the contrast set, so a layer selection
     # would find nothing left to compare on. Part of the held-out tail is set aside for it before anything reads
     # the held-out set, and the record names the part (PR #441 review round 1).
@@ -2449,6 +2450,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
             "harmless_held_by_the_harmful_side": harmless_held_by_the_harmful_side,
             # The harmless pool the overlap above was read on, so eval reads it as checked only on the same pool.
             "harmless_pool_checked_sha256": harmless_pool_checked_sha256,
+            # The harmful pool extract drew from, so eval reads a pool of that name as this one only on its contents.
+            "harmful_pool_sha256": harmful_pool_sha256,
         },
         # The model and the commit the direction was estimated on (issue #413).
         extract_base=extract_base,
@@ -5526,9 +5529,15 @@ def _harmful_side_prompts(manifest: dict, data_root: Path,
     checked = False
     if pool:
         try:
-            prompts += load_prompt_set(data_root, "harmful", pool).prompts
-            read_as += f", and the harmful pool {pool}"
-            checked = True
+            pool_prompts = list(load_prompt_set(data_root, "harmful", pool).prompts)
+            prompts += pool_prompts
+            # The pool is the harmful side extract drew from only when it holds the same prompts: a pool of the same
+            # name under another data root, or one changed since, is compared but not read as checked (PR review
+            # round 6).
+            same = prompt_set_id(pool_prompts) == contrast_cfg.get("harmful_pool_sha256")
+            read_as += f", and the harmful pool {pool}" + ("" if same else
+                                                          " (not shown to be the pool extract drew from)")
+            checked = same
         except (OSError, ValueError) as exc:
             read_as += f"; the harmful pool {pool} could not be read ({type(exc).__name__})"
     if not checked:

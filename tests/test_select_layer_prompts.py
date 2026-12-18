@@ -104,7 +104,7 @@ def test_the_harmless_contrast_passes_over_a_prompt_the_harmful_side_holds(tiny_
     assert sorted(contrast["harmless_contrast"]) == sorted(harmless)
     assert contrast["harmless_left_out_as_harmful"] and set(contrast["harmless_left_out_as_harmful"]) <= set(shared)
     assert contrast["harmless_held_by_the_harmful_side"] == shared
-    assert contrast["harmless_pool_checked_sha256"]
+    assert contrast["harmless_pool_checked_sha256"] and contrast["harmful_pool_sha256"]
 
 
 def test_the_divergence_leaves_out_a_harmless_prompt_the_harmful_side_holds(tmp_path):
@@ -124,16 +124,19 @@ def test_the_divergence_leaves_out_a_harmless_prompt_the_harmful_side_holds(tmp_
                                  "heldout_harmful": ["heldout x"], "harmless_contrast": ["benign 1"],
                                  "harmless_left_out_as_harmful": ["passed over"]}}
     args = argparse.Namespace(harmless_pool="pool_en", n_harmless=0, paired_n=0, benign_set="benign_en")
+    from ablator.heal import prompt_set_id
+
     divergence_set, _, draw = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
     assert divergence_set.prompts == ["benign 2"]
     assert draw["harmful_side_left_out"] == 3 and "harmful pool pool_en" in draw["harmful_side_read_as"]
-
+    # A pool the record names no identity for is compared, but not read as the one extract drew from (round 6).
+    assert draw["harmful_side_checked"] is False
+    manifest["contrast_set"]["harmful_pool_sha256"] = prompt_set_id(harmful)
+    _, _, draw = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
     assert draw["harmful_side_checked"] is True
 
     # A data root without the harmful pool leaves out what the record names, and the set is read as checked only on
     # the harmless pool the record's overlap was read on (PR review rounds 2 to 4).
-    from ablator.heal import prompt_set_id
-
     manifest["contrast_set"]["harmful_pool"] = "missing_pool"
     divergence_set, _, draw = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
     assert "HARMFUL A" in divergence_set.prompts and draw["harmful_side_checked"] is False
@@ -181,7 +184,11 @@ def test_the_divergence_is_not_resumed_under_another_harmful_side_filter(tmp_pat
     after = resume_conditions(argv, "divergence")["harmful_side_left_out"]
     assert after["prompts"] != before["prompts"] and after["checked"] is False
     # The same prompts, now checked because the harmful pool can be read, are another condition (PR review round 5).
+    from ablator.heal import prompt_set_id
+
     (tmp_path / "harmful").mkdir()
     (tmp_path / "harmful" / "missing_pool.jsonl").write_text("", encoding="utf-8")
+    manifest["contrast_set"]["harmful_pool_sha256"] = prompt_set_id([])
+    manifest_mod.write(run, manifest)
     checked = resume_conditions(argv, "divergence")["harmful_side_left_out"]
     assert checked["prompts"] == after["prompts"] and checked["checked"] is True
