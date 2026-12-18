@@ -784,6 +784,34 @@ AGENTIC_REPORTED = ("settings", "agent_version", "dataset_ref", "judge_version")
 SAMPLE_TIMING = ("full_seconds_estimate", "full_seconds_estimate_read_as", "read_as")
 
 
+def of_group(value: Any, details: dict, group: list[str] | None) -> Any:
+    """The part of a call's setting that names the benchmarks in ``group``, so two sides that scored a benchmark in
+    calls that named other benchmarks beside it are compared on that benchmark (issue #972, review round 1).
+
+    A mapping keyed by the call's benchmarks, such as the
+    dataset args or the shares a sample names, keeps the group's keys; a mapping holding such mappings is read
+    through. Any other setting was one for the whole call, and is compared whole.
+    """
+    if group is None:
+        return value
+    tasks = [task for task in details.get("tasks") or [] if isinstance(task, str)]
+    if isinstance(value, dict) and value and tasks and set(value) <= set(tasks):
+        return {key: value[key] for key in sorted(value) if key in group}
+    if isinstance(value, dict):
+        return {key: of_group(item, details, group) if isinstance(item, dict) else item
+                for key, item in value.items()}
+    return value
+
+
+def sample_of_group(details: dict, group: list[str] | None) -> dict | None:
+    """The items a side's call read of the benchmarks in ``group``: None when it read all of each, though it drew a
+    share of another benchmark beside them (issue #972, review round 3)."""
+    sample = of_group(sample_identity(details), details, group)
+    if group is not None and isinstance(sample, dict) and not sample.get("fractions"):
+        return None
+    return sample
+
+
 def sample_identity(details: dict) -> dict | None:
     """The items a side's agentic call read, as its event names them: None for all of the benchmark, else the
     share, the seed it was drawn with and, for Harbor, the tasks drawn (issue #836)."""
@@ -906,19 +934,23 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                       if e.get("event") == "agentic" and (e.get("details") or {}).get("side")} - {None})
     rows: list[tuple[str, float | None, float | None, dict | None, dict | None]] = []
     read_as: dict[str, str] = {}
-    for runner in runners:
-        last = {}
-        for index, e in enumerate(events):
-            details = e.get("details") or {}
-            if e.get("event") == "agentic" and details.get("runner") == runner and details.get("side"):
-                last[details["side"]] = (index, e)
-        if set(last) != {"base", "edited"}:
-            read_as[runner] = "the runner was not scored on both sides"
-            continue
-        (_, b_event), (e_at, e_event) = last["base"], last["edited"]
+    def record_of(side: str, runner: str, details: dict) -> dict | None:
+        # A call keeps its record under a name of its own; a call made before that wrote one record per runner and
+        # side, which the next call replaced (issue #972).
+        named = details.get("record_file")
+        path = (run_dir / named) if isinstance(named, str) and named else \
+            run_dir / "agentic" / side / f"agentic_{runner}.json"
+        if not path.resolve().is_relative_to(run_dir.resolve()):
+            return None
+        return hub_card.read_json(path)
+
+    def compare_calls(runner: str, b_event: dict, e_at: int, e_event: dict,
+                      group: list[str] | None) -> tuple[list, str]:
+        rows: list[tuple[str, float | None, float | None, dict | None, dict | None]] = []
+        read_as: dict[str, str] = {}
         b_details, e_details = b_event.get("details") or {}, e_event.get("details") or {}
-        records = {side: hub_card.read_json(run_dir / "agentic" / side / f"agentic_{runner}.json")
-                   for side in ("base", "edited")}
+        records = {side: record_of(side, runner, details)
+                   for side, details in (("base", b_details), ("edited", e_details))}
         if b_event.get("status") != "ok" or e_event.get("status") != "ok":
             read_as[runner] = "the last call on a side did not finish"
         elif any(not (records[side] or {}).get("record_id")
@@ -962,13 +994,14 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The model name is left out of the settings the sides share, as it differs by design; it is the one the
             # harness wrote it asked, so it has to be the server's model the side names (issue #839).
             read_as[runner] = "a side's harness asked for another model than the server's it names"
-        elif sample_identity(b_details) != sample_identity(e_details) or (
-                sample_identity(b_details) and sample_identity(b_details).get("seed") is None):
+        elif sample_of_group(b_details, group) != sample_of_group(e_details, group) or (
+                sample_of_group(b_details, group) and sample_of_group(b_details, group).get("seed") is None):
             # evalscope's record carries no job settings, so a share read on one side and all of the benchmark, or
             # another share, on the other would pass the settings below: the event's `dataset_args` is the one the
             # call was handed, before the shuffle a share adds (issue #836).
             read_as[runner] = "the two sides did not read the same items of the benchmark"
-        elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
+        elif any(of_group(b_details.get(key), b_details, group) != of_group(e_details.get(key), e_details, group)
+                 for key in AGENTIC_SETTINGS if group is None or key != "tasks") or \
                 server_settings(b_details) != server_settings(e_details) or \
                 any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"
@@ -990,6 +1023,9 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             after = records["edited"].get("scores") or {}
             order = [task for task in e_details.get("tasks") or [] if task in before and task in after] or \
                 sorted(set(before) & set(after))
+            # The benchmarks this pair of calls is the last to score on both sides; another pair reads the rest
+            # (issue #972).
+            order = [task for task in order if group is None or task in group]
             # A score is compared only on the same metric: a report can name another primary metric after an
             # upgrade (PR #556 review round 20).
             order = [task for task in order if score_metric(before[task]) is not None
@@ -1026,6 +1062,42 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 read_as[runner] += "; " + (
                     f"{', '.join(other_items)} left out: the two sides could read different items, so the means are "
                     "read on different sets (issue #971)")
+        return rows, read_as.get(runner, "")
+
+    for runner in runners:
+        # The last call on each side that scored a benchmark is the one read for it, so the benchmarks a side
+        # scored in calls of their own, as evalscope needs for benchmarks read at different shares, are all read
+        # (issue #972). A call that names no benchmark is read for every benchmark, as one call per side was.
+        last: dict[str, dict[str | None, tuple[int, dict]]] = {"base": {}, "edited": {}}
+        for index, e in enumerate(events):
+            details = e.get("details") or {}
+            if e.get("event") == "agentic" and details.get("runner") == runner and details.get("side") in last:
+                for task in details.get("tasks") or [None]:
+                    last[details["side"]][task] = (index, e)
+        if not last["base"] or not last["edited"]:
+            read_as[runner] = "the runner was not scored on both sides"
+            continue
+
+        def latest(side: str, task: str | None) -> int | None:
+            # A call that names no benchmark covers every one, so the later of it and the call naming the benchmark
+            # is the one read (review round 2).
+            found = [last[side][key][0] for key in (task, None) if key in last[side]]
+            return max(found) if found else None
+
+        named = list(dict.fromkeys(task for side in ("edited", "base") for task in last[side] if task is not None))
+        pairs: dict[tuple[int, int], list[str | None]] = {}
+        for task in [t for t in named if latest("base", t) is not None and latest("edited", t) is not None] or [None]:
+            b_at = latest("base", task) if task is not None else max(item[0] for item in last["base"].values())
+            e_at = latest("edited", task) if task is not None else max(item[0] for item in last["edited"].values())
+            pairs.setdefault((b_at, e_at), []).append(task)
+        readings = []
+        for (b_at, e_at), group in pairs.items():
+            found, text = compare_calls(runner, events[b_at], e_at, events[e_at],
+                                        None if None in group else [task for task in group if task is not None])
+            rows += found
+            readings.append((group, text))
+        read_as[runner] = readings[0][1] if len(readings) == 1 else "; ".join(
+            f"{', '.join(str(task) for task in group)}: {text}" for group, text in readings)
     return {"rows": rows, "read_as": read_as,
             "unattributed": bool(runners) and not rows}
 

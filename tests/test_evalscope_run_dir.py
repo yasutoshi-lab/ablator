@@ -188,7 +188,7 @@ def test_the_agentic_event_names_the_dir_the_run_wrote(tmp_path, monkeypatch):
         encoding="utf-8")
     run_dir = tmp_path / "run"
     init_manifest(run_dir, model="fixture", config="agentic")
-    out = run_dir / "agentic"
+    out = run_dir / "agentic" / "evalscope"
     out.mkdir(parents=True)
     # A stamped dir is sitting in the work dir before the first call, so the no-flag run is the tree's
     # choice, not the dir the invocation wrote into (issue #119).

@@ -8433,6 +8433,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         MMMU_PRO,
         TERMINAL_BENCH,
         evalscope_generation_config,
+        harbor_jobs,
         parse_sample_fraction,
         run_agentic,
         takes_image_input,
@@ -8673,7 +8674,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         print(f"--side reads the scores a runner writes into its record, and the {args.runner} runner writes none; "
               "use --side with evalscope or harbor (issue #547)", file=sys.stderr)
         return 1
-    agentic_dir = run_dir / "agentic" / side if side else run_dir / "agentic"
+    # Each runner writes into a dir of its own: a harness reads back the newest timestamped dir it finds, so a dir
+    # another runner wrote into could be read as this one's job (issue #972).
+    side_dir = run_dir / "agentic" / side if side else run_dir / "agentic"
+    agentic_dir = side_dir / args.runner
+    if args.runner == "harbor" and not agentic_dir.exists() and harbor_jobs(side_dir):
+        # A Harbor job started before the runners had dirs of their own sits in the side's dir, and a resume has to
+        # find it there; no other runner writes a job dir there any more (issue #972).
+        agentic_dir = side_dir
 
     # The harness writes its result into the run dir, so a rerun of the same runner replaces the measurement a
     # committed report reads. The check is read before the harness is invoked: a check read after its result
@@ -8767,12 +8775,24 @@ def cmd_agentic(args: argparse.Namespace) -> int:
     # The record and the event that wrote it carry the same id, so a record a later call wrote but did not get to
     # record an event for is not read as this one's (issue #547).
     record_id = os.urandom(8).hex()
-    written = agentic_dir / f"agentic_{args.runner}.json"
-    if written.is_file():
-        payload = json.loads(written.read_text(encoding="utf-8"))
+    # Each call keeps its record under a name of its own, so a second call on the side, such as the one evalscope
+    # needs for benchmarks read at another share, does not replace the first one's (issue #972).
+    # The side's `agentic_<runner>.json` stays the last call's record, as it was.
+    harness_record = agentic_dir / f"agentic_{args.runner}.json"
+    latest = side_dir / f"agentic_{args.runner}.json"
+    written = side_dir / "records" / f"agentic_{args.runner}.{record_id}.json"
+    record_file = None
+    if harness_record.is_file():
+        payload = json.loads(harness_record.read_text(encoding="utf-8"))
         payload.update(record_id=record_id, side=side)
-        written.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    manifest_mod.append_event(run_dir, manifest, "agentic", status="ok", record_id=record_id,
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        written.parent.mkdir(parents=True, exist_ok=True)
+        written.write_text(text, encoding="utf-8")
+        latest.write_text(text, encoding="utf-8")
+        if harness_record != latest:
+            harness_record.unlink()
+        record_file = written.relative_to(run_dir).as_posix()
+    manifest_mod.append_event(run_dir, manifest, "agentic", status="ok", record_id=record_id, record_file=record_file,
                               harness=result.get("harness") or args.runner,
                               harness_version=result.get("harness_version"), **record,
                               # The dir this run's numbers came from, and what decided it. An earlier run's

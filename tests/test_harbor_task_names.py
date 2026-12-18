@@ -87,3 +87,19 @@ def test_harbor_is_handed_the_names_it_matches_and_the_trials_it_writes_are_read
     assert handed == drawn
     record = json.loads((run_dir / "agentic" / "agentic_harbor.json").read_text(encoding="utf-8"))
     assert record["sample"]["drawn"]["terminal_bench"] == drawn
+
+
+def test_the_listing_is_downloaded_into_a_dir_of_its_own_and_removed(tmp_path):
+    """Issue #972: two calls listing the tasks in one dir do not remove each other's download."""
+    seen = []
+
+    def run(argv, **kwargs):
+        target = Path(argv[argv.index("-o") + 1])
+        seen.append(target)
+        (target / "task-a").mkdir(parents=True)
+        (target / "task-a" / "task.toml").write_text('[task]\nname = "task-a"\n', encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    assert capability.harbor_task_names("d", tmp_path, run) == ["task-a"]
+    assert capability.harbor_task_names("d", tmp_path, run) == ["task-a"]
+    assert seen[0] != seen[1] and all(path.parent == tmp_path and not path.exists() for path in seen)

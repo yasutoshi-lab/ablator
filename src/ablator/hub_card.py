@@ -659,6 +659,9 @@ def eval_records(run_dir: Path) -> list[tuple[Path, str]]:
     for side in ("base", "edited"):
         for path in sorted((run_dir / "agentic" / side).glob("agentic_*.json")):
             picked[f"{RECORDS_DIR}/agentic/{side}/{path.name}"] = path
+        # each call's own record, which the card reads when a side scored its benchmarks in more calls (#972)
+        for path in sorted((run_dir / "agentic" / side / "records").glob("agentic_*.json")):
+            picked[f"{RECORDS_DIR}/agentic/{side}/records/{path.name}"] = path
     if not eval_dir.is_dir():
         return [(path, rel) for rel, path in sorted(picked.items())]
     # The results file each side's normalized record names wins its flattened name, so the reference the staged
