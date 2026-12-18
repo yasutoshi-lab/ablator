@@ -239,9 +239,26 @@ def _plain(value: Any) -> Any:
     return str(value)
 
 
+# Flags that carry a URL a call can write credentials into. The record keeps the scheme, host, port and path, and
+# leaves out `user:password@`, the query and the fragment, where a key would sit (issue #969).
+URL_FLAGS = frozenset({"generation_server"})
+
+
+def without_credentials(url: Any) -> Any:
+    """A URL with its `user:password@`, query and fragment left out, or the value as given when it is not a URL."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    if not isinstance(url, str) or "://" not in url:
+        return url
+    parts = urlsplit(url.strip())
+    return urlunsplit((parts.scheme, parts.netloc.rsplit("@", 1)[-1], parts.path, "", ""))
+
+
 def call_flags(args: Any) -> dict[str, Any]:
-    """The flags this call parsed, as a reproduction reads them back (issue #473)."""
-    return {name: _plain(value) for name, value in sorted(vars(args).items())
+    """The flags this call parsed, as a reproduction reads them back (issue #473). A URL is kept without the
+    credentials a call can write into it (issue #969)."""
+    return {name: _plain(without_credentials(value) if name in URL_FLAGS else value)
+            for name, value in sorted(vars(args).items())
             if name not in NOT_CONDITIONS and not callable(value)}
 
 

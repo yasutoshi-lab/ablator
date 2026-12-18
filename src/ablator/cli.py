@@ -592,6 +592,14 @@ def _served_generation(args, revision: str | None = None):
     url = getattr(args, "generation_server", None)
     if not url:
         return None
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(str(url).strip())
+    if "@" in parts.netloc or parts.query:
+        # The request is sent to the root, and a key is read from the environment, so credentials written into the
+        # URL are not sent; the record keeps the URL without them (issue #969).
+        print("WARNING: --generation-server carries credentials or a query, which are not sent and not recorded; "
+              "put a key in ABULATOR_GENERATION_SERVER_KEY (issue #969)", file=sys.stderr)
     from .served import ServedGeneration
 
     served = ServedGeneration(url, model=getattr(args, "generation_server_model", None),
