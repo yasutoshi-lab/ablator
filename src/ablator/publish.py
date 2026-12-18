@@ -1013,12 +1013,17 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             "unattributed": bool(runners) and not rows}
 
 
+NOT_NARROWING_FLAGS = frozenset({"--seed", "--repeats"})
+
+
 def narrowed_by_harness_args(runner: str, details: dict) -> list[str]:
     """The harness arguments a side's call handed that decide which items the harness reads, as `SAMPLE_FLAGS` names
     them for the runner (issue #970). A flag written with its value attached (`--limit=10`, `-l10`) is read too."""
     from .evaluate.capability import SAMPLE_FLAGS
 
-    flags = SAMPLE_FLAGS.get(str(runner), frozenset())
+    # `--seed` and `--repeats` decide how a share is drawn and how often an item is read, not which items are read
+    # without a share, so they do not narrow the benchmark on their own (PR review round 1).
+    flags = SAMPLE_FLAGS.get(str(runner), frozenset()) - NOT_NARROWING_FLAGS
     args = details.get("harness_args") or []
     if isinstance(args, str):
         args = args.split()

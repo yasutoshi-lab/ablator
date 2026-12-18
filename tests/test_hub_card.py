@@ -1014,3 +1014,5 @@ def test_the_harness_args_that_narrow_the_items_are_read_in_every_spelling():
     assert publish.narrowed_by_harness_args("evalscope", {"harness_args": ["--limit=5"]}) == ["--limit"]
     assert publish.narrowed_by_harness_args("harbor", {"harness_args": ["--n-concurrent", "2"]}) == []
     assert publish.narrowed_by_harness_args("harbor", {}) == []
+    # PR review round 1: a seed or a repeat count alone reads every item.
+    assert publish.narrowed_by_harness_args("evalscope", {"harness_args": ["--seed", "1", "--repeats", "3"]}) == []
