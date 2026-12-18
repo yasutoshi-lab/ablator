@@ -584,3 +584,21 @@ def test_a_job_started_in_the_side_dir_is_still_resumed_there(tmp_path, monkeypa
     monkeypatch.setattr(capability, "run_agentic", fake)
     _call(tmp_path, monkeypatch, lambda *a, **k: None)
     assert seen["out"] == tmp_path / "run" / "agentic"
+
+
+def test_a_job_resumed_in_the_side_dir_is_read_beside_another_harness_dir(tmp_path, monkeypatch):
+    """Issue #972 (review round 2): a side dir a job was started in can hold an evalscope dir written after it; the
+    resumed job is the one read."""
+    code, _, run_dir = _call(tmp_path, monkeypatch, Harbor(stop=True))
+    assert code == 1
+    side = run_dir / "agentic"
+    for path in list((side / "harbor").iterdir()):
+        shutil.move(str(path), str(side / path.name))
+    (side / "harbor").rmdir()
+    (side / "20991231_000000" / "configs").mkdir(parents=True)
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 0, event
+    assert harbor.calls == [["harbor", "jobs", "resume", "-p", str(side / STAMP), "-f", "CancelledError"]]
+    assert event["details"]["run_dir_read_from"] == str(side / STAMP)
+    assert "20991231_000000" in event["details"]["runs_in_the_dir_not_read"]

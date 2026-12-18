@@ -1408,6 +1408,13 @@ def run_agentic(
         # shaped it (issue #119).
         applied = bool(no_timestamp) and runner == "evalscope"
         resolution = resolve_run_dir(out_dir, applied)
+        if runner == "harbor" and harbor_jobs(out_dir):
+            # A side dir a Harbor job was started in before the runners had dirs of their own can also hold another
+            # harness's timestamped dir, which is not this job (issue #972, review round 2).
+            job = harbor_job_dir(out_dir)
+            resolution = {"run_dir": job, "chosen_from": "the newest Harbor job dir in the tree",
+                          "other_runs": [p.name for p in sorted(Path(out_dir).iterdir())
+                                         if p.is_dir() and STAMP_RE.match(p.name) and p != job] + [Path(out_dir).name]}
         read_from = resolution["run_dir"]
         result.update({
             # The flag the run named, the layout it could shape, and the dir the reader took for the run. The three

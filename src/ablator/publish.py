@@ -1044,10 +1044,18 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
         if not last["base"] or not last["edited"]:
             read_as[runner] = "the runner was not scored on both sides"
             continue
+
+        def latest(side: str, task: str | None) -> int | None:
+            # A call that names no benchmark covers every one, so the later of it and the call naming the benchmark
+            # is the one read (review round 2).
+            found = [last[side][key][0] for key in (task, None) if key in last[side]]
+            return max(found) if found else None
+
+        named = list(dict.fromkeys(task for side in ("edited", "base") for task in last[side] if task is not None))
         pairs: dict[tuple[int, int], list[str | None]] = {}
-        for task in [t for t in last["edited"] if t in last["base"]] or [None]:
-            b_at, e_at = (last["base"].get(task) or max(last["base"].values(), key=lambda item: item[0]))[0], \
-                (last["edited"].get(task) or max(last["edited"].values(), key=lambda item: item[0]))[0]
+        for task in [t for t in named if latest("base", t) is not None and latest("edited", t) is not None] or [None]:
+            b_at = latest("base", task) if task is not None else max(item[0] for item in last["base"].values())
+            e_at = latest("edited", task) if task is not None else max(item[0] for item in last["edited"].values())
             pairs.setdefault((b_at, e_at), []).append(task)
         readings = []
         for (b_at, e_at), group in pairs.items():

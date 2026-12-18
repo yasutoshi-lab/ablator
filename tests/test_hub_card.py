@@ -1067,3 +1067,28 @@ def test_a_setting_keyed_by_benchmark_is_read_for_the_benchmarks_compared():
         {"fractions": {"a": 0.5}, "seed": 0}
     assert publish.of_group({"x": 1}, details, ["a"]) == {"x": 1}
     assert publish.of_group({"a": 1, "b": 2}, details, None) == {"a": 1, "b": 2}
+
+
+def test_a_call_naming_no_benchmark_is_paired_with_each_call_the_other_side_made(tmp_path):
+    """Issue #972 (review round 2): a call that names no benchmark covers every one, so the other side's calls are
+    each read against it."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability")
+    base = agentic_side(tmp_path, "base", "test/fixture-base", 0.40)
+    record = json.loads((tmp_path / "agentic" / "base" / "agentic_harbor.json").read_text(encoding="utf-8"))
+    record["scores"]["other_bench"] = {**record["scores"]["terminal_bench"], "name": "other_bench"}
+    (tmp_path / "agentic" / "base" / "agentic_harbor.json").write_text(json.dumps(record), encoding="utf-8")
+    base["details"]["tasks"] = []
+    events.append(base)
+    for call, task in enumerate(("terminal_bench", "other_bench")):
+        event = agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35, record_id=f"edited-{call}")
+        record = json.loads((tmp_path / "agentic" / "edited" / "agentic_harbor.json").read_text(encoding="utf-8"))
+        record["scores"] = {task: {**record["scores"]["terminal_bench"], "name": task}}
+        folder = tmp_path / "agentic" / "edited" / "records"
+        folder.mkdir(exist_ok=True)
+        (folder / f"edited-{call}.json").write_text(json.dumps(record), encoding="utf-8")
+        event["details"].update(tasks=[task], record_file=f"agentic/edited/records/edited-{call}.json")
+        events.append(event)
+    result, _, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {
+        "harbor": "terminal_bench: shown; other_bench: shown"}
