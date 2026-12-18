@@ -972,6 +972,19 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 server_settings(b_details) != server_settings(e_details) or \
                 any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"
+        elif narrowed_by_harness_args(runner, b_details) or narrowed_by_harness_args(runner, e_details):
+            # A harness argument that decides the items (evalscope's `--limit`, Harbor's `--n-tasks`) reads a part of
+            # the benchmark that no share names, so a row would print that part's rate as the benchmark's; `capability
+            # compare` does not decide such a row either (issue #970).
+            named = sorted(set(narrowed_by_harness_args(runner, b_details))
+                           | set(narrowed_by_harness_args(runner, e_details)))
+            certain = [flag for flag in named if flag not in MAY_NARROW_FLAGS]
+            # A config file or dataset arguments narrow the items only through what they hold, which the card does not
+            # read, so the row is left off as not established rather than as narrowed (PR review round 2).
+            read_as[runner] = (f"the sides narrowed the items with --harness-args ({', '.join(named)}), so a row "
+                               "would read a part of the benchmark as all of it" if certain else
+                               f"the sides handed --harness-args ({', '.join(named)}) that can decide the items, and "
+                               "the card cannot establish that they read all of the benchmark")
         else:
             before = records["base"].get("scores") or {}
             after = records["edited"].get("scores") or {}
@@ -1030,6 +1043,34 @@ def same_items_read(before: dict, after: dict) -> bool:
                      if isinstance(metric, dict) and metric.get("name") == name), None)
 
     return count(before) == count(after)
+
+
+NOT_NARROWING_FLAGS = frozenset({"--seed", "--repeats"})
+# Flags that narrow the items only through the file or the arguments they name (PR review round 2).
+MAY_NARROW_FLAGS = frozenset({"-c", "--config", "--dataset-args"})
+
+
+def narrowed_by_harness_args(runner: str, details: dict) -> list[str]:
+    """The harness arguments a side's call handed that decide which items the harness reads, as `SAMPLE_FLAGS` names
+    them for the runner (issue #970). A flag written with its value attached (`--limit=10`, `-l10`) is read too."""
+    from .evaluate.capability import SAMPLE_FLAGS
+
+    # `--seed` and `--repeats` decide how a share is drawn and how often an item is read, not which items are read
+    # without a share, so they do not narrow the benchmark on their own (PR review round 1).
+    flags = SAMPLE_FLAGS.get(str(runner), frozenset()) - NOT_NARROWING_FLAGS
+    args = details.get("harness_args") or []
+    if isinstance(args, str):
+        args = args.split()
+    found = set()
+    for arg in args:
+        if not isinstance(arg, str) or not arg.startswith("-"):
+            continue
+        name = arg.split("=", 1)[0]
+        if name in flags:
+            found.add(name)
+        elif not arg.startswith("--") and len(arg) > 2 and arg[:2] in flags:
+            found.add(arg[:2])
+    return sorted(found)
 
 
 def served_as(details: dict) -> dict | None:
