@@ -588,8 +588,9 @@ def ran_in_the_record(manifest: dict[str, Any], step: str) -> bool:
 
 def saved_after_the_edit(manifest: dict[str, Any]) -> bool:
     """Whether the recorded edit's weights were saved where the recorded eval read them: a `save` event that read ok
-    after the last edit that took a reading and before the eval that followed it (issue #990). `--save` is not kept among the call's conditions, as it names where weights are written, but
-    eval reads saved weights before it rebuilds the edit, so it decides which weights the reproduced eval reads."""
+    after the last edit that took a reading and before the eval that followed it (issue #990). `--save` is not kept
+    among the call's conditions, as it names where weights are written, but eval reads saved weights before it
+    rebuilds the edit, so it decides which weights the reproduced eval reads."""
     events = manifest.get("events") or []
 
     def last(step):
