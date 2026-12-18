@@ -389,8 +389,9 @@ def kl_prompt_set(pool: list[str], arm_paths: list[str], kl_n: int) -> tuple[lis
     import yaml
 
     from ablator.cli import _harmless_outside_contrast
+    from ablator.data import normalized_prompt
 
-    kept = list(pool)
+    left_out_keys: set[str] = set()
     read_as: dict[str, str] = {}
     for path in arm_paths:
         found = arm_manifest(path)
@@ -402,10 +403,18 @@ def kl_prompt_set(pool: list[str], arm_paths: list[str], kl_n: int) -> tuple[lis
         except (OSError, yaml.YAMLError) as exc:
             read_as[path] = f"not left out: {found} could not be read ({type(exc).__name__})"
             continue
-        draw = _harmless_outside_contrast(manifest, KL_POOL, kept)
-        kept = draw["prompts"]
+        # Each arm's contrast is read against the whole pool, as extract drew it, so a record that has the contrast
+        # redrawn is redrawn on the same pool whatever order the arms come in (PR review round 1).
+        draw = _harmless_outside_contrast(manifest, KL_POOL, list(pool))
+        kept_by_arm = {normalized_prompt(p) for p in draw["prompts"]}
+        left_out_keys |= {normalized_prompt(p) for p in pool} - kept_by_arm
         read_as[path] = f"{draw['contrast_left_out']} left out: {draw['contrast_read_as']} ({found})"
+    kept = [p for p in pool if normalized_prompt(p) not in left_out_keys]
     left_out = len(pool) - len(kept)
+    if not kept:
+        # A KL over no prompt reads 0.0, which is a perfect match, not an absence (PR review round 1).
+        raise SystemExit(f"the arms' harmless contrasts leave none of the {len(pool)} prompts of {KL_POOL} to read "
+                         "the first-token KL on (issue #997)")
     if kl_n:
         # Same subset for every arm (seeded), so the KL numbers stay comparable.
         kept = sample(kept, min(kl_n, len(kept)), 0)

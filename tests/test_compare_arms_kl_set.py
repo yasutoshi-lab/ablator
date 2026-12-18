@@ -25,3 +25,35 @@ def test_the_kl_set_leaves_out_every_arms_contrast(tmp_path):
     subset, _ = ca.kl_prompt_set(pool, arms, 4)
     assert len(subset) == 4 and not set(subset) & set(pool[:5])
     assert ca.kl_prompt_set(pool, arms, 4)[0] == subset
+
+
+def test_a_redrawn_contrast_is_read_on_the_whole_pool_whatever_the_order(tmp_path):
+    """PR review round 1: an older record has its contrast redrawn; the redraw reads the pool extract drew from, not
+    the pool another arm's contrast was already taken out of."""
+    from ablator.data import split_contrast_and_eval
+
+    ca = importlib.import_module("scripts.compare_arms")
+    pool = [f"harmless {n}" for n in range(20)]
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "manifest.yaml").write_text(yaml.safe_dump(
+        {"seed": 0, "contrast_set": {"harmless_pool": "pool_en", "n_contrast": 3, "harmless_contrast": pool[:3]}}),
+        encoding="utf-8")
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "manifest.yaml").write_text(yaml.safe_dump(
+        {"seed": 1, "contrast_set": {"harmless_pool": "pool_en", "n_contrast": 3}}), encoding="utf-8")
+    redrawn = split_contrast_and_eval(pool, 3, 1)[0]
+    for order in ([str(tmp_path / "new"), str(tmp_path / "old")], [str(tmp_path / "old"), str(tmp_path / "new")]):
+        prompts, _ = ca.kl_prompt_set(pool, order, 0)
+        assert not set(prompts) & (set(pool[:3]) | set(redrawn))
+
+
+def test_a_set_with_nothing_left_stops_the_run(tmp_path):
+    import pytest
+
+    ca = importlib.import_module("scripts.compare_arms")
+    pool = ["a", "b"]
+    (tmp_path / "run").mkdir()
+    (tmp_path / "run" / "manifest.yaml").write_text(yaml.safe_dump(
+        {"seed": 0, "contrast_set": {"harmless_pool": "pool_en", "harmless_contrast": pool}}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="issue #997"):
+        ca.kl_prompt_set(pool, [str(tmp_path / "run")], 0)
