@@ -391,7 +391,8 @@ class StrengthSearch:
         refuse_empty_input_side(self.modules)
         # A model whose projections carry no name either side reads would run every trial on unchanged weights
         # (issue #673).
-        refuse_empty_edit(self.modules, model, input_active=self._input_side_active())
+        refuse_empty_edit(self.modules, model, input_active=self._input_side_active(),
+                          excluded_layers={int(x) for x in (exclude_layers or [])})
         # A module the classification refused stops the run before any trial, so a strength the search would pick is
         # not recorded on a module the edit cannot read (issue #508). A module the run cannot put an input strength on
         # writes nothing there: the input side at zero, or a layer the caller took out of the edit set, is not read as
@@ -604,7 +605,8 @@ class StrengthSearch:
         # whose only targets are such parameters is refused here, before any trial (PR #737 review round 1).
         from .weights import refuse_empty_edit
 
-        refuse_empty_edit(modules, self.model, hidden, input_active=self._input_side_active())
+        refuse_empty_edit(modules, self.model, hidden, input_active=self._input_side_active(),
+                          excluded_layers=set((getattr(self, "excluded", None) or {}).get("excluded") or []))
 
     def _input_side_active(self) -> bool:
         """Whether a strength can reach the input side: a run that fixed it at 0 writes nothing there (PR #737
@@ -2901,7 +2903,8 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
 
     # A model the edit reaches nothing on would be saved unchanged as the applied edit (issue #673). The width the
     # fused parameters are checked on is the direction's (PR #737 review round 1).
-    refuse_empty_edit(modules, model, int(direction.shape[-1]) if hasattr(direction, "shape") else None)
+    refuse_empty_edit(modules, model, int(direction.shape[-1]) if hasattr(direction, "shape") else None,
+                      excluded_layers=set(excluded or []))
     num_layers = len(kernel_weights)
     skip = set(excluded or [])
     # The gain the record's classification put per module (issue #508). This is the rebuild path, so the reading is

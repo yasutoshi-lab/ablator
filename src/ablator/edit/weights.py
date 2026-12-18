@@ -565,7 +565,8 @@ def refuse_empty_input_side(modules: dict) -> None:
                      f"width. Projections left out: {left_out[:6]} (issue #485)")
 
 
-def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, input_active: bool = True) -> None:
+def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, input_active: bool = True,
+                      excluded_layers: set[int] | None = None) -> None:
     """Raise when the edit reaches no tensor at all (issue #673).
 
     The modules are found by their leaf names, so a model whose output projections carry other names (Phi's `dense`
@@ -584,7 +585,7 @@ def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, inpu
 
     fused = [entry for entry in modules.get("fused") or [] if writes(entry)]
     if modules.get("attn") or modules.get("mlp") or (input_active and modules.get("attn_in")) or fused:
-        refuse_unread_mlp_output(model, modules.get("moe_experts") or "shared")
+        refuse_unread_mlp_output(model, modules.get("moe_experts") or "shared", excluded_layers)
         return
     seen: list[str] = []
     if model is not None and hasattr(model, "named_modules"):
@@ -602,7 +603,7 @@ def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, inpu
         f"layers are named {seen[:12] if seen else 'nothing that could be read'} (issue #673)")
 
 
-def refuse_unread_mlp_output(model, moe_experts: str = "shared") -> None:
+def refuse_unread_mlp_output(model, moe_experts: str = "shared", excluded_layers: set[int] | None = None) -> None:
     """Raise when a decoder layer's MLP block holds no output projection this code reads (issue #976).
 
     Each dense or shared MLP block of the text decoder is read on its own, so a layer whose MLP output carries a name
@@ -610,10 +611,12 @@ def refuse_unread_mlp_output(model, moe_experts: str = "shared") -> None:
     that layer's MLP side as it was while the strength searched for the MLP side is recorded for every layer. A block
     the scope `moe_experts` leaves out is not read, whatever its output is named (review round 2). A routed expert is
     not read either, as the scope decides whether it is reached; a gate or a router is not a projection the edit
-    writes.
+    writes. A layer the run took out of the edit set (`excluded_layers`) is not written, so it is not read either
+    (review round 4).
     """
     if model is None or not hasattr(model, "named_modules"):
         return
+    skip = {int(layer) for layer in (excluded_layers or ())}
     decoder_path, _ = text_decoder_layers(model)
     prefix = f"{decoder_path}." if decoder_path else ""
     blocks: dict[str, dict] = {}
@@ -622,7 +625,7 @@ def refuse_unread_mlp_output(model, moe_experts: str = "shared") -> None:
             continue
         parts = name.split(".")
         at = next((i for i, part in enumerate(parts[:-1]) if part in MLP_BLOCK_NAMES), None)
-        if at is None or _decoder_layer_number(name) is None:
+        if at is None or _decoder_layer_number(name) is None or _decoder_layer_number(name) in skip:
             continue
         kind = classify_expert(name)
         # A router, and any layer inside one, picks experts; it is not a projection the edit writes (review round 3).

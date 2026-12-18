@@ -89,7 +89,7 @@ def test_a_run_whose_mlp_side_reaches_nothing_does_not_search_it(tiny_model_and_
         return {**modules, "mlp": [], "fused": []}
 
     monkeypatch.setattr(search, "find_edit_modules", attention_only)
-    monkeypatch.setattr(weights, "refuse_unread_mlp_output", lambda model, moe_experts="shared": None)
+    monkeypatch.setattr(weights, "refuse_unread_mlp_output", lambda *args, **kwargs: None)
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
@@ -110,6 +110,8 @@ def test_a_layer_whose_mlp_output_is_not_read_is_refused_beside_layers_that_are(
     del layer.c_proj
     with pytest.raises(ValueError, match=r"1 MLP block\(s\).*model.layers.1.mlp holds c_fc, fc_out"):
         refuse_unread_mlp_output(model)
+    # a layer the run took out of the edit set is not read (review round 4)
+    refuse_unread_mlp_output(model, excluded_layers={1})
     # a tower outside the text decoder is not read
     model = _tiny("Starcoder2Config", "Starcoder2ForCausalLM")
     model.vision = torch.nn.Module()
