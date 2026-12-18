@@ -1839,13 +1839,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # been tried, before the weights load: a run that fails after it still names that the server was stopped, or
         # that the command ran and the server did not stop (issue #1000). The command is not a condition
         # `reproduce` restores (issue #961).
-        def command_ran(attempt: dict) -> None:
-            manifest_mod.append_event(run_dir, manifest, "generation_server_release_command", status="ran",
-                                      server=served.root, attempt=attempt)
+        def command_attempt(attempt: dict) -> None:
+            manifest_mod.append_event(run_dir, manifest, "generation_server_release_command",
+                                      status="ran" if attempt.get("ran") else "launching", server=served.root,
+                                      attempt=attempt)
 
         try:
             released = served.release(args.generation_server_release, args.generation_server_release_timeout,
-                                      on_ran=command_ran)
+                                      on_attempt=command_attempt)
         except BaseException as exc:
             attempt = getattr(served, "release_attempt", None)
             manifest_mod.append_event(run_dir, manifest, "generation_server_released", status="error",

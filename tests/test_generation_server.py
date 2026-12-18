@@ -1022,7 +1022,8 @@ def test_a_release_is_recorded_even_when_the_extract_fails_after_it(tiny_model_a
     assert len(events) == 1 and events[0]["details"]["command_ran"] is True
     # The command is recorded before the wait for the server to stop (PR review round 2).
     ran = [e for e in manifest["events"] if e["event"] == "generation_server_release_command"]
-    assert len(ran) == 1 and ran[0]["details"]["attempt"]["command"] == command
+    # Recorded before the launch and again once the command returned (PR review round 3).
+    assert [e["status"] for e in ran] == ["launching", "ran"] and ran[1]["details"]["attempt"]["command"] == command
     names = [e["event"] for e in manifest["events"]]
     assert names.index("generation_server_release_command") < names.index("generation_server_released")
     if failure == "load":
