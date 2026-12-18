@@ -219,6 +219,28 @@ def test_the_endpoint_names_no_credentials_and_reads_the_root():
         endpoint_root("127.0.0.1:8000")
 
 
+def test_the_path_before_v1_is_kept_for_a_server_behind_a_routing_proxy():
+    """Issue #982: only a trailing `/v1` is left out; the path a proxy routes on is where the server is asked."""
+    from ablator.served import ServedGeneration, endpoint_root
+
+    assert endpoint_root("http://gw.internal:8080/llm/qwen/v1") == "http://gw.internal:8080/llm/qwen"
+    assert endpoint_root("http://gw.internal:8080/llm/qwen/") == "http://gw.internal:8080/llm/qwen"
+    assert endpoint_root("http://gw.internal:8080/") == "http://gw.internal:8080"
+    asked = []
+
+    def get(url, timeout, headers):
+        asked.append(url)
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": "m"}]}
+        raise OSError("not served")
+
+    served = ServedGeneration("http://gw.internal:8080/llm/qwen/v1", get=get)
+    described = served.describe()
+    assert asked[0] == "http://gw.internal:8080/llm/qwen/v1/models"
+    assert all(url.startswith("http://gw.internal:8080/llm/qwen/") for url in asked)
+    assert described["endpoint"] == "http://gw.internal:8080/llm/qwen"
+
+
 def test_nothing_answering_fails_before_any_generation():
     from ablator.served import ServedGeneration
 
@@ -891,3 +913,19 @@ def test_the_extract_records_where_each_checked_row_came_from(tiny_model_and_tok
         "checked_against_transformers"]
     assert check["rows_compared_as_text"] == 2 and check["identical_ids"] is None
     assert check["identical_texts"] is not None
+
+
+def test_a_release_is_refused_for_a_server_named_under_a_path(tiny_model_and_tokenizer, tmp_path):
+    """Issue #982 (review round 1): the release is read on the host and port, which a routing proxy keeps answering
+    on, so a server named under a path is refused before anything runs."""
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with pytest.raises(SystemExit, match="issue #982"):
+        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                  "--max-new-tokens", "4", "--no-probe-budget", "--generation-server", "http://127.0.0.1:9/llm/qwen/v1",
+                  "--generation-server-release", f"touch {flag}"])
+    assert not flag.exists()

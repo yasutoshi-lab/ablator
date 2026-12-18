@@ -586,6 +586,22 @@ def _generate_with_ids(model, tokenizer, prompts: list[str], max_new_tokens: int
     return out.responses, out.generated_ids
 
 
+def _refuse_a_release_under_a_path(url: str) -> None:
+    """The release is read as done when nothing answers on the server's host and port. A server named under a path is
+    behind something that routes on it, which keeps answering on that port when the server stops, so the release
+    could not be read: it is refused before the server is asked anything (issue #982, review round 1)."""
+    from urllib.parse import urlsplit
+
+    from .served import endpoint_root
+
+    root = endpoint_root(url)
+    if urlsplit(root).path:
+        raise SystemExit(f"--generation-server names {root}, a server under a path, most often behind a proxy that "
+                         "routes on it; the release is read on the host and port, which the proxy keeps answering on, "
+                         "so it cannot be read there. Name the server's own host and port, or drop "
+                         "--generation-server-release (issue #982)")
+
+
 def _served_generation(args, revision: str | None = None):
     """The generation server the call named, asked what it serves before anything is generated, or None (issue #957).
 
@@ -603,6 +619,8 @@ def _served_generation(args, revision: str | None = None):
         # URL are not sent; the record keeps the URL without them (issue #969).
         print("WARNING: --generation-server carries credentials or a query, which are not sent and not recorded; "
               "put a key in ABULATOR_GENERATION_SERVER_KEY (issue #969)", file=sys.stderr)
+    if getattr(args, "generation_server_release", None):
+        _refuse_a_release_under_a_path(url)
     from .served import ServedGeneration
 
     served = ServedGeneration(url, model=getattr(args, "generation_server_model", None),
@@ -10055,7 +10073,9 @@ def build_parser() -> argparse.ArgumentParser:
     def add_generation_server_args(p) -> None:
         """The server the base-model generations are read on instead of transformers (issue #957)."""
         p.add_argument("--generation-server", default=None,
-                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp) serving the base model. "
+                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp) serving the base model; "
+                            "a trailing /v1 is read as the same root, and a path before it is kept, for a server a "
+                            "proxy routes on the path. "
                             "The generations that read the base model alone are sent to its /v1/completions as the "
                             "token ids the transformers path would generate after, greedily, with every penalty put at "
                             "its neutral value; the readings that need the weights stay on transformers. A key, if the "
