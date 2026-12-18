@@ -991,3 +991,59 @@ def test_the_record_names_how_the_prompts_sent_were_made():
     served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template="{{ messages }}"))
     both = served.record()["prompt_sent_as"]
     assert "the run's chat template" in both and "raw prompt" in both
+
+
+@pytest.mark.parametrize("failure", ["load", "command"])
+def test_a_release_is_recorded_even_when_the_extract_fails_after_it(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                     monkeypatch, failure):
+    """Issue #1000: the release changes a server outside the run, so the record names it as soon as the command has
+    run, whether the load after it fails or the command itself fails."""
+    from ablator import cli, served as served_mod
+
+    monkeypatch.setattr(served_mod, "RELEASE_SETTLE_SECONDS", 0.5)
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    command = f"touch {flag}" if failure == "load" else "exit 3"
+
+    def load(*args, **kwargs):
+        raise MemoryError("the test's load ran out of memory")
+
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer), stop_flag=flag) as fake:
+        monkeypatch.setattr(cli, "load_model_and_tokenizer", load)
+        with pytest.raises((MemoryError, SystemExit)):
+            cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                      "--max-new-tokens", "4", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                      "--generation-server", fake.url, "--generation-server-release", command])
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    events = [e for e in manifest["events"] if e["event"] == "generation_server_released"]
+    assert len(events) == 1 and events[0]["details"]["command_ran"] is True
+    # The command is recorded before the wait for the server to stop (PR review round 2).
+    ran = [e for e in manifest["events"] if e["event"] == "generation_server_release_command"]
+    # Recorded before the launch and again once the command returned (PR review round 3).
+    assert [e["status"] for e in ran] == ["launching", "ran"] and ran[1]["details"]["attempt"]["command"] == command
+    names = [e["event"] for e in manifest["events"]]
+    assert names.index("generation_server_release_command") < names.index("generation_server_released")
+    if failure == "load":
+        assert events[0]["status"] == "ok"
+        assert events[0]["details"]["release"]["command"] == command
+    else:
+        assert events[0]["status"] == "error" and events[0]["details"]["attempt"]["exit_code"] == 3
+        assert "exited with 3" in events[0]["details"]["error"]
+    assert not [e for e in manifest["events"] if e["event"] == "extract" and e.get("status") == "ok"]
+
+
+def test_a_launch_that_raises_is_not_read_as_a_command_that_ran():
+    """Issue #1000, PR review round 1: a shell that could not be started may not have run the command."""
+    def cannot_start(cmd):
+        raise OSError(11, "Resource temporarily unavailable")
+
+    from ablator.served import ServedGeneration
+
+    served = ServedGeneration.__new__(ServedGeneration)
+    served.root = "http://127.0.0.1:1"
+    with pytest.raises(OSError):
+        served.release("stop-it", run=cannot_start, answers=lambda: True, free_memory=lambda: None)
+    assert served.release_attempt == {"command": "stop-it", "launch_tried": True, "ran": None, "exit_code": None}

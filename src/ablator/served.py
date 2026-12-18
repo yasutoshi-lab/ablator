@@ -292,6 +292,9 @@ class ServedGeneration:
     check: dict[str, Any] | None = None
     # How the server was released before the weights were loaded (`--generation-server-release`), or None.
     release_record: dict[str, Any] | None = None
+    # What the release command did, set as soon as it has run, so a run that fails after it can still name it (issue
+    # #1000).
+    release_attempt: dict[str, Any] | None = None
     # The release command the call named, held until it runs: a run that stops before it is recorded as stopped
     # before the release, not as one that loaded the weights with the server running (issue #979).
     release_named: str | None = None
@@ -505,7 +508,8 @@ class ServedGeneration:
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
                 answers: Callable[[], bool] | None = None, settle: float | None = None,
-                free_memory: Callable[[], dict | None] | None = None) -> dict:
+                free_memory: Callable[[], dict | None] | None = None,
+                on_attempt: Callable[[dict], None] | None = None) -> dict:
         """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
 
         The weights are loaded on the same card and in the same memory the server held, so a server that still answers
@@ -536,7 +540,19 @@ class ServedGeneration:
         free_memory = free_memory or card_memory_free
         free_before = free_memory()
         start = clock()
+        # `ran` is None while the launch has not returned: a launch that raises may not have started the command
+        # (a shell that could not be started) or may have (an interrupt while it ran), so it is not read as either
+        # (PR review round 1).
+        self.release_attempt = {"command": command, "launch_tried": True, "ran": None, "exit_code": None}
+        # The attempt is handed over before the command is launched and again once it returns, before the wait for
+        # the server to stop: a run killed while the command runs or while it waits has the attempt recorded
+        # already (issue #1000, PR review rounds 2 and 3).
+        if on_attempt is not None:
+            on_attempt(dict(self.release_attempt))
         code = run(command)
+        self.release_attempt.update(ran=True, exit_code=code)
+        if on_attempt is not None:
+            on_attempt(dict(self.release_attempt))
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")
