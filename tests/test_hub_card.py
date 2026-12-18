@@ -1092,3 +1092,12 @@ def test_a_call_naming_no_benchmark_is_paired_with_each_call_the_other_side_made
     result, _, _ = run(tmp_path, events=events)
     assert result["base_card"]["evidence"]["agentic"]["read_as"] == {
         "harbor": "terminal_bench: shown; other_bench: shown"}
+
+
+def test_a_benchmark_read_whole_beside_a_drawn_one_is_read_as_whole():
+    """Issue #972 (review round 3): the share of another benchmark in the call is not this benchmark's."""
+    details = {"tasks": ["a", "b"], "sample": {"fractions": {"a": 0.5}, "seed": 0, "drawn": {"a": ["x"]}}}
+    assert publish.sample_of_group(details, ["b"]) is None
+    assert publish.sample_of_group(details, ["a"]) == {"fractions": {"a": 0.5}, "seed": 0, "drawn": {"a": ["x"]}}
+    assert publish.sample_of_group(details, None) == details["sample"]
+    assert publish.sample_of_group({"tasks": ["b"]}, ["b"]) is None

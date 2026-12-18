@@ -803,6 +803,15 @@ def of_group(value: Any, details: dict, group: list[str] | None) -> Any:
     return value
 
 
+def sample_of_group(details: dict, group: list[str] | None) -> dict | None:
+    """The items a side's call read of the benchmarks in ``group``: None when it read all of each, though it drew a
+    share of another benchmark beside them (issue #972, review round 3)."""
+    sample = of_group(sample_identity(details), details, group)
+    if group is not None and isinstance(sample, dict) and not sample.get("fractions"):
+        return None
+    return sample
+
+
 def sample_identity(details: dict) -> dict | None:
     """The items a side's agentic call read, as its event names them: None for all of the benchmark, else the
     share, the seed it was drawn with and, for Harbor, the tasks drawn (issue #836)."""
@@ -985,9 +994,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The model name is left out of the settings the sides share, as it differs by design; it is the one the
             # harness wrote it asked, so it has to be the server's model the side names (issue #839).
             read_as[runner] = "a side's harness asked for another model than the server's it names"
-        elif of_group(sample_identity(b_details), b_details, group) != \
-                of_group(sample_identity(e_details), e_details, group) or (
-                sample_identity(b_details) and sample_identity(b_details).get("seed") is None):
+        elif sample_of_group(b_details, group) != sample_of_group(e_details, group) or (
+                sample_of_group(b_details, group) and sample_of_group(b_details, group).get("seed") is None):
             # evalscope's record carries no job settings, so a share read on one side and all of the benchmark, or
             # another share, on the other would pass the settings below: the event's `dataset_args` is the one the
             # call was handed, before the shuffle a share adds (issue #836).
