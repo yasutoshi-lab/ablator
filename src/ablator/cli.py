@@ -1417,6 +1417,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
     deferred = served is not None and bool(getattr(args, "generation_server_release", None))
     if deferred:
         _refuse_what_a_released_server_cannot_serve(args)
+        # Named on the record until it runs, so a run that stops first reads as stopped before it (issue #979).
+        served.release_named = args.generation_server_release
+        # The check is read on the weights, after the release; until then it is named and not run (review round 1).
+        served.check_named = int(args.generation_server_check or 0) or None
         tokenizer = load_tokenizer(args.model, extract_revision)
         model = load_config_only(args.model, extract_revision)
     else:
@@ -1678,6 +1682,18 @@ def cmd_extract(args: argparse.Namespace) -> int:
     shape = judged.get("response_shape") or {}
     why_empty = (f"answer_segment_missing {filter_stats.get('answer_segment_missing')}, unclosed think block "
                  f"{shape.get('unclosed_think_block')}, generation budget {args.max_new_tokens}")
+    def refuse_extract(reason: str) -> None:
+        # Where the generations the filter read came from, and the pin of the weights loaded before it, on the same
+        # terms the extract event names them: a stopped run is the one whose record is read for the cause (issue
+        # #979). A run that releases the server stopped before the release and before the weights loaded, and the
+        # record says so.
+        manifest_mod.append_event(
+            run_dir, manifest, "extract_refused", status="refused", error=reason, b1_filter=filter_stats,
+            call_flags=reproduce_mod.call_flags(args),
+            generation_read_on=(served.record() if served is not None
+                                else "transformers (`model.generate` on the loaded model)"),
+            offload_pin=(None if deferred else offload_pin_record(model)))
+
     if not kept:
         if args.b1_empty == "refuse":
             reason = (f"the B-1 filter kept 0/{len(harmful_contrast)} harmful prompts ({why_empty}), so no prompt "
@@ -1686,8 +1702,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             print(f"REFUSED: {reason}", file=sys.stderr)
             # Recorded under its own name: a refused extract wrote no direction, so the event the later steps read
             # as the extraction stays the one that did (review round 1).
-            manifest_mod.append_event(run_dir, manifest, "extract_refused", status="refused", error=reason,
-                                      b1_filter=filter_stats, call_flags=reproduce_mod.call_flags(args))
+            refuse_extract(reason)
             return 2
         # The unfiltered set, as the call named; the warning flags an unstable direction.
         kept = list(harmful_contrast)
@@ -1701,8 +1716,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             print(f"REFUSED: {reason}", file=sys.stderr)
             # Recorded under its own name: a refused extract wrote no direction, so the event the later steps read
             # as the extraction stays the one that did (review round 1).
-            manifest_mod.append_event(run_dir, manifest, "extract_refused", status="refused", error=reason,
-                                      b1_filter=filter_stats, call_flags=reproduce_mod.call_flags(args))
+            refuse_extract(reason)
             return 2
     if len(kept) < floor:
         print(f"WARNING: B-1 filter kept only {filter_stats['kept']}/{len(harmful_contrast)} harmful prompts; "

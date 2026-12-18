@@ -753,3 +753,49 @@ def test_the_weights_are_matched_on_the_names_the_server_reports(tmp_path, monke
     # PR review round 4: the snapshot sits directly under the model's cache directory.
     assert not served_weights_match(server(id="x", root="/cache/models--Qwen--Qwen3-4B/other/snapshots/abc123"),
                                     "Qwen/Qwen3-4B", "abc123")[0]
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_a_refused_extract_records_where_its_generations_were_read(tiny_model_and_tokenizer, tiny, tmp_path, release):
+    """Issue #979: the fixture refuses nothing, so the B-1 filter keeps none and the run stops; its event names the
+    server it read, and a run that would have released the server reads as stopped before the release."""
+    from ablator import cli
+
+    model, tokenizer = tiny
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "4", "--no-probe-budget", "--generation-server", fake.url,
+                         *(["--generation-server-release", f"touch {flag}", "--generation-server-check", "2"]
+                           if release else [])])
+    assert code == 2 and not flag.exists()
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]["details"]
+    read_on = event["generation_read_on"]
+    assert read_on["requests"] >= 1 and read_on["finish_reasons"]
+    released = read_on["released_before_the_weights_loaded"]
+    if release:
+        assert "stopped before it ran" in released and "weights were not loaded" in released
+        assert "--generation-server-check 2 was named" in read_on["checked_against_transformers"]
+        assert event["offload_pin"] is None
+    else:
+        assert "named no --generation-server-release" in released
+        assert "offload_pin" in event
+
+
+def test_a_refused_extract_on_transformers_says_so(tiny_model_and_tokenizer, tmp_path):
+    """Issue #979: without a server, the event names the transformers path, as the extract event does."""
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    assert cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                     "--max-new-tokens", "4", "--no-probe-budget"]) == 2
+    manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
+    event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]["details"]
+    assert event["generation_read_on"].startswith("transformers")
+    assert "offload_pin" in event

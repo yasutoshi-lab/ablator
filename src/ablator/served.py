@@ -281,6 +281,12 @@ class ServedGeneration:
     check: dict[str, Any] | None = None
     # How the server was released before the weights were loaded (`--generation-server-release`), or None.
     release_record: dict[str, Any] | None = None
+    # The release command the call named, held until it runs: a run that stops before it is recorded as stopped
+    # before the release, not as one that loaded the weights with the server running (issue #979).
+    release_named: str | None = None
+    # The number of prompts `--generation-server-check` named, while the check waits for the weights to load: a run
+    # that stops first is recorded as not having run the check it named (issue #979, review round 1).
+    check_named: int | None = None
 
     def __post_init__(self):
         self.root = endpoint_root(self.url)
@@ -576,6 +582,26 @@ class ServedGeneration:
         """Whether every generation so far was read on the ids the server handed back."""
         return all(source != RETOKENIZED for source in self.ids_from)
 
+    def _check_reading(self):
+        """The comparison with transformers as the record reads it: what it found, or why it was not run (issue
+        #979, review round 1)."""
+        if self.check is not None:
+            return self.check
+        if self.check_named:
+            return (f"not checked: --generation-server-check {self.check_named} was named, but the run stopped before "
+                    "the weights it is read on were loaded")
+        return "not checked: the call named no --generation-server-check"
+
+    def _release_reading(self):
+        """The release as the record reads it: what ran, or why nothing ran (issue #979)."""
+        if self.release_record is not None:
+            return self.release_record
+        if self.release_named:
+            return (f"not released: --generation-server-release was named ({self.release_named!r}), but the run "
+                    "stopped before it ran, so the server was left running and the weights were not loaded")
+        return ("not released: the call named no --generation-server-release, so the weights were loaded with the "
+                "server still running")
+
     def record(self) -> dict:
         return {
             "read_on": "an OpenAI-compatible server (/v1/completions), not transformers (issue #957)",
@@ -588,11 +614,8 @@ class ServedGeneration:
             "max_new_tokens_read": sorted(self.max_new_tokens_read),
             "ids_from": dict(self.ids_from),
             "finish_reasons": dict(self.finish_reasons),
-            "checked_against_transformers": (self.check if self.check is not None
-                                             else "not checked: the call named no --generation-server-check"),
-            "released_before_the_weights_loaded": (self.release_record if self.release_record is not None else
-                                                   "not released: the call named no --generation-server-release, so "
-                                                   "the weights were loaded with the server still running"),
+            "checked_against_transformers": self._check_reading(),
+            "released_before_the_weights_loaded": self._release_reading(),
             "api_key_read_from": (f"the environment ({API_KEY_ENV})" if os.environ.get(API_KEY_ENV)
                                   else "no key was sent"),
         }
