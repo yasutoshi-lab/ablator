@@ -18,7 +18,6 @@ routed experts are left untouched unless the run names a scope that reaches them
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import torch
@@ -1068,7 +1067,7 @@ def refuse_not_exact(gammas: dict | None, kind: str, layer: int, alpha: float, c
         read = output_gain_read(gain)
         if not read["divisible"]:
             raise ValueError(f"the post-norm gain of the {kind} side of layer {layer} has "
-                             + ("an entry that is not finite" if not math.isfinite(read["condition"]) else
+                             + ("an entry that is not finite" if read["min_abs"] is None else
                                 f"an entry {read['min_abs']} under the floor {GAIN_FLOOR}")
                              + f", so `1/g` is not a factor this code can name, and the edit runs the side at strength "
                              f"{alpha} (issue #975)")

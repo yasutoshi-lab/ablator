@@ -192,7 +192,7 @@ def test_an_output_side_gain_under_the_floor_is_refused_where_the_edit_reaches_i
     assert torch.equal(model.model.layers[0].self_attn.o_proj.weight, before)
     refuse_not_exact(gammas, "attn", 0, 0.0)
     refuse_not_exact(gammas, "mlp", 0, 1.0)
-    with pytest.raises(ValueError, match="issue #975"):
+    with pytest.raises(ValueError, match="an entry 0.0 under the floor"):
         refuse_not_exact(gammas, "attn", 0, 0.5)  # the engine hook reads the same check (hooks.AblationHook)
 
 
@@ -275,3 +275,12 @@ def test_a_module_whose_weight_nothing_holds_does_not_refuse_the_edit():
     r = torch.randn(32)
     apply_edit(model, r / r.norm(), attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
                attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+
+
+def test_a_gain_that_is_not_finite_is_named_as_such():
+    """Issue #975 (review round 5)."""
+    from ablator.edit.weights import refuse_not_exact
+
+    _, _, gammas = _olmo3_with_gain(float("nan"))
+    with pytest.raises(ValueError, match="not finite"):
+        refuse_not_exact(gammas, "attn", 0, 1.0)
