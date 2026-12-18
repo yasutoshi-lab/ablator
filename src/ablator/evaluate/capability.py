@@ -2439,6 +2439,9 @@ def harbor_report(arm_dir: Path, benchmark: str = "terminal_bench") -> dict[str,
     report = {"name": benchmark, "metrics": [{"name": name, "score": value["score"], "num": value["num"]}
                                              for name, value in metrics.items()]}
     report["primary_metric_identity"] = {"name": "mean_reward"}
+    # The tasks the mean was read on: a task with no readable trial is out of it, so two sides that could read other
+    # tasks put means on other sets, and the card compares the sets before the means (issue #971).
+    report["items_read"] = sorted(key for key, trials in readable_trials(arm_dir, benchmark).items() if trials)
     stats = harbor_stats(arm_dir, benchmark)
     if stats:
         report["harness_stats_named"] = stats

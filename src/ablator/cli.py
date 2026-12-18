@@ -606,6 +606,9 @@ def _served_generation(args, revision: str | None = None):
                               concurrency=int(getattr(args, "generation_server_concurrency", 8)),
                               timeout=float(getattr(args, "generation_server_timeout", 3600)))
     described = served.describe()
+    # A server that lists its model but answers no /v1/completions is refused here, before the weights load (issue
+    # #968).
+    served.accepts_completions()
     print(f"generation server: {described['endpoint']} ({described['model']}, {described['model_named_by']})")
     # The filter and the probe are read on the server and the direction on the local weights, so the two have to be
     # the same weights: a quantized GGUF or another revision would mix two models in one run (issue #967).
@@ -9944,7 +9947,7 @@ def build_parser() -> argparse.ArgumentParser:
     def add_generation_server_args(p) -> None:
         """The server the base-model generations are read on instead of transformers (issue #957)."""
         p.add_argument("--generation-server", default=None,
-                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp, Strata) serving the base model. "
+                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp) serving the base model. "
                             "The generations that read the base model alone are sent to its /v1/completions as the "
                             "token ids the transformers path would generate after, greedily, with every penalty put at "
                             "its neutral value; the readings that need the weights stay on transformers. A key, if the "
