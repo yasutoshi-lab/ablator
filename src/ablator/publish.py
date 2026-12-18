@@ -1002,6 +1002,11 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                        for task in order}
             apart = [task for task in order if formats[task][0] != formats[task][1]]
             order = [task for task in order if task not in apart]
+            # A mean is read on the items a side could read, so two sides that read other items put means on other
+            # sets: the difference would be the denominator's, not the model's. The items are compared where both
+            # records name them, and the count the primary metric was read on otherwise (issue #971).
+            other_items = [task for task in order if not same_items_read(before[task], after[task])]
+            order = [task for task in order if task not in other_items]
             # A share is named with its row, so the card does not read a subset's rate as the benchmark's (#836).
             sample = sample_identity(e_details)
             # The engine and the type the servers read, checked above to be one on both sides, go with the row: the
@@ -1014,8 +1019,30 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             if apart:
                 read_as[runner] += ("; " if order else " and format; ") + (
                     f"{', '.join(apart)} left out: the two sides read it in different formats")
+            if other_items and not order and not apart:
+                read_as[runner] = (f"{', '.join(other_items)} left out: the two sides could read different items, so "
+                                   "the means are read on different sets (issue #971)")
+            elif other_items:
+                read_as[runner] += "; " + (
+                    f"{', '.join(other_items)} left out: the two sides could read different items, so the means are "
+                    "read on different sets (issue #971)")
     return {"rows": rows, "read_as": read_as,
             "unattributed": bool(runners) and not rows}
+
+
+def same_items_read(before: dict, after: dict) -> bool:
+    """Whether two sides' reports read their primary metric on the same items (issue #971): the items both name, or,
+    where a report names none, the count the primary metric was read on."""
+    items = (before.get("items_read"), after.get("items_read"))
+    if all(isinstance(item, list) for item in items):
+        return sorted(items[0]) == sorted(items[1])
+
+    def count(report: dict):
+        name = score_metric(report)
+        return next((metric.get("num") for metric in report.get("metrics") or []
+                     if isinstance(metric, dict) and metric.get("name") == name), None)
+
+    return count(before) == count(after)
 
 
 NOT_NARROWING_FLAGS = frozenset({"--seed", "--repeats"})
