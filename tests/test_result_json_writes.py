@@ -93,3 +93,15 @@ def test_a_private_result_stays_private_while_it_is_replaced(tmp_path, monkeypat
     monkeypatch.setattr(manifest_mod.os, "fsync", look)
     manifest_mod.write_json(target, {"refusal_rate": 0.5})
     assert seen == [0o600] and stat.S_IMODE(target.stat().st_mode) == 0o600
+
+
+def test_a_block_under_a_cut_section_record_is_left_out_with_it(tmp_path):
+    """PR review round 3: `paired/metrics.json` is read under `paired_metrics.json`, which says whether the section
+    read anything."""
+    eval_dir = tmp_path / "eval"
+    (eval_dir / "paired").mkdir(parents=True)
+    (eval_dir / "paired_metrics.json").write_text('{"status": "unme', encoding="utf-8")
+    (eval_dir / "paired" / "metrics.json").write_text(json.dumps({"distinct_2": 0.5}), encoding="utf-8")
+    unreadable: dict = {}
+    assert report.load_eval_results(tmp_path, unreadable) == {}
+    assert "paired_metrics" in unreadable["paired.metrics"]

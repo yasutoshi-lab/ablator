@@ -1194,6 +1194,7 @@ def load_eval_results(run_dir: Path, unreadable: dict[str, str] | None = None) -
     results: dict[str, Any] = {}
     if not eval_dir.exists():
         return results
+    cut: set[str] = set()
     for path in sorted(eval_dir.rglob("*.json")):
         rel = path.relative_to(eval_dir)
         key = str(rel.with_suffix("")).replace("/", ".")
@@ -1206,6 +1207,20 @@ def load_eval_results(run_dir: Path, unreadable: dict[str, str] | None = None) -
                 unreadable[key] = reason
             else:
                 print(f"warning: {reason}; it is left out of the results", file=sys.stderr)
+            cut.add(key)
+    # A block written inside a section's dir is read under its section's record (`paired/metrics.json` under
+    # `paired_metrics.json`), which says whether the section read anything, so a block whose section record cannot be
+    # read is left out with it (PR review round 3).
+    for key in [key for key in results if "." in key]:
+        parent = key.split(".")[0]
+        named = next((name for name in (parent, f"{parent}_metrics") if name in cut), None)
+        if named is not None:
+            del results[key]
+            reason = f"its section record {named} could not be read, so whether the section read anything is unknown"
+            if unreadable is not None:
+                unreadable[key] = reason + " (issue #991)"
+            else:
+                print(f"warning: {key} is left out of the results: {reason} (issue #991)", file=sys.stderr)
     return results
 
 
