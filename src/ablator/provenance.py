@@ -557,7 +557,72 @@ def _offloaded_state_dicts(model) -> tuple[list[dict], list[dict], int]:
     return states, maps, on_disk
 
 
-def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None, clock=None) -> dict[str, Any]:
+# The allocator settings that change how a pinned allocation is sized (issue #980): torch rounds each one up to the
+# next power of two unless `pinned_max_round_threshold` or `pinned_max_cached_size` is set under it.
+PINNED_ROUNDING_KEYS = ("pinned_max_round_threshold", "pinned_max_cached_size", "pinned_use_cuda_host_register")
+ALLOC_CONF_ENVS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+
+
+def pinned_allocation_bytes(nbytes: int) -> int:
+    """What the caching host allocator takes for a pin of `nbytes` under torch's default settings: the next power of
+    two (issue #980, `ATen/core/CachingHostAllocator.h`, `PowerOf2Ceil`)."""
+    n = int(nbytes)
+    return 1 << (n - 1).bit_length() if n > 1 else n
+
+
+def pinned_rounding_settings(environ) -> dict[str, str]:
+    """The allocator settings the environment names that bear on how a pin is sized (issue #980)."""
+    named = {}
+    for env in ALLOC_CONF_ENVS:
+        for part in str(environ.get(env, "") or "").split(","):
+            key, _, value = part.partition(":")
+            if key.strip() in PINNED_ROUNDING_KEYS:
+                named[f"{env}:{key.strip()}"] = value.strip()
+    return named
+
+
+def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: Path = Path("/sys/fs/cgroup"),
+                         self_cgroup: Path = Path("/proc/self/cgroup")) -> dict[str, Any]:
+    """The host memory a pin may still take: the kernel's MemAvailable, and under a cgroup v2 limit the least room
+    any limit on the way up leaves (`memory.max` less `memory.current`) (issue #980). A value that cannot be read is
+    None, and the smaller of the two that were read is the headroom."""
+    available = None
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            if key.strip() == "MemAvailable":
+                available = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        available = None
+    cgroup_room = None
+    limited_by = None
+    try:
+        path = next(line.split("::", 1)[1] for line in self_cgroup.read_text(encoding="utf-8").splitlines()
+                    if line.startswith("0::"))
+        here = (cgroup_root / path.strip().lstrip("/")).resolve()
+        root = cgroup_root.resolve()
+        while True:
+            try:
+                limit = (here / "memory.max").read_text(encoding="utf-8").strip()
+                used = int((here / "memory.current").read_text(encoding="utf-8").strip())
+                if limit != "max":
+                    room = max(0, int(limit) - used)
+                    if cgroup_room is None or room < cgroup_room:
+                        cgroup_room, limited_by = room, str(here)
+            except (OSError, ValueError):
+                pass
+            if here == root or root not in here.parents:
+                break
+            here = here.parent
+    except (OSError, StopIteration, IndexError):
+        pass
+    read = [v for v in (available, cgroup_room) if v is not None]
+    return {"mem_available_bytes": available, "cgroup_room_bytes": cgroup_room, "cgroup_limited_by": limited_by,
+            "headroom_bytes": min(read) if read else None}
+
+
+def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None, clock=None,
+                          headroom=None) -> dict[str, Any]:
     """Put the weights of the CPU-offloaded modules in page-locked memory when the environment asks, and say what was
     done (issue #957).
 
@@ -572,6 +637,12 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     storage reads the same place in its pinned copy, so tied weights and views into one buffer stay tied (PR #960
     review round 1). A pin that fails part way (the host refuses more page-locked memory) leaves the rest pageable
     and the record names how far it got; the run goes on as it would have without the pin.
+
+    The allocator rounds each pinned storage up to a power of two, so the record names what the pin takes beside the
+    bytes it holds (issue #980). Before anything is pinned, what the pin adds to the host's memory (each storage's
+    rounding, and one storage held twice while it is copied) is read against the room the host and any cgroup limit
+    leave (`headroom`, a callable for tests), and a pin that does not fit is not started: a limit can stop the process
+    before the allocator reports an error, and such a stop is not one the run can read and go on from.
     """
     environ = os.environ if environ is None else environ
     requested = environ.get(PIN_OFFLOADED_ENV, "")
@@ -609,7 +680,35 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                 already.add(id(value))
                 continue
             groups.setdefault(value.untyped_storage().data_ptr(), []).append((d, key))
-    pinned_bytes = tensors = storages = entries_moved = 0
+    # What the pin takes, read before anything is pinned (issue #980).
+    sizes = [dict.__getitem__(*entries[0]).untyped_storage().nbytes() for entries in groups.values()]
+    allocated = [pinned_allocation_bytes(n) for n in sizes]
+    rounding = pinned_rounding_settings(environ)
+    growth = sum(a - n for a, n in zip(allocated, sizes)) + (max(allocated) if allocated else 0)
+    room = (headroom or host_memory_headroom)()
+    record["allocation"] = {
+        "bytes_to_pin": sum(sizes),
+        "bytes_allocated_estimate": sum(allocated),
+        "estimate_read_as": ("each storage rounded up to the next power of two, the caching host allocator's default"
+                             if not rounding else
+                             "each storage rounded up to the next power of two, an upper bound: the environment names "
+                             "allocator settings that can leave a size unrounded"),
+        "allocator_settings_named": rounding,
+        "host_memory_growth_estimate": growth,
+        "growth_read_as": ("the rounding of every storage, and the largest allocation once while its pageable copy is "
+                           "still held"),
+        "host_headroom": room,
+    }
+    if groups and room.get("headroom_bytes") is not None and growth > int(room["headroom_bytes"]):
+        record["reason"] = (f"not pinned: the pin would add about {growth} bytes to the host's memory and "
+                            f"{room['headroom_bytes']} are left (MemAvailable, and the room a cgroup limit leaves), "
+                            "so page-locked memory, which cannot be swapped out, was not taken; the weights stay "
+                            "pageable (issue #980)")
+        record.update({"tensors_pinned": 0, "bytes_pinned": 0, "bytes_allocated": 0, "storages_pinned": 0,
+                       "tensors_already_pinned": len(already), "seconds": round(clock() - start, 3)})
+        model._ablator_offload_pin = record
+        return record
+    pinned_bytes = allocated_bytes = tensors = storages = entries_moved = 0
     error = None
     for entries in groups.values():
         first = dict.__getitem__(*entries[0])
@@ -630,9 +729,13 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
             entries_moved += 1
         storages += 1
         pinned_bytes += storage.nbytes()
+        allocated_bytes += pinned_allocation_bytes(storage.nbytes())
         del first, storage, value, views
     dicts = states + maps
+    # `bytes_pinned` is what the pinned storages hold; `bytes_allocated` is what the allocator took for them, by its
+    # rounding (issue #980).
     record.update({"pinned": tensors > 0 or bool(already), "tensors_pinned": tensors, "bytes_pinned": pinned_bytes,
+                   "bytes_allocated": allocated_bytes,
                    "storages_pinned": storages, "map_entries_moved": entries_moved,
                    "tensors_already_pinned": len(already), "maps_read": len(dicts),
                    "disk_offloaded_entries_left_pageable": on_disk, "seconds": round(clock() - start, 3),

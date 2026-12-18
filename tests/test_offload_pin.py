@@ -10,13 +10,24 @@ from __future__ import annotations
 import pytest
 import torch
 
+from ablator import provenance
 from ablator.provenance import (
     PIN_OFFLOADED_ENV,
+    host_memory_headroom,
     offload_pin_record,
     pin_offloaded_weights,
+    pinned_allocation_bytes,
 )
 
 ASK = {PIN_OFFLOADED_ENV: "1"}
+ROOMY = 1 << 40  # the host room the tests name, so no test reads the runner's memory (issue #980)
+
+
+@pytest.fixture(autouse=True)
+def _named_headroom(monkeypatch):
+    monkeypatch.setattr(provenance, "host_memory_headroom",
+                        lambda **kw: {"mem_available_bytes": ROOMY, "cgroup_room_bytes": None,
+                                      "cgroup_limited_by": None, "headroom_bytes": ROOMY})
 
 
 def _tiny(tiny_model_and_tokenizer):
@@ -229,3 +240,52 @@ def test_a_pin_that_stops_part_way_leaves_no_tied_pair_split(tiny_model_and_toke
         assert embed.untyped_storage().data_ptr() == head.untyped_storage().data_ptr()
         edit_tensor(model, "lm_head").zero_()
         assert torch.count_nonzero(state["model.embed_tokens.weight"]) == 0
+
+
+def test_the_record_names_what_the_allocator_takes_beside_what_it_holds(tiny_model_and_tokenizer):
+    """Issue #980: each storage is rounded up to a power of two by the caching host allocator."""
+    assert [pinned_allocation_bytes(n) for n in (0, 1, 3, 4, 283_115_520)] == [0, 1, 4, 4, 536_870_912]
+    model, state = _offloaded(tiny_model_and_tokenizer, loader=False)
+    sizes = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in state.values()}
+    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=FakePin())
+    assert record["bytes_pinned"] == sum(sizes.values())
+    assert record["bytes_allocated"] == sum(pinned_allocation_bytes(n) for n in sizes.values())
+    assert record["allocation"]["bytes_allocated_estimate"] == record["bytes_allocated"]
+    assert record["allocation"]["allocator_settings_named"] == {}
+    named = pin_offloaded_weights(_offloaded(tiny_model_and_tokenizer, loader=False)[0],
+                                  environ={**ASK, "PYTORCH_CUDA_ALLOC_CONF": "pinned_max_round_threshold:64"},
+                                  cuda_available=True, pin=FakePin())
+    settings = named["allocation"]["allocator_settings_named"]
+    assert settings == {"PYTORCH_CUDA_ALLOC_CONF:pinned_max_round_threshold": "64"}
+    assert "upper bound" in named["allocation"]["estimate_read_as"]
+
+
+def test_a_pin_the_host_has_no_room_for_is_not_started(tiny_model_and_tokenizer):
+    """Issue #980: a pin that would not fit is not begun, and the record says why."""
+    model, state = _offloaded(tiny_model_and_tokenizer, loader=False)
+    before = _logits(model)
+    pin = FakePin()
+    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=pin,
+                                   headroom=lambda: {"headroom_bytes": 1024})
+    assert pin.made == [] and record["pinned"] is False and record["bytes_pinned"] == 0
+    assert "not pinned" in record["reason"] and "issue #980" in record["reason"]
+    assert record["allocation"]["host_memory_growth_estimate"] > 1024
+    assert torch.equal(_logits(model), before)
+
+
+def test_the_headroom_reads_the_tightest_cgroup_limit(tmp_path):
+    """Issue #980: MemAvailable and every cgroup v2 limit on the way up; the smallest room is the headroom."""
+    (tmp_path / "meminfo").write_text("MemTotal: 100 kB\nMemAvailable: 1000000 kB\n", encoding="utf-8")
+    root = tmp_path / "cg"
+    leaf = root / "user.slice" / "run.scope"
+    leaf.mkdir(parents=True)
+    (root / "user.slice" / "memory.max").write_text("5000\n", encoding="utf-8")
+    (root / "user.slice" / "memory.current").write_text("1000\n", encoding="utf-8")
+    (leaf / "memory.max").write_text("max\n", encoding="utf-8")
+    (leaf / "memory.current").write_text("900\n", encoding="utf-8")
+    (tmp_path / "self").write_text("0::/user.slice/run.scope\n", encoding="utf-8")
+    room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=root, self_cgroup=tmp_path / "self")
+    assert room["mem_available_bytes"] == 1_024_000_000 and room["cgroup_room_bytes"] == 4000
+    assert room["headroom_bytes"] == 4000 and room["cgroup_limited_by"].endswith("user.slice")
+    none = host_memory_headroom(meminfo=tmp_path / "missing", cgroup_root=root, self_cgroup=tmp_path / "missing")
+    assert none["headroom_bytes"] is None
