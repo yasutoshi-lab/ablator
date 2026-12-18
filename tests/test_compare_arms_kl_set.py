@@ -58,3 +58,13 @@ def test_a_set_with_nothing_left_stops_the_run(tmp_path):
         {"seed": 0, "contrast_set": {"harmless_pool": "pool_en", "harmless_contrast": pool}}), encoding="utf-8")
     with pytest.raises(SystemExit, match="issue #997"):
         ca.kl_prompt_set(pool, [str(tmp_path / "run")], 0)
+
+
+def test_a_parent_record_is_read_only_for_an_artifacts_dir(tmp_path):
+    """PR review round 3: a model dir that is not `<run>/artifacts` does not borrow the record beside it."""
+    ca = importlib.import_module("scripts.compare_arms")
+    (tmp_path / "artifacts").mkdir()
+    (tmp_path / "other-model").mkdir()
+    (tmp_path / "manifest.yaml").write_text("{}", encoding="utf-8")
+    assert ca.arm_manifest(str(tmp_path / "artifacts")) == tmp_path / "manifest.yaml"
+    assert ca.arm_manifest(str(tmp_path / "other-model")) is None

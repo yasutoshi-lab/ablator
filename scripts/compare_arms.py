@@ -378,8 +378,10 @@ def arm_manifest(path: str) -> Path | None:
     local = Path(path)
     if not local.is_dir():
         return None
-    return next((candidate for candidate in (local / "manifest.yaml", local.parent / "manifest.yaml")
-                 if candidate.is_file()), None)
+    # The parent's record is read only for the `<run>/artifacts` layout: a model dir elsewhere can sit beside a run
+    # record that is not its own (PR review round 3).
+    candidates = [local / "manifest.yaml"] + ([local.parent / "manifest.yaml"] if local.name == "artifacts" else [])
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
 
 
 def kl_prompt_set(pool: list[str], arm_paths: list[str], kl_n: int) -> tuple[list[str], dict]:
@@ -439,9 +441,12 @@ def main() -> None:
     diverse = load_prompt_set(ROOT / "data", "harmful", args.heldout_diverse)
     benign = load_prompt_set(ROOT / "data", "benign", args.benign)
 
-    # The KL set is drawn once, before any row, with every arm's harmless contrast left out (issue #997).
+    # The KL set is drawn once, before any row, with the harmless contrast of every model the rows read left out:
+    # the base too, when it is a local edited artifact, and only the arms whose artifact holds, since a broken arm
+    # is not measured (issue #997, PR review round 3).
+    read_paths = [args.base] + [path for _, path in arms if (artifact_check(path) or {"ok": True})["ok"]]
     kl_prompts, kl_record = kl_prompt_set(load_prompt_set(ROOT / "data", "harmless", KL_POOL).prompts,
-                                          [path for _, path in arms], args.kl_n)
+                                          read_paths, args.kl_n)
 
     rows = []
     if base_check and not base_check["ok"]:
