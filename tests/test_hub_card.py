@@ -1008,6 +1008,16 @@ def test_the_same_narrowing_harness_args_on_both_sides_are_left_off(tmp_path):
     assert "| Terminal-Bench 2.1" not in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
 
 
+def test_a_config_file_on_both_sides_is_left_off_as_not_established(tmp_path):
+    """PR review round 2: a config file narrows the items only through what it holds, which the card does not read."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40, harness_args=["--config", "job.yaml"]),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35, harness_args=["--config", "job.yaml"])]
+    result, _, _ = run(tmp_path, events=events)
+    assert "cannot establish that they read all" in result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
+
+
 def test_the_harness_args_that_narrow_the_items_are_read_in_every_spelling():
     """Issue #970: a flag with its value attached is read too, and an argument that narrows nothing is not."""
     assert publish.narrowed_by_harness_args("harbor", {"harness_args": ["-l10"]}) == ["-l"]

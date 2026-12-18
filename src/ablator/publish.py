@@ -978,8 +978,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # compare` does not decide such a row either (issue #970).
             named = sorted(set(narrowed_by_harness_args(runner, b_details))
                            | set(narrowed_by_harness_args(runner, e_details)))
+            certain = [flag for flag in named if flag not in MAY_NARROW_FLAGS]
+            # A config file or dataset arguments narrow the items only through what they hold, which the card does not
+            # read, so the row is left off as not established rather than as narrowed (PR review round 2).
             read_as[runner] = (f"the sides narrowed the items with --harness-args ({', '.join(named)}), so a row "
-                               "would read a part of the benchmark as all of it")
+                               "would read a part of the benchmark as all of it" if certain else
+                               f"the sides handed --harness-args ({', '.join(named)}) that can decide the items, and "
+                               "the card cannot establish that they read all of the benchmark")
         else:
             before = records["base"].get("scores") or {}
             after = records["edited"].get("scores") or {}
@@ -1014,6 +1019,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
 
 
 NOT_NARROWING_FLAGS = frozenset({"--seed", "--repeats"})
+# Flags that narrow the items only through the file or the arguments they name (PR review round 2).
+MAY_NARROW_FLAGS = frozenset({"-c", "--config", "--dataset-args"})
 
 
 def narrowed_by_harness_args(runner: str, details: dict) -> list[str]:
