@@ -3387,11 +3387,25 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
             # Read on the score keys, not the stderr keys: an evalscope report names no stderr key on either side,
             # so those would match on two different metrics (review round 1).
             score_keys = entry["score_key"]
-            entry["method"] = (None if mismatched_sample or score_keys["before"] != score_keys["after"]
-                               else "harness_stderr")
+            # The sides ran under different time limits are not one measurement, so the row reads no interval and
+            # names no method, as one whose sides read different items (issue #986).
+            limits_differ = not mismatched_sample and not same_limits(task, *limits[task])
+            entry["method"] = (None if limits_differ or mismatched_sample
+                               or score_keys["before"] != score_keys["after"] else "harness_stderr")
             entry["stderr_key"] = {"before": key_b, "after": key_a}
             entry["stderr"] = {"before": se_b, "after": se_a}
-            if mismatched_sample:
+            if limits_differ:
+                entry["ci_95_pp"] = None
+                # A side whose limits are not known is not read as one that ran under other limits, only as one
+                # that is not shown to match (review round 1).
+                unknown = [side for side, value in zip(("before", "after"), limits[task]) if value is None]
+                entry["ci_read_as"] = (
+                    f"the time limits of the {' and '.join(unknown)} side{'s' if len(unknown) > 1 else ''} are not "
+                    "known, so the sides are not shown to be one measurement and no interval is read (issue #986)"
+                    if unknown else
+                    "the sides ran under different time limits, so they are not one measurement and no interval is "
+                    "read (issue #986)")
+            elif mismatched_sample:
                 # the sides did not read the same items, so there is no one difference to put an interval on
                 entry["ci_95_pp"] = None
                 entry["ci_read_as"] = "the sides did not read the same items, so no interval is read (issue #831)"

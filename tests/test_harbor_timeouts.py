@@ -243,3 +243,35 @@ def test_limits_that_are_not_known_match_nothing(tmp_path):
     assert null_repeat.identity_mismatch({"agent": AGENT}, {"agent": AGENT}) == [
         "timeouts is named by neither of the two Harbor records"]
     assert null_repeat.identity_mismatch({"seed": 0}, {"seed": 0}) == []
+
+
+def test_a_row_under_other_limits_names_no_method_and_the_reason_it_read_no_interval(tmp_path):
+    """Issue #986: a row whose sides ran under different time limits reads no interval, so it names no method and
+    says why, as a row whose sides read different items does."""
+    from ablator.evaluate import capability
+
+    base, edited = tmp_path / "base", tmp_path / "edited"
+    _side(base, None)
+    _side(edited, 3.0)
+    rb = capability.harbor_report(base, "terminal_bench")
+    ra = capability.harbor_report(edited, "terminal_bench")
+    entry = capability.compare({"tasks": ["terminal_bench"], "scores": {"terminal_bench": rb}},
+                               {"tasks": ["terminal_bench"], "scores": {"terminal_bench": ra}},
+                               base_dir=base, edited_dir=edited, seed=0, n_resamples=50)["deltas"]["terminal_bench"]
+    assert entry["delta_pp"] is None and "issue #912" in entry["delta_not_read"]
+    assert entry["method"] is None and entry["ci_95_pp"] is None
+    assert "different time limits" in entry["ci_read_as"] and entry["decidable"] is None
+
+
+def test_a_row_whose_limits_are_not_known_is_not_read_as_other_limits(tmp_path):
+    """Issue #986 (review round 1): with no run dir the limits are not known, which is not limits that differ."""
+    from ablator.evaluate import capability
+
+    base = tmp_path / "base"
+    _side(base, None)
+    report = capability.harbor_report(base, "terminal_bench")
+    entry = capability.compare({"tasks": ["terminal_bench"], "scores": {"terminal_bench": report}},
+                               {"tasks": ["terminal_bench"], "scores": {"terminal_bench": report}},
+                               seed=0, n_resamples=50)["deltas"]["terminal_bench"]
+    assert entry["method"] is None
+    assert "are not known" in entry["ci_read_as"] and "different time limits" not in entry["ci_read_as"]
