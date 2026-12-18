@@ -744,8 +744,7 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                              "allocator settings that can leave a size unrounded"),
         "allocator_settings_named": rounding,
         "room_read_as": ("before each storage, the host's room (MemAvailable, and the room the tightest cgroup limit "
-                         "leaves) is read again; a storage whose allocation and its own size, held twice while it is "
-                         "copied, do not fit stops the pin there"),
+                         "leaves) is read again; a storage whose allocation does not fit stops the pin there"),
     }
     read_room = headroom or host_memory_headroom
     room_stop = None
@@ -757,7 +756,8 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
         # The room is read where the memory is, before each storage: what an earlier copy freed, or the allocator
         # kept, is in the reading, so no estimate of either is needed (review rounds 1 to 4). A pin a limit would
         # stop is not begun: a limit can kill the process before the allocator reports an error.
-        need = pinned_allocation_bytes(storage.nbytes()) + storage.nbytes()
+        # The pageable copy is already in the reading, so only the new allocation has to fit (review round 5).
+        need = pinned_allocation_bytes(storage.nbytes())
         room = read_room()
         if room.get("headroom_bytes") is not None and need > int(room["headroom_bytes"]):
             room_stop = {"needed_bytes": need, "room": room}
@@ -794,8 +794,7 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     if not dicts:
         record["reason"] = "no module was offloaded to the CPU, so there was nothing to pin"
     elif room_stop:
-        record["reason"] = (f"the next storage needed {room_stop['needed_bytes']} bytes (its allocation, and its own "
-                            f"size while it is copied) and the host had {room_stop['room'].get('headroom_bytes')} "
+        record["reason"] = (f"the next storage needed {room_stop['needed_bytes']} bytes (its allocation) and the host had {room_stop['room'].get('headroom_bytes')} "
                             "left, so page-locked memory, which cannot be swapped out, was not taken for it; it and "
                             "the tensors not reached stay pageable (issue #980)")
     elif error:
