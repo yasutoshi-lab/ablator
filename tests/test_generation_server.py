@@ -769,7 +769,8 @@ def test_a_refused_extract_records_where_its_generations_were_read(tiny_model_an
     with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
         code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
                          "--max-new-tokens", "4", "--no-probe-budget", "--generation-server", fake.url,
-                         *(["--generation-server-release", f"touch {flag}"] if release else [])])
+                         *(["--generation-server-release", f"touch {flag}", "--generation-server-check", "2"]
+                           if release else [])])
     assert code == 2 and not flag.exists()
     manifest = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))
     event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]["details"]
@@ -778,6 +779,7 @@ def test_a_refused_extract_records_where_its_generations_were_read(tiny_model_an
     released = read_on["released_before_the_weights_loaded"]
     if release:
         assert "stopped before it ran" in released and "weights were not loaded" in released
+        assert "--generation-server-check 2 was named" in read_on["checked_against_transformers"]
         assert event["offload_pin"] is None
     else:
         assert "named no --generation-server-release" in released

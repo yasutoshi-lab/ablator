@@ -1419,6 +1419,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
         _refuse_what_a_released_server_cannot_serve(args)
         # Named on the record until it runs, so a run that stops first reads as stopped before it (issue #979).
         served.release_named = args.generation_server_release
+        # The check is read on the weights, after the release; until then it is named and not run (review round 1).
+        served.check_named = int(args.generation_server_check or 0) or None
         tokenizer = load_tokenizer(args.model, extract_revision)
         model = load_config_only(args.model, extract_revision)
     else:
