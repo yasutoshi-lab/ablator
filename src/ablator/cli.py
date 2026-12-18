@@ -8923,6 +8923,31 @@ def cmd_heal(args: argparse.Namespace) -> int:
     # so the section's status does not decide it (issue #153, PR #155 review round 5).
     if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists():
         will_write_training_set = False
+    # An eval that did not run the paired section leaves the audit an earlier eval wrote, and the weights it read can
+    # be an earlier edit's. The heal repairs the weights in play, so an audit their eval did not write is not its
+    # training set (issue #974). The section is read as the report reads it (issue #964).
+    from .report import artifact_on_disk, section_writer, sections_not_of_the_current_edit
+
+    evals = [e for e in manifest.get("events") or [] if e.get("event") == "eval" and e.get("status") == "ok"]
+    audit_producer = None if args.pairs else section_writer(evals, "paired")
+    stale_audit = (None if args.pairs else
+                   sections_not_of_the_current_edit(manifest, None, artifact_on_disk(run_dir)).get("paired"))
+    if not args.pairs and stale_audit is None and audit_producer is not None:
+        # A record whose evals name no sections is read by order: an eval before the edit in play measured other
+        # weights (review round 2).
+        from .publish import measured_the_edit
+        from .report import current_edit_event
+
+        in_play = current_edit_event(manifest, None, artifact_on_disk(run_dir))
+        if in_play is not None and not measured_the_edit(audit_producer, in_play, manifest.get("events") or []):
+            stale_audit = (f"the eval that wrote it ({audit_producer.get('time')}) measured other weights than the "
+                           f"current edit ({in_play.get('time')})")
+    if stale_audit and pairs_path.exists():
+        will_write_training_set = False
+    # The record names the audit only when this call reads it (review round 1).
+    audit_from = (None if not will_write_training_set else
+                  {"file": str(pairs_path), "named_by": "the --pairs flag"} if args.pairs else
+                  {"file": str(pairs_path), "eval_time": (audit_producer or {}).get("time")})
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
     # not the rows it kept after a filter it may have applied (issue #199).
@@ -8952,6 +8977,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
     elif t["candidate"]:
         reason = (f"the paired section names itself unmeasured, so {pairs_path} is an earlier call's data"
                   if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists()
+                  else f"{pairs_path} is not an audit of the weights in play: {stale_audit} (issue #974)"
+                  if stale_audit and pairs_path.exists()
                   else f"no paired audit on disk ({pairs_path})")
         print(f"heal: no training set written ({reason}); the paired section of `ablator eval` has to run first "
               "(issue #14)", file=sys.stderr)
@@ -8970,14 +8997,16 @@ def cmd_heal(args: argparse.Namespace) -> int:
                  else "the mixing rate crossed the limit the run named")
         print(f"heal: {cause} ({policy['limit']}), so the training set was kept as counted and nothing trained "
               f"(issue #199)", file=sys.stderr)
-        manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t, pairs=len(pairs),
+        manifest_mod.append_event(run_dir, manifest, "heal", status="error",
+                                  audit_from=audit_from, trigger=t, pairs=len(pairs),
                                   error=cause, mixing=mixing,
                                   policy=policy, trained=False)
         return 1
     elif args.train:
         if not pairs:
             print("heal: cannot train on an empty training set (issue #14)", file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "heal", status="error", trigger=t,
+            manifest_mod.append_event(run_dir, manifest, "heal", status="error",
+                                      audit_from=audit_from, trigger=t,
                                       error="no training pairs", mixing=mixing, policy=policy, trained=False)
             return 1
         from transformers import AutoTokenizer
@@ -8996,7 +9025,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
                  else stale_artifact_reason(manifest))
         if stale:
             print(f"heal: {stale}; remove it or run `ablator edit --save` (issue #386)", file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused",
+                                      audit_from=audit_from, trigger=t, pairs=len(pairs),
                                       error=stale, mixing=mixing, policy=policy, trained=False)
             return 1
         # The training reads the edited model from the artifact. A run that reached eval on a reconstruction wrote
@@ -9008,7 +9038,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
                        "wrote none" if not artifacts.is_dir() else f"{incomplete}: heal cannot train on it")
             print(f"heal: {missing}; run `ablator edit --save` or `ablator export` first (issue #709)",
                   file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused",
+                                      audit_from=audit_from, trigger=t, pairs=len(pairs),
                                       error=missing, mixing=mixing, policy=policy, trained=False)
             return 1
         # The tokenizer's source is decided before the weights are read, so a call on another model or commit than
@@ -9016,7 +9047,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
         tokenizer_source, tokenizer_refusal = heal_tokenizer_source(args, manifest, artifacts)
         if tokenizer_refusal:
             print(f"heal: {tokenizer_refusal}", file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused",
+                                      audit_from=audit_from, trigger=t, pairs=len(pairs),
                                       error=tokenizer_refusal, mixing=mixing, policy=policy, trained=False)
             return 1
         # The cap is named at the moment of the load, and the parts are named with it, so a record that trained
@@ -9041,7 +9073,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
         if terminator is None and terminator_source.startswith(TURN_END_NOT_SETTLED):
             reason = f"{terminator_source}; heal labels each target with the end of a turn (issue #719)"
             print(f"REFUSED: {reason}", file=sys.stderr)
-            manifest_mod.append_event(run_dir, manifest, "heal", status="refused", trigger=t, pairs=len(pairs),
+            manifest_mod.append_event(run_dir, manifest, "heal", status="refused",
+                                      audit_from=audit_from, trigger=t, pairs=len(pairs),
                                       error=reason, mixing=mixing, policy=policy, trained=False)
             return 1
         trained = heal_mod.train_lora(edited, tokenizer, pairs, lr=args.lr, steps=args.steps,
@@ -9079,7 +9112,7 @@ def cmd_heal(args: argparse.Namespace) -> int:
                                       training_overlap_record=overlap)
         print(json.dumps(decision, indent=2, ensure_ascii=False))
 
-    manifest_mod.append_event(run_dir, manifest, "heal",
+    manifest_mod.append_event(run_dir, manifest, "heal", audit_from=audit_from,
                               status="ok" if decision is None or decision["passed"] else "error",
                               trigger=t, pairs=len(pairs), trained=trained, decision=decision,
                               # The mixing rate is counted on the set the run decided on, before any filter the
