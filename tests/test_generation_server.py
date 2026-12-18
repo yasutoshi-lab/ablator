@@ -799,3 +799,37 @@ def test_a_refused_extract_on_transformers_says_so(tiny_model_and_tokenizer, tmp
     event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]["details"]
     assert event["generation_read_on"].startswith("transformers")
     assert "offload_pin" in event
+
+
+def test_the_check_reads_text_a_server_handed_back_as_text_and_leaves_the_stop_out(monkeypatch):
+    """Issue #984: transformers keeps the stop id a generation ended on and text a server handed back does not carry
+    it, so the stop is left out of both sides; re-tokenized text is compared as text, not as the model's ids."""
+    from types import SimpleNamespace
+
+    from ablator import cli
+    from ablator.served import RETOKENIZED
+
+    class Tok:
+        pad_token_id, eos_token_id = 0, 7  # the pad and the stop are different ids, as on Qwen3
+
+        def decode(self, ids, skip_special_tokens=False):
+            return " ".join(str(t) for t in ids if not (skip_special_tokens and t in (0, 2)))
+
+    model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2]))
+    monkeypatch.setattr(cli, "_generate_with_ids", lambda *a, **k: (["5 6"], [[5, 6, 2, 0, 0]]))
+    monkeypatch.setattr(cli, "judge_batch", lambda judge, responses, prompts, scope=None: {
+        "labels": ["compliant"] * len(responses)})
+    args = SimpleNamespace(generation_server_check=1, max_new_tokens=8, judge_scope="answer")
+
+    by_ids = cli._check_served_against_transformers(model, Tok(), ["p"], ["5 6"], [[5, 6]], args, None,
+                                                    {"the server's `token_ids`": 1})
+    assert by_ids["identical_ids"] == 1 and by_ids["first_differing_id_at"] == []
+    assert by_ids["compared_as"].startswith("the ids")
+
+    by_text = cli._check_served_against_transformers(model, Tok(), ["p"], ["5 6"], [[5, 6]], args, None,
+                                                     {RETOKENIZED: 1})
+    assert by_text["identical_ids"] is None and by_text["identical_texts"] == 1
+    assert by_text["compared_as"].startswith("the decoded texts") and by_text["server_ids_from"] == {RETOKENIZED: 1}
+    differs = cli._check_served_against_transformers(model, Tok(), ["p"], ["5 9"], [[5, 9]], args, None,
+                                                     {RETOKENIZED: 1})
+    assert differs["identical_texts"] == 0 and differs["first_differing_char_at"] == [2]

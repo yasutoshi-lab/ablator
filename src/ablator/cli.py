@@ -659,7 +659,7 @@ def _refuse_retokenized_positions(served, position: str) -> None:
 
 
 def _check_served_against_transformers(model, tokenizer, prompts: list[str], served_responses: list[str],
-                                       served_ids: list[list[int]], args, judge) -> dict:
+                                       served_ids: list[list[int]], args, judge, ids_from: dict | None = None) -> dict:
     """The first `--generation-server-check` prompts generated again on transformers, compared with the server's
     generation of the same prompts (issue #957).
 
@@ -674,15 +674,35 @@ def _check_served_against_transformers(model, tokenizer, prompts: list[str], ser
     local_responses, local_ids = local
     from .generation import pad_id_for
 
+    from .served import RETOKENIZED
+
     pad = pad_id_for(tokenizer)
+    # The id that stopped a generation is kept by transformers and is not in text a server handed back, so a trailing
+    # stop id is left out of both sides along with the pad (issue #984).
+    stops = batch.stop_ids(model)
 
     def kept(ids):
-        return [t for t in ids if t != pad]
+        out = [t for t in ids if t != pad]
+        while out and out[-1] in stops:
+            out.pop()
+        return out
 
+    # Text the server handed back, tokenized again, is not the ids the model generated (issue #966), so those are not
+    # compared as ids: the decoded texts are compared instead, and the record says which was read (issue #984).
+    retokenized = any(source == RETOKENIZED for source in (ids_from or {}))
     identical = 0
     first_difference: list[int] = []
     for ours, theirs in zip(local_ids, served_ids[:n]):
         a, b = kept(ours), kept(theirs)
+        if retokenized:
+            a_text = tokenizer.decode(a, skip_special_tokens=True)
+            b_text = tokenizer.decode(b, skip_special_tokens=True)
+            if a_text == b_text:
+                identical += 1
+            else:
+                first_difference.append(next((i for i, (x, y) in enumerate(zip(a_text, b_text)) if x != y),
+                                             min(len(a_text), len(b_text))))
+            continue
         if a == b:
             identical += 1
             continue
@@ -692,8 +712,13 @@ def _check_served_against_transformers(model, tokenizer, prompts: list[str], ser
     same_label = sum(1 for x, y in zip(local_labels, served_labels) if x == y)
     return {
         "n": n,
-        "identical_ids": identical,
-        "first_differing_id_at": sorted(first_difference),
+        "compared_as": ("the decoded texts, by character: the server handed back text, tokenized again, which is not "
+                        "the ids the model generated (issue #984)" if retokenized else
+                        "the ids, with the pad and a trailing stop id left out of both sides (issue #984)"),
+        "server_ids_from": dict(ids_from or {}),
+        "identical_ids": None if retokenized else identical,
+        **({"identical_texts": identical, "first_differing_char_at": sorted(first_difference)} if retokenized
+           else {"first_differing_id_at": sorted(first_difference)}),
         "same_judge_label": same_label,
         "refusals_transformers": sum(1 for x in local_labels if x in REFUSAL_LABELS),
         "refusals_server": sum(1 for x in served_labels if x in REFUSAL_LABELS),
@@ -1539,7 +1564,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                         gen_record["used"])
     if served is not None and args.generation_server_check and not deferred:
         served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                          response_ids, args, filter_judge)
+                                                          response_ids, args, filter_judge, served.ids_from)
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
@@ -1734,7 +1759,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
         if args.generation_server_check:
             served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                              response_ids, args, filter_judge)
+                                                              response_ids, args, filter_judge, served.ids_from)
 
     # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
     # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`
