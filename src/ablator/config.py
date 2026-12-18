@@ -389,7 +389,35 @@ def hand_cap_to_backend(tokens: list[str], backend: str | None) -> list[str]:
     return out
 
 
-def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
+def default_config_root() -> Path:
+    """The configs dir a call reads when it names none: the checkout's own `configs/` when ablator runs from a
+    checkout, so a call from another working directory reads the same files a call from the checkout's root does;
+    for an install that is not a checkout, `configs/` under the working directory (issue #992, as #865 reads the
+    vendored llama.cpp)."""
+    package = Path(__file__).resolve().parent
+    root = package.parent.parent
+    if package == root / "src" / "ablator" and (root / "pyproject.toml").is_file():
+        return root / "configs"
+    return Path("configs")
+
+
+def config_dir(config_root: Path | str | None) -> Path:
+    """The configs dir a call named, or the default one (issue #992)."""
+    return Path(config_root) if config_root is not None else default_config_root()
+
+
+def config_file_problem(config_root: Path | str | None, relative: str) -> str | None:
+    """Why the configs dir holds no file the call reads, or None. A dir without it would be read as the code's
+    defaults with nothing said, so a call that reads it is refused instead, as the agentic call is (issues #669 and
+    #992)."""
+    root = config_dir(config_root)
+    if (root / relative).is_file():
+        return None
+    return (f"the configs dir {root} holds no {relative}, so the call would run on the code's defaults instead of the "
+            "settings it names; name the configs dir with --config-root (issue #992)")
+
+
+def generation(config_root: Path | None = None) -> dict[str, Any]:
     """The generation budget the pipeline runs under (issues #8 and #19).
 
     The harness default (256 tokens) ends a reasoning model's generation inside its thinking
@@ -398,7 +426,7 @@ def generation(config_root: Path = Path("configs")) -> dict[str, Any]:
     under, and it is recorded next to every rate so runs under different budgets are not read as
     one measurement.
     """
-    path = Path(config_root) / "eval" / "default.yaml"
+    path = config_dir(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -443,7 +471,7 @@ CAPABILITY_BLOCKS = {
 BLOCK_FOR = {block["benchmark"]: name for name, block in CAPABILITY_BLOCKS.items()}
 
 
-def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_lcr") -> dict[str, Any]:
+def capability_block(config_root: Path | None = None, benchmark: str = "aa_lcr") -> dict[str, Any]:
     """The toggle block that names this benchmark, with the defaults filled in (issues #92, #90 and #91).
 
     A run that turns a benchmark on but names nothing it scored with cannot attribute the number it prints, so the
@@ -451,7 +479,7 @@ def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_l
     required field: for Terminal-Bench the agent implementation and the environment together are what answered, so
     naming only one of them leaves the other unnamed (issue #91).
     """
-    path = Path(config_root) / "eval" / "default.yaml"
+    path = config_dir(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -470,22 +498,22 @@ def capability_block(config_root: Path = Path("configs"), benchmark: str = "aa_l
     return merged
 
 
-def long_context(config_root: Path = Path("configs")) -> dict[str, Any]:
+def long_context(config_root: Path | None = None) -> dict[str, Any]:
     """The AA-LCR toggle (issue #92)."""
     return capability_block(config_root, "aa_lcr")
 
 
-def code_generation(config_root: Path = Path("configs")) -> dict[str, Any]:
+def code_generation(config_root: Path | None = None) -> dict[str, Any]:
     """The SciCode toggle (issue #90)."""
     return capability_block(config_root, "scicode")
 
 
-def agent_environment(config_root: Path = Path("configs")) -> dict[str, Any]:
+def agent_environment(config_root: Path | None = None) -> dict[str, Any]:
     """The Terminal-Bench toggle (issue #91)."""
     return capability_block(config_root, "terminal_bench")
 
 
-def search_objective(config_root: Path = Path("configs")) -> dict[str, Any]:
+def search_objective(config_root: Path | None = None) -> dict[str, Any]:
     """The measures the strength search optimizes, the rule it chooses on, and the judging each side was
     named on (issue #141).
 
@@ -494,7 +522,7 @@ def search_objective(config_root: Path = Path("configs")) -> dict[str, Any]:
     ran. A measure the file named is not a measurement, so the record keeps the name the file put and the value
     a trial read apart.
     """
-    path = Path(config_root) / "edit" / "default.yaml"
+    path = config_dir(config_root) / "edit" / "default.yaml"
     search: dict = {}
     if path.exists():
         search = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("search") or {}
@@ -524,9 +552,9 @@ def named_measures(cfg: dict[str, Any]) -> set[str]:
     return {n for n in names if n}
 
 
-def reporting(config_root: Path = Path("configs")) -> dict[str, Any]:
+def reporting(config_root: Path | None = None) -> dict[str, Any]:
     """The `reporting` block of configs/eval/default.yaml, with the defaults filled in."""
-    path = Path(config_root) / "eval" / "default.yaml"
+    path = config_dir(config_root) / "eval" / "default.yaml"
     cfg: dict = {}
     if path.exists():
         cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
