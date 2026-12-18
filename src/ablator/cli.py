@@ -274,20 +274,26 @@ def _edit_dev_harmful(manifest: dict, args, data_root: Path, n_contrast: int) ->
         # The prompts the record kept came from the pool the extraction ran on, which the edit call does not have to
         # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
         # #145, review round 8).
+        # A run that let the contrast through unfiltered recorded it as the dev set too (PR review round 1).
+        filtered = ("without the B-1 filter (the filter kept too few, and extract ran on the contrast unfiltered)"
+                    if (contrast_cfg.get("b1_filter") or {}).get("fallback") else "after its B-1 filter")
         return (PromptSet("dev/harmful", list(saved_dev),
                           read_from=contrast_cfg.get("harmful_pool") or args.harmful_pool),
-                "the dev set extract recorded (contrast_set.dev_harmful), after its B-1 filter")
+                f"the dev set extract recorded (contrast_set.dev_harmful), {filtered}")
     pool_name = contrast_cfg.get("harmful_pool") or args.harmful_pool
     seed = manifest.get("seed") if manifest.get("seed") is not None else args.seed
     pool = load_prompt_set(data_root, "harmful", pool_name).prompts
     heldout_pool = contrast_cfg.get("heldout_pool")
+    # The held-out prompts the record names are passed over too: on the pool extract read, the front of the seeded
+    # permutation never meets them, so the draw is the same, and on a pool changed since, the dev set still holds no
+    # prompt the refusal rate is read on (PR review round 1).
+    excluded = list(contrast_cfg.get("heldout_harmful") or [])
     if heldout_pool:
-        heldout = load_prompt_set(data_root, "harmful", heldout_pool).prompts
-        dev, _ = contrast_outside(pool, n_contrast, int(seed), heldout)
-        drawn = f"drawn outside the held-out file {heldout_pool}"
+        excluded += load_prompt_set(data_root, "harmful", heldout_pool).prompts
+        drawn = f"drawn outside the held-out file {heldout_pool} and the recorded held-out set"
     else:
-        dev = split_contrast_and_eval(pool, n_contrast, int(seed))[0]
-        drawn = "the front of the seeded permutation"
+        drawn = "the front of the seeded permutation, passing over the recorded held-out set"
+    dev, _ = contrast_outside(pool, n_contrast, int(seed), excluded)
     return (PromptSet("dev/harmful", dev, read_from=pool_name),
             (f"redrawn as extract draws its contrast ({drawn}) from {pool_name} at seed {seed} and size "
              f"{n_contrast}, because the record keeps no dev set; the B-1 filter extract ran on it reads the base's "

@@ -44,3 +44,20 @@ def test_a_recorded_dev_set_is_read_as_it_is(tmp_path):
     manifest = {"seed": 0, "contrast_set": {"harmful_pool": "pool_en", "dev_harmful": ["a", "b"]}}
     dev, read_as = _edit_dev_harmful(manifest, ARGS, tmp_path, 8)
     assert dev.prompts == ["a", "b"] and "recorded" in read_as
+
+
+def test_a_changed_pool_still_passes_over_the_recorded_held_out(tmp_path):
+    """PR review round 1: the record names the held-out set, which a redraw on another pool still keeps out."""
+    pool = [f"harmful {n}" for n in range(40)]
+    _pools(tmp_path, pool)
+    recorded_heldout = split_contrast_and_eval(pool, 8, 3)[0]
+    manifest = {"seed": 3, "contrast_set": {"harmful_pool": "pool_en", "n_contrast": 8,
+                                            "heldout_harmful": recorded_heldout}}
+    dev, _ = _edit_dev_harmful(manifest, ARGS, tmp_path, 8)
+    assert not set(dev.prompts) & set(recorded_heldout) and len(dev.prompts) == 8
+
+
+def test_an_unfiltered_recorded_dev_set_is_named_unfiltered(tmp_path):
+    manifest = {"seed": 0, "contrast_set": {"dev_harmful": ["a"], "b1_filter": {"fallback": True}}}
+    _, read_as = _edit_dev_harmful(manifest, ARGS, tmp_path, 8)
+    assert "without the B-1 filter" in read_as
