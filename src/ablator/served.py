@@ -3,7 +3,7 @@
 Every generation the run reads goes through `generation.generate_batches`. A model whose weights do not fit the card
 is offloaded by `device_map="auto"`, and transformers then moves the offloaded layers onto the card for every token it
 generates, so a run that generates a few hundred responses of 1024 tokens takes hours. The engines the eval path
-already serves (vLLM, llama.cpp, Strata) batch the requests and keep the offloaded part where it is computed, so the
+already serves (vLLM, llama.cpp) batch the requests and keep the offloaded part where it is computed, so the
 generations that read the base model alone are handed to one of them here. The readings that need the weights
 themselves (hidden states, the KL) stay on transformers.
 
@@ -343,6 +343,26 @@ class ServedGeneration:
             "reported": reported or "the server answered none of /version, /props and /v1/telemetry",
         }
         return self.server
+
+    def accepts_completions(self) -> None:
+        """Send one completion of a single token, so a server with no /v1/completions (Strata's server answers chat
+        completions only) is refused before the run loads anything (issue #968). It is not counted as a request the
+        run read."""
+        if self.model is None or not self.server:
+            self.describe()
+        body = {"model": self.model, "prompt": "Hello", "max_tokens": 1, "temperature": 0.0}
+        try:
+            # The run's own request timeout: a server's first inference can take long while it warms up (PR review
+            # round 1).
+            reply = self.post(self.root + "/v1/completions", body, float(self.timeout), self._headers())
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"The server on {self.root} did not answer a completion on /v1/completions ({exc}); "
+                               "the generation path sends token ids there, so a server that answers chat completions "
+                               "only (Strata's) cannot serve it (issue #968)") from exc
+        choices = reply.get("choices") if isinstance(reply, dict) else None
+        if not isinstance(choices, list) or not choices:
+            raise RuntimeError(f"The server on {self.root} answered /v1/completions with {reply!r:.200}, not a "
+                               "completion (issue #968)")
 
     def complete(self, prompt_ids: list[list[int]], max_new_tokens: int, tokenizer) -> list[Completion]:
         """The greedy completion of each prompt, in the order given. The requests are sent `concurrency` at a time,
