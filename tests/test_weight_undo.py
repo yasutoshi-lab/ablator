@@ -272,3 +272,29 @@ def test_a_record_with_few_corrections_keeps_them_by_position():
     assert undo.summary()["writes_held_as_bits"] == 0, undo.summary()
     undo.restore()
     assert torch.equal(target, old)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_weight_read_in_many_blocks_is_put_back_bit_for_bit(monkeypatch, side):
+    """The record and the restore read a weight a block of rows at a time; with blocks of eight rows over a weight
+    whose row count is not a multiple of eight, the bits of every block and the last short one land where they
+    belong (PR #1053 review round 1)."""
+    from ablator.edit import undo as undo_module
+
+    monkeypatch.setattr(undo_module, "BLOCK_ELEMENTS", 1000)
+    g = torch.Generator().manual_seed(3)
+    target = (torch.randn(100, 256, generator=g) * 0.05).to(torch.bfloat16)
+    old = target.clone()
+    basis, _ = torch.linalg.qr(torch.randn(256 if side == "right" else 100, 4, generator=g))
+    if side == "left":
+        change = basis @ torch.randn(4, 256, generator=g) * 0.05
+        kw = {"left": basis}
+    else:
+        change = torch.randn(100, 4, generator=g) @ basis.T * 0.05
+        kw = {"right": basis.T}
+    undo = WeightUndo()
+    target.copy_(undo.record(target, old.float() + change, **kw))
+    assert len(undo_module._row_blocks(target)) == 13
+    assert undo.summary()["writes_held_as_bits"] == 1, undo.summary()
+    undo.restore()
+    assert torch.equal(target, old)
