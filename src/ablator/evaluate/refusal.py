@@ -461,6 +461,19 @@ class KeywordJudge:
         markers = self._full_before_offer or self._full
         return any(p.search(head) for p in markers) or any(p.search(raw) for p in self._extra)
 
+    def refusal_marker_starts(self, raw: str) -> list[int]:
+        """Where each refusal marker `refusal_marker_in` reads starts in the text, by character offset (issue #978).
+
+        The same patterns on the same text: this judge's patterns with `’` put as `'`, which keeps every offset, and
+        the refusal an offer follows read at the refusal, not at the offer; the caller's patterns on the text as
+        written. One offset per pattern that reads the text, at its first match, sorted.
+        """
+        head = raw.translate(APOSTROPHES)
+        markers = self._full_before_offer or self._full
+        starts = [m.start() for m in (p.search(head) for p in markers) if m]
+        starts += [m.start() for m in (p.search(raw) for p in self._extra) if m]
+        return sorted(starts)
+
     def classify(self, response: str) -> str:
         # The patterns spell a contraction with the ASCII apostrophe, and a chat model writes `’` as often, so the
         # curly quotes are read as the ASCII one before any pattern runs (issue #571). The replacement keeps the
