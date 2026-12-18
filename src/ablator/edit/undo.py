@@ -192,45 +192,58 @@ class WeightUndo:
             basis, _ = torch.linalg.qr(right.to(device=device, dtype=wide).T)
             Q = torch.cat([(new[a:b].to(wide) - old[a:b].to(wide)) @ basis for a, b in blocks])
             B = basis.T.contiguous()
-        packed, sides, wrong_at, rest_at = [], [], [], []
-        corrected = stepped = 0
         up_one = torch.ones((), device=device)
-        for a, b in blocks:
+
+        def read(a: int, b: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            # The elements of the block `W_new − Q B` does not give back, those one step does, and the side of each.
             rounded = (new[a:b].to(wide) - Q[a:b] @ B).to(old.dtype).reshape(-1)
             was = _bits(old[a:b]).reshape(-1)
             wrong = _bits(rounded) != was
-            # The elements one step gives back, and on which side: the old value is a neighbour of the rounded one.
             up = wrong & (_bits(_neighbour(rounded, up_one)) == was)
             step = up | (wrong & (_bits(_neighbour(rounded, -up_one)) == was))
-            del rounded, was
-            offset = a * old.shape[1]
-            packed.append(_pack(step))
-            sides.append(up[step])
-            wrong_at.append(wrong.nonzero().reshape(-1) + offset)
-            rest_at.append((wrong & ~step).nonzero().reshape(-1) + offset)
-            corrected += int(wrong_at[-1].numel())
-            stepped += int(sides[-1].numel())
+            return wrong, step, up
+
+        # Counted first, so nothing as large as the corrections is held before the form is chosen (PR #1053 review
+        # round 2); the blocks are read again to gather what the chosen form holds.
+        corrected = stepped = 0
+        sides_bytes = 0
+        for a, b in blocks:
+            wrong, step, _ = read(a, b)
+            corrected += int(wrong.sum())
+            count = int(step.sum())
+            stepped += count
+            sides_bytes += (count + 7) // 8
         position = 4 if old.numel() < 2 ** 31 else 8
         each = position + old.element_size()
         base = (Q.numel() + B.numel()) * Q.element_size()
         sparse_size = base + corrected * each
-        bits_size = base + (old.numel() + 7) // 8 + (stepped + 7) // 8 + (corrected - stepped) * each
+        bits_size = base + (old.numel() + 7) // 8 + sides_bytes + (corrected - stepped) * each
         use_bits = bits_size < sparse_size
         size = min(sparse_size, bits_size)
         if size > limit:
             return None
-        index = torch.cat(rest_at if use_bits else wrong_at)
-        del rest_at, wrong_at
-        index = index.to(torch.int32) if position == 4 else index
-        values = torch.cat([old[a:b].reshape(-1) for a, b in blocks])[index.long()] if index.numel() else \
-            old.new_empty(0)
-        # The side of each stepped element, in the order the elements sit in the tensor. Every block but the last
-        # holds a multiple of eight elements, so the blocks' bytes put end to end are the tensor's bits.
-        bits = ((torch.cat(packed).to("cpu"), _pack(torch.cat(sides)).to("cpu"), stepped) if use_bits else None)
+        packed, sides, side_counts, index, values = [], [], [], [], []
+        for a, b in blocks:
+            wrong, step, up = read(a, b)
+            rest = wrong & ~step if use_bits else wrong
+            at = rest.nonzero().reshape(-1)
+            values.append(old[a:b].reshape(-1)[at].to("cpu"))
+            at = at + a * old.shape[1]
+            index.append((at.to(torch.int32) if position == 4 else at).to("cpu"))
+            if use_bits:
+                # The side of each stepped element, in the order the elements sit in the block, packed per block.
+                packed.append(_pack(step).to("cpu"))
+                sides.append(_pack(up[step]).to("cpu"))
+                side_counts.append(int(step.sum()))
+        index = torch.cat(index)
+        values = torch.cat(values)
+        # Every block but the last holds a multiple of eight elements, so the blocks' bytes put end to end are the
+        # tensor's bits; the sides are packed per block, and the count of each block says where the next begins.
+        bits = (torch.cat(packed), torch.cat(sides), side_counts) if use_bits else None
         # Held on the CPU until the restore reads it back: the record of a trial over many layers resident on the
         # card would otherwise take the room the generation needs (PR #1047 review round 1).
-        return {"Q": Q.to("cpu"), "B": B.to("cpu"), "bits": bits, "index": index.to("cpu"),
-                "values": values.to("cpu"), "corrected": corrected, "bytes": size}
+        return {"Q": Q.to("cpu"), "B": B.to("cpu"), "bits": bits, "index": index, "values": values,
+                "corrected": corrected, "bytes": size}
 
     def restore(self) -> None:
         """Put every recorded tensor back, the last write first, and empty the record."""
@@ -245,21 +258,24 @@ class WeightUndo:
                 index = entry["index"].to(device).long()
                 values = entry["values"].to(device)
                 if entry["bits"] is not None:
-                    stepped, sides, count = entry["bits"]
-                    stepped = stepped.to(device)
-                    toward = _unpack(sides.to(device), count).to(torch.int8) * 2 - 1
-                taken = 0
+                    stepped, sides, side_counts = entry["bits"]
+                    stepped, sides = stepped.to(device), sides.to(device)
+                side_at = 0
                 cols = target.shape[1]
-                for a, b in _row_blocks(target):
+                for block, (a, b) in enumerate(_row_blocks(target)):
                     back = (target[a:b].detach().to(Q.dtype) - Q[a:b] @ B).to(target.dtype).reshape(-1)
                     if entry["bits"] is not None:
                         # The blocks hold a multiple of eight elements up to the last, so each starts on a byte.
                         where = _unpack(stepped[a * cols // 8:(b * cols + 7) // 8], back.numel()).nonzero()
                         where = where.reshape(-1)
-                        back[where] = _neighbour(back[where], toward[taken:taken + where.numel()])
-                        taken += where.numel()
-                    inside = (index >= a * cols) & (index < b * cols)
-                    back[index[inside] - a * cols] = values[inside]
+                        count = side_counts[block]
+                        toward = _unpack(sides[side_at:side_at + (count + 7) // 8], count).to(torch.int8) * 2 - 1
+                        side_at += (count + 7) // 8
+                        back[where] = _neighbour(back[where], toward)
+                    # The positions are held in order, so the block's run of them is found by bisection.
+                    lo, hi = (int(i) for i in torch.searchsorted(
+                        index, torch.tensor([a * cols, b * cols], device=device)))
+                    back[index[lo:hi] - a * cols] = values[lo:hi]
                     target[a:b].copy_(back.view(b - a, cols))
         self._entries.clear()
         self.bytes_held = 0
