@@ -5317,7 +5317,14 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             conditions["retained_audit_prompts"] = retained_audit
             # The harmful-side prompts the divergence leaves out decide its set, so a record read under another
             # filter, or before the filter, is not reused (issue #993, PR review round 3).
-            conditions["harmful_side_left_out"] = prompt_set_id(sorted(_harmful_side_prompts(manifest, data_root)[0]))
+            # Whether the set was checked against the whole harmful side goes with it (PR review round 5).
+            try:
+                read_pool = list(load_prompt_set(data_root, "harmless", getattr(args, "harmless_pool", None)
+                                                 or "pool_en").prompts)
+            except (OSError, ValueError, TypeError):
+                read_pool = None
+            left_out, _, checked = _harmful_side_prompts(manifest, data_root, read_pool)
+            conditions["harmful_side_left_out"] = {"prompts": prompt_set_id(sorted(left_out)), "checked": checked}
             # A manifest that kept no harmless contrast has it redrawn from the run's seed before it is left out
             # of the divergence set (PR #603 review round 5).
             conditions["run_seed"] = manifest.get("seed")

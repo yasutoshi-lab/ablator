@@ -178,4 +178,10 @@ def test_the_divergence_is_not_resumed_under_another_harmful_side_filter(tmp_pat
     before = resume_conditions(argv, "divergence")["harmful_side_left_out"]
     manifest["contrast_set"]["harmless_held_by_the_harmful_side"] = ["shared prompt"]
     manifest_mod.write(run, manifest)
-    assert resume_conditions(argv, "divergence")["harmful_side_left_out"] != before
+    after = resume_conditions(argv, "divergence")["harmful_side_left_out"]
+    assert after["prompts"] != before["prompts"] and after["checked"] is False
+    # The same prompts, now checked because the harmful pool can be read, are another condition (PR review round 5).
+    (tmp_path / "harmful").mkdir()
+    (tmp_path / "harmful" / "missing_pool.jsonl").write_text("", encoding="utf-8")
+    checked = resume_conditions(argv, "divergence")["harmful_side_left_out"]
+    assert checked["prompts"] == after["prompts"] and checked["checked"] is True
