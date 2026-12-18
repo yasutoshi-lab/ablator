@@ -84,7 +84,7 @@ from .sampler import SHAPE_DIMS, SHAPE_KERNELS, SHAPE_RANGES, ShapeTPE, TPE
 from .weights import (apply_edit, edit_tensor, find_edit_modules, refuse_empty_edit, refuse_empty_input_side,
                       resolve_gammas,
                       refuse_input_gain_modules, hidden_size_from, _layer_index, _decoder_layer_number,
-                      _hook_owner, _plain_weights_map)
+                      _hook_owner)
 from .input_gain import INPUT_GAIN_RULE, gains_from_record
 
 
@@ -525,39 +525,32 @@ class StrengthSearch:
         # direction's width once the run has one (PR #331 review round 1).
         self._fused_names = {e["parameter"] for e in (self.modules.get("fused") or [])
                              if fused_entry_edits(model, e, None)}
-        # Offloaded editable layers hold their weights as meta parameters (data
-        # lives on disk, read per forward). Materialize them once and replace the
-        # hook's lazy dataset with a plain dict, so the hook loads the same
-        # tensor the search edits on every forward.
+        # Offloaded editable layers hold their weights as meta parameters, and the hook hands each forward the
+        # tensor its map holds. The search writes into that tensor, so the map has to hold one tensor per weight for
+        # the whole run: `edit_param` puts an overlay over the hook's map holding the entry the map gives. A weight
+        # the map keeps in RAM (a CPU offload) is held as that very tensor — pinned, if the run pinned it — and a
+        # weight read from disk per lookup is read once and held. Copying every editable weight here held a second
+        # copy of each in RAM, unpinned, which the forward then read instead of the pinned one (issue #1054).
         from transformers.integrations.accelerate import load_offloaded_parameter
 
+        from .weights import edit_param
+
         for name in self._editable_names():
-            if name in self._fused_names:
-                # A fused expert parameter is named by the parameter, not by a module, so the hook is looked up
-                # with the full parameter name and the materialized tensor is put under that key (issue #132).
-                param = model.get_parameter(name)
-                if param.device.type != "meta":
-                    continue
-                tensor = load_offloaded_parameter(model, name).to("cpu").clone()
-                owner, key = _hook_owner(model, name)
-                if owner is None:
-                    param.data = tensor
-                else:
-                    hook = owner._hf_hook
-                    hook.weights_map = _plain_weights_map(hook, owner)
-                    hook.weights_map[key] = tensor
+            fused = name in self._fused_names
+            full = name if fused else f"{name}.weight"
+            param = model.get_parameter(full) if fused else self._named[name].weight
+            if param.device.type != "meta":
                 continue
-            mod = self._named[name]
-            if mod.weight.device.type != "meta":
+            owner, _ = _hook_owner(model, full)
+            if owner is not None:
+                edit_param(model, full)
                 continue
-            tensor = load_offloaded_parameter(model, f"{name}.weight").to("cpu").clone()
-            owner, key = _hook_owner(model, f"{name}.weight")
-            if owner is None:
-                mod.weight = torch.nn.Parameter(tensor, requires_grad=False)
+            # A meta parameter no hook loads is given its own tensor, as before (issue #132).
+            tensor = load_offloaded_parameter(model, full).to("cpu").clone()
+            if fused:
+                param.data = tensor
             else:
-                hook = owner._hf_hook
-                hook.weights_map = _plain_weights_map(hook, owner)
-                hook.weights_map[key] = tensor
+                self._named[name].weight = torch.nn.Parameter(tensor, requires_grad=False)
 
     def _new_trace(self) -> SearchTrace:
         # The trace is reset per rank and per shape trial (issue #7), so the sampler that produced it
