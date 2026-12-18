@@ -160,6 +160,9 @@ TEXT = {
                                "測りました（全問の値ではありません）。"),
         "subset": "（一部）",
         "served_as_mark": "（{served}）",
+        "limits_mark": "（制限時間を延長）",
+        "bench_limits": ("{task} は、元モデルとこのモデルの両方を、ベンチマーク既定の制限時間を延ばして測りました"
+                         "（{limits}。理由: {reason}）。既定の制限時間で測った値ではありません。"),
         "bench_served_as": ("{tasks} は、元モデルとこのモデルの両方を {served} の形式に変換したファイルで測りました（公開"
                             "する重みそのものの値ではありません）。"),
         "benchmark": "ベンチマーク", "delta": "差（pt）",
@@ -222,6 +225,9 @@ TEXT = {
                                "{seed} (not a score over all of it)."),
         "subset": " (subset)",
         "served_as_mark": " ({served})",
+        "limits_mark": " (extended time limits)",
+        "bench_limits": ("{task} was scored on both sides under time limits extended past the benchmark's own "
+                         "({limits}; reason: {reason}), not under its default limits."),
         "bench_served_as": ("Scored on files converted to {served} on both sides, not on the published weights "
                             "themselves: {tasks}."),
         "benchmark": "Benchmark", "delta": "Delta (pt)",
@@ -514,6 +520,12 @@ def served_label(served: dict) -> str:
     return " ".join(str(part) for part in (served.get("engine"), served.get("outtype")) if part) or "?"
 
 
+def limits_label(limits: dict) -> str:
+    """The multipliers a row's time limits ran under, as the card names them: `agent ×3`."""
+    multipliers = sorted((limits.get("multipliers") or {}).items())
+    return ", ".join(f"{phase} ×{float(value):g}" for phase, value in multipliers)
+
+
 def sample_note(t: dict, name: str, sample: dict) -> str:
     """The note under the table for a benchmark read on a share: Harbor's tasks drawn out of all of them, else the
     share (issue #836)."""
@@ -569,16 +581,21 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     # table and a note names the share and the seed, so the rate is not read as one over all of the benchmark.
     # A row read on a converted file carries the engine and the type (issue #846), named beside the benchmark and in a
     # note, so a score read on a quantized GGUF is not read as one of the published weights.
-    agentic = [tuple(row) + (None,) * (5 - len(row)) for row in agentic]
+    # A row read under time limits extended past the benchmark's own carries them and the reason (issue #988).
+    agentic = [tuple(row) + (None,) * (6 - len(row)) for row in agentic]
     agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
                      f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")
-                    for task, before, after, _, _ in agentic]
+                    for task, before, after, *_ in agentic]
     names = {task: benchmark_name(task) + (t["subset"] if sample else "")
              + (t["served_as_mark"].format(served=served_label(served)) if served else "")
-             for task, _, _, sample, served in agentic}
-    sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample, _ in agentic if sample]
-    for label in sorted({served_label(served) for *_, served in agentic if served}):
-        tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(task) for task, *_, served in agentic
+             + (t["limits_mark"] if limits else "")
+             for task, _, _, sample, served, limits in agentic}
+    sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample, *_ in agentic if sample]
+    sample_notes += [t["bench_limits"].format(task=benchmark_name(task), limits=limits_label(limits),
+                                              reason=limits.get("reason") or t["unrecorded"])
+                     for task, *_, limits in agentic if limits]
+    for label in sorted({served_label(served) for *_, served, _ in agentic if served}):
+        tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(task) for task, *_, served, _ in agentic
                                                       if served and served_label(served) == label)
         sample_notes.append(t["bench_served_as"].format(tasks=tasks, served=label))
     left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
