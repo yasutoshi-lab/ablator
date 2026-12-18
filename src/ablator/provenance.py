@@ -602,6 +602,18 @@ def _cgroup_mounts(mountinfo: Path) -> dict[str, tuple[str, Path]]:
     return mounts
 
 
+def _cgroup_stat(path: Path, key: str) -> int:
+    """One value of a cgroup's `memory.stat`, 0 where it cannot be read (review round 6)."""
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            name, _, value = line.partition(" ")
+            if name == key:
+                return int(value.strip())
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
 def _cgroup_dir(path: str, mount: tuple[str, Path] | None, fallback: Path) -> tuple[Path, Path]:
     """The directory a `/proc/self/cgroup` path names, and the directory the walk up stops at: read against the
     mount's root when the mount is known, so a hierarchy mounted from below its root is read where it is mounted
@@ -619,8 +631,9 @@ def _cgroup_dir(path: str, mount: tuple[str, Path] | None, fallback: Path) -> tu
 def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: Path = Path("/sys/fs/cgroup"),
                          self_cgroup: Path = Path("/proc/self/cgroup"),
                          mountinfo: Path = Path("/proc/self/mountinfo")) -> dict[str, Any]:
-    """The host memory a pin may still take: the kernel's MemAvailable, and under a cgroup v2 limit the least room
-    any limit on the way up leaves (`memory.max` less `memory.current`) (issue #980). A value that cannot be read is
+    """The host memory a pin may still take: the kernel's MemAvailable, and under a cgroup limit the least room any
+    limit on the way up leaves (the limit less the usage, with the inactive file cache the usage counts read as room)
+    (issue #980). A value that cannot be read is
     None, and the smaller of the two that were read is the headroom."""
     available = None
     try:
@@ -652,13 +665,16 @@ def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: 
     for here, base, limit_file, usage_file in places:
         root = base.resolve()
         here = here.resolve()
+        # The inactive file cache the usage counts is reclaimed before the limit is hit, so it is room too (review
+        # round 6); the active file cache, mapped weights among it, is not read as room.
+        reclaimable_key = "inactive_file" if limit_file == "memory.max" else "total_inactive_file"
         while True:
             try:
                 limit = (here / limit_file).read_text(encoding="utf-8").strip()
                 used = int((here / usage_file).read_text(encoding="utf-8").strip())
                 # v2 writes `max` for no limit, v1 a number near 2**63
                 if limit != "max" and int(limit) < (1 << 62):
-                    room = max(0, int(limit) - used)
+                    room = max(0, int(limit) - used + _cgroup_stat(here / "memory.stat", reclaimable_key))
                     if cgroup_room is None or room < cgroup_room:
                         cgroup_room, limited_by = room, str(here)
             except (OSError, ValueError):

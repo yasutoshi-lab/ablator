@@ -286,13 +286,15 @@ def test_the_headroom_reads_the_tightest_cgroup_limit(tmp_path):
     leaf.mkdir(parents=True)
     (root / "user.slice" / "memory.max").write_text("5000\n", encoding="utf-8")
     (root / "user.slice" / "memory.current").write_text("1000\n", encoding="utf-8")
-    (leaf / "memory.max").write_text("max\n", encoding="utf-8")
+    (leaf / "memory.stat").write_text("anon 100\nactive_file 300\ninactive_file 50\n", encoding="utf-8")
+    (leaf / "memory.max").write_text("2000\n", encoding="utf-8")
     (leaf / "memory.current").write_text("900\n", encoding="utf-8")
     (tmp_path / "self").write_text("0::/user.slice/run.scope\n", encoding="utf-8")
     room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=root, self_cgroup=tmp_path / "self",
                                 mountinfo=tmp_path / "missing")
-    assert room["mem_available_bytes"] == 1_024_000_000 and room["cgroup_room_bytes"] == 4000
-    assert room["headroom_bytes"] == 4000 and room["cgroup_limited_by"].endswith("user.slice")
+    # the leaf's room is 2000 - 900 + its inactive file cache 50; the parent's 4000
+    assert room["mem_available_bytes"] == 1_024_000_000 and room["cgroup_room_bytes"] == 1150
+    assert room["headroom_bytes"] == 1150 and room["cgroup_limited_by"].endswith("run.scope")
     none = host_memory_headroom(meminfo=tmp_path / "missing", cgroup_root=root, self_cgroup=tmp_path / "missing",
                                 mountinfo=tmp_path / "missing")
     assert none["headroom_bytes"] is None
