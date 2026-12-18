@@ -837,3 +837,18 @@ def test_a_release_is_refused_for_a_server_named_under_a_path(tiny_model_and_tok
                   "--max-new-tokens", "4", "--no-probe-budget", "--generation-server", "http://127.0.0.1:9/llm/qwen/v1",
                   "--generation-server-release", f"touch {flag}"])
     assert not flag.exists()
+
+
+def test_the_record_names_how_the_prompts_sent_were_made():
+    """Issue #985: a tokenizer with no chat template sends the raw prompt with its own special tokens, and the record
+    says so rather than naming a template."""
+    from types import SimpleNamespace
+
+    served, _ = _stub(range(4), "length")
+    assert served.record()["prompt_sent_as"].endswith("no prompt was sent")
+    served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template=None))
+    raw = served.record()["prompt_sent_as"]
+    assert "raw prompt" in raw and "with the tokenizer's own special tokens" in raw and "the run's chat template" not in raw
+    served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template="{{ messages }}"))
+    both = served.record()["prompt_sent_as"]
+    assert "the run's chat template" in both and "raw prompt" in both
