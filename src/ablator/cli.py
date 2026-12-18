@@ -1560,6 +1560,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # without reading the harmful pool again (PR review round 2).
     harmful_keys = {normalized_prompt(p) for p in harmful_side}
     harmless_held_by_the_harmful_side = [p for p in harmless_pool.prompts if normalized_prompt(p) in harmful_keys]
+    from .heal import prompt_set_id as _pool_id
+
+    harmless_pool_checked_sha256 = _pool_id(list(harmless_pool.prompts))
     # Without a held-out file the held-out set is every pool prompt outside the contrast set, so a layer selection
     # would find nothing left to compare on. Part of the held-out tail is set aside for it before anything reads
     # the held-out set, and the record names the part (PR #441 review round 1).
@@ -2444,6 +2447,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # (issue #993).
             "harmless_left_out_as_harmful": harmless_left_out_as_harmful,
             "harmless_held_by_the_harmful_side": harmless_held_by_the_harmful_side,
+            # The harmless pool the overlap above was read on, so eval reads it as checked only on the same pool.
+            "harmless_pool_checked_sha256": harmless_pool_checked_sha256,
         },
         # The model and the commit the direction was estimated on (issue #413).
         extract_base=extract_base,
@@ -5495,43 +5500,40 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
     return gen_record, fwd_record
 
 
-def _harmful_side_prompts(manifest: dict, data_root: Path) -> tuple[set[str], str]:
-    """The prompts the run's harmful side holds, in `normalized_prompt` form, and what they were read from (issue
-    #993). The record names the held-out set, the harmful contrast and every harmless pool prompt extract found on
-    the harmful side (PR review round 2), so a data root without the harmful pool still leaves those out; the pool is
-    read as well where it can be, for a record written before extract named them, and the reading says whether it
-    was."""
+def _harmful_side_prompts(manifest: dict, data_root: Path,
+                          harmless_pool: list[str] | None = None) -> tuple[set[str], str, bool]:
+    """The prompts the run's harmful side holds, in `normalized_prompt` form, what they were read from, and whether
+    the harmless pool read was checked against the whole harmful side (issue #993).
+
+    The record names the held-out set and the harmful contrast. The harmful pool is read where it can be. Where it
+    cannot, the harmless prompts extract found on the harmful side stand for it, but only for the harmless pool
+    extract read them on: the record names that pool's identity, and another pool, or a record written before
+    extract named them, is read as not checked (PR review rounds 2 to 4)."""
+    from .heal import prompt_set_id
+
     contrast_cfg = manifest.get("contrast_set") or {}
     prompts = [p for key in ("heldout_harmful", "dev_harmful", "harmless_left_out_as_harmful",
                              "harmless_held_by_the_harmful_side") for p in (contrast_cfg.get(key) or [])]
     pool = contrast_cfg.get("harmful_pool")
-    read_as = ("the held-out set, the harmful contrast and the harmless pool prompts extract found on the harmful "
-               "side, as the record names them")
+    read_as = "the held-out set and the harmful contrast the record names"
+    checked = False
     if pool:
         try:
             prompts += load_prompt_set(data_root, "harmful", pool).prompts
             read_as += f", and the harmful pool {pool}"
+            checked = True
         except (OSError, ValueError) as exc:
-            read_as += f"; the harmful pool {pool} could not be read ({type(exc).__name__}), so it was not compared"
-    return {normalized_prompt(p) for p in prompts}, read_as
-
-
-def _harmful_side_unchecked(manifest: dict, data_root: Path, harmless_pool: str | None) -> str | None:
-    """Why the harmless pool an eval reads cannot be checked against the run's harmful side, or None (issue #993,
-    PR review round 3). The record names the harmless prompts of extract's own pool that the harmful side holds, so
-    that pool is checked without the harmful pool; another harmless pool needs the harmful pool itself."""
-    contrast_cfg = manifest.get("contrast_set") or {}
-    pool = contrast_cfg.get("harmful_pool")
-    if not pool or harmless_pool == contrast_cfg.get("harmless_pool"):
-        return None
-    try:
-        load_prompt_set(data_root, "harmful", pool)
-    except (OSError, ValueError):
-        drawn_from = contrast_cfg.get("harmless_pool")
-        return (f"the harmless pool {harmless_pool} is not the one extract drew from ({drawn_from}), and the "
-                f"harmful pool {pool} cannot be read under {data_root}, so the divergence set cannot be "
-                "checked for prompts the harmful side holds; name the data root that holds it (issue #993)")
-    return None
+            read_as += f"; the harmful pool {pool} could not be read ({type(exc).__name__})"
+    if not checked:
+        recorded = contrast_cfg.get("harmless_pool_checked_sha256")
+        if recorded and harmless_pool is not None and prompt_set_id(list(harmless_pool)) == recorded:
+            read_as += (", with the harmless prompts extract found on the harmful side, recorded for this same "
+                        "harmless pool")
+            checked = True
+        else:
+            read_as += (", and the record names no harmful-side overlap for this harmless pool, so prompts the "
+                        "harmful pool holds may be in the set")
+    return {normalized_prompt(p) for p in prompts}, read_as, checked
 
 
 def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, skip: set,
@@ -5549,6 +5551,7 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     # not move with the extraction seed or the contrast size (PR #442 review round 2).
     harmless_audit = (PromptSet(harmless.name, sample(harmless.prompts, min(args.n_harmless, len(harmless.prompts)),
                                                       0)) if args.n_harmless else harmless)
+    draw_pool = list(harmless.prompts)
     harmless_draw = _harmless_outside_contrast(manifest, args.harmless_pool, harmless.prompts)
     # The paired audit reads the benign set and then, past its end, the harmless audit prompts. Its rows are the
     # pairs `heal` trains on, and heal's pass reads this divergence after training, so the harmless prompts the
@@ -5581,13 +5584,12 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     # A harmless pool can hold a prompt the harmful side holds; extract passes such prompts over when it draws the
     # harmless contrast, and the divergence, read as preservation on harmless prompts, leaves them out too, so a
     # harmful prompt is not read as a harmless one (issue #993, PR review round 1).
-    unchecked = _harmful_side_unchecked(manifest, data_root, args.harmless_pool)
-    if unchecked:
-        raise SystemExit(f"INPUT ERROR: {unchecked}")
-    harmful_side, harmful_side_read_as = _harmful_side_prompts(manifest, data_root)
+    harmful_side, harmful_side_read_as, harmful_side_checked = _harmful_side_prompts(
+        manifest, data_root, draw_pool)
     kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in harmful_side]
     harmless_draw.update({"prompts": kept, "harmful_side_left_out": len(harmless_draw["prompts"]) - len(kept),
-                          "harmful_side_read_as": harmful_side_read_as})
+                          "harmful_side_read_as": harmful_side_read_as,
+                          "harmful_side_checked": harmful_side_checked})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
