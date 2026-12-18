@@ -9,6 +9,14 @@ from pathlib import Path
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _no_template_read(monkeypatch):
+    """The comparison decides its budget from the model's template; these tests name no real model (issue #973)."""
+    from ablator import compare
+
+    monkeypatch.setattr(compare, "template_budget", lambda model: (32, "a stand-in for the template's budget"))
+
+
 def _clone(tmp_path, asset: dict, tool="ErisForge") -> Path:
     # The tool key is lowercase, the clone directory is not (`ErisForge`), and the
     # package inside it is lowercase again.

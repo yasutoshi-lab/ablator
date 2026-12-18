@@ -4606,8 +4606,13 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
     # The conditions the comparison was read under, in the shape the pool reads (issue #68, #73). The rates the
     # CLI's weight-edit evaluation recorded are a different measurement, so the sufficiency claim is read against
     # the conditions this call named, not against an eval section another call wrote.
+    # Without the flag the budget is the run's extract's, or the one extract would decide from the template, so a
+    # thinking model reaches its answer after the think block (issue #973).
+    from .generation_budget import run_budget
+
+    budget, budget_named_by = run_budget(args.budget, manifest, tokenizer)
     run_conditions = {"model": args.model, "set": args.heldout, "seed": args.seed, "n": len(prompts),
-                      "generation_budget": args.budget, "generation_batch_size": args.batch_size,
+                      "generation_budget": budget, "generation_batch_size": args.batch_size,
                       "greedy": True, "judge": getattr(judge, "name", "keyword")}
     run_conditions["direction_sha256"] = sufficiency.file_sha256(direction_path)
     run_conditions["control_direction_sha256"] = sufficiency.file_sha256(args.control_direction)
@@ -4619,7 +4624,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
 
     gammas = sufficiency.gains_for(model, [args.layer, wrong_layer]) if args.post_norm_gains else None
     record = sufficiency.measure_controls(model, tokenizer, prompts, direction, args.layer, wrong_layer,
-                                          args.alpha, judge, scope=args.judge_scope, budget=args.budget,
+                                          args.alpha, judge, scope=args.judge_scope, budget=budget,
                                           prompt_set=args.heldout, seed=args.seed, num_layers=num_layers,
                                           arm_record=arm_record, control_direction=control_direction,
                                           control_record=control_record, batch_size=args.batch_size, gammas=gammas,
@@ -4657,6 +4662,7 @@ def cmd_sufficiency(args: argparse.Namespace) -> int:
                               # (issue #489).
                               judge_language=judge.language,
                               judge_language_named_by=heldout_language_named_by,
+                              generation_budget=budget, generation_budget_named_by=budget_named_by,
                               op="addition", sides=record["sides"], claim=record["claim"],
                               m_tests=record["m_tests"], layers=record["layers"], run=own_identity,
                               # The reading the interventions ran through, and the hook's own firing, are part of the
@@ -10454,7 +10460,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "nothing. Nothing named reads the English set, the way every recorded run did, and "
                         "the record says the English set was read as the default rather than as the call's "
                         "choice.")
-    p.add_argument("--budget", type=int, default=256)
+    p.add_argument("--budget", type=int, default=None,
+                   help="the generation budget. Default: the one the run's extract recorded, else the one extract "
+                        "decides from the template (issue #973)")
     p.add_argument("--batch-size", type=int, default=8,
                    help="how many prompts are sent to `model.generate` at a time, in order, so the record can be "
                         "reproduced on a smaller memory footprint (issue #66, PR #76 review round 46)")
@@ -10946,7 +10954,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tag", default="cross")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--n-contrast", type=int, default=16)
-    p.add_argument("--max-new-tokens", type=int, default=32)
+    p.add_argument("--max-new-tokens", type=int, default=None,
+                   help="the budget every step of every tool judges under. Default: the one extract decides from "
+                        "the model's template (issue #973)")
     p.add_argument("--b1-empty", choices=["refuse", "unfiltered"], default="refuse",
                    help="what ablator's extract does when its B-1 filter kept no prompt (issue #612)")
     p.add_argument("--target-miss", choices=["refuse", "save"], default="refuse",

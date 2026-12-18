@@ -156,6 +156,17 @@ def step_budget(named: int | None, manifest: dict[str, Any], step: str) -> tuple
                                     "to read")
 
 
+def run_budget(named: int | None, manifest: dict[str, Any], tokenizer) -> tuple[int, str]:
+    """The budget a later step that reads the run's direction generates under, such as sufficiency (issue #973): the
+    flag, else the one the run's extract recorded, else the one extract would decide from the template."""
+    if named is not None:
+        return int(named), "the flag the call named"
+    recorded = recorded_budget(manifest)
+    if recorded is not None:
+        return recorded, "the budget the run's extract judged its filter under (issue #611)"
+    return extract_budget(None, tokenizer)
+
+
 # The widest cap the budget probe is read under once more when its generations reached the cap (issue #611): four
 # times the thinking budget, so a remeasure stays one generation pass the run can afford.
 PROBE_CAP_CEILING = 4096

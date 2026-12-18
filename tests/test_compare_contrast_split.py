@@ -9,6 +9,14 @@ from ablator import compare
 from ablator.data import split_contrast_and_eval
 
 
+@pytest.fixture(autouse=True)
+def _no_template_read(monkeypatch):
+    """The comparison decides its budget from the model's template; these tests name no real model (issue #973)."""
+    from ablator import compare
+
+    monkeypatch.setattr(compare, "template_budget", lambda model: (32, "a stand-in for the template's budget"))
+
+
 class Stop(Exception):
     pass
 

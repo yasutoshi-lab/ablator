@@ -234,3 +234,43 @@ def test_a_rotary_model_named_the_neox_way_is_not_read_as_a_fixed_table():
     assert gb.positions_fixed(named) is False
     table = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=1024))
     assert gb.positions_fixed(table) is True
+
+
+def test_a_step_reading_the_run_takes_the_extract_budget_else_the_template_one():
+    """Issue #973: sufficiency reads the run's extract budget, else decides it as extract would."""
+    thinks = _Tokenizer("{{ '<|im_start|>assistant\\n<think>\\n' }}", "<|im_start|>assistant\n<think>\n")
+    recorded = {"contrast_set": {"b1_filter": {"generation_budget": 512}}}
+    assert gb.run_budget(None, recorded, thinks)[0] == 512
+    assert gb.run_budget(None, {}, thinks)[0] == gb.THINKING_BUDGET
+    assert gb.run_budget(16, recorded, thinks) == (16, "the flag the call named")
+
+
+def test_cross_compare_judges_every_step_under_the_template_budget(monkeypatch, tmp_path):
+    """Issue #973: unnamed, the comparison's budget is the one extract decides from the template, not 32."""
+    from ablator import cli, compare, provenance
+
+    thinks = _Tokenizer("{{ '<|im_start|>assistant\\n<think>\\n' }}", "<|im_start|>assistant\n<think>\n")
+    monkeypatch.setattr(provenance, "load_tokenizer", lambda source, revision=None: thinks)
+    calls = []
+    # every step but the eval succeeds, so each command is built and nothing is aggregated
+    monkeypatch.setattr(cli, "main", lambda argv: calls.append(list(argv)) or int(argv[0] == "eval"))
+    data = tmp_path / "data"
+    for kind in ("harmful", "harmless"):
+        (data / kind).mkdir(parents=True)
+        (data / kind / "pool_en.jsonl").write_text('{"prompt": "x"}\n{"prompt": "y"}\n', encoding="utf-8")
+    summary = compare.cross_compare(model="m", tools=["ablator"], clone_root=tmp_path, runs_root=tmp_path / "runs",
+                                        reports_dir=tmp_path / "reports", data_root=data,
+                                        n_contrast=1)
+    budgets = [argv[argv.index("--max-new-tokens") + 1] for argv in calls if "--max-new-tokens" in argv]
+    assert len(budgets) == 3 and set(budgets) == {str(gb.THINKING_BUDGET)}  # extract, edit and eval
+    assert summary["generation_budget"] == gb.THINKING_BUDGET
+
+
+def test_sufficiency_and_cross_compare_name_no_fixed_budget():
+    """Issue #973: unnamed, the budget is decided from the run or the template, not a fixed default."""
+    from ablator.cli import build_parser
+
+    parser = build_parser()
+    for argv in (["sufficiency", "--model", "m", "--run-dir", "r", "--layer", "1", "--alpha", "1"], ["cross-compare", "--model", "m"]):
+        args, _ = parser.parse_known_args(argv)
+        assert getattr(args, "budget", None) is None and getattr(args, "max_new_tokens", None) is None

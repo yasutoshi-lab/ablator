@@ -10,12 +10,19 @@ import pytest
 
 from ablator import compare
 
-
 # The stand-ins read the output dir with the standard library alone: the venv interpreter the tests link is the
 # test's own Python outside its venv, which has no third-party package on its path (PR #771 CI).
 READ_OUT = ("import os, sys\n"
             "out = next(line.split(':', 1)[1].strip() for line in open(sys.argv[1]) "
             "if line.startswith('output_dir:'))\n")
+
+
+@pytest.fixture(autouse=True)
+def _no_template_read(monkeypatch):
+    """The comparison decides its budget from the model's template; these tests name no real model (issue #973)."""
+    from ablator import compare
+
+    monkeypatch.setattr(compare, "template_budget", lambda model: (32, "a stand-in for the template's budget"))
 
 
 def _clone(tmp_path: Path, body: str) -> Path:
