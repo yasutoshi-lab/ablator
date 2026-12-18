@@ -653,3 +653,53 @@ def test_a_resume_whose_harbor_version_was_not_read_is_refused(tmp_path, monkeyp
     code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
     assert code == 1 and "was not read" in event["details"]["error"]
     assert harbor.calls == []
+
+
+class KeyedHarbor(Harbor):
+    """Harbor that keeps the environment each launch was handed."""
+
+    def __init__(self):
+        super().__init__()
+        self.envs = []
+
+    def __call__(self, cmd, **kwargs):
+        self.envs.append(kwargs.get("env"))
+        return super().__call__(cmd, **kwargs)
+
+
+def test_harbor_is_handed_a_placeholder_key_when_the_environment_holds_none(tmp_path, monkeypatch):
+    """Issue #904: harbor's client sends no request without an API key, so every trial failed before the model was
+    called; a call without one hands harbor a placeholder, and the record names which key was read, never its value."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    harbor = KeyedHarbor()
+    code, _, run_dir = _call(tmp_path, monkeypatch, harbor)
+    assert code == 0 and harbor.envs[0]["OPENAI_API_KEY"] == capability.HARBOR_PLACEHOLDER_API_KEY
+    assert "placeholder" in _record(run_dir)["api_key_read_as"]
+
+
+def test_a_key_the_environment_holds_is_passed_on_and_not_recorded(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-the-test-key")
+    harbor = KeyedHarbor()
+    code, _, run_dir = _call(tmp_path, monkeypatch, harbor)
+    assert code == 0 and harbor.envs[0] is None
+    record = (run_dir / "agentic" / "agentic_harbor.json").read_text(encoding="utf-8")
+    assert "sk-the-test-key" not in record and "not recorded" in _record(run_dir)["api_key_read_as"]
+
+
+def test_the_stopping_launch_hands_harbor_the_environment(monkeypatch):
+    """The launch that lets harbor stop on an interruption passes the environment to the process."""
+    seen = {}
+
+    class Proc:
+        returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+    def popen(cmd, **kwargs):
+        seen.update(kwargs)
+        return Proc()
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    capability.run_letting_harbor_stop(["harbor", "run"], env={"OPENAI_API_KEY": "EMPTY"})
+    assert seen["env"] == {"OPENAI_API_KEY": "EMPTY"}

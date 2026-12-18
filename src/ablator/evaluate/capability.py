@@ -944,7 +944,25 @@ def harbor_trials_to_retry(job: Path, retry_errors: list[str]) -> list[str]:
     return names
 
 
-def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_SECONDS,
+HARBOR_PLACEHOLDER_API_KEY = "EMPTY"
+
+
+def harbor_environment(environ: dict | None = None) -> tuple[dict | None, str]:
+    """The environment harbor is launched with, and how its API key was read (issue #904).
+
+    harbor 0.28 calls the server through litellm's OpenAI client, which refuses to send a request without an API key
+    even when the local server checks none, so every trial then fails before the model is called. A call whose
+    environment holds no `OPENAI_API_KEY` launches harbor with a placeholder; a key the environment holds is passed
+    on as it is. The record names which, never the key."""
+    environ = dict(os.environ if environ is None else environ)
+    if environ.get("OPENAI_API_KEY"):
+        return None, "the OPENAI_API_KEY the environment holds (its value is not recorded)"
+    environ["OPENAI_API_KEY"] = HARBOR_PLACEHOLDER_API_KEY
+    return environ, (f"a placeholder ({HARBOR_PLACEHOLDER_API_KEY}), since the environment held no OPENAI_API_KEY and "
+                     "the harness's client sends no request without one; the local server is not read as checking it")
+
+
+def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_SECONDS, env: dict | None = None,
                             **_ignored: Any) -> subprocess.CompletedProcess:
     """Run harbor to its end, and on an interruption let it close its trials before the interruption goes on (issue
     #905).
@@ -986,7 +1004,7 @@ def run_letting_harbor_stop(cmd: list[str], *, grace: float = HARBOR_STOP_GRACE_
             signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
             proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, start_new_session=isolate)
+                                    text=True, start_new_session=isolate, env=env)
         finally:
             if unignore:
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1350,9 +1368,10 @@ def run_agentic(
                        share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))
     started = time.monotonic()
     proc = None
+    harbor_env, api_key_read_as = harbor_environment() if runner == "harbor" else (None, None)
     try:
         launch = run_letting_harbor_stop if runner == "harbor" and run is _SUBPROCESS_RUN else run
-        proc = launch(cmd, capture_output=True, text=True, check=False)
+        proc = launch(cmd, capture_output=True, text=True, check=False, **({"env": harbor_env} if harbor_env else {}))
     except FileNotFoundError:
         if session:
             harbor_session_drop(out_dir, session)
@@ -1481,6 +1500,8 @@ def run_agentic(
                            # compares the run the harness read under and not the flags ablator passed (issue #91).
                            "settings": settings,
                            "job_name": harbor_config(read_from).get("job_name"),
+                           # Whether the harness's client was handed the environment's key or a placeholder (#904).
+                           "api_key_read_as": api_key_read_as,
                            "agent_version": settings["agent_version"],
                            "dataset_ref": settings["dataset_ref"]})
         # Every benchmark the run submitted is recorded, not only the first one it was handed: a run that asked for
