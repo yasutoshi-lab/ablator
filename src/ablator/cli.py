@@ -4116,6 +4116,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
                                   if args.alpha_in is not None else
                                   "the call named no strength for the input side"),
         "input_side_decided_by": result.get("input_side_decided_by"),
+        # why the MLP side's strength was not searched (issue #976)
+        "mlp_side_searched": result.get("mlp_side_searched"),
         # The cost rules the call named, and the trials it skipped or re-read (issue #142).
         "prune_kl_factor_named_by": ("the multiple the call named" if args.prune_kl_factor is not None
                                      else "the call named no multiple, so no trial was pruned"),
