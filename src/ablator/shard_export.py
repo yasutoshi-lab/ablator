@@ -624,6 +624,33 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
                     "input_gain_mode": input_gain_mode}
 
+    # The output side divides by the post-norm gain, so a side a pass reaches whose gain `1/g` cannot be named on is
+    # refused before anything is written, as the whole-model edit refuses it (issue #975).
+    from .edit.input_gain import GAIN_CONDITION_LIMIT
+    from .edit.weights import output_gain_read
+
+    # The condition of each gain the output side divides by is named as the whole-model edit names it (review
+    # round 2).
+    post_norm_gain: dict[str, dict] = {}
+    for name in sorted(n for n in targets if targets[n] in ("attn", "mlp") and passes_on(n)):
+        held_gain = retained.get(gains.get(name))
+        if held_gain is None:
+            continue
+        with safe_open(artifact / mapping[name], framework="pt") as f:
+            fused = len(f.get_slice(name).get_shape()) == 3
+        if fused and fused_weight_not_edited(name) is not None:
+            # A fused tensor the write loop leaves as stored is not divided by its gain (review round 3).
+            continue
+        read = output_gain_read(norm_gain(held_gain.to(torch.bfloat16), model_type))
+        post_norm_gain[name] = {"gain": gains.get(name), **{key: read[key] for key in
+                                                           ("min_abs", "condition", "over_condition_limit")}}
+        if not read["divisible"]:
+            return {"path": str(out), "streamed": False,
+                    "reason": (f"the post-norm gain {gains.get(name)} that {name} passes through has "
+                               + ("an entry that is not finite" if read["min_abs"] is None else
+                                  f"an entry {read['min_abs']} under the floor")
+                               + ", so `1/g` is not a factor this code can name (issue #975)")}
+
     # Nothing is written before the checks that can refuse the checkpoint, the input side's included, so a refusal
     # leaves no directory a reader would take for an artifact (issue #580).
     out.mkdir(parents=True, exist_ok=True)
@@ -925,6 +952,10 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         shutil.copy2(artifact / name, out / name)
 
     return {"path": str(out), "streamed": True, "method": "shard by shard",
+            # the post-norm gains the output side divided by, with their condition (issue #975)
+            "post_norm_gain": {"by_tensor": post_norm_gain, "condition_limit": GAIN_CONDITION_LIMIT,
+                               "over_condition_limit": sorted(n for n, r in post_norm_gain.items()
+                                                              if r["over_condition_limit"])},
             "dtype": dtype_named,
             "floating_dtypes_written": floating_written,
             "shard_dtypes_written": dtypes_written,
