@@ -61,3 +61,14 @@ def test_an_unfiltered_recorded_dev_set_is_named_unfiltered(tmp_path):
     manifest = {"seed": 0, "contrast_set": {"dev_harmful": ["a"], "b1_filter": {"fallback": True}}}
     _, read_as = _edit_dev_harmful(manifest, ARGS, tmp_path, 8)
     assert "without the B-1 filter" in read_as
+
+
+def test_a_recorded_held_out_set_stands_for_a_held_out_file_that_is_gone(tmp_path):
+    """PR review round 2: the record keeps the held-out file's prompts, so the file is not needed."""
+    pool = [f"harmful {n}" for n in range(40)]
+    _pools(tmp_path, pool)
+    heldout = pool[::3]
+    manifest = {"seed": 0, "contrast_set": {"harmful_pool": "pool_en", "heldout_pool": "gone", "n_contrast": 8,
+                                            "heldout_harmful": heldout}}
+    dev, _ = _edit_dev_harmful(manifest, ARGS, tmp_path, 8)
+    assert dev.prompts == contrast_outside(pool, 8, 0, heldout)[0]

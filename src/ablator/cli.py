@@ -289,8 +289,11 @@ def _edit_dev_harmful(manifest: dict, args, data_root: Path, n_contrast: int) ->
     # prompt the refusal rate is read on (PR review round 1).
     excluded = list(contrast_cfg.get("heldout_harmful") or [])
     if heldout_pool:
-        excluded += load_prompt_set(data_root, "harmful", heldout_pool).prompts
-        drawn = f"drawn outside the held-out file {heldout_pool} and the recorded held-out set"
+        # The record keeps the held-out file's prompts as the held-out set, so the file is read only for a record
+        # that keeps none (PR review round 2).
+        if not excluded:
+            excluded = list(load_prompt_set(data_root, "harmful", heldout_pool).prompts)
+        drawn = f"drawn outside the held-out file {heldout_pool}"
     else:
         drawn = "the front of the seeded permutation, passing over the recorded held-out set"
     dev, _ = contrast_outside(pool, n_contrast, int(seed), excluded)
