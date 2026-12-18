@@ -810,7 +810,8 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
                          retry_errors: list[str] | None = None, retried_trials: list[str] | None = None,
                          unfinished_trials: list[str] | None = None, server: dict[str, Any] | None = None,
                          share: dict[str, Any] | None = None, harness_args: list[str] | None = None,
-                         conditions: dict[str, Any] | None = None) -> str:
+                         conditions: dict[str, Any] | None = None,
+                         harness_version: dict[str, Any] | None = None) -> str:
     """Write down that a call began (`run`) or resumed (`resume`) a job, before harbor is launched, and return the
     entry's id (issue #905).
 
@@ -824,7 +825,9 @@ def harbor_session_start(out_dir: Path, *, kind: str, job_name: str | None = Non
              # the flags the call handed `harbor run` (or named again for a resume) (PR #906 review round 6)
              "harness_args": list(harness_args or []),
              # what the call asked harbor for, compared with exactly on a resume (PR #906 review round 8)
-             "conditions": conditions}
+             "conditions": conditions,
+             # the harbor that ran the call: a resume under another one is refused (issue #987)
+             "harness_version": harness_version}
     if kind == "run":
         entry["jobs_before"] = _harbor_jobs(out_dir)
     else:
@@ -892,6 +895,12 @@ def harbor_sessions(out_dir: Path, job_name: str | None) -> dict[str, Any]:
                              and entry.get("harness_args") not in [e.get("harness_args") for e in mine[:i]]],
             "conditions": [entry.get("conditions") for i, entry in enumerate(mine) if entry.get("conditions")
                            is not None and entry.get("conditions") not in [e.get("conditions") for e in mine[:i]]],
+            # the harbor each call ran under, once each, and the calls that named none (issue #987)
+            "harness_versions": [entry.get("harness_version") for i, entry in enumerate(mine)
+                                 if entry.get("harness_version") is not None and entry.get("harness_version")
+                                 not in [e.get("harness_version") for e in mine[:i]]],
+            "harness_version_not_recorded_for": [entry.get("started_at") for entry in mine
+                                                 if entry.get("harness_version") is None],
             "shares": [entry.get("share") for i, entry in enumerate(mine)
                        if "share" in entry and entry.get("share") not in [e.get("share") for e in mine[:i]]],
             "sessions": shown,
@@ -1273,6 +1282,21 @@ def run_agentic(
                 raise RuntimeError(f"the job in {job} was answered by the server {other[0]!r}, and this call names "
                                    f"{server!r}; resuming it would put the answers of two servers in one result "
                                    "(issue #905)")
+            # The harbor that runs the rest of the job is compared with the one each earlier call ran under: a harbor
+            # changed between them would put the trials of two versions in one result, and the record would name the
+            # last one only. A call that recorded none cannot be shown to match (issue #987).
+            harbor_version = command_version("harbor")
+            if before["harness_version_not_recorded_for"]:
+                raise RuntimeError(f"the harbor that ran the job in {job} is not known for every call that ran it "
+                                   f"({before['harness_version_not_recorded_for']}), so resuming it could put the "
+                                   "trials of two versions in one result; start a new job instead (issue #987)")
+            other_version = [named for named in before["harness_versions"]
+                             if named.get("version") != harbor_version.get("version")]
+            if other_version:
+                raise RuntimeError(f"the job in {job} was run by harbor {other_version[0].get('version')!r}, and this "
+                                   f"call launches {harbor_version.get('version')!r}; resuming it would put the trials "
+                                   "of two versions in one result, so resume it under the same harbor or start a "
+                                   "new job (issue #987)")
             retry_errors = list(resume_retry_errors or HARBOR_RESUME_RETRY_ERRORS)
             cmd = ["harbor", "jobs", "resume", "-p", str(job)]
             for error in retry_errors:
@@ -1308,11 +1332,12 @@ def run_agentic(
     if runner == "harbor":
         session = (harbor_session_start(out_dir, kind="resume", job_name=job.name, retry_errors=retry_errors,
                                         server=server, share=asked_share, harness_args=extra_args,
-                                        conditions=asked_conditions,
+                                        conditions=asked_conditions, harness_version=harbor_version,
                                         retried_trials=harbor_trials_to_retry(job, retry_errors),
                                         unfinished_trials=harbor_unfinished_trials(job))
                    if resume else harbor_session_start(
                        out_dir, kind="run", server=server, harness_args=extra_args,
+                       harness_version=command_version("harbor"),
                        conditions=harbor_call_conditions(model_endpoint, model_name, agent, environment, n_attempts,
                                                          n_concurrent, agent_kwargs),
                        share={"fractions": dict(sorted(shares.items())), "seed": seed} if shares else None))

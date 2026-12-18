@@ -602,3 +602,36 @@ def test_a_job_resumed_in_the_side_dir_is_read_beside_another_harness_dir(tmp_pa
     assert harbor.calls == [["harbor", "jobs", "resume", "-p", str(side / STAMP), "-f", "CancelledError"]]
     assert event["details"]["run_dir_read_from"] == str(side / STAMP)
     assert "20991231_000000" in event["details"]["runs_in_the_dir_not_read"]
+
+
+def test_a_resume_under_another_harbor_is_refused(tmp_path, monkeypatch):
+    """Issue #987: the harbor each call ran under is recorded, and a resume under another version is refused before
+    harbor runs; the same version resumes, and the record names the versions that ran the job."""
+    installed = {"version": "0.28.0"}
+    monkeypatch.setattr(capability, "command_version", lambda command: {
+        "version": installed["version"], "command": f"/usr/bin/{command}", "read_from": "the test"})
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    installed["version"] = "0.29.0"  # harbor upgraded before the resume
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 1 and "issue #987" in event["details"]["error"] and "'0.28.0'" in event["details"]["error"]
+    assert harbor.calls == []
+    installed["version"] = "0.28.0"
+    code, _, run_dir = _call(tmp_path, monkeypatch, Harbor(), extra=["--resume"])
+    assert code == 0
+    sessions = capability.harbor_sessions(run_dir / "agentic" / "harbor", STAMP)
+    assert [v["version"] for v in sessions["harness_versions"]] == ["0.28.0"]
+
+
+def test_a_job_whose_earlier_harbor_is_not_known_is_not_resumed(tmp_path, monkeypatch):
+    """Issue #987: a call recorded before the version was can not be shown to have run under this harbor."""
+    _call(tmp_path, monkeypatch, Harbor(stop=True))
+    agentic = tmp_path / "run" / "agentic" / "harbor"
+    sessions = capability._read_sessions(agentic)
+    for entry in sessions:
+        entry.pop("harness_version", None)
+    capability._write_sessions(agentic, sessions)
+    harbor = Harbor()
+    code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
+    assert code == 1 and "harbor that ran the job" in event["details"]["error"]
+    assert harbor.calls == []
