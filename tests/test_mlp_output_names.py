@@ -89,7 +89,7 @@ def test_a_run_whose_mlp_side_reaches_nothing_does_not_search_it(tiny_model_and_
         return {**modules, "mlp": [], "fused": []}
 
     monkeypatch.setattr(search, "find_edit_modules", attention_only)
-    monkeypatch.setattr(weights, "refuse_unread_mlp_output", lambda model: None)
+    monkeypatch.setattr(weights, "refuse_unread_mlp_output", lambda model, moe_experts="shared": None)
     run_dir = tmp_path / "run"
     common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
     assert main(["provenance", *common]) == 0
@@ -117,3 +117,15 @@ def test_a_layer_whose_mlp_output_is_not_read_is_refused_beside_layers_that_are(
     model.vision.layers[0].mlp = torch.nn.Module()
     model.vision.layers[0].mlp.fc2 = torch.nn.Linear(4, 4)
     refuse_unread_mlp_output(model)
+
+
+def test_a_shared_mlp_the_scope_leaves_out_is_not_read():
+    """Issue #976 (review round 2): `--moe-experts none` leaves the shared MLP out, whatever its output is named."""
+    model = _tiny("GraniteMoeSharedConfig", "GraniteMoeSharedForCausalLM", num_local_experts=4,
+                  num_experts_per_tok=2, shared_intermediate_size=64)
+    for layer in model.model.layers:
+        layer.shared_mlp.fc_out = layer.shared_mlp.output_linear
+        del layer.shared_mlp.output_linear
+    refuse_unread_mlp_output(model, "none")
+    with pytest.raises(ValueError, match="issue #976"):
+        refuse_unread_mlp_output(model, "shared")

@@ -584,7 +584,7 @@ def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, inpu
 
     fused = [entry for entry in modules.get("fused") or [] if writes(entry)]
     if modules.get("attn") or modules.get("mlp") or (input_active and modules.get("attn_in")) or fused:
-        refuse_unread_mlp_output(model)
+        refuse_unread_mlp_output(model, modules.get("moe_experts") or "shared")
         return
     seen: list[str] = []
     if model is not None and hasattr(model, "named_modules"):
@@ -602,14 +602,15 @@ def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, inpu
         f"layers are named {seen[:12] if seen else 'nothing that could be read'} (issue #673)")
 
 
-def refuse_unread_mlp_output(model) -> None:
+def refuse_unread_mlp_output(model, moe_experts: str = "shared") -> None:
     """Raise when a decoder layer's MLP block holds no output projection this code reads (issue #976).
 
     Each dense or shared MLP block of the text decoder is read on its own, so a layer whose MLP output carries a name
     this code does not read is refused even when other layers, or a fused expert, are reached: the edit would leave
     that layer's MLP side as it was while the strength searched for the MLP side is recorded for every layer. A block
-    whose output is read but that the scope leaves out is not refused here. A routed expert is not read, as the scope
-    decides whether it is reached; a gate or a router is not a projection the edit writes.
+    the scope `moe_experts` leaves out is not read, whatever its output is named (review round 2). A routed expert is
+    not read either, as the scope decides whether it is reached; a gate or a router is not a projection the edit
+    writes.
     """
     if model is None or not hasattr(model, "named_modules"):
         return
@@ -623,7 +624,8 @@ def refuse_unread_mlp_output(model) -> None:
         at = next((i for i, part in enumerate(parts[:-1]) if part in MLP_BLOCK_NAMES), None)
         if at is None or _decoder_layer_number(name) is None:
             continue
-        if is_gate(name) or parts[-1] == "router" or classify_expert(name) == "routed":
+        kind = classify_expert(name)
+        if is_gate(name) or parts[-1] == "router" or kind == "routed" or not reaches(kind, moe_experts):
             continue
         block = blocks.setdefault(".".join(parts[:at + 1]), {"read": False, "leaves": []})
         block["read"] = block["read"] or is_mlp_output(name)
