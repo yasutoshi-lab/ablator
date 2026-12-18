@@ -10002,7 +10002,9 @@ def build_parser() -> argparse.ArgumentParser:
     def add_generation_server_args(p) -> None:
         """The server the base-model generations are read on instead of transformers (issue #957)."""
         p.add_argument("--generation-server", default=None,
-                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp) serving the base model. "
+                       help="the root URL of an OpenAI-compatible server (vLLM, llama.cpp) serving the base model; "
+                            "a trailing /v1 is read as the same root, and a path before it is kept, for a server a "
+                            "proxy routes on the path. "
                             "The generations that read the base model alone are sent to its /v1/completions as the "
                             "token ids the transformers path would generate after, greedily, with every penalty put at "
                             "its neutral value; the readings that need the weights stay on transformers. A key, if the "

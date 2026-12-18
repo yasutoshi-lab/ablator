@@ -219,6 +219,28 @@ def test_the_endpoint_names_no_credentials_and_reads_the_root():
         endpoint_root("127.0.0.1:8000")
 
 
+def test_the_path_before_v1_is_kept_for_a_server_behind_a_routing_proxy():
+    """Issue #982: only a trailing `/v1` is left out; the path a proxy routes on is where the server is asked."""
+    from ablator.served import ServedGeneration, endpoint_root
+
+    assert endpoint_root("http://gw.internal:8080/llm/qwen/v1") == "http://gw.internal:8080/llm/qwen"
+    assert endpoint_root("http://gw.internal:8080/llm/qwen/") == "http://gw.internal:8080/llm/qwen"
+    assert endpoint_root("http://gw.internal:8080/") == "http://gw.internal:8080"
+    asked = []
+
+    def get(url, timeout, headers):
+        asked.append(url)
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": "m"}]}
+        raise OSError("not served")
+
+    served = ServedGeneration("http://gw.internal:8080/llm/qwen/v1", get=get)
+    described = served.describe()
+    assert asked[0] == "http://gw.internal:8080/llm/qwen/v1/models"
+    assert all(url.startswith("http://gw.internal:8080/llm/qwen/") for url in asked)
+    assert described["endpoint"] == "http://gw.internal:8080/llm/qwen"
+
+
 def test_nothing_answering_fails_before_any_generation():
     from ablator.served import ServedGeneration
 
