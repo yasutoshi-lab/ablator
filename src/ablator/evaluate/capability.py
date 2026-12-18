@@ -3428,6 +3428,12 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
         if is_judged and entry.get("not_decided_because"):
             entry["decidable"] = None
             entry["decided_on"] = "not decided: " + entry.pop("not_decided_because")
+        elif is_judged and not decided_interval:
+            # No interval was read, so nothing was decided on one: the record says so and why, rather than naming an
+            # interval it did not read (issue #981). The paired-arms script reads a degenerate pair set the same way.
+            entry["decidable"] = None
+            entry["decided_on"] = ("not decided: no corrected interval was read"
+                                   + (f" ({entry['ci_read_as']})" if entry.get("ci_read_as") else ""))
         elif is_judged:
             # The decision is read on the interval corrected for the rows decided on, not on the 95% one printed
             # beside it (issue #692, as stats.py reads a run that makes m tests).
@@ -3458,9 +3464,13 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                             no_timestamp, no_timestamp)
         deltas[task] = entry
     # The rows the correction counted, and the rows the run asked for that had no difference to decide (issue #852).
+    # A row the correction counted but that read no interval decided nothing, so it is listed with the rows not
+    # decided (issue #981, review round 1); `m_tests` still counts it, as the correction did.
+    undecided = sorted(set(unpaired) | {task for task in judged if task in deltas
+                                        and deltas[task].get("decidable") is None})
     return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
-            "decided_tasks": [task for task in judged if task not in unpaired],
-            **({"not_decided_tasks": sorted(unpaired)} if unpaired else {})}
+            "decided_tasks": [task for task in judged if task not in undecided],
+            **({"not_decided_tasks": undecided} if undecided else {})}
 
 
 def report_score(report: dict, field: str | None = None) -> float | None:
