@@ -121,7 +121,10 @@ class WeightUndo:
         values = old.contiguous().reshape(-1)[index.long()].clone()
         size = (Q.numel() + B.numel()) * Q.element_size() + index.numel() * (index.element_size()
                                                                              + old.element_size())
-        return {"Q": Q, "B": B, "index": index, "values": values, "bytes": size}
+        # Held on the CPU until the restore reads it back: the record of a trial over many layers resident on the
+        # card would otherwise take the room the generation needs (PR #1047 review round 1).
+        return {"Q": Q.to("cpu"), "B": B.to("cpu"), "index": index.to("cpu"), "values": values.to("cpu"),
+                "bytes": size}
 
     def restore(self) -> None:
         """Put every recorded tensor back, the last write first, and empty the record."""
@@ -131,10 +134,11 @@ class WeightUndo:
                 if entry["form"] == "whole":
                     target.copy_(entry["value"])
                     continue
-                Q, B = entry["Q"], entry["B"]
+                device = target.device
+                Q, B = entry["Q"].to(device), entry["B"].to(device)
                 back = (target.detach().to(Q.dtype) - Q @ B).to(target.dtype).contiguous()
                 flat = back.view(-1)
-                flat[entry["index"].long()] = entry["values"]
+                flat[entry["index"].to(device).long()] = entry["values"].to(device)
                 target.copy_(back)
         self._entries.clear()
         self.bytes_held = 0

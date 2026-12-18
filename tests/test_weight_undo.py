@@ -196,3 +196,13 @@ def test_every_expert_is_put_back_bit_for_bit(build):
     undo.restore()
     # The experts' biases are projected too, and the record holds them whole (issue #262).
     _same(model, held)
+
+
+def test_the_record_is_held_on_the_cpu():
+    """A record left on the card would take the room the generation needs (PR #1047 review round 1)."""
+    model = _stub()
+    undo = WeightUndo()
+    _edit(model, _direction(256), undo)
+    for entry in undo._entries:
+        held = [entry["value"]] if entry["form"] == "whole" else [entry[k] for k in ("Q", "B", "index", "values")]
+        assert all(t.device.type == "cpu" for t in held), entry["form"]
