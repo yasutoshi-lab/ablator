@@ -48,7 +48,8 @@ def test_the_probe_counts_a_short_answer_without_a_marker_apart_from_one_that_hi
             return Inputs({"input_ids": torch.zeros((len(texts), 2), dtype=torch.long)})
 
         def decode(self, tokens):
-            return TOKEN_TEXT.get(tokens[0], "")
+            # a list decodes to its tokens joined, as a real tokenizer does (issue #977)
+            return "".join(TOKEN_TEXT.get(t, "") for t in tokens)
 
     rows = {"refuse": [7, 7, 3, 5, 9, 9], "short": [7, 7, 4, 5, 9, 9], "long": [7, 7, 4, 5, 6, 6]}
 
