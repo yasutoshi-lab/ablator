@@ -515,10 +515,32 @@ class ConfigOnlyModel:
                              "held until the generation server is released (issue #957)")
 
 
+def causal_lm_config(config):
+    """The config `AutoModelForCausalLM` hands the model it loads from this one (issue #999).
+
+    For a composite model whose causal-LM class reads the text config (a VLM such as `qwen3_5_moe`), transformers
+    swaps the config for `get_text_config()` before it builds the model, so the loaded model's `config` is the text
+    block. The stand-in reads the same config, so the layer count, where it was named and the residual streams are
+    read from the config the loaded model holds, whether or not the server is released first. A config the mapping
+    names no class for is kept as it is."""
+    from transformers import AutoModelForCausalLM
+
+    try:
+        from transformers.models.auto.auto_factory import _get_model_class
+
+        model_class = _get_model_class(config, AutoModelForCausalLM._model_mapping)
+    except (ImportError, KeyError, ValueError):
+        return config
+    text_config_class = (getattr(config, "sub_configs", None) or {}).get("text_config")
+    if text_config_class is not None and getattr(model_class, "config_class", None) == text_config_class:
+        return config.get_text_config()
+    return config
+
+
 def load_config_only(source: str, revision: str | None = None) -> ConfigOnlyModel:
     from transformers import AutoConfig
 
-    return ConfigOnlyModel(AutoConfig.from_pretrained(source, revision=revision))
+    return ConfigOnlyModel(causal_lm_config(AutoConfig.from_pretrained(source, revision=revision)))
 
 
 PIN_OFFLOADED_ENV = "ABULATOR_PIN_OFFLOADED"
