@@ -42,6 +42,7 @@ from .edit.weights import (
     fused_output_side,
     fused_slice_output_mismatch,
     is_gate,
+    is_mlp_output,
     project_out_vector,
     normalize_direction,
     refuse_not_orthonormal,
@@ -188,7 +189,9 @@ def kind_of(tensor_name: str, moe_experts: str = "shared", edit_targets: str = "
         return "attn_in"
     if leaf in ATTENTION_SUFFIXES:
         return "attn"
-    if leaf in MLP_SUFFIXES and reaches(classify_expert(tensor_name), moe_experts):
+    module = tensor_name.rsplit(".", 1)[0] if tensor_name.endswith((".weight", ".bias")) else tensor_name
+    if (leaf in MLP_SUFFIXES or is_mlp_output(module)) and reaches(classify_expert(tensor_name), moe_experts):
+        # A family's MLP output under another name is read under the parent the family puts it in (issue #976).
         return "mlp"
     if per_expert_output_leaf(tensor_name, model_type) and reaches(classify_expert(tensor_name), moe_experts):
         # The family keeps its routed experts' output side under another leaf (issue #676).

@@ -30,6 +30,13 @@ EDITABLE_WEIGHT_DTYPES = (torch.bfloat16, torch.float16, torch.float32, torch.fl
 # blocks in hybrid models; it is a plain nn.Linear, so the same projection applies.
 ATTENTION_SUFFIXES = ("o_proj", "out_proj")
 MLP_SUFFIXES = ("down_proj",)
+# MLP output projections a family names apart from `down_proj`, read only under the parent module the family puts them
+# in: `c_proj` is GPT-2's attention output as well, so the leaf alone does not say the side (issue #976). Starcoder2
+# puts its MLP output at `mlp.c_proj`, GraniteMoeShared its shared MLP's at `shared_mlp.output_linear`.
+MLP_OUTPUT_BY_PARENT = {"c_proj": ("mlp",), "output_linear": ("shared_mlp",)}
+# The parent modules a decoder layer's MLP block is named by, read to tell an MLP whose output carries a name this code
+# does not read from one the scope left out (issue #976).
+MLP_BLOCK_NAMES = ("mlp", "shared_mlp", "feed_forward", "ffn")
 # The input side: the projections that read the residual, not the ones that write it back (issue #144). A name
 # is matched per model, so the record names which family put the module, and a model that names q_b / kv_b (MLA)
 # is not read as a model that names q_proj.
@@ -93,6 +100,14 @@ GAIN_BLOCK = 4096
 EXPERT_SCOPES = ("none", "shared", "all")
 
 
+def is_mlp_output(module_name: str) -> bool:
+    """Whether a module is the MLP's output projection: a `down_proj`, or a name a family puts under its MLP block
+    (`MLP_OUTPUT_BY_PARENT`, issue #976)."""
+    parts = module_name.split(".")
+    leaf = parts[-1]
+    return leaf in MLP_SUFFIXES or (len(parts) > 1 and parts[-2] in MLP_OUTPUT_BY_PARENT.get(leaf, ()))
+
+
 def classify_expert(name: str) -> str:
     """What kind of down_proj a name is: dense, the shared expert, or a routed expert (issue #132).
 
@@ -103,7 +118,8 @@ def classify_expert(name: str) -> str:
     `experts` path component is still routed, which is what the path read before the scope existed (issue #66).
     """
     parts = name.split(".")
-    if any(part.startswith("shared_expert") for part in parts):
+    # GraniteMoeShared names the MLP every token passes `shared_mlp` (issue #976).
+    if any(part.startswith("shared_expert") or part == "shared_mlp" for part in parts):
         return "shared"
     if "experts" in parts or any(part.startswith("routed_expert") for part in parts):
         return "routed"
@@ -448,7 +464,7 @@ def find_edit_modules(model, moe_experts: str = "shared", targets: str = "out",
                              "reason": "the gate multiplies the expert's output, so the edit writes no gate it "
                                        "did not read"})
             continue
-        if leaf not in MLP_SUFFIXES:
+        if not is_mlp_output(name):
             continue
         # A gate is not a projection the edit writes, so it is named as not reached whatever the scope says. An
         # expert the scope does not reach is named as excluded by the scope, not as a tensor the path happened to
@@ -567,6 +583,8 @@ def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, inpu
 
     fused = [entry for entry in modules.get("fused") or [] if writes(entry)]
     if modules.get("attn") or modules.get("mlp") or (input_active and modules.get("attn_in")) or fused:
+        if not modules.get("mlp") and not fused:
+            refuse_unread_mlp_output(model)
         return
     seen: list[str] = []
     if model is not None and hasattr(model, "named_modules"):
@@ -582,6 +600,40 @@ def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, inpu
            " (the input side carries projections, and the run fixed its strength at 0)")
         + ". The model's linear "
         f"layers are named {seen[:12] if seen else 'nothing that could be read'} (issue #673)")
+
+
+def refuse_unread_mlp_output(model) -> None:
+    """Raise when the MLP side reaches nothing because the model's MLP output carries a name this code does not read,
+    not because the scope left it out (issue #976).
+
+    A dense or shared MLP block whose linear layers include none the output side reads is an MLP whose output this
+    code cannot name: the edit would run the attention side alone while the strength searched for the MLP side moves
+    nothing. A routed expert is not read here, as the scope decides whether it is reached; a gate is not a projection
+    the edit writes.
+    """
+    if model is None or not hasattr(model, "named_modules"):
+        return
+    leaves: dict[str, list[str]] = {}
+    for name, module in model.named_modules():
+        parts = name.split(".")
+        if not isinstance(module, torch.nn.Linear) or len(parts) < 2 or not any(p in MLP_BLOCK_NAMES for p in parts):
+            continue
+        if _decoder_layer_number(name) is None or is_gate(name) or classify_expert(name) == "routed":
+            continue
+        if is_mlp_output(name):
+            return
+        block = next(p for p in reversed(parts[:-1]) if p in MLP_BLOCK_NAMES)
+        leaves.setdefault(block, [])
+        if parts[-1] not in leaves[block]:
+            leaves[block].append(parts[-1])
+    if leaves:
+        named = "; ".join(f"`{block}` holds {', '.join(sorted(found))}" for block, found in sorted(leaves.items()))
+        raise ValueError(
+            "the MLP side reaches nothing: the model's MLP blocks carry no output projection this code reads "
+            f"({named}; the output side reads {', '.join(MLP_SUFFIXES)} and "
+            + ", ".join(f"{parent}.{leaf}" for leaf, parents in MLP_OUTPUT_BY_PARENT.items() for parent in parents)
+            + "), so the edit would run the attention side alone and a strength searched for the MLP side would move "
+            "nothing (issue #976)")
 
 
 def refuse_input_gain_modules(modules: dict, can_edit: set[str] | None = None) -> None:

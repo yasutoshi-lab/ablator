@@ -1829,7 +1829,14 @@ class StrengthSearch:
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
         # selection rule reports the choice as undecided rather than as a satisfied target.
         best_mlp = 0.0
-        if best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target:
+        # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
+        # were, and the search would record a strength that moved nothing (issue #976).
+        mlp_reached = (bool((getattr(self, "modules", None) or {}).get("mlp"))
+                       or bool(getattr(self, "_fused_names", None)))
+        self._mlp_side_searched = (None if mlp_reached else
+                                   "not searched: the MLP side reaches no tensor under the scope the run named, so "
+                                   "every strength there would leave the weights as they were (issue #976)")
+        if mlp_reached and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target):
             best_mlp = self._stage_search(
                 lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), alpha_max, iterations, stage=2
             )
@@ -2051,6 +2058,8 @@ class StrengthSearch:
                                  "the run read the output side only, the way every recorded run did (issue #144)"),
             "input_side_modules_named_by": self.modules.get("input_side_named_by"),
             "input_side_decided_by": getattr(self, "_input_side_decided_by", None),
+            # why the MLP side's strength was not searched, or None when it was or the target was met (issue #976)
+            "mlp_side_searched": getattr(self, "_mlp_side_searched", None),
             "chosen": chosen,
             "edit_applied": edit_applied,
             "choice_read_on": choice_read_on,
