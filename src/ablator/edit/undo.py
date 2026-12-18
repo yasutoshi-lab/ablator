@@ -70,9 +70,9 @@ class WeightUndo:
         old = target.detach()
         whole_bytes = old.numel() * old.element_size()
         entry: dict = {"target": target}
-        low = (self._low_rank(old, new, left, right)
+        low = (self._low_rank(old, new, left, right, HOLD_WHOLE_ABOVE * whole_bytes)
                if old.dim() == 2 and old.is_floating_point() and (left is not None or right is not None) else None)
-        if low is not None and low["bytes"] <= HOLD_WHOLE_ABOVE * whole_bytes:
+        if low is not None:
             entry.update(form="low_rank", Q=low["Q"], B=low["B"], index=low["index"], values=low["values"])
             self.tensors_low_rank += 1
             self.elements_corrected += int(low["index"].numel())
@@ -103,7 +103,10 @@ class WeightUndo:
 
     @staticmethod
     def _low_rank(old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
-                  right: torch.Tensor | None) -> dict | None:
+                  right: torch.Tensor | None, limit: float) -> dict | None:
+        """The low-rank record, or None when it would hold more than `limit` bytes. The size is read before
+        anything is gathered or moved off the card, so a record that is not kept costs no host memory (PR #1047
+        review round 2)."""
         wide = torch.promote_types(old.dtype, torch.float32)
         change = new.to(wide) - old.to(wide)
         if left is not None:
@@ -118,9 +121,11 @@ class WeightUndo:
         index = (_bits(back) != _bits(old)).reshape(-1).nonzero().reshape(-1)
         if old.numel() < 2 ** 31:
             index = index.to(torch.int32)
-        values = old.contiguous().reshape(-1)[index.long()].clone()
         size = (Q.numel() + B.numel()) * Q.element_size() + index.numel() * (index.element_size()
                                                                              + old.element_size())
+        if size > limit:
+            return None
+        values = old.contiguous().reshape(-1)[index.long()].clone()
         # Held on the CPU until the restore reads it back: the record of a trial over many layers resident on the
         # card would otherwise take the room the generation needs (PR #1047 review round 1).
         return {"Q": Q.to("cpu"), "B": B.to("cpu"), "index": index.to("cpu"), "values": values.to("cpu"),
