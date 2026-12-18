@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -1183,17 +1184,43 @@ def _rate_key(payload: dict) -> str | None:
                  and (k.endswith("_rate") or k.endswith("_acc") or k == "rate")), None)
 
 
-def load_eval_results(run_dir: Path) -> dict[str, Any]:
-    """Collect all eval JSONs under runs/<run>/eval/ into one dict."""
+def load_eval_results(run_dir: Path, unreadable: dict[str, str] | None = None) -> dict[str, Any]:
+    """Collect all eval JSONs under runs/<run>/eval/ into one dict.
+
+    A file that cannot be read as JSON (a write cut short by a full disk or a killed process) is left out, and named
+    with the reason in `unreadable` when the caller passes one, and on stderr otherwise, so one cut file does not
+    stop the report (issue #991)."""
     eval_dir = run_dir / "eval"
     results: dict[str, Any] = {}
     if not eval_dir.exists():
         return results
+    cut: set[str] = set()
     for path in sorted(eval_dir.rglob("*.json")):
         rel = path.relative_to(eval_dir)
         key = str(rel.with_suffix("")).replace("/", ".")
-        with open(path, encoding="utf-8") as f:
-            results[key] = json.load(f)
+        try:
+            with open(path, encoding="utf-8") as f:
+                results[key] = json.load(f)
+        except (OSError, ValueError) as exc:
+            reason = f"eval/{rel.as_posix()} could not be read ({type(exc).__name__}: {str(exc)[:200]}) (issue #991)"
+            if unreadable is not None:
+                unreadable[key] = reason
+            else:
+                print(f"warning: {reason}; it is left out of the results", file=sys.stderr)
+            cut.add(key)
+    # A block written inside a section's dir is read under its section's record (`paired/metrics.json` under
+    # `paired_metrics.json`), which says whether the section read anything, so a block whose section record cannot be
+    # read is left out with it (PR review round 3).
+    for key in [key for key in results if "." in key]:
+        parent = key.split(".")[0]
+        named = next((name for name in (parent, f"{parent}_metrics") if name in cut), None)
+        if named is not None:
+            del results[key]
+            reason = f"its section record {named} could not be read, so whether the section read anything is unknown"
+            if unreadable is not None:
+                unreadable[key] = reason + " (issue #991)"
+            else:
+                print(f"warning: {key} is left out of the results: {reason} (issue #991)", file=sys.stderr)
     return results
 
 
@@ -1263,11 +1290,13 @@ def _not_current_reason(stale: dict[str, str], key: str) -> str | None:
 
 def current_eval_results(run_dir: Path, manifest: dict, arm: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
     """The eval results of the current weights, and the section files left out of them with the reason (issue #964)."""
-    evals = load_eval_results(run_dir)
+    # A file that cannot be read is left out with the reason, as a file of other weights is (issue #991).
+    unreadable: dict[str, str] = {}
+    evals = load_eval_results(run_dir, unreadable)
     stale = sections_not_of_the_current_edit(manifest, arm, artifact_on_disk(run_dir))
     if not stale:
-        return evals, {}
-    left_out: dict[str, str] = {}
+        return evals, dict(unreadable)
+    left_out: dict[str, str] = dict(unreadable)
     for key in list(evals):
         reason = _not_current_reason(stale, key)
         if reason is not None:

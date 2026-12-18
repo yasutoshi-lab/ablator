@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import datetime
+import json
 import os
 import shutil
 import stat
@@ -332,6 +333,43 @@ def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dic
         _take_merged(manifest, merged)
         _remember(manifest)
     return True
+
+
+def write_json(target: Path, data: Any, **dump_kwargs: Any) -> None:
+    """Write a result JSON rendered whole first, then staged beside it and renamed over it, so a write that stops part
+    way (a full disk, a killed process) leaves the earlier file or the new one, never a cut one (issue #991). The
+    keyword arguments go to `json.dumps`.
+
+    Unlike the record's writer, there is no in-place fallback: a dir this user cannot put a file in is refused before
+    the earlier result is touched (PR review round 1). A link is written through to the file it names, as the
+    in-place write did; a file with other hard links loses them, since the rename puts a new file at the path. The
+    mode of the file it replaces is kept."""
+    text = json.dumps(data, **dump_kwargs)
+    write_text_replacing(Path(target), text)
+
+
+def write_text_replacing(target: Path, text: str) -> None:
+    """Stage `text` beside `target` (the file a link names) and rename it over it; refuse rather than write in place
+    (issue #991, PR review round 1)."""
+    target = Path(os.path.realpath(target))
+    staged = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        # A file that replaces one is created readable by its owner alone and given the mode of the file it replaces
+        # before anything is written into it, so a private result is never readable under another mode, even for a
+        # moment (PR review round 2). A new file is created as `open(..., "w")` creates one, under the umask.
+        existing = target.exists()
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing else 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if existing:
+                with contextlib.suppress(OSError):
+                    os.fchmod(f.fileno(), stat.S_IMODE(os.stat(target).st_mode))
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(staged, target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def _write_text(target: Path, text: str) -> None:

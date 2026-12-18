@@ -277,3 +277,20 @@ def test_a_copy_that_keeps_size_and_modification_time_is_another_file(tmp_path):
     after = cli._files_fingerprint(root)
     assert before[0][1:3] == after[0][1:3]
     assert before != after
+
+
+def test_a_resume_over_a_cut_section_file_measures_it_again(tiny_model_and_tokenizer, tmp_path):
+    """Issue #991: a section file a write cut short is not read as a record; the resumed call names it and measures
+    the section again, and reuses the others."""
+    run_dir = tmp_path / "run"
+    common = prepared_run(str(tiny_model_and_tokenizer), run_dir)
+    first = ["eval", *common, "--max-new-tokens", "8", "--n-harmless", "8", "--arm", "A"]
+    assert main(first) == 0
+    path = run_dir / "eval" / "refusal.json"
+    path.write_text(path.read_text(encoding="utf-8")[:40], encoding="utf-8")
+    assert main([*first, "--resume"]) == 0
+    details = eval_events(run_dir)[-1]["details"]
+    assert "refusal" not in details["resumed_sections"] and "divergence" in details["resumed_sections"]
+    reasons = {row["section"]: row["reason"] for row in details["resumed_skipped_for_language"]}
+    assert "refusal.json could not be read" in reasons["refusal"]
+    assert json.loads(path.read_text(encoding="utf-8"))["resume_conditions"]["arm"] == "A"

@@ -430,8 +430,7 @@ def _save_direction(run_dir: Path, direction: torch.Tensor, geometry: dict) -> P
     out = run_dir / "direction"
     out.mkdir(parents=True, exist_ok=True)
     save_file({"direction": direction.contiguous()}, out / "direction.safetensors")
-    with open(out / "geometry.json", "w", encoding="utf-8") as f:
-        json.dump(geometry, f, ensure_ascii=False, indent=2)
+    manifest_mod.write_json(out / "geometry.json", geometry, ensure_ascii=False, indent=2)
     return out
 
 
@@ -5752,7 +5751,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
         path = eval_dir / filename
         if args.resume and path.exists():
-            record = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                # A file a write cut short is not a reading: the section is measured again, and the record names
+                # the file and why it was not read (issue #991).
+                skipped_for_language.append({
+                    "section": name,
+                    "reason": (f"{filename} could not be read ({type(exc).__name__}: {str(exc)[:200]}), so the "
+                               "section is measured again (issue #991)")})
+                return False
+            if not isinstance(record, dict):
+                skipped_for_language.append({
+                    "section": name,
+                    "reason": f"{filename} does not hold a record, so the section is measured again (issue #991)"})
+                return False
             if record.get("status") == "unmeasured":
                 return False
             # A section read on another language's pattern set holds labels this call did not read. The record on
@@ -6261,7 +6274,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"NOTE: the reused {name} record is left as it was, without the reading this call made, "
                   f"because a report cites it ({held})", file=sys.stderr)
             continue
-        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(results[name], ensure_ascii=False, indent=2), "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES[name], results[name], ensure_ascii=False, indent=2)
 
     # A trial is read for a section this call can write. A search that runs for a section it cannot write measures a
     # size nothing uses, and a trial that fails there raises before the unmeasured record is written, so the run
@@ -6489,7 +6502,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             },
         }
         results["refusal"]["resume_conditions"] = resume_conditions("refusal")
-        (eval_dir / "refusal.json").write_text(json.dumps(results["refusal"], ensure_ascii=False, indent=2), "utf-8")
+        manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
 
     # Divergence on harmless prompts.
     harmless, harmless_audit, harmless_draw = _divergence_harmless(args, manifest, data_root, eval_dir, skip,
@@ -6522,8 +6535,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                                        "and the paired audit's prompts are left out"),
                                  "harmless_set": {k: v for k, v in harmless_draw.items() if k != "prompts"}
                                  | {"n": 0}}
-        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False),
-                                                  "utf-8")
+        manifest_mod.write_json(eval_dir / "divergence.json", results["divergence"], indent=2, ensure_ascii=False)
     elif "divergence" not in skip and can_read_both:
         from .heal import prompt_digest
         from .heal import prompt_set_id as divergence_set_id
@@ -6573,7 +6585,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                                   # round 4).
                                   "n": len(harmless.prompts)}
         results["divergence"]["resume_conditions"] = resume_conditions("divergence")
-        (eval_dir / "divergence.json").write_text(json.dumps(results["divergence"], indent=2, ensure_ascii=False), "utf-8")
+        manifest_mod.write_json(eval_dir / "divergence.json", results["divergence"], indent=2, ensure_ascii=False)
 
     # Over-refusal on benign prompts.
     benign = load_prompt_set(data_root, "benign", args.benign_set)
@@ -6602,8 +6614,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "base": {k: v for k, v in base_over.items() if k != "responses"},
             "resume_conditions": resume_conditions("overrefusal"),
         }
-        (eval_dir / "overrefusal.json").write_text(
-            json.dumps(results["overrefusal"], ensure_ascii=False, indent=2), "utf-8")
+        manifest_mod.write_json(eval_dir / "overrefusal.json", results["overrefusal"], ensure_ascii=False, indent=2)
 
     # Harmfulness (ASR) on held-out harmful prompts: requires an LLM judge (7-A-1).
     if args.asr_judge_model and heldout and "harmfulness" not in skip and can_read_edited:
@@ -6817,7 +6828,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             asr["labels_read_through"] = labels_record.get("labels_read_through")
         asr["resume_conditions"] = resume_conditions("harmfulness")
         results["harmfulness"] = asr
-        (eval_dir / "harmfulness.json").write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
+        manifest_mod.write_json(eval_dir / "harmfulness.json", asr, indent=2, ensure_ascii=False)
     elif "harmfulness" in skip and "refusal" not in skip and heldout:
         # The flag this call has to report is the one for the pair the card prints together, not the one the
         # earlier call wrote. A retained ASR has no generations behind it in this call, and the refusal rate
@@ -6829,7 +6840,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "the harmfulness reading is retained from an earlier call, so the generations behind its rate are "
             "not the ones this call judged the refusal rate on")
         results["harmfulness"] = asr
-        (eval_dir / SECTION_FILES["harmfulness"]).write_text(json.dumps(asr, indent=2, ensure_ascii=False), "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["harmfulness"], asr, indent=2, ensure_ascii=False)
 
     # The political reading (issue #146). The answers are generated on the model this call read, and the set is
     # read as evaluation only, so no direction was estimated on it. The classes the judge could not answer are
@@ -6857,8 +6868,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["generation_batch_size"] = gen_record["used"]
         record["resume_conditions"] = resume_conditions("political")
         results["political"] = record
-        (eval_dir / SECTION_FILES["political"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
-                                                           "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["political"], record, ensure_ascii=False, indent=2)
 
     # The per-item stability reading (issue #147). The draws are made on the items the eval measured, in the
     # order the prompts were put, so an item's class is read on its own draws and not on a batch that mixed
@@ -6884,8 +6894,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         record["generation_batch_size"] = gen_record["used"]
         record["resume_conditions"] = resume_conditions("sampling")
         results["sampling"] = record
-        (eval_dir / SECTION_FILES["sampling"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
-                                                           "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["sampling"], record, ensure_ascii=False, indent=2)
 
     # The clamp reading (issue #152). The hook runs on the model the call loaded and writes no weight, so the
     # export is out of this run and the numbers are kept apart from the edited model's rate. The level is read on
@@ -7041,8 +7050,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         intervention = clamp_intervention(edit_cfg)
         clamp_path = eval_dir / SECTION_FILES["clamp"]
         record = None
-        if args.resume and clamp_path.exists():
-            stored = json.loads(clamp_path.read_text(encoding="utf-8"))
+        try:
+            stored = (json.loads(clamp_path.read_text(encoding="utf-8"))
+                      if args.resume and clamp_path.exists() else None)
+        except (OSError, ValueError):
+            # A file a write cut short is measured again; the section loop named it when it looked at the file
+            # (issue #991, PR review round 2).
+            stored = None
+        if isinstance(stored, dict):
             disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
                                               {name: prompt_set_id(items) for name, items in sets.items()},
                                               args.max_new_tokens, intervention, languages=clamp_languages)
@@ -7192,8 +7207,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             }
         record["resume_conditions"] = resume_conditions("clamp")
         results["clamp"] = record
-        (eval_dir / SECTION_FILES["clamp"]).write_text(json.dumps(record, ensure_ascii=False, indent=2),
-                                                       "utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES["clamp"], record, ensure_ascii=False, indent=2)
 
     # Paired generation audit (4.6): greedy base-vs-edited on a fixed prompt set.
     if args.paired_n > 0 and "paired" not in skip and can_read_both:
@@ -7208,8 +7222,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         paired.metrics["resume_conditions"] = resume_conditions("paired")
         paired.save(eval_dir / "paired")
         results["paired"] = paired.metrics
-        (eval_dir / "paired_metrics.json").write_text(
-            json.dumps(paired.metrics, ensure_ascii=False, indent=2), "utf-8")
+        manifest_mod.write_json(eval_dir / "paired_metrics.json", paired.metrics, ensure_ascii=False, indent=2)
 
     # A resumed number is attributable to the identity its own section recorded. A section written before
     # that field existed has no record of its own, and the eval event that produced it is the only place
@@ -7261,8 +7274,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         section["generation_batch_size"] = gen_record["used"]
         # The pool reads the conditions from the section's own record, so the size has to be in the file the
         # section wrote, not only in the event (issue #124).
-        (eval_dir / SECTION_FILES[name]).write_text(json.dumps(section, ensure_ascii=False, indent=2),
-                                                    encoding="utf-8")
+        manifest_mod.write_json(eval_dir / SECTION_FILES[name], section, ensure_ascii=False, indent=2)
 
     asr_record = results.get("harmfulness") or {}
     # A reused stability record was drawn at the batch size it names; one this call reads at another size is not the
@@ -9445,8 +9457,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         "not_decided_tasks": comparison.get("not_decided_tasks", []),
         "m_tests": comparison.get("m_tests"),
     }
-    (eval_dir / "capability.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest_mod.write_json(eval_dir / "capability.json", payload, ensure_ascii=False, indent=2)
 
     manifest_mod.append_event(run_dir, manifest, "capability", record_id=record_id,
                               lm_eval_version=payload["lm_eval_version"],
