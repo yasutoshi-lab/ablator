@@ -9874,6 +9874,28 @@ def cmd_env(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _write_reproduce_event(original_run: Path, original: dict, out_dir: Path, env: dict, severity: dict,
+                           steps: list[dict], stopped: str | None) -> tuple[int, list[dict]]:
+    """Write the reproduce event on the new run dir and return the exit code and the steps no side could name."""
+    reproduced = manifest_mod.load(out_dir)
+    record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
+              "stopped_at": stopped,
+              "environment": {"read_on_the_reproduce_run": env,
+                              "named_by_the_original_run": original.get("environment"),
+                              "diff": severity},
+              "values": reproduce_mod.compare(original, reproduced, severity["severity"]),
+              "artifact": reproduce_mod.artifact_compare(original, reproduced)}
+    # A step that stopped with a code, and a step that no side could name, are both an unsuccessful reproduction.
+    # Reading only the steps that ran would let a run that produced no record look like a reproduction (issue
+    # #150, PR #161 review round 3). A step the original run did not run is not one this run failed to read
+    # (issue #990).
+    code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
+    unrun = [s for s in steps if s["status"] == "not_run"]
+    status = "stopped" if code else ("not_run" if unrun else "ok")
+    manifest_mod.append_event(out_dir, reproduced, "reproduce", status=status, **record)
+    return code, unrun
+
+
 def cmd_reproduce(args: argparse.Namespace) -> int:
     """Re-run the steps the record describes, into another run dir, and compare the two readings (issue #150).
 
@@ -9921,6 +9943,12 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
                  "named_by_the_record_not_as_an_input": plan["named_by_the_record_not_as_an_input"],
                  "read_the_parser_default": plan["read_the_parser_default"],
                  "run_dir_named_by": "the call that started this run"}
+        # A step the original run did not run is not run here: running it would be an operation the record does not
+        # hold, read on the parser's defaults (issue #990).
+        if not reproduce_mod.ran_in_the_record(original, step):
+            steps.append({**entry, "status": "not_in_the_record",
+                          "reason": f"the original run holds no reading of {step}, so it is not run here (issue #990)"})
+            continue
         if plan["cannot_name"]:
             steps.append({**entry, "status": "not_run",
                           "reason": f"no side named {', '.join(plan['cannot_name'])}"})
@@ -9959,7 +9987,20 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             break
         for field, item in plan["values"].items():
             setattr(ns, field, item["value"])
-        code = ns.fn(ns)
+        if step == "edit" and reproduce_mod.saved_after_the_edit(original):
+            # The original run saved its edit, and its eval read the saved weights, so this edit saves them too and
+            # this eval reads the same side's weights (issue #990).
+            ns.save = True
+            entry["save"] = {"value": True, "read_as": "the original run saved the edit (a save event after it)"}
+        try:
+            code = ns.fn(ns)
+        except BaseException as exc:
+            # A step that raised is recorded as stopped, with what it raised, and the reproduce event is written
+            # before the error goes on (issue #990).
+            steps.append({**entry, "status": "stopped", "exit_code": 1,
+                          "reason": f"the {step} step raised {type(exc).__name__}: {str(exc)[:500]}"})
+            _write_reproduce_event(original_run, original, out_dir, env, severity, steps, step)
+            raise
         if code:
             steps.append({**entry, "status": "stopped", "exit_code": code,
                           "reason": f"the {step} step returned {code}. The steps that read its record are not run "
@@ -9968,21 +10009,7 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
             break
         steps.append({**entry, "status": "run", "exit_code": 0})
 
-    reproduced = manifest_mod.load(out_dir)
-    record = {"compared_against": str(original_run), "wrote": str(out_dir), "steps": steps,
-              "stopped_at": stopped,
-              "environment": {"read_on_the_reproduce_run": env,
-                              "named_by_the_original_run": original.get("environment"),
-                              "diff": severity},
-              "values": reproduce_mod.compare(original, reproduced, severity["severity"]),
-              "artifact": reproduce_mod.artifact_compare(original, reproduced)}
-    # A step that stopped with a code, and a step that no side could name, are both an unsuccessful reproduction.
-    # Reading only the steps that ran would let a run that produced no record look like a reproduction (issue
-    # #150, PR #161 review round 3).
-    code = next((s["exit_code"] for s in steps if s["status"] == "stopped"), 0)
-    unrun = [s for s in steps if s["status"] == "not_run"]
-    status = "stopped" if code else ("not_run" if unrun else "ok")
-    manifest_mod.append_event(out_dir, reproduced, "reproduce", status=status, **record)
+    code, unrun = _write_reproduce_event(original_run, original, out_dir, env, severity, steps, stopped)
 
     print(f"reproduced into {out_dir}. environment: {severity['severity']}")
     for step in steps:

@@ -577,6 +577,27 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
 NO_READING_STATUSES = ("refused", "error")
 
 
+def ran_in_the_record(manifest: dict[str, Any], step: str) -> bool:
+    """Whether the record holds a reading of the step: a run that never ran it, or ran it and was refused, is not
+    reproduced by running it now (issue #990). `provenance` is read by every step after it, so it is always run."""
+    if step == "provenance":
+        return True
+    return any(event.get("event") == step and event.get("status") not in NO_READING_STATUSES
+               for event in manifest.get("events") or [])
+
+
+def saved_after_the_edit(manifest: dict[str, Any]) -> bool:
+    """Whether the recorded edit's weights were saved: a `save` event that read ok after the last edit that took a
+    reading (issue #990). `--save` is not kept among the call's conditions, as it names where weights are written, but
+    eval reads saved weights before it rebuilds the edit, so it decides which weights the reproduced eval reads."""
+    events = manifest.get("events") or []
+    last_edit = max((i for i, event in enumerate(events)
+                     if event.get("event") == "edit" and event.get("status") not in NO_READING_STATUSES), default=None)
+    if last_edit is None:
+        return False
+    return any(event.get("event") == "save" and event.get("status") == "ok" for event in events[last_edit + 1:])
+
+
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     """The details of the step's last event that took a reading.
 

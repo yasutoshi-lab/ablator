@@ -60,6 +60,8 @@ def test_an_eval_that_read_an_adapter_is_not_replayed_where_an_artifact_would_be
     from ablator.cli import build_parser
     flags = r.call_flags(build_parser().parse_args(["eval", "--model", "test-model", "--run-dir", "x",
                                                     "--adapter", "/runs/x/adapter"]))
+    # The record holds an edit, so the reproduce run runs it, and it leaves an artifact (issue #990).
+    manifest_mod.append_event(original, manifest, "edit")
     manifest_mod.append_event(original, manifest, "eval", weights_source="adapter", adapter=READING,
                               adapter_path="/runs/x/adapter", call_flags=flags)
     monkeypatch.setattr(environment, "collect", lambda: {"torch": "test-named"})
