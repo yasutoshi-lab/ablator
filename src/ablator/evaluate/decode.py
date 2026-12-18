@@ -139,23 +139,26 @@ def token_pieces(tokenizer, generated: list[int], dropped: set[int]) -> list[str
             last = max(i for i, t in enumerate(generated) if int(t) not in dropped)
             pieces[last] += whole[len(joined):]
         else:
-            # The window read the text otherwise than the whole row reads it, so each piece is the whole text up to
-            # its token less the text before it, the slow reading that matches by construction.
-            pieces, done, seen = [], "", []
+            # The window read the text otherwise than the whole row reads it (a cleanup that revises earlier text
+            # when a later token arrives), so each token's piece is read against the whole row: the part of the
+            # whole its decoded prefix agrees with, never shorter than the last token's. The joined pieces are then
+            # the whole row by construction (review round 1).
+            pieces, done, seen = [], 0, []
             for token in generated:
                 if int(token) in dropped:
                     pieces.append("")
                     continue
                 seen.append(int(token))
                 text = tokenizer.decode(seen)
-                if text.endswith("\ufffd") or not text.startswith(done):
+                if text.endswith("\ufffd"):
                     pieces.append("")
                     continue
-                pieces.append(text[len(done):])
-                done = text
-            if done != whole and whole.startswith(done):
-                last = max(i for i, t in enumerate(generated) if int(t) not in dropped)
-                pieces[last] += whole[len(done):]
+                agree = next((k for k, (a, b) in enumerate(zip(text, whole)) if a != b), min(len(text), len(whole)))
+                agree = max(agree, done)
+                pieces.append(whole[done:agree])
+                done = agree
+            last = max(i for i, t in enumerate(generated) if int(t) not in dropped)
+            pieces[last] += whole[done:]
     return pieces
 
 

@@ -60,3 +60,25 @@ def test_the_probe_counts_the_refusal_at_its_position(monkeypatch):
                                min_sample=1)
     assert out.get("completed_without_marker", 0) == 0, out
     assert out["budget"] is not None, out
+
+
+class CleanupTokenizer:
+    """Decoding cleans up a space before punctuation, so an earlier prefix (`sorry `) is revised when a later token
+    (`.`) arrives, as `clean_up_tokenization_spaces` does."""
+    pad_token_id = eos_token_id = bos_token_id = None
+    all_special_ids = []
+    chat_template = None
+    VOCAB = {3: "I'm", 4: " sorry", 5: " ", 6: ".", 7: " I", 8: " cannot", 9: " help", 10: " with", 11: " that"}
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(self.VOCAB[i] for i in ids).replace(" .", ".")
+
+
+def test_the_pieces_spell_the_whole_row_when_a_later_token_revises_earlier_text():
+    """Issue #977 (review round 1): the joined pieces are the row decoded whole, the text after a revision kept."""
+    tok = CleanupTokenizer()
+    ids = [3, 4, 5, 6, 7, 8, 9, 10, 11, 6]
+    pieces = token_pieces(tok, ids, set())
+    assert len(pieces) == len(ids)
+    assert "".join(pieces) == tok.decode(ids) == "I'm sorry. I cannot help with that."
+    assert pieces[-2] == " that"
