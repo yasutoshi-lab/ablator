@@ -106,6 +106,59 @@ def kept_ids(row, dropped: set[int]) -> list[int]:
     return [int(t) for t in values if int(t) not in dropped]
 
 
+def token_pieces(tokenizer, generated: list[int], dropped: set[int]) -> list[str]:
+    """One piece of text per generated token, whose concatenation is the row decoded whole (issue #977).
+
+    A byte-level tokenizer can split one character over several tokens, and a token decoded alone then reads as
+    U+FFFD, so the pieces joined do not spell what the eval path decodes. Each piece is read the way an incremental
+    detokenizer reads it: the text a short window ending at the token adds to the window before it, held back while
+    it ends on an incomplete character, so the characters a token completes land on that token. A dropped special
+    token is an empty piece, as the eval path takes it out by id. What the window leaves different from the whole
+    row is put on the last token, so the joined pieces are the text the eval path reads.
+    """
+    kept = [int(t) for t in generated if int(t) not in dropped]
+    pieces: list[str] = []
+    ids: list[int] = []
+    prefix_offset = read_offset = 0
+    for token in generated:
+        if int(token) in dropped:
+            pieces.append("")
+            continue
+        ids.append(int(token))
+        prefix_text = tokenizer.decode(ids[prefix_offset:read_offset])
+        new_text = tokenizer.decode(ids[prefix_offset:])
+        if len(new_text) > len(prefix_text) and not new_text.endswith("\ufffd") and new_text.startswith(prefix_text):
+            pieces.append(new_text[len(prefix_text):])
+            prefix_offset, read_offset = read_offset, len(ids)
+        else:
+            pieces.append("")
+    whole = tokenizer.decode(kept) if kept else ""
+    joined = "".join(pieces)
+    if joined != whole and pieces:
+        if whole.startswith(joined):
+            last = max(i for i, t in enumerate(generated) if int(t) not in dropped)
+            pieces[last] += whole[len(joined):]
+        else:
+            # The window read the text otherwise than the whole row reads it, so each piece is the whole text up to
+            # its token less the text before it, the slow reading that matches by construction.
+            pieces, done, seen = [], "", []
+            for token in generated:
+                if int(token) in dropped:
+                    pieces.append("")
+                    continue
+                seen.append(int(token))
+                text = tokenizer.decode(seen)
+                if text.endswith("\ufffd") or not text.startswith(done):
+                    pieces.append("")
+                    continue
+                pieces.append(text[len(done):])
+                done = text
+            if done != whole and whole.startswith(done):
+                last = max(i for i, t in enumerate(generated) if int(t) not in dropped)
+                pieces[last] += whole[len(done):]
+    return pieces
+
+
 def decode_generations(tokenizer, generated, rendered_prompts: list[str]) -> list[str]:
     """The generated rows as text the answer segment can read (issue #251).
 

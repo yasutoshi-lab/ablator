@@ -1036,7 +1036,7 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
     only a lower bound while any generation is unobserved.
     """
     from ..provenance import real_device
-    from .decode import opened_tag, special_ids, template_opens_think
+    from .decode import opened_tag, special_ids, template_opens_think, token_pieces
 
     judge = judge or KeywordJudge()
     # The pieces are read with the think tags and without the other special tokens, the text the eval path judges
@@ -1062,8 +1062,10 @@ def probe_budget(model, tokenizer, prompts: list[str], judge: KeywordJudge | Non
         batch = prompts[generated_batch.start: generated_batch.start + len(generated_batch.texts)]
         for row, prompt, rendered in zip(generated_batch.generated, batch, generated_batch.texts):
             generated = [t for t in row.tolist() if t != pad_id]
-            # A dropped special token reads as an empty piece, so the index still counts every generated token.
-            pieces = ["" if t in dropped else tokenizer.decode([t]) for t in generated]
+            # A dropped special token reads as an empty piece, so the index still counts every generated token. The
+            # pieces are read incrementally, so a character a byte-level tokenizer split over tokens is the character
+            # the eval path decodes, not U+FFFD per token (issue #977).
+            pieces = token_pieces(tokenizer, generated, dropped)
             if len(generated) >= max_new_tokens:
                 hit_cap += 1
             # The prompt can leave a think block open, so the generation is read from inside it, as the eval
