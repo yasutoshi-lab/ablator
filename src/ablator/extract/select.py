@@ -169,7 +169,10 @@ def select_layer(
     best = max(ranked or feasible, key=lambda s: (s["non_refusal_rate"], -s["kl"]))
 
     fixed_layer = int(num_layers * FIXED_LAYER_FRACTION)
-    fixed = next((s for s in feasible if s["layer"] == fixed_layer), None)
+    # The fixed layer is compared against, and fallen back to, only when it is a ranked candidate: one that judged too
+    # few prompts is not one the choice can fall back to (issue #995, PR review round 1).
+    fixed_feasible = next((s for s in feasible if s["layer"] == fixed_layer), None)
+    fixed = next((s for s in (ranked or feasible) if s["layer"] == fixed_layer), None)
     floor = 0.0
     paired_n = None
     decidable = True
@@ -179,6 +182,10 @@ def select_layer(
         comparison = "skipped"
         reason = (f"the fixed layer {fixed_layer} is not a candidate ({num_layers} layers, candidates "
                   f"0 to {len(candidates) - 1}), so the comparison against it was skipped")
+    elif fixed is None and fixed_feasible is not None:
+        comparison = "skipped"
+        reason = (f"the fixed layer {fixed_layer} judged {fixed_feasible['judged']} of the {len(harmful.prompts)} "
+                  f"prompts, fewer than {min_judged}, so the comparison against it was skipped (issue #995)")
     elif fixed is None:
         comparison = "skipped"
         reason = (f"the fixed layer {fixed_layer} is over the KL budget {kl_budget}, so the comparison against "

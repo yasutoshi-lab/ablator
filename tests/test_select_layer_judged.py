@@ -42,3 +42,11 @@ def test_layers_that_all_judged_enough_are_ranked_as_before(monkeypatch):
     out = _select(monkeypatch, lambda layer: [ANSWER] * 8 if layer == 4 else [ANSWER] * 7 + [REFUSE],
                   lambda layer: 0.5 if layer == 6 else 0.01)
     assert out["layer"] == 4 and out["too_few_judged"] == [] and "issue #995" not in out["reason"]
+
+
+def test_a_fixed_layer_judged_on_too_few_prompts_is_not_fallen_back_to(monkeypatch):
+    """PR review round 1: the fixed layer (6) answered one prompt, so it is neither compared against nor chosen."""
+    out = _select(monkeypatch, lambda layer: [CUT] * 7 + [ANSWER] if layer == 6 else [ANSWER] * 6 + [REFUSE] * 2,
+                  lambda layer: 0.01)
+    assert out["layer"] != 6 and out["fixed_layer_comparison"] == "skipped"
+    assert "fixed layer 6 judged 1" in out["reason"] and out["decidable"] is None
