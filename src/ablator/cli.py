@@ -1635,7 +1635,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # wider cap rather than recorded as a lower bound it could have measured (issue #611). The wider cap
             # stays inside the context the model holds, the batch shrinks by the same factor so the cache it holds
             # does not grow, and a retry that does not fit keeps the first reading (review round 1).
-            wider, why_not = generation_budget.wider_probe_cap(probe_cap, model, tokenizer, probe_prompts)
+            wider, why_not = generation_budget.wider_probe_cap(
+                probe_cap, model, tokenizer, probe_prompts,
+                server_context=served.context_length() if served is not None else None)
             first = budget_probe
             first_reading = {key: first.get(key) for key in (
                 "probe_max_new_tokens", "settled", "reason", "budget", "hit_probe_cap", "n_measured")}
@@ -1653,6 +1655,16 @@ def cmd_extract(args: argparse.Namespace) -> int:
                     budget_probe = first
                     budget_probe["remeasure"] = (f"not kept: the probe under {wider} tokens at batch {batch_for_wider} "
                                                  "ran out of device memory, so the first reading stands (issue #611)")
+                except (RuntimeError, ValueError) as exc:
+                    # A server that refuses the wider probe, or does not answer it in time, leaves the first reading
+                    # as the one the run measured, rather than stopping the extract it was read for (issue #983).
+                    # On transformers such an error is not the probe's, so it stops the run as before.
+                    if served is None:
+                        raise
+                    budget_probe = first
+                    budget_probe["remeasure"] = (f"not kept: the generation server failed the probe under {wider} "
+                                                 f"tokens ({type(exc).__name__}: {str(exc)[:300]}), so the first "
+                                                 "reading stands (issue #983)")
         filter_stats["budget_probe"] = budget_probe
         shortfall = budget_shortfall(args.max_new_tokens, budget_probe)
         if shortfall:

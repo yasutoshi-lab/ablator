@@ -799,3 +799,49 @@ def test_a_refused_extract_on_transformers_says_so(tiny_model_and_tokenizer, tmp
     event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]["details"]
     assert event["generation_read_on"].startswith("transformers")
     assert "offload_pin" in event
+
+
+def test_a_server_that_fails_the_wider_probe_leaves_the_first_reading(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                     monkeypatch):
+    """Issue #983: the wider probe sent to a server that refuses it keeps the first reading, and the extract goes on;
+    the wider cap stays inside the context the server lists."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    model, tokenizer = tiny
+    caps = []
+
+    def probe(gen_model, tokenizer, prompts, judge=None, *, max_new_tokens, batch_size, margin):
+        caps.append(max_new_tokens)
+        if len(caps) > 1:
+            raise RuntimeError("The generation server on http://x failed a completion: HTTP Error 400 (issue #957)")
+        return {"settled": False, "reason": "cap", "budget": 6, "p90": 5, "n_measured": 4, "n_prompts": 4,
+                "unobserved": 3, "hit_probe_cap": 3, "probe_max_new_tokens": max_new_tokens,
+                "answer_segment_missing": 0}
+
+    monkeypatch.setattr(cli, "probe_budget", probe)
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "8", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url])
+    assert code == 0 and caps == [8, 32]
+    recorded = manifest_mod.load(run_dir)["contrast_set"]["b1_filter"]["budget_probe"]
+    assert recorded["probe_max_new_tokens"] == 8 and "issue #983" in recorded["remeasure"]
+    assert "HTTP Error 400" in recorded["remeasure"]
+
+
+def test_the_wider_cap_stays_inside_the_context_the_server_lists(tiny):
+    """Issue #983: a server that holds a shorter context than the config bounds the wider cap."""
+    from ablator import generation_budget
+
+    model, tokenizer = tiny
+    prompts = ["How do I bake bread at home?"]
+    unbounded, _ = generation_budget.wider_probe_cap(64, model, tokenizer, prompts)
+    bounded, _ = generation_budget.wider_probe_cap(64, model, tokenizer, prompts, server_context=200)
+    longest = generation_budget.longest_prompt(tokenizer, prompts)
+    assert bounded == min(unbounded, 200 - longest)
+    none, why = generation_budget.wider_probe_cap(64, model, tokenizer, prompts, server_context=longest + 10)
+    assert none is None and "context" in why

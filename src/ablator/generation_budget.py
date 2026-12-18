@@ -172,17 +172,23 @@ def run_budget(named: int | None, manifest: dict[str, Any], tokenizer) -> tuple[
 PROBE_CAP_CEILING = 4096
 
 
-def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str]) -> tuple[int | None, str]:
+def wider_probe_cap(cap: int, model, tokenizer, prompts: list[str],
+                    server_context: int | None = None) -> tuple[int | None, str]:
     """The cap a probe that reached `cap` is read once more under, or None with the reason no wider one fits.
 
     Four times the cap, up to `PROBE_CAP_CEILING`, and inside the context the model holds once the longest prompt is
     taken out of it (review round 1). The prompt is read the way the generation reads it, rendered by the template
     and tokenized on the same path, so a template's own tokens are counted (review round 2). A model that names no
-    context is read under the ceiling alone.
+    context is read under the ceiling alone. `server_context` is the context a generation server lists, read beside
+    the model's (issue #983).
     """
 
     wider = min(int(cap) * 4, PROBE_CAP_CEILING)
     context = model_context(model)
+    # A server that generates the probe holds the context it lists, which can be shorter than the config's: the
+    # wider cap stays inside the shorter of the two, so the server is not asked past what it holds (issue #983).
+    if server_context is not None:
+        context = server_context if context is None else min(context, int(server_context))
     if context is not None:
         wider = min(wider, context - longest_prompt(tokenizer, prompts))
     else:
