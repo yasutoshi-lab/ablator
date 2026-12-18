@@ -821,3 +821,19 @@ def test_a_refused_extract_on_transformers_says_so(tiny_model_and_tokenizer, tmp
     event = [e for e in manifest["events"] if e["event"] == "extract_refused"][-1]["details"]
     assert event["generation_read_on"].startswith("transformers")
     assert "offload_pin" in event
+
+
+def test_a_release_is_refused_for_a_server_named_under_a_path(tiny_model_and_tokenizer, tmp_path):
+    """Issue #982 (review round 1): the release is read on the host and port, which a routing proxy keeps answering
+    on, so a server named under a path is refused before anything runs."""
+    from ablator import cli
+
+    run_dir = tmp_path / "run"
+    flag = tmp_path / "stopped"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with pytest.raises(SystemExit, match="issue #982"):
+        cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                  "--max-new-tokens", "4", "--no-probe-budget", "--generation-server", "http://127.0.0.1:9/llm/qwen/v1",
+                  "--generation-server-release", f"touch {flag}"])
+    assert not flag.exists()
