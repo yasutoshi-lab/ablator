@@ -462,7 +462,7 @@ POOLS = {"harmful": ["harmful request a", "harmful request b"],
 
 
 def patched_run(monkeypatch, out_path, argv, *, read_by=None, released=None, edited_scale=1.0,
-                edited_template="template"):
+                edited_template="template", hooks=None):
     """Run the probe with the loader, the pools and the collector patched, so only the wiring is read (issue #100).
 
     The patched collector names which model each read came from, so a run that read the edited side from the base
@@ -486,8 +486,12 @@ def patched_run(monkeypatch, out_path, argv, *, read_by=None, released=None, edi
 
     monkeypatch.setattr(harm_probe, "collect_position_states", states)
     monkeypatch.setattr(harm_probe, "load_model_and_tokenizer", fake_load)
-    monkeypatch.setattr(harm_probe, "AblationHook",
-                        lambda model, layers, direction, strengths, **kwargs: SimpleNamespace(attach=lambda: None))
+    def hook(model, layers, direction, strengths, **kwargs):
+        if hooks is not None:
+            hooks.append((list(layers), direction))
+        return SimpleNamespace(attach=lambda: None)
+
+    monkeypatch.setattr(harm_probe, "AblationHook", hook)
     monkeypatch.setattr(harm_probe, "load_prompt_set",
                         lambda path, kind, name: SimpleNamespace(name=name, prompts=POOLS[kind]))
     saved = sys.argv
@@ -735,3 +739,29 @@ def test_the_probe_records_the_size_the_search_measured(tmp_path, monkeypatch):
     # The count is read before the timed call, so the rate does not include work the run does not do.
     assert order == ["count", "count", "collect"]
     assert answer["count_named_as"].endswith("each padded to its own partition")
+
+
+def test_the_hook_reads_its_direction_on_the_row_the_weight_edit_reads(tmp_path, monkeypatch):
+    """Issue #996: the weight edit puts on layer l the direction of row l + 1, so the hook path does too, apart from
+    the row the probe reads."""
+    rows = []
+    real = harm_probe.harm_direction
+
+    def direction(harmful, harmless, layer):
+        out = real(harmful, harmless, layer)
+        rows.append((layer, out))
+        return out
+
+    monkeypatch.setattr(harm_probe, "harm_direction", direction)
+    hooks = []
+    record = patched_run(monkeypatch, tmp_path / "record.json",
+                         ["--model", "base", "--alpha", "1.0", "--layer", "2", "--edit-layer", "0"], hooks=hooks)
+    assert record["probe_layer"] == 2 and record["edit_layer"] == 0 and record["edit_direction_row"] == 1
+    # The probe's directions are read on row 2; the hook is handed the one read on row 1.
+    assert {layer for layer, _ in rows[:-1]} == {2} and rows[-1][0] == 1
+    assert len(hooks) == 1 and hooks[0][0] == [0] and hooks[0][1] is rows[-1][1]
+
+
+def test_a_saved_artifact_names_no_hook_direction_row(tmp_path, monkeypatch):
+    record = patched_run(monkeypatch, tmp_path / "record.json", ["--model", "base", "--edited", "artifact"])
+    assert record["edit_direction_row"] is None
