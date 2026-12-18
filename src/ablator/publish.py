@@ -972,6 +972,14 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 server_settings(b_details) != server_settings(e_details) or \
                 any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"
+        elif narrowed_by_harness_args(runner, b_details) or narrowed_by_harness_args(runner, e_details):
+            # A harness argument that decides the items (evalscope's `--limit`, Harbor's `--n-tasks`) reads a part of
+            # the benchmark that no share names, so a row would print that part's rate as the benchmark's; `capability
+            # compare` does not decide such a row either (issue #970).
+            named = sorted(set(narrowed_by_harness_args(runner, b_details))
+                           | set(narrowed_by_harness_args(runner, e_details)))
+            read_as[runner] = (f"the sides narrowed the items with --harness-args ({', '.join(named)}), so a row "
+                               "would read a part of the benchmark as all of it")
         else:
             before = records["base"].get("scores") or {}
             after = records["edited"].get("scores") or {}
@@ -1003,6 +1011,27 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                     f"{', '.join(apart)} left out: the two sides read it in different formats")
     return {"rows": rows, "read_as": read_as,
             "unattributed": bool(runners) and not rows}
+
+
+def narrowed_by_harness_args(runner: str, details: dict) -> list[str]:
+    """The harness arguments a side's call handed that decide which items the harness reads, as `SAMPLE_FLAGS` names
+    them for the runner (issue #970). A flag written with its value attached (`--limit=10`, `-l10`) is read too."""
+    from .evaluate.capability import SAMPLE_FLAGS
+
+    flags = SAMPLE_FLAGS.get(str(runner), frozenset())
+    args = details.get("harness_args") or []
+    if isinstance(args, str):
+        args = args.split()
+    found = set()
+    for arg in args:
+        if not isinstance(arg, str) or not arg.startswith("-"):
+            continue
+        name = arg.split("=", 1)[0]
+        if name in flags:
+            found.add(name)
+        elif not arg.startswith("--") and len(arg) > 2 and arg[:2] in flags:
+            found.add(arg[:2])
+    return sorted(found)
 
 
 def served_as(details: dict) -> dict | None:
