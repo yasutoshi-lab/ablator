@@ -577,6 +577,40 @@ def resolve(manifest: dict[str, Any], step: str, caller: dict[str, Any],
 NO_READING_STATUSES = ("refused", "error")
 
 
+def ran_in_the_record(manifest: dict[str, Any], step: str) -> bool:
+    """Whether the record holds a reading of the step: a run that never ran it, or ran it and was refused, is not
+    reproduced by running it now (issue #990). `provenance` is read by every step after it, so it is always run."""
+    if step == "provenance":
+        return True
+    return any(event.get("event") == step and event.get("status") not in NO_READING_STATUSES
+               for event in manifest.get("events") or [])
+
+
+def saved_after_the_edit(manifest: dict[str, Any]) -> bool:
+    """Whether the recorded edit's weights were saved where the recorded eval read them: a `save` event that read ok
+    after the last edit that took a reading and before the eval that followed it (issue #990). `--save` is not kept
+    among the call's conditions, as it names where weights are written, but eval reads saved weights before it
+    rebuilds the edit, so it decides which weights the reproduced eval reads."""
+    events = manifest.get("events") or []
+
+    def last(step):
+        return max((i for i, event in enumerate(events)
+                    if event.get("event") == step and event.get("status") not in NO_READING_STATUSES), default=None)
+
+    last_edit, last_eval = last("edit"), last("eval")
+    if last_edit is None:
+        return False
+    # The save that counts is one the recorded eval could read: one before it, when it ran after the edit. A save a
+    # later call made would put weights under the reproduced eval that the recorded one did not read (PR review
+    # round 1).
+    until = last_eval if last_eval is not None and last_eval > last_edit else len(events)
+    if until < len(events):
+        source = (events[until].get("details") or {}).get("weights_source")
+        if source is not None and source != "artifact":
+            return False
+    return any(event.get("event") == "save" and event.get("status") == "ok" for event in events[last_edit + 1:until])
+
+
 def last_event(manifest: dict[str, Any], step: str) -> dict[str, Any]:
     """The details of the step's last event that took a reading.
 
