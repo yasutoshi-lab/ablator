@@ -820,7 +820,8 @@ def offload_holds(model, param_name: str) -> bool:
         # without loading any. A prefixed map iterates the full names its `prefix` puts in front of the key (PR #610
         # review round 5).
         return f"{getattr(weights_map, 'prefix', '')}{key}" in set(iter(weights_map))
-    except TypeError:
+    except (TypeError, KeyError, IndexError):
+        # A map whose iteration falls back to indexing cannot answer membership either (issue #975).
         return True
 
 
@@ -1505,22 +1506,32 @@ def apply_edit(
     gammas = gammas or {}
     # Every side the strengths reach is checked before any weight is written, so a refusal leaves the model as it
     # was rather than with its attention side already edited (issue #380, PR #418 review round 2).
+    def writes(param_name: str) -> bool:
+        # The loops below skip a weight nothing holds a value for, so its gain is not divided by (review round 4).
+        try:
+            param = model.get_parameter(param_name)
+        except AttributeError:
+            return False
+        return param is not None and (param.device.type != "meta" or offload_holds(model, param_name))
+
     for name in attn_modules:
-        refuse_not_exact(gammas, "attn", _layer_index(name), attn_alphas.get(_layer_index(name), 0.0))
+        refuse_not_exact(gammas, "attn", _layer_index(name), attn_alphas.get(_layer_index(name), 0.0),
+                         check_gain=writes(f"{name}.weight"))
     for name in mlp_modules:
-        refuse_not_exact(gammas, "mlp", _layer_index(name), mlp_alphas.get(_layer_index(name), 0.0))
+        refuse_not_exact(gammas, "mlp", _layer_index(name), mlp_alphas.get(_layer_index(name), 0.0),
+                         check_gain=writes(f"{name}.weight"))
     for entry in (fused_modules or []):
         layer = _layer_index(entry["parameter"])
         refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0),
-                         check_gain=fused_entry_edits(model, entry, int(rows.shape[-1])))
+                         check_gain=fused_entry_edits(model, entry, int(rows.shape[-1])) and writes(entry["parameter"]))
     # The post-norm gains the correction divides by on the sides this call edits, with their condition against the
     # limit the input side refuses at: a condition over it is kept and named rather than refused (issue #975).
     reached: dict[str, dict[int, dict]] = {}
     for kind, layers_reached, alphas in (
-            ("attn", [_layer_index(name) for name in attn_modules], attn_alphas),
-            ("mlp", [_layer_index(name) for name in mlp_modules]
+            ("attn", [_layer_index(name) for name in attn_modules if writes(f"{name}.weight")], attn_alphas),
+            ("mlp", [_layer_index(name) for name in mlp_modules if writes(f"{name}.weight")]
              + [_layer_index(entry["parameter"]) for entry in (fused_modules or [])
-                if fused_entry_edits(model, entry, int(rows.shape[-1]))], mlp_alphas)):
+                if fused_entry_edits(model, entry, int(rows.shape[-1])) and writes(entry["parameter"])], mlp_alphas)):
         for layer in layers_reached:
             gain = (gammas.get(kind) or {}).get(layer)
             if isinstance(gain, torch.Tensor) and float(alphas.get(layer, 0.0)) != 0.0:

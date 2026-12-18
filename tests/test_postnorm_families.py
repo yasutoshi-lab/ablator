@@ -265,3 +265,13 @@ def test_the_shard_path_does_not_refuse_on_a_fused_tensor_it_leaves_as_stored(tm
                            moe_experts="all", layer_count=1)
     assert info["streamed"] is True, info.get("reason")
     assert name in info["fused_tensors_not_read"]
+
+
+def test_a_module_whose_weight_nothing_holds_does_not_refuse_the_edit():
+    """Issue #975 (review round 4): a meta weight no offload hook holds is skipped, so its gain is not divided by."""
+    model, modules, gammas = _olmo3_with_gain(0.0)
+    o_proj = model.model.layers[0].self_attn.o_proj
+    o_proj.weight = torch.nn.Parameter(torch.empty(o_proj.weight.shape, device="meta"))
+    r = torch.randn(32)
+    apply_edit(model, r / r.norm(), attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
+               attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
