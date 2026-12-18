@@ -4,9 +4,18 @@ random weights refuse nothing, so a target under zero is one no point reaches.""
 
 from types import SimpleNamespace
 
+import pytest
 import yaml
 
 from ablator import cli, hub_card
+
+
+@pytest.fixture(autouse=True)
+def _no_template_read(monkeypatch):
+    """The comparison decides its budget from the model's template; these tests name no real model (issue #973)."""
+    from ablator import compare
+
+    monkeypatch.setattr(compare, "template_budget", lambda model: (32, "a stand-in for the template's budget"))
 
 
 def _extract(tiny_model_and_tokenizer, run_dir):

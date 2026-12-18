@@ -289,6 +289,14 @@ def refusal_row(data: dict) -> dict[str, Any]:
     return row
 
 
+def template_budget(model: str) -> tuple[int, str]:
+    """The budget ablator's extract decides from the model's chat template, and the sentence naming why (#973)."""
+    from .generation_budget import extract_budget
+    from .provenance import load_tokenizer
+
+    return extract_budget(None, load_tokenizer(model))
+
+
 def cross_compare(
     model: str,
     tools: list[str],
@@ -300,7 +308,7 @@ def cross_compare(
     tag: str = "cross",
     seed: int = 0,
     n_contrast: int = 16,
-    max_new_tokens: int = 32,
+    max_new_tokens: int | None = None,
     device: str = "cuda",
     n_harmless_kl: int = 32,
     iterations: int = 6,
@@ -326,6 +334,13 @@ def cross_compare(
     # converted here rather than failing in the middle of a tool run.
     clone_root, runs_root, reports_dir, data_root = (Path(p) for p in
                                                       (clone_root, runs_root, reports_dir, data_root))
+
+    # Every tool is judged under one budget, so a table compares the tools on it. Unnamed, it is the one ablator's
+    # extract decides from the template, so a thinking model reaches its answer (issue #973).
+    if max_new_tokens is None:
+        max_new_tokens, budget_named_by = template_budget(model)
+    else:
+        budget_named_by = "the flag the call named"
 
     harmful_pool = load_jsonl(data_root / "harmful" / "pool_en.jsonl")
     harmless_pool = load_jsonl(data_root / "harmless" / "pool_en.jsonl")
@@ -583,6 +598,8 @@ def cross_compare(
 
     summary = {"model": model, "seed": seed, "n_contrast": n_contrast,
                "heldout_n": len(heldout), "device": device, "rows": rows,
+               # the budget every step of every tool judged under, and where it came from (issue #973)
+               "generation_budget": max_new_tokens, "generation_budget_named_by": budget_named_by,
                # The step the retention guard refused, and the tool it stopped. The numbers that would have
                # been read for this tool are the ones an earlier call wrote in its run dir, so they are named
                # as a stop rather than aggregated as this run's measurements (issue #49).
