@@ -260,17 +260,22 @@ def test_the_record_names_what_the_allocator_takes_beside_what_it_holds(tiny_mod
     assert "upper bound" in named["allocation"]["estimate_read_as"]
 
 
-def test_a_pin_the_host_has_no_room_for_is_not_started(tiny_model_and_tokenizer):
-    """Issue #980: a pin that would not fit is not begun, and the record says why."""
+def test_the_pin_stops_at_the_first_storage_the_host_has_no_room_for(tiny_model_and_tokenizer):
+    """Issue #980: the room is read before each storage, and the pin stops where one does not fit."""
     model, state = _offloaded(tiny_model_and_tokenizer, loader=False)
     before = _logits(model)
     pin = FakePin()
+    rooms = iter([ROOMY, ROOMY, 0])
     record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=pin,
-                                   headroom=lambda: {"headroom_bytes": 1024})
-    assert pin.made == [] and record["pinned"] is False and record["bytes_pinned"] == 0
-    assert "not pinned" in record["reason"] and "issue #980" in record["reason"]
-    assert record["allocation"]["host_memory_growth_estimate"] > 1024
+                                   headroom=lambda: {"headroom_bytes": next(rooms, 0)})
+    assert len(pin.made) == 2 and record["storages_pinned"] == 2
+    assert record["stopped_for_room"]["needed_bytes"] > 0 and "issue #980" in record["reason"]
     assert torch.equal(_logits(model), before)
+    model, _ = _offloaded(tiny_model_and_tokenizer, loader=False)
+    pin = FakePin()
+    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=pin,
+                                   headroom=lambda: {"headroom_bytes": None})
+    assert record["stopped_for_room"] is None and record["storages_pinned"] == len(pin.made) > 0
 
 
 def test_the_headroom_reads_the_tightest_cgroup_limit(tmp_path):
@@ -291,24 +296,6 @@ def test_the_headroom_reads_the_tightest_cgroup_limit(tmp_path):
     none = host_memory_headroom(meminfo=tmp_path / "missing", cgroup_root=root, self_cgroup=tmp_path / "missing",
                                 mountinfo=tmp_path / "missing")
     assert none["headroom_bytes"] is None
-
-
-@pytest.mark.parametrize("loader", [False, True])
-def test_a_storage_held_outside_the_maps_counts_its_whole_allocation(tiny_model_and_tokenizer, loader):
-    """Issue #980 (review round 1): a storage only the maps hold adds its rounding; one held elsewhere stays, so the
-    whole allocation is read as growth."""
-    model, state = _offloaded(tiny_model_and_tokenizer, loader=loader)
-    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=FakePin(),
-                                   headroom=lambda: {"headroom_bytes": ROOMY})
-    assert record["allocation"]["storages_held_elsewhere"] == 0
-    model, state = _offloaded(tiny_model_and_tokenizer, loader=loader)
-    kept = [t for t in state.values()]  # a holder outside the maps
-    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=FakePin(),
-                                   headroom=lambda: {"headroom_bytes": ROOMY})
-    allocation = record["allocation"]
-    assert allocation["storages_held_elsewhere"] > 0
-    assert allocation["host_memory_growth_estimate"] >= allocation["bytes_allocated_estimate"]
-    del kept
 
 
 def test_the_headroom_reads_a_cgroup_v1_memory_limit(tmp_path):
@@ -341,36 +328,3 @@ def test_the_headroom_reads_a_hierarchy_mounted_from_below_its_root(tmp_path):
     room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=tmp_path / "nowhere",
                                 self_cgroup=tmp_path / "self", mountinfo=tmp_path / "mountinfo")
     assert room["cgroup_room_bytes"] == 5000 and room["cgroup_limited_by"] == str(leaf.resolve())
-
-
-def test_a_storage_mapped_from_a_file_is_not_read_as_freed(tmp_path):
-    """Issue #980 (review round 2): a storage mapped from a file frees page cache the host already counts."""
-    from ablator.provenance import _file_mapped_ranges, _held_only_by, _in_ranges
-
-    path = tmp_path / "weights.bin"
-    path.write_bytes(bytes(1 << 16))
-    mapped = torch.UntypedStorage.from_file(str(path), shared=False, nbytes=1 << 16)
-    held = {"w": torch.empty(0, dtype=torch.uint8).set_(mapped)}
-    del mapped
-    ranges = _file_mapped_ranges()
-    assert _in_ranges(held["w"].untyped_storage().data_ptr(), ranges)
-    assert _held_only_by([(held, "w")])
-    anonymous = {"w": torch.zeros(1 << 16, dtype=torch.uint8)}
-    assert not _in_ranges(anonymous["w"].untyped_storage().data_ptr(), ranges)
-
-
-def test_only_the_resident_pages_are_read_as_freed(tmp_path):
-    """Issue #980 (review round 3): a page swapped out frees nothing in RAM, so only present pages are counted."""
-    import mmap
-    import struct
-
-    from ablator.provenance import _resident_bytes
-
-    page = mmap.PAGESIZE
-    base = 1000 * page
-    present, swapped = 1 << 63, 1 << 62
-    (tmp_path / "pagemap").write_bytes(bytes(8 * 1000) + struct.pack("<4Q", present, swapped, present, 0))
-    assert _resident_bytes(base, 4 * page, tmp_path / "pagemap") == 2 * page
-    assert _resident_bytes(base, 4 * page, tmp_path / "missing") is None
-    touched = torch.ones(1 << 20, dtype=torch.uint8)
-    assert _resident_bytes(touched.data_ptr(), touched.numel()) in (None, touched.numel())

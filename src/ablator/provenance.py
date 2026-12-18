@@ -671,93 +671,6 @@ def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: 
             "headroom_bytes": min(read) if read else None}
 
 
-def _file_mapped_ranges(maps: Path = Path("/proc/self/maps")) -> list[tuple[int, int]]:
-    """The address ranges this process maps from a file (an inode, a path that is not `[heap]` or the like), sorted
-    (issue #980, review round 2). Empty where the maps cannot be read."""
-    ranges = []
-    try:
-        lines = maps.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ranges
-    for line in lines:
-        fields = line.split(maxsplit=5)
-        if len(fields) < 6 or fields[4] == "0" or fields[5].startswith("["):
-            continue
-        start, _, end = fields[0].partition("-")
-        try:
-            ranges.append((int(start, 16), int(end, 16)))
-        except ValueError:
-            continue
-    return sorted(ranges)
-
-
-def _resident_bytes(address: int, nbytes: int, pagemap: Path = Path("/proc/self/pagemap")) -> int | None:
-    """How many bytes of the range are in RAM now, read page by page from the process's pagemap (bit 63, present);
-    None where it cannot be read (issue #980, review round 3). A page swapped out is not counted."""
-    import mmap
-    import struct
-
-    if nbytes <= 0:
-        return 0
-    page = mmap.PAGESIZE
-    first, last = address // page, (address + nbytes - 1) // page
-    present = 0
-    chunk = 1 << 16
-    try:
-        with open(pagemap, "rb") as f:
-            for at in range(first, last + 1, chunk):
-                count = min(chunk, last + 1 - at)
-                f.seek(at * 8)
-                data = f.read(count * 8)
-                if len(data) != count * 8:
-                    return None
-                present += sum(1 for (entry,) in struct.iter_unpack("<Q", data) if entry >> 63)
-    except OSError:
-        return None
-    return min(int(nbytes), present * page)
-
-
-def _in_ranges(address: int, ranges: list[tuple[int, int]]) -> bool:
-    import bisect
-
-    at = bisect.bisect_right(ranges, (address, float("inf"))) - 1
-    return at >= 0 and ranges[at][0] <= address < ranges[at][1]
-
-
-def _held_only_by(entries: list[tuple[dict, Any]]) -> bool:
-    """Whether the entries named are all that hold their storage, so it is freed once they read another (issue #980,
-    review round 1).
-
-    The storage's own count holds one per tensor on it, and each tensor's Python count one per name that reads it.
-    Both are read against a tensor this function makes and names in one dict, so the counts this frame and the call
-    add are taken out the same way.
-    """
-    import sys
-
-    def counts(tensors, storage):
-        return ([sys.getrefcount(t) for t in tensors], torch._C._storage_Use_Count(storage._cdata))
-
-    probe = torch.empty(1)
-    held = {"probe": probe}
-    (probe_refs,), probe_uses = counts([probe], probe.untyped_storage())
-    extra_refs, extra_uses = probe_refs - 1, probe_uses - 1
-    del held
-    tensors: dict[int, Any] = {}
-    names: dict[int, int] = {}
-    # A dict two lists named is one holder: each name is counted once.
-    for d, key in {(id(d), key): (d, key) for d, key in entries}.values():
-        value = dict.__getitem__(d, key)
-        tensors[id(value)] = value
-        names[id(value)] = names.get(id(value), 0) + 1
-    storage = next(iter(tensors.values())).untyped_storage()
-    refs, uses = counts(list(tensors.values()), storage)
-    del value
-    # each tensor is also held once by `tensors` here, beyond what the probe's frame held
-    if uses - extra_uses != len(tensors):
-        return False
-    return all(r - extra_refs - 1 == names[key] for r, key in zip(refs, tensors))
-
-
 def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None, clock=None,
                           headroom=None) -> dict[str, Any]:
     """Put the weights of the CPU-offloaded modules in page-locked memory when the environment asks, and say what was
@@ -776,9 +689,8 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     and the record names how far it got; the run goes on as it would have without the pin.
 
     The allocator rounds each pinned storage up to a power of two, so the record names what the pin takes beside the
-    bytes it holds (issue #980). Before anything is pinned, what the pin adds to the host's memory (each storage's
-    rounding, and one storage held twice while it is copied) is read against the room the host and any cgroup limit
-    leave (`headroom`, a callable for tests), and a pin that does not fit is not started: a limit can stop the process
+    bytes it holds (issue #980). Before each storage the room the host and any cgroup limit leave is read (`headroom`,
+    a callable for tests), and the pin stops at the first storage that does not fit: a limit can stop the process
     before the allocator reports an error, and such a stop is not one the run can read and go on from.
     """
     environ = os.environ if environ is None else environ
@@ -820,59 +732,36 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     # This frame holds no tensor past here, so the reading of who holds a storage counts the maps alone (review
     # round 1).
     value = None
-    # What the pin takes, read before anything is pinned (issue #980).
+    # What the pin takes, by the allocator's rounding (issue #980).
     sizes = [dict.__getitem__(*entries[0]).untyped_storage().nbytes() for entries in groups.values()]
-    allocated = [pinned_allocation_bytes(n) for n in sizes]
     rounding = pinned_rounding_settings(environ)
-    # A pageable storage the maps alone hold is freed once its entries read the pinned copy, so it adds only its
-    # rounding; one something else still holds stays, and its whole allocation is added (review round 1).
-    # A storage mapped from a file is page cache the host already reads as available, so dropping it frees no room
-    # the pin can use: it counts as held (review round 2).
-    mapped = _file_mapped_ranges()
-    freed = []
-    for entries in groups.values():
-        storage = dict.__getitem__(*entries[0]).untyped_storage()
-        if not _held_only_by(entries) or _in_ranges(storage.data_ptr(), mapped):
-            freed.append(0)
-            continue
-        # Only the pages resident in RAM are given back when the storage is dropped: a page swapped out frees
-        # nothing in memory, and the pin reads it back in (review round 3). Unread residency frees nothing.
-        freed.append(_resident_bytes(storage.data_ptr(), storage.nbytes()) or 0)
-    storage = None
-    growth = sum(allocated) - sum(freed) + max(freed, default=0)
-    room = (headroom or host_memory_headroom)()
     record["allocation"] = {
         "bytes_to_pin": sum(sizes),
-        "bytes_allocated_estimate": sum(allocated),
+        "bytes_allocated_estimate": sum(pinned_allocation_bytes(n) for n in sizes),
         "estimate_read_as": ("each storage rounded up to the next power of two, the caching host allocator's default"
                              if not rounding else
                              "each storage rounded up to the next power of two, an upper bound: the environment names "
                              "allocator settings that can leave a size unrounded"),
         "allocator_settings_named": rounding,
-        "host_memory_growth_estimate": growth,
-        "growth_read_as": ("every allocation, less the resident pages of each storage the offload maps alone hold "
-                           "(freed once its entries read the pinned copy), and the largest of those once while its "
-                           "pageable copy is still held"),
-        "bytes_freed_estimate": sum(freed),
-        "storages_held_elsewhere": sum(1 for f in freed if not f),
-        "held_read_as": ("held by something besides the offload maps, mapped from a file, whose pages the host "
-                         "already counts as available, or with no page resident in RAM to give back"),
-        "host_headroom": room,
+        "room_read_as": ("before each storage, the host's room (MemAvailable, and the room the tightest cgroup limit "
+                         "leaves) is read again; a storage whose allocation and its own size, held twice while it is "
+                         "copied, do not fit stops the pin there"),
     }
-    if groups and room.get("headroom_bytes") is not None and growth > int(room["headroom_bytes"]):
-        record["reason"] = (f"not pinned: the pin would add about {growth} bytes to the host's memory and "
-                            f"{room['headroom_bytes']} are left (MemAvailable, and the room a cgroup limit leaves), "
-                            "so page-locked memory, which cannot be swapped out, was not taken; the weights stay "
-                            "pageable (issue #980)")
-        record.update({"tensors_pinned": 0, "bytes_pinned": 0, "bytes_allocated_estimate": 0, "storages_pinned": 0,
-                       "tensors_already_pinned": len(already), "seconds": round(clock() - start, 3)})
-        model._ablator_offload_pin = record
-        return record
+    read_room = headroom or host_memory_headroom
+    room_stop = None
     pinned_bytes = allocated_bytes = tensors = storages = entries_moved = 0
     error = None
     for entries in groups.values():
         first = dict.__getitem__(*entries[0])
         storage = first.untyped_storage()
+        # The room is read where the memory is, before each storage: what an earlier copy freed, or the allocator
+        # kept, is in the reading, so no estimate of either is needed (review rounds 1 to 4). A pin a limit would
+        # stop is not begun: a limit can kill the process before the allocator reports an error.
+        need = pinned_allocation_bytes(storage.nbytes()) + storage.nbytes()
+        room = read_room()
+        if room.get("headroom_bytes") is not None and need > int(room["headroom_bytes"]):
+            room_stop = {"needed_bytes": need, "room": room}
+            break
         try:
             pinned_storage = pin(torch.empty(0, dtype=torch.uint8).set_(storage)).untyped_storage()
         except RuntimeError as exc:
@@ -900,9 +789,15 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                    "storages_pinned": storages, "map_entries_moved": entries_moved,
                    "tensors_already_pinned": len(already), "maps_read": len(dicts),
                    "disk_offloaded_entries_left_pageable": on_disk, "seconds": round(clock() - start, 3),
-                   "stopped_by": error})
+                   "stopped_by": error or ("the host's room (issue #980)" if room_stop else None),
+                   "stopped_for_room": room_stop})
     if not dicts:
         record["reason"] = "no module was offloaded to the CPU, so there was nothing to pin"
+    elif room_stop:
+        record["reason"] = (f"the next storage needed {room_stop['needed_bytes']} bytes (its allocation, and its own "
+                            f"size while it is copied) and the host had {room_stop['room'].get('headroom_bytes')} "
+                            "left, so page-locked memory, which cannot be swapped out, was not taken for it; it and "
+                            "the tensors not reached stay pageable (issue #980)")
     elif error:
         record["reason"] = ("the host refused more page-locked memory part way; the tensors not reached stay "
                             "pageable and are read the way an unpinned run reads them")
