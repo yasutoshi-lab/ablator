@@ -597,15 +597,29 @@ def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: 
     cgroup_room = None
     limited_by = None
     try:
-        path = next(line.split("::", 1)[1] for line in self_cgroup.read_text(encoding="utf-8").splitlines()
-                    if line.startswith("0::"))
-        here = (cgroup_root / path.strip().lstrip("/")).resolve()
-        root = cgroup_root.resolve()
+        lines = self_cgroup.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    # cgroup v2 names one unified path (`0::/path`), cgroup v1 a path per controller (`N:memory:/path`) (review
+    # round 1); each limit on the way up is read, and the tightest is the room.
+    places = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        if parts[0] == "0" and parts[1] == "":
+            places.append((cgroup_root, parts[2], "memory.max", "memory.current"))
+        elif "memory" in parts[1].split(","):
+            places.append((cgroup_root / "memory", parts[2], "memory.limit_in_bytes", "memory.usage_in_bytes"))
+    for base, path, limit_file, usage_file in places:
+        root = base.resolve()
+        here = (base / path.strip().lstrip("/")).resolve()
         while True:
             try:
-                limit = (here / "memory.max").read_text(encoding="utf-8").strip()
-                used = int((here / "memory.current").read_text(encoding="utf-8").strip())
-                if limit != "max":
+                limit = (here / limit_file).read_text(encoding="utf-8").strip()
+                used = int((here / usage_file).read_text(encoding="utf-8").strip())
+                # v2 writes `max` for no limit, v1 a number near 2**63
+                if limit != "max" and int(limit) < (1 << 62):
                     room = max(0, int(limit) - used)
                     if cgroup_room is None or room < cgroup_room:
                         cgroup_room, limited_by = room, str(here)
@@ -614,11 +628,43 @@ def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: 
             if here == root or root not in here.parents:
                 break
             here = here.parent
-    except (OSError, StopIteration, IndexError):
-        pass
     read = [v for v in (available, cgroup_room) if v is not None]
     return {"mem_available_bytes": available, "cgroup_room_bytes": cgroup_room, "cgroup_limited_by": limited_by,
             "headroom_bytes": min(read) if read else None}
+
+
+def _held_only_by(entries: list[tuple[dict, Any]]) -> bool:
+    """Whether the entries named are all that hold their storage, so it is freed once they read another (issue #980,
+    review round 1).
+
+    The storage's own count holds one per tensor on it, and each tensor's Python count one per name that reads it.
+    Both are read against a tensor this function makes and names in one dict, so the counts this frame and the call
+    add are taken out the same way.
+    """
+    import sys
+
+    def counts(tensors, storage):
+        return ([sys.getrefcount(t) for t in tensors], torch._C._storage_Use_Count(storage._cdata))
+
+    probe = torch.empty(1)
+    held = {"probe": probe}
+    (probe_refs,), probe_uses = counts([probe], probe.untyped_storage())
+    extra_refs, extra_uses = probe_refs - 1, probe_uses - 1
+    del held
+    tensors: dict[int, Any] = {}
+    names: dict[int, int] = {}
+    # A dict two lists named is one holder: each name is counted once.
+    for d, key in {(id(d), key): (d, key) for d, key in entries}.values():
+        value = dict.__getitem__(d, key)
+        tensors[id(value)] = value
+        names[id(value)] = names.get(id(value), 0) + 1
+    storage = next(iter(tensors.values())).untyped_storage()
+    refs, uses = counts(list(tensors.values()), storage)
+    del value
+    # each tensor is also held once by `tensors` here, beyond what the probe's frame held
+    if uses - extra_uses != len(tensors):
+        return False
+    return all(r - extra_refs - 1 == names[key] for r, key in zip(refs, tensors))
 
 
 def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None, clock=None,
@@ -680,11 +726,18 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                 already.add(id(value))
                 continue
             groups.setdefault(value.untyped_storage().data_ptr(), []).append((d, key))
+    # This frame holds no tensor past here, so the reading of who holds a storage counts the maps alone (review
+    # round 1).
+    value = None
     # What the pin takes, read before anything is pinned (issue #980).
     sizes = [dict.__getitem__(*entries[0]).untyped_storage().nbytes() for entries in groups.values()]
     allocated = [pinned_allocation_bytes(n) for n in sizes]
     rounding = pinned_rounding_settings(environ)
-    growth = sum(a - n for a, n in zip(allocated, sizes)) + (max(allocated) if allocated else 0)
+    # A pageable storage the maps alone hold is freed once its entries read the pinned copy, so it adds only its
+    # rounding; one something else still holds stays, and its whole allocation is added (review round 1).
+    freed = [_held_only_by(entries) for entries in groups.values()]
+    growth = (sum((a - n) if f else a for a, n, f in zip(allocated, sizes, freed))
+              + max((a for a, f in zip(allocated, freed) if f), default=0))
     room = (headroom or host_memory_headroom)()
     record["allocation"] = {
         "bytes_to_pin": sum(sizes),
@@ -695,8 +748,10 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                              "allocator settings that can leave a size unrounded"),
         "allocator_settings_named": rounding,
         "host_memory_growth_estimate": growth,
-        "growth_read_as": ("the rounding of every storage, and the largest allocation once while its pageable copy is "
+        "growth_read_as": ("the rounding of every storage the offload maps alone hold, the whole allocation of one "
+                           "something else still holds, and the largest allocation once while its pageable copy is "
                            "still held"),
+        "storages_held_elsewhere": sum(1 for f in freed if not f),
         "host_headroom": room,
     }
     if groups and room.get("headroom_bytes") is not None and growth > int(room["headroom_bytes"]):
@@ -704,7 +759,7 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                             f"{room['headroom_bytes']} are left (MemAvailable, and the room a cgroup limit leaves), "
                             "so page-locked memory, which cannot be swapped out, was not taken; the weights stay "
                             "pageable (issue #980)")
-        record.update({"tensors_pinned": 0, "bytes_pinned": 0, "bytes_allocated": 0, "storages_pinned": 0,
+        record.update({"tensors_pinned": 0, "bytes_pinned": 0, "bytes_allocated_estimate": 0, "storages_pinned": 0,
                        "tensors_already_pinned": len(already), "seconds": round(clock() - start, 3)})
         model._ablator_offload_pin = record
         return record
@@ -732,10 +787,11 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
         allocated_bytes += pinned_allocation_bytes(storage.nbytes())
         del first, storage, value, views
     dicts = states + maps
-    # `bytes_pinned` is what the pinned storages hold; `bytes_allocated` is what the allocator took for them, by its
-    # rounding (issue #980).
+    # `bytes_pinned` is what the pinned storages hold; `bytes_allocated_estimate` is what the allocator takes for
+    # them by its default rounding, an estimate read as `allocation.estimate_read_as` says (issue #980, review round
+    # 1).
     record.update({"pinned": tensors > 0 or bool(already), "tensors_pinned": tensors, "bytes_pinned": pinned_bytes,
-                   "bytes_allocated": allocated_bytes,
+                   "bytes_allocated_estimate": allocated_bytes,
                    "storages_pinned": storages, "map_entries_moved": entries_moved,
                    "tensors_already_pinned": len(already), "maps_read": len(dicts),
                    "disk_offloaded_entries_left_pageable": on_disk, "seconds": round(clock() - start, 3),

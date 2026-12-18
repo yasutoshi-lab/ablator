@@ -249,8 +249,8 @@ def test_the_record_names_what_the_allocator_takes_beside_what_it_holds(tiny_mod
     sizes = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in state.values()}
     record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=FakePin())
     assert record["bytes_pinned"] == sum(sizes.values())
-    assert record["bytes_allocated"] == sum(pinned_allocation_bytes(n) for n in sizes.values())
-    assert record["allocation"]["bytes_allocated_estimate"] == record["bytes_allocated"]
+    assert record["bytes_allocated_estimate"] == sum(pinned_allocation_bytes(n) for n in sizes.values())
+    assert record["allocation"]["bytes_allocated_estimate"] == record["bytes_allocated_estimate"]
     assert record["allocation"]["allocator_settings_named"] == {}
     named = pin_offloaded_weights(_offloaded(tiny_model_and_tokenizer, loader=False)[0],
                                   environ={**ASK, "PYTORCH_CUDA_ALLOC_CONF": "pinned_max_round_threshold:64"},
@@ -289,3 +289,36 @@ def test_the_headroom_reads_the_tightest_cgroup_limit(tmp_path):
     assert room["headroom_bytes"] == 4000 and room["cgroup_limited_by"].endswith("user.slice")
     none = host_memory_headroom(meminfo=tmp_path / "missing", cgroup_root=root, self_cgroup=tmp_path / "missing")
     assert none["headroom_bytes"] is None
+
+
+@pytest.mark.parametrize("loader", [False, True])
+def test_a_storage_held_outside_the_maps_counts_its_whole_allocation(tiny_model_and_tokenizer, loader):
+    """Issue #980 (review round 1): a storage only the maps hold adds its rounding; one held elsewhere stays, so the
+    whole allocation is read as growth."""
+    model, state = _offloaded(tiny_model_and_tokenizer, loader=loader)
+    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=FakePin(),
+                                   headroom=lambda: {"headroom_bytes": ROOMY})
+    assert record["allocation"]["storages_held_elsewhere"] == 0
+    model, state = _offloaded(tiny_model_and_tokenizer, loader=loader)
+    kept = [t for t in state.values()]  # a holder outside the maps
+    record = pin_offloaded_weights(model, environ=ASK, cuda_available=True, pin=FakePin(),
+                                   headroom=lambda: {"headroom_bytes": ROOMY})
+    allocation = record["allocation"]
+    assert allocation["storages_held_elsewhere"] > 0
+    assert allocation["host_memory_growth_estimate"] >= allocation["bytes_allocated_estimate"]
+    del kept
+
+
+def test_the_headroom_reads_a_cgroup_v1_memory_limit(tmp_path):
+    """Issue #980 (review round 1): a v1 host names the memory controller's path, and its limit is read."""
+    (tmp_path / "meminfo").write_text("MemAvailable: 1000000 kB\n", encoding="utf-8")
+    root = tmp_path / "cg"
+    leaf = root / "memory" / "docker" / "abc"
+    leaf.mkdir(parents=True)
+    (leaf / "memory.limit_in_bytes").write_text("8000\n", encoding="utf-8")
+    (leaf / "memory.usage_in_bytes").write_text("3000\n", encoding="utf-8")
+    (root / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n", encoding="utf-8")
+    (root / "memory" / "memory.usage_in_bytes").write_text("1\n", encoding="utf-8")
+    (tmp_path / "self").write_text("12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n", encoding="utf-8")
+    room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=root, self_cgroup=tmp_path / "self")
+    assert room["cgroup_room_bytes"] == 5000 and room["headroom_bytes"] == 5000
