@@ -607,3 +607,20 @@ def test_an_audit_the_current_eval_wrote_is_the_training_set_and_named(tmp_path)
     assert (run_dir / "heal" / "pairs.jsonl").exists()
     event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"] if e["event"] == "heal"][-1]
     assert event["details"]["pairs"] == 1 and event["details"]["audit_from"]["eval_time"] == "t3"
+
+
+def test_a_named_file_this_call_did_not_read_is_not_recorded_as_its_audit(tmp_path):
+    """Issue #974 (review round 1): no candidate, no training set, so no audit is named."""
+    import yaml
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="heal")
+    (run_dir / "eval").mkdir()
+    (run_dir / "eval" / "refusal.json").write_text(json.dumps({
+        "judged_n": 40, "refusal_rate": 0.55, "degeneration": {"count": 0, "rate": 0.0}, "scope": "answer_segment",
+    }), encoding="utf-8")
+    (run_dir / "eval" / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 0.1}),
+                                                      encoding="utf-8")
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run_dir), "--pairs", str(tmp_path / "p.jsonl")]) == 0
+    event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"] if e["event"] == "heal"][-1]
+    assert event["details"]["audit_from"] is None

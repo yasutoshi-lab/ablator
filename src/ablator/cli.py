@@ -8900,18 +8900,18 @@ def cmd_heal(args: argparse.Namespace) -> int:
     # An eval that did not run the paired section leaves the audit an earlier eval wrote, and the weights it read can
     # be an earlier edit's. The heal repairs the weights in play, so an audit their eval did not write is not its
     # training set (issue #974). The section is read as the report reads it (issue #964).
-    from .publish import section_producer
-    from .report import artifact_on_disk, sections_not_of_the_current_edit
+    from .report import artifact_on_disk, section_writer, sections_not_of_the_current_edit
 
     stale_audit = (None if args.pairs else
                    sections_not_of_the_current_edit(manifest, None, artifact_on_disk(run_dir)).get("paired"))
     if stale_audit and pairs_path.exists():
         will_write_training_set = False
-    audit_producer = None if args.pairs else section_producer(
+    # The record names the audit only when this call reads it (review round 1).
+    audit_producer = None if args.pairs else section_writer(
         [e for e in manifest.get("events") or [] if e.get("event") == "eval" and e.get("status") == "ok"], "paired")
-    audit_from = ({"file": str(pairs_path), "named_by": "the --pairs flag"} if args.pairs else
-                  {"file": str(pairs_path), "eval_time": (audit_producer or {}).get("time")}
-                  if will_write_training_set else None)
+    audit_from = (None if not will_write_training_set else
+                  {"file": str(pairs_path), "named_by": "the --pairs flag"} if args.pairs else
+                  {"file": str(pairs_path), "eval_time": (audit_producer or {}).get("time")})
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
     # not the rows it kept after a filter it may have applied (issue #199).

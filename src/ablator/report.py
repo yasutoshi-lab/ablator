@@ -1197,6 +1197,22 @@ def load_eval_results(run_dir: Path) -> dict[str, Any]:
     return results
 
 
+def section_writer(evals: list[dict], section: str) -> dict | None:
+    """The eval event that wrote a section's file: the one naming it as computed (`section_producer`), else the last
+    eval written before events named their sections (issue #964, #974)."""
+    from .publish import section_producer
+
+    producer = section_producer(evals, section)
+    if producer is None:
+        # An eval written before events named their sections may have written the file; the last such eval is
+        # read as its producer, so a later eval that names other sections does not hide it (PR review round 3).
+        # An eval that resumed the section read the file an earlier call wrote, so it is not its producer (PR review
+        # round 4).
+        producer = next((e for e in reversed(evals) if "sections" not in (e.get("details") or {})
+                         and section not in ((e.get("details") or {}).get("resumed_sections") or [])), None)
+    return producer
+
+
 def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_present: bool | None) -> dict[str, str]:
     """The eval section files on disk that the eval of the current weights did not write, keyed as
     `load_eval_results` keys them, with the reason (issue #964).
@@ -1207,7 +1223,7 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     gate reads) measured the current edit's weights. A record whose eval events name no computed sections, written
     before they did, is read as before: every file is the current one.
     """
-    from .publish import measured_the_edit, section_producer
+    from .publish import measured_the_edit
     from .retention import SECTION_FILES
 
     all_events = manifest.get("events") or []
@@ -1218,14 +1234,7 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
     wanted_arm = arm if arm is not None else ((current_edit or {}).get("details") or {}).get("arm")
     out: dict[str, str] = {}
     for section, file_name in SECTION_FILES.items():
-        producer = section_producer(evals, section)
-        if producer is None:
-            # An eval written before events named their sections may have written the file; the last such eval is
-            # read as its producer, so a later eval that names other sections does not hide it (PR review round 3).
-            # An eval that resumed the section read the file an earlier call wrote, so it is not its producer (PR review
-            # round 4).
-            producer = next((e for e in reversed(evals) if "sections" not in (e.get("details") or {})
-                             and section not in ((e.get("details") or {}).get("resumed_sections") or [])), None)
+        producer = section_writer(evals, section)
         if producer is None:
             reason = "no eval event names this section as one it computed, so the file is an earlier call's"
         elif wanted_arm is not None and (producer.get("details") or {}).get("arm") not in (None, wanted_arm):
