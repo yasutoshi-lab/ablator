@@ -18,6 +18,7 @@ routed experts are left untouched unless the run names a scope that reaches them
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
@@ -1061,6 +1062,34 @@ def refuse_not_exact(gammas: dict | None, kind: str, layer: int, alpha: float) -
     if reason and float(alpha) != 0.0:
         raise ValueError(f"{reason}, and the edit runs it at strength {alpha}: it would leave the direction in the "
                          "update the residual takes (issue #380)")
+    gain = (((gammas or {}).get(kind) or {}) if kind in ("attn", "mlp") else {}).get(layer)
+    if isinstance(gain, torch.Tensor) and float(alpha) != 0.0:
+        read = output_gain_read(gain)
+        if not read["divisible"]:
+            raise ValueError(f"the post-norm gain of the {kind} side of layer {layer} has "
+                             + ("an entry that is not finite" if not math.isfinite(read["condition"]) else
+                                f"an entry {read['min_abs']} under the floor {GAIN_FLOOR}")
+                             + f", so `1/g` is not a factor this code can name, and the edit runs the side at strength "
+                             f"{alpha} (issue #975)")
+
+
+def output_gain_read(gain: torch.Tensor) -> dict:
+    """The smallest entry and the condition of a post-norm gain the output side divides by, and whether `1/g` can be
+    named on it, on the input side's floor and limit (issue #975).
+
+    A condition over the limit the input side refuses at (`GAIN_CONDITION_LIMIT`) is named, not refused: the post-norm
+    gains of a released model can span it on nearly every layer (Gemma 4 26B-A4B: 59 of 60 sides over 100), and the
+    update on the smallest entries is then scaled by up to the condition.
+    """
+    from .input_gain import GAIN_CONDITION_LIMIT
+
+    values = gain.detach().reshape(-1).abs().to(torch.float32)
+    if values.numel() == 0 or not bool(torch.isfinite(values).all()):
+        return {"min_abs": None, "condition": float("inf"), "divisible": False, "over_condition_limit": True}
+    smallest, largest = float(values.min()), float(values.max())
+    condition = largest / smallest if smallest > 0 else float("inf")
+    return {"min_abs": smallest, "condition": condition, "divisible": smallest >= GAIN_FLOOR,
+            "over_condition_limit": condition > GAIN_CONDITION_LIMIT}
 
 
 def norm_gain(weight: torch.Tensor, model_type: str | None) -> torch.Tensor:
@@ -1476,11 +1505,36 @@ def apply_edit(
     gammas = gammas or {}
     # Every side the strengths reach is checked before any weight is written, so a refusal leaves the model as it
     # was rather than with its attention side already edited (issue #380, PR #418 review round 2).
+    for name in attn_modules:
+        refuse_not_exact(gammas, "attn", _layer_index(name), attn_alphas.get(_layer_index(name), 0.0))
     for name in mlp_modules:
         refuse_not_exact(gammas, "mlp", _layer_index(name), mlp_alphas.get(_layer_index(name), 0.0))
     for entry in (fused_modules or []):
         layer = _layer_index(entry["parameter"])
         refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0))
+    # The post-norm gains the correction divides by on the sides this call edits, with their condition against the
+    # limit the input side refuses at: a condition over it is kept and named rather than refused (issue #975).
+    reached: dict[str, dict[int, dict]] = {}
+    for kind, layers_reached, alphas in (
+            ("attn", [_layer_index(name) for name in attn_modules], attn_alphas),
+            ("mlp", [_layer_index(name) for name in mlp_modules]
+             + [_layer_index(entry["parameter"]) for entry in (fused_modules or [])], mlp_alphas)):
+        for layer in layers_reached:
+            gain = (gammas.get(kind) or {}).get(layer)
+            if isinstance(gain, torch.Tensor) and float(alphas.get(layer, 0.0)) != 0.0:
+                read = output_gain_read(gain)
+                reached.setdefault(kind, {})[layer] = {key: read[key] for key in
+                                                       ("min_abs", "condition", "over_condition_limit")}
+    if reached:
+        from .input_gain import GAIN_CONDITION_LIMIT
+
+        over = sorted(f"{kind} {layer}" for kind, by_layer in reached.items()
+                      for layer, read in by_layer.items() if read["over_condition_limit"])
+        stats["post_norm_gain"] = {
+            "by_side": reached, "condition_limit": GAIN_CONDITION_LIMIT, "over_condition_limit": over,
+            "read_as": ("`1/g` was applied on every side named; the sides over the condition limit the input side "
+                        "refuses at are named, as the update on their smallest entries is scaled by up to the "
+                        "condition (issue #975)")}
     # A module the record names as read through a gain the rebuild could not read again is refused before any
     # weight is written, and only where the loop below would write it: at a nonzero strength, with the input width
     # the row carries (issue #568, PR #610 review rounds 1 and 2). The width is read off the module's own parameter,

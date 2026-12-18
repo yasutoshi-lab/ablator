@@ -165,3 +165,45 @@ def test_the_shard_path_refuses_the_same_checkpoints(tmp_path):
     # The attention side alone is exact, so a run that edits no MLP is written (PR #418 review round 1).
     info = export_by_shard(moe, tmp_path / "out-attn", torch.ones(4), {0: 1.0}, {0: 0.0}, "none", "gemma4_text")
     assert info["streamed"] is True
+
+
+def _olmo3_with_gain(entry: float):
+    torch.manual_seed(0)
+    model = FAMILIES["olmo3"][0]().float().eval()
+    for layer in model.model.layers:
+        layer.post_attention_layernorm.weight.data = torch.ones(32)
+        layer.post_feedforward_layernorm.weight.data = torch.ones(32)
+    model.model.layers[0].post_attention_layernorm.weight.data[3] = entry
+    modules = find_edit_modules(model)
+    return model, modules, resolve_gammas(model, modules)
+
+
+def test_an_output_side_gain_under_the_floor_is_refused_where_the_edit_reaches_it():
+    """Issue #975: `1/g` cannot be named on an entry under the floor, so an edit of that side is refused before any
+    weight is written; a side the edit does not reach is not."""
+    from ablator.edit.weights import refuse_not_exact
+
+    model, modules, gammas = _olmo3_with_gain(0.0)
+    before = model.model.layers[0].self_attn.o_proj.weight.detach().clone()
+    r = torch.randn(32)
+    with pytest.raises(ValueError, match="issue #975"):
+        apply_edit(model, r / r.norm(), attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 1.0},
+                   attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+    assert torch.equal(model.model.layers[0].self_attn.o_proj.weight, before)
+    refuse_not_exact(gammas, "attn", 0, 0.0)
+    refuse_not_exact(gammas, "mlp", 0, 1.0)
+    with pytest.raises(ValueError, match="issue #975"):
+        refuse_not_exact(gammas, "attn", 0, 0.5)  # the engine hook reads the same check (hooks.AblationHook)
+
+
+def test_an_output_side_gain_over_the_condition_limit_is_named_in_the_record():
+    """Issue #975: a condition over the input side's limit is kept and named, not refused (Gemma 4's post-norm gains
+    span it on nearly every layer)."""
+    model, modules, gammas = _olmo3_with_gain(1e-4)
+    assert set(gammas) == {"attn", "mlp"}
+    r = torch.randn(32)
+    stats = apply_edit(model, r / r.norm(), attn_alphas={0: 1.0, 1: 1.0}, mlp_alphas={0: 1.0, 1: 0.0},
+                       attn_modules=modules["attn"], mlp_modules=modules["mlp"], gammas=gammas)
+    read = stats["post_norm_gain"]
+    assert read["over_condition_limit"] == ["attn 0"] and read["condition_limit"] == 100.0
+    assert set(read["by_side"]["mlp"]) == {0}  # the side at strength 0 is not named
