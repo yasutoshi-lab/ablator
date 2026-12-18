@@ -624,3 +624,19 @@ def test_a_named_file_this_call_did_not_read_is_not_recorded_as_its_audit(tmp_pa
     assert main(["heal", "--model", "fixture", "--run-dir", str(run_dir), "--pairs", str(tmp_path / "p.jsonl")]) == 0
     event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"] if e["event"] == "heal"][-1]
     assert event["details"]["audit_from"] is None
+
+
+def test_an_audit_an_eval_before_the_edit_wrote_is_stale_in_a_record_naming_no_sections(tmp_path, capsys):
+    """Issue #974 (review round 2): evals that name no sections are read by order."""
+    import yaml
+
+    run_dir = _stale_audit_run(tmp_path, paired_in_last_eval=False)
+    path = run_dir / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for event in manifest["events"]:
+        (event.get("details") or {}).pop("sections", None)
+    manifest["events"] = manifest["events"][:3]  # edit, eval, edit: the eval is before the edit in play
+    path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run_dir)]) == 0
+    assert not (run_dir / "heal" / "pairs.jsonl").exists()
+    assert "measured other weights than the current edit" in capsys.readouterr().err
