@@ -160,9 +160,9 @@ TEXT = {
                                "測りました（全問の値ではありません）。"),
         "subset": "（一部）",
         "served_as_mark": "（{served}）",
-        "limits_mark": "（制限時間を延長）",
-        "bench_limits": ("{task} は、元モデルとこのモデルの両方を、ベンチマーク既定の制限時間を延ばして測りました"
-                         "（{limits}。理由: {reason}）。既定の制限時間で測った値ではありません。"),
+        "limits_mark": "（制限時間を変更）",
+        "bench_limits": ("{task} は、元モデルとこのモデルの両方を、ベンチマーク既定とは違う制限時間で測りました"
+                         "（既定に対する倍率 {limits}。理由: {reason}）。既定の制限時間で測った値ではありません。"),
         "bench_served_as": ("{tasks} は、元モデルとこのモデルの両方を {served} の形式に変換したファイルで測りました（公開"
                             "する重みそのものの値ではありません）。"),
         "benchmark": "ベンチマーク", "delta": "差（pt）",
@@ -225,9 +225,9 @@ TEXT = {
                                "{seed} (not a score over all of it)."),
         "subset": " (subset)",
         "served_as_mark": " ({served})",
-        "limits_mark": " (extended time limits)",
-        "bench_limits": ("{task} was scored on both sides under time limits extended past the benchmark's own "
-                         "({limits}; reason: {reason}), not under its default limits."),
+        "limits_mark": " (changed time limits)",
+        "bench_limits": ("{task} was scored on both sides under time limits other than the benchmark's own "
+                         "(multipliers of the default: {limits}; reason: {reason}), not under its default limits."),
         "bench_served_as": ("Scored on files converted to {served} on both sides, not on the published weights "
                             "themselves: {tasks}."),
         "benchmark": "Benchmark", "delta": "Delta (pt)",
@@ -581,7 +581,8 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     # table and a note names the share and the seed, so the rate is not read as one over all of the benchmark.
     # A row read on a converted file carries the engine and the type (issue #846), named beside the benchmark and in a
     # note, so a score read on a quantized GGUF is not read as one of the published weights.
-    # A row read under time limits extended past the benchmark's own carries them and the reason (issue #988).
+    # A row read under time limits other than the benchmark's own, longer or shorter, carries them and the reason
+    # (issue #988, review round 1).
     agentic = [tuple(row) + (None,) * (6 - len(row)) for row in agentic]
     agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
                      f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")

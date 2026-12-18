@@ -1188,7 +1188,7 @@ def _scale_limits(tmp_path, side, multiplier, reason):
 
 
 def test_a_row_read_under_extended_limits_is_named_on_the_card(tmp_path):
-    """Issue #988: both sides ran under the same extended limits, so the row is shown, marked, and the multipliers and
+    """Issue #988: both sides ran under the same scaled limits, so the row is shown, marked, and the multipliers and
     the reason are named in a note; a row under the benchmark's own limits carries neither."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     events = recorded("edit", "save", "eval", "capability") + [
@@ -1200,9 +1200,9 @@ def test_a_row_read_under_extended_limits_is_named_on_the_card(tmp_path):
     assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "shown"}
     ja = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
     en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
-    assert "| Terminal-Bench 2.1（制限時間を延長） | 40.0% | 35.0% | -5.0 |" in ja
+    assert "| Terminal-Bench 2.1（制限時間を変更） | 40.0% | 35.0% | -5.0 |" in ja
     assert "agent ×3" in ja and "理由: the host is slow" in ja
-    assert "| Terminal-Bench 2.1 (extended time limits) | 40.0% | 35.0% | -5.0 |" in en
+    assert "| Terminal-Bench 2.1 (changed time limits) | 40.0% | 35.0% | -5.0 |" in en
     assert "agent ×3; reason: the host is slow" in en
 
 
@@ -1212,3 +1212,16 @@ def test_a_row_under_the_benchmarks_own_limits_carries_no_limits_note(tmp_path):
     assert publish.scaled_limits({"settings": {"timeouts": {"agent": 1.0, "verifier": 1.0}}}) is None
     assert publish.scaled_limits({"settings": {"timeouts": {"agent": 3.0, "verifier": 1.0}},
                                   "timeout_reason": "slow"}) == {"multipliers": {"agent": 3.0}, "reason": "slow"}
+
+
+def test_a_row_read_under_shorter_limits_is_not_named_as_extended(tmp_path):
+    """Issue #988 (review round 1): a multiplier under 1 is a changed limit, not an extended one."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35)]
+    for side in ("base", "edited"):
+        _scale_limits(tmp_path, side, 0.5, "a quick look")
+    run(tmp_path, events=events)
+    en = (tmp_path / publish.CARD_NAME_EN).read_text(encoding="utf-8")
+    assert "agent ×0.5" in en and "extended" not in en
