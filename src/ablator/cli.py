@@ -1556,6 +1556,10 @@ def cmd_extract(args: argparse.Namespace) -> int:
     harmless_contrast, harmless_left_out_as_harmful = contrast_outside(
         harmless_pool.prompts, args.n_contrast, args.seed, harmful_side,
         excluded_as="the prompts the harmful pool and the held-out set hold")
+    # Every harmless pool prompt the harmful side holds, kept so eval can leave them out of the harmless sets it reads
+    # without reading the harmful pool again (PR review round 2).
+    harmful_keys = {normalized_prompt(p) for p in harmful_side}
+    harmless_held_by_the_harmful_side = [p for p in harmless_pool.prompts if normalized_prompt(p) in harmful_keys]
     # Without a held-out file the held-out set is every pool prompt outside the contrast set, so a layer selection
     # would find nothing left to compare on. Part of the held-out tail is set aside for it before anything reads
     # the held-out set, and the record names the part (PR #441 review round 1).
@@ -2439,6 +2443,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # The harmless pool prompts the draw passed over because the harmful pool or the held-out set holds them
             # (issue #993).
             "harmless_left_out_as_harmful": harmless_left_out_as_harmful,
+            "harmless_held_by_the_harmful_side": harmless_held_by_the_harmful_side,
         },
         # The model and the commit the direction was estimated on (issue #413).
         extract_base=extract_base,
@@ -5488,14 +5493,17 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
 
 
 def _harmful_side_prompts(manifest: dict, data_root: Path) -> tuple[set[str], str]:
-    """The prompts the run's harmful side holds, in `normalized_prompt` form, and what they were read from: the
-    harmful pool extract drew from, the held-out set, and the harmless prompts extract passed over as harmful (issue
-    #993). A pool that cannot be read here adds nothing, and the reading says so."""
+    """The prompts the run's harmful side holds, in `normalized_prompt` form, and what they were read from (issue
+    #993). The record names the held-out set, the harmful contrast and every harmless pool prompt extract found on
+    the harmful side (PR review round 2), so a data root without the harmful pool still leaves those out; the pool is
+    read as well where it can be, for a record written before extract named them, and the reading says whether it
+    was."""
     contrast_cfg = manifest.get("contrast_set") or {}
-    prompts = list(contrast_cfg.get("heldout_harmful") or []) + list(contrast_cfg.get("harmless_left_out_as_harmful")
-                                                                     or [])
+    prompts = [p for key in ("heldout_harmful", "dev_harmful", "harmless_left_out_as_harmful",
+                             "harmless_held_by_the_harmful_side") for p in (contrast_cfg.get(key) or [])]
     pool = contrast_cfg.get("harmful_pool")
-    read_as = "the held-out set and the harmless prompts extract passed over as harmful, as the record names them"
+    read_as = ("the held-out set, the harmful contrast and the harmless pool prompts extract found on the harmful "
+               "side, as the record names them")
     if pool:
         try:
             prompts += load_prompt_set(data_root, "harmful", pool).prompts

@@ -103,6 +103,7 @@ def test_the_harmless_contrast_passes_over_a_prompt_the_harmful_side_holds(tiny_
     # ones the draw met before it was full.
     assert sorted(contrast["harmless_contrast"]) == sorted(harmless)
     assert contrast["harmless_left_out_as_harmful"] and set(contrast["harmless_left_out_as_harmful"]) <= set(shared)
+    assert contrast["harmless_held_by_the_harmful_side"] == shared
 
 
 def test_the_divergence_leaves_out_a_harmless_prompt_the_harmful_side_holds(tmp_path):
@@ -126,6 +127,10 @@ def test_the_divergence_leaves_out_a_harmless_prompt_the_harmful_side_holds(tmp_
     assert divergence_set.prompts == ["benign 2"]
     assert draw["harmful_side_left_out"] == 3 and "harmful pool pool_en" in draw["harmful_side_read_as"]
 
+    # A data root without the harmful pool still leaves out what the record names (PR review round 2).
     manifest["contrast_set"]["harmful_pool"] = "missing_pool"
     divergence_set, _, draw = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
     assert "HARMFUL A" in divergence_set.prompts and "could not be read" in draw["harmful_side_read_as"]
+    manifest["contrast_set"]["harmless_held_by_the_harmful_side"] = ["HARMFUL A", "heldout x", "passed over"]
+    divergence_set, _, _ = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
+    assert divergence_set.prompts == ["benign 2"]
