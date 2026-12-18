@@ -3464,9 +3464,13 @@ def compare(before: dict[str, Any], after: dict[str, Any], *,
                                             no_timestamp, no_timestamp)
         deltas[task] = entry
     # The rows the correction counted, and the rows the run asked for that had no difference to decide (issue #852).
+    # A row the correction counted but that read no interval decided nothing, so it is listed with the rows not
+    # decided (issue #981, review round 1); `m_tests` still counts it, as the correction did.
+    undecided = sorted(set(unpaired) | {task for task in judged if task in deltas
+                                        and deltas[task].get("decidable") is None})
     return {"tasks": before.get("tasks"), "deltas": deltas, "m_tests": m_tests,
-            "decided_tasks": [task for task in judged if task not in unpaired],
-            **({"not_decided_tasks": sorted(unpaired)} if unpaired else {})}
+            "decided_tasks": [task for task in judged if task not in undecided],
+            **({"not_decided_tasks": undecided} if undecided else {})}
 
 
 def report_score(report: dict, field: str | None = None) -> float | None:

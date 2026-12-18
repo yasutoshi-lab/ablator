@@ -35,6 +35,7 @@ def test_the_script_and_the_comparison_both_leave_a_degenerate_pair_set_undecide
     # the exact p is still printed, but it is not read as a decision
     assert cell["mcnemar_exact_p"] < cell["bonferroni_threshold"]
     assert cell["decidable_after_correction"] is None and cell["difference_after_correction"] is None
+    assert cell["decidable_at_p05"] is None
     assert cell["floor_decided_by"].startswith("not decided") and "issue #981" in cell["floor_decided_by"]
 
     monkeypatch.setattr(capability, "per_item_scores",
@@ -42,6 +43,8 @@ def test_the_script_and_the_comparison_both_leave_a_degenerate_pair_set_undecide
                                               else {str(i): 0.0 for i in range(10)}))
     record = lambda s: {"tasks": ["gsm8k"], "scores": {"gsm8k": {"exact_match,flexible-extract": s,  # noqa: E731
                                                                  "exact_match_stderr,flexible-extract": 0.05}}}
-    entry = capability.compare(record(1.0), record(0.0), base_dir=base, edited_dir=edited)["deltas"]["gsm8k"]
+    out = capability.compare(record(1.0), record(0.0), base_dir=base, edited_dir=edited)
+    entry = out["deltas"]["gsm8k"]
+    assert out["decided_tasks"] == [] and out["not_decided_tasks"] == ["gsm8k"] and out["m_tests"] == 1
     assert entry["decidable"] is None and entry["decided_on"].startswith("not decided")
     assert "differs by the same value" in entry["decided_on"]

@@ -654,6 +654,7 @@ def main() -> None:
                 # decided (issue #981).
                 cell["bonferroni_threshold"] = threshold
                 cell["decidable_after_correction"] = None
+                cell["decidable_at_p05"] = None  # the uncorrected reading is not a decision either (review round 1)
                 decision = difference_decision(cell["delta_pp"], None, noise)
                 cell["difference_after_correction"] = decision["difference"]
                 cell["noise_floor_pp"] = decision["noise_floor_pp"]
