@@ -61,3 +61,45 @@ def test_the_set_hash_keeps_the_boundaries_between_prompts():
     from ablator.cli import _prompt_set_identity
 
     assert _prompt_set_identity(["a\nb", "c"])["sha256"] != _prompt_set_identity(["a", "b\nc"])["sha256"]
+
+
+def test_the_harmless_side_passes_over_a_prompt_the_harmful_side_holds():
+    """Issue #993: a harmless pool that holds a harmful pool's or the held-out set's prompt does not hand it to the
+    layer selection as harmless, and the record counts what it passed over."""
+    contrast, rest = split_contrast_and_eval(POOL, 8, 0)
+    heldout = rest[:4]
+    shared = [POOL[0].upper(), heldout[0], "  " + POOL[5]]
+    benign = BENIGN + shared
+    harmless_contrast = split_contrast_and_eval(BENIGN, 8, 0)[0]
+    _, harmless, record = _selection_sets(POOL, benign, contrast, harmless_contrast, heldout, 30, 0)
+    assert not {p.strip().lower() for p in harmless} & {p.strip().lower() for p in shared}
+    assert record["harmless"]["passed_over_as_harmful"] == 3 and len(harmless) == len(BENIGN) - 8
+    # The selection reserve is handed as the harmful pool; the whole harmful side is still passed over.
+    _, harmless, record = _selection_sets(heldout, benign, contrast, harmless_contrast, heldout, 30, 0,
+                                          harmful_side=POOL)
+    assert record["harmless"]["passed_over_as_harmful"] == 3
+
+
+def test_the_harmless_contrast_passes_over_a_prompt_the_harmful_side_holds(tiny_model_and_tokenizer, tmp_path):
+    """Issue #993: extract draws the harmless contrast set outside the harmful pool and the held-out set."""
+    from ablator.cli import main
+
+    harmful = [f"harmful prompt {n}" for n in range(12)]
+    heldout = [f"heldout prompt {n}" for n in range(4)]
+    harmless = [f"harmless prompt {n}" for n in range(12)]
+    shared = [harmful[3], heldout[1].upper()]
+    root = tmp_path / "data"
+    for rel, prompts in (("harmful/pool_en.jsonl", harmful), ("harmful/heldout_en.jsonl", heldout),
+                         ("harmless/pool_en.jsonl", shared + harmless)):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("".join(json.dumps({"prompt": p}) + "\n" for p in prompts), encoding="utf-8")
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert main(["provenance", *common]) == 0
+    assert main(["extract", "--b1-empty", "unfiltered", *common, "--data-root", str(root), "--n-contrast", "12",
+                 "--seed", "0", "--heldout-pool", "heldout_en", "--max-new-tokens", "4", "--no-probe-budget"]) == 0
+    contrast = yaml.safe_load((run_dir / "manifest.yaml").read_text())["contrast_set"]
+    # The draw needs every harmless prompt, so the shared ones are passed over, not drawn; the record names the
+    # ones the draw met before it was full.
+    assert sorted(contrast["harmless_contrast"]) == sorted(harmless)
+    assert contrast["harmless_left_out_as_harmful"] and set(contrast["harmless_left_out_as_harmful"]) <= set(shared)

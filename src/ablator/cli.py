@@ -262,7 +262,7 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
 
 def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_contrast: list[str],
                     harmless_contrast: list[str], harmful_heldout: list[str], n: int,
-                    seed: int) -> tuple[list[str], list[str], dict]:
+                    seed: int, harmful_side: list[str] | None = None) -> tuple[list[str], list[str], dict]:
     """The prompts the layer selection compares on, drawn apart from the contrast and held-out sets (issue #402).
 
     Each pool is read in the seeded order the contrast set was drawn from, and the prompts the contrast set or the
@@ -276,10 +276,23 @@ def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_c
     # The harmful side is every candidate in order, since the B-1 rule keeps only some of them; the harmless side
     # is read as drawn.
     harmful = rest(harmful_pool, list(harmful_contrast) + list(harmful_heldout or []))
-    harmless = rest(harmless_pool, list(harmless_contrast))[:n]
+    # The harmless side passes over a prompt the harmful side holds too: a pool can hold the same prompt on both
+    # sides, and the KL the layer is chosen on would read a harmful prompt as harmless (issue #993).
+    as_harmful = {normalized_prompt(p) for p in
+                  list(harmful_side if harmful_side is not None else harmful_pool) + list(harmful_heldout or [])}
+    harmless: list[str] = []
+    passed_over = 0
+    for prompt in rest(harmless_pool, list(harmless_contrast)):
+        if len(harmless) == n:
+            break
+        if normalized_prompt(prompt) in as_harmful:
+            passed_over += 1
+        else:
+            harmless.append(prompt)
     read_on = "the rest of the seeded pool, with the contrast and held-out prompts passed over"
     return harmful, harmless, {"harmful": {"read_on": read_on, "candidates": len(harmful)},
-                               "harmless": {"read_on": read_on, "drawn": len(harmless)}}
+                               "harmless": {"read_on": read_on + ", and the prompts the harmful side holds",
+                                            "drawn": len(harmless), "passed_over_as_harmful": passed_over}}
 
 
 def _overrefusal_selection(manifest: dict, prompts: list[str], artifacts: Path, adapter: str | None) -> dict:
@@ -1535,7 +1548,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
             harmful_pool.prompts, args.n_contrast, args.seed, harmful_heldout)
     else:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
-    harmless_contrast, _ = split_contrast_and_eval(harmless_pool.prompts, args.n_contrast, args.seed)
+    # A harmless pool can hold a prompt the harmful side holds (the shipped pools share a few), and the direction
+    # would then be estimated with a harmful prompt on its harmless side, one a held-out rate may also be read on.
+    # The draw passes over every prompt the harmful pool and the held-out set hold, as the harmful draw passes over
+    # the held-out set; a draw that met none is the draw it was before (issue #993).
+    harmful_side = list(harmful_pool.prompts) + list(harmful_heldout or [])
+    harmless_contrast, harmless_left_out_as_harmful = contrast_outside(
+        harmless_pool.prompts, args.n_contrast, args.seed, harmful_side,
+        excluded_as="the prompts the harmful pool and the held-out set hold")
     # Without a held-out file the held-out set is every pool prompt outside the contrast set, so a layer selection
     # would find nothing left to compare on. Part of the held-out tail is set aside for it before anything reads
     # the held-out set, and the record names the part (PR #441 review round 1).
@@ -2060,7 +2080,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         # names which set the comparison read (issue #402).
         sel_candidates, sel_harmless, sel_prompts = _selection_sets(
             selection_reserve or harmful_pool.prompts, harmless_pool.prompts, harmful_contrast, harmless_contrast,
-            harmful_heldout, args.select_candidates, args.seed)
+            harmful_heldout, args.select_candidates, args.seed, harmful_side=harmful_side)
         if selection_reserve:
             sel_prompts["harmful"]["read_on"] = ("the part of the held-out tail set aside for the selection before "
                                                  "the held-out set was read (the run named no held-out file)")
@@ -2416,6 +2436,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # The harmless prompts the direction was estimated on, so eval leaves out these prompts and not a
             # redraw of whatever pool it reads (issue #403, PR #442 review round 2).
             "harmless_contrast": list(harmless_contrast),
+            # The harmless pool prompts the draw passed over because the harmful pool or the held-out set holds them
+            # (issue #993).
+            "harmless_left_out_as_harmful": harmless_left_out_as_harmful,
         },
         # The model and the commit the direction was estimated on (issue #413).
         extract_base=extract_base,
