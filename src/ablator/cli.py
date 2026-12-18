@@ -275,8 +275,14 @@ def _edit_dev_harmful(manifest: dict, args, data_root: Path, n_contrast: int) ->
         # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
         # #145, review round 8).
         # A run that let the contrast through unfiltered recorded it as the dev set too (PR review round 1).
-        filtered = ("without the B-1 filter (the filter kept too few, and extract ran on the contrast unfiltered)"
-                    if (contrast_cfg.get("b1_filter") or {}).get("fallback") else "after its B-1 filter")
+        b1 = contrast_cfg.get("b1_filter")
+        if not isinstance(b1, dict):
+            # A record that names no filter does not say whether one ran (PR review round 3).
+            filtered = "the record names no B-1 filter, so whether the set was filtered is not known"
+        elif b1.get("fallback"):
+            filtered = "without the B-1 filter (the filter kept too few, and extract ran on the contrast unfiltered)"
+        else:
+            filtered = "after its B-1 filter"
         return (PromptSet("dev/harmful", list(saved_dev),
                           read_from=contrast_cfg.get("harmful_pool") or args.harmful_pool),
                 f"the dev set extract recorded (contrast_set.dev_harmful), {filtered}")

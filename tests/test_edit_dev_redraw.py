@@ -41,9 +41,13 @@ def test_a_held_out_file_is_passed_over(tmp_path):
 
 
 def test_a_recorded_dev_set_is_read_as_it_is(tmp_path):
-    manifest = {"seed": 0, "contrast_set": {"harmful_pool": "pool_en", "dev_harmful": ["a", "b"]}}
+    manifest = {"seed": 0, "contrast_set": {"harmful_pool": "pool_en", "dev_harmful": ["a", "b"],
+                                            "b1_filter": {"kept": 2}}}
     dev, read_as = _edit_dev_harmful(manifest, ARGS, tmp_path, 8)
-    assert dev.prompts == ["a", "b"] and "recorded" in read_as
+    assert dev.prompts == ["a", "b"] and "recorded" in read_as and "after its B-1 filter" in read_as
+    # A record that names no filter does not say one ran (PR review round 3).
+    del manifest["contrast_set"]["b1_filter"]
+    assert "not known" in _edit_dev_harmful(manifest, ARGS, tmp_path, 8)[1]
 
 
 def test_a_changed_pool_still_passes_over_the_recorded_held_out(tmp_path):
