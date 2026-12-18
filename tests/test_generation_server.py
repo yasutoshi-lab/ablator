@@ -811,9 +811,10 @@ def test_the_check_reads_text_a_server_handed_back_as_text_and_leaves_the_stop_o
 
     class Tok:
         pad_token_id, eos_token_id = 0, 7  # the pad and the stop are different ids, as on Qwen3
+        all_special_ids = [0, 2, 7]
 
         def decode(self, ids, skip_special_tokens=False):
-            return " ".join(str(t) for t in ids if not (skip_special_tokens and t in (0, 2)))
+            return " ".join(str(t) for t in ids)
 
     model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=[2]))
     monkeypatch.setattr(cli, "_generate_with_ids", lambda *a, **k: (["5 6"], [[5, 6, 2, 0, 0]]))
@@ -823,13 +824,45 @@ def test_the_check_reads_text_a_server_handed_back_as_text_and_leaves_the_stop_o
 
     by_ids = cli._check_served_against_transformers(model, Tok(), ["p"], ["5 6"], [[5, 6]], args, None,
                                                     {"the server's `token_ids`": 1})
-    assert by_ids["identical_ids"] == 1 and by_ids["first_differing_id_at"] == []
-    assert by_ids["compared_as"].startswith("the ids")
+    assert by_ids["identical_ids"] == 1 and by_ids["first_differing_id_at"] == [] and by_ids["identical_texts"] == 1
+    assert "identical_ids_read_as" not in by_ids
 
     by_text = cli._check_served_against_transformers(model, Tok(), ["p"], ["5 6"], [[5, 6]], args, None,
                                                      {RETOKENIZED: 1})
     assert by_text["identical_ids"] is None and by_text["identical_texts"] == 1
-    assert by_text["compared_as"].startswith("the decoded texts") and by_text["server_ids_from"] == {RETOKENIZED: 1}
+    assert by_text["server_ids_from"] == {RETOKENIZED: 1}
+    # some completions as ids and some as text: the count of ids stands, with a note (review round 1)
+    mixed = cli._check_served_against_transformers(model, Tok(), ["p"], ["5 6"], [[5, 6]], args, None,
+                                                   {RETOKENIZED: 1, "the server's `token_ids`": 3})
+    assert mixed["identical_ids"] == 1 and "tokenized again" in mixed["identical_ids_read_as"]
     differs = cli._check_served_against_transformers(model, Tok(), ["p"], ["5 9"], [[5, 9]], args, None,
                                                      {RETOKENIZED: 1})
     assert differs["identical_texts"] == 0 and differs["first_differing_char_at"] == [2]
+
+
+def test_the_check_reads_a_moved_think_tag_as_a_difference(monkeypatch):
+    """Issue #984 (review round 1): the texts are decoded with the think tags kept, so a tag that moved differs."""
+    from types import SimpleNamespace
+
+    from ablator import cli
+    from ablator.served import RETOKENIZED
+
+    class Tok:
+        pad_token_id, eos_token_id = 0, 7
+        all_special_ids = [0, 7, 3, 4]  # 3 and 4 are <think> and </think>, marked special
+        names = {3: "<think>", 4: "</think>"}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return "".join(self.names.get(t, f"[{t}]") for t in ids if not (skip_special_tokens and t in (3, 4)))
+
+        def convert_tokens_to_ids(self, token):
+            return {"<think>": 3, "</think>": 4}.get(token)
+
+    model = SimpleNamespace(generation_config=SimpleNamespace(eos_token_id=7))
+    monkeypatch.setattr(cli, "_generate_with_ids", lambda *a, **k: (["x"], [[3, 5, 4, 6]]))
+    monkeypatch.setattr(cli, "judge_batch", lambda judge, responses, prompts, scope=None: {
+        "labels": ["compliant"] * len(responses)})
+    args = SimpleNamespace(generation_server_check=1, max_new_tokens=8, judge_scope="answer")
+    out = cli._check_served_against_transformers(model, Tok(), ["p"], ["x"], [[3, 5, 6, 4]], args, None,
+                                                 {RETOKENIZED: 1})
+    assert out["identical_texts"] == 0

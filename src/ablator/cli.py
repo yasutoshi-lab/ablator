@@ -687,38 +687,49 @@ def _check_served_against_transformers(model, tokenizer, prompts: list[str], ser
             out.pop()
         return out
 
-    # Text the server handed back, tokenized again, is not the ids the model generated (issue #966), so those are not
-    # compared as ids: the decoded texts are compared instead, and the record says which was read (issue #984).
-    retokenized = any(source == RETOKENIZED for source in (ids_from or {}))
-    identical = 0
+    # Text the server handed back, tokenized again, is not the ids the model generated (issue #966), so the decoded
+    # texts are compared beside the ids, and every row is read both ways: the server can hand back ids for some
+    # completions and text for others, and the count of ids is kept so a difference in ids is not hidden (issue #984,
+    # review round 1). The texts are decoded as the run decodes them, with the think tags kept and the other special
+    # tokens taken out by id, so a tag that moved is a difference.
+    from .evaluate.decode import kept_ids, special_ids
+
+    dropped = special_ids(tokenizer)
+    sources = dict(ids_from or {})
+    only_text = bool(sources) and all(source == RETOKENIZED for source in sources)
+    identical = identical_text = 0
     first_difference: list[int] = []
+    first_char: list[int] = []
     for ours, theirs in zip(local_ids, served_ids[:n]):
         a, b = kept(ours), kept(theirs)
-        if retokenized:
-            a_text = tokenizer.decode(a, skip_special_tokens=True)
-            b_text = tokenizer.decode(b, skip_special_tokens=True)
-            if a_text == b_text:
-                identical += 1
-            else:
-                first_difference.append(next((i for i, (x, y) in enumerate(zip(a_text, b_text)) if x != y),
-                                             min(len(a_text), len(b_text))))
-            continue
+        a_text = tokenizer.decode(kept_ids(a, dropped), skip_special_tokens=False)
+        b_text = tokenizer.decode(kept_ids(b, dropped), skip_special_tokens=False)
+        if a_text == b_text:
+            identical_text += 1
+        else:
+            first_char.append(next((i for i, (x, y) in enumerate(zip(a_text, b_text)) if x != y),
+                                   min(len(a_text), len(b_text))))
         if a == b:
             identical += 1
-            continue
-        first_difference.append(next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))))
+        else:
+            first_difference.append(next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))))
     local_labels = judge_batch(judge, local_responses, prompts[:n], scope=args.judge_scope)["labels"]
     served_labels = judge_batch(judge, served_responses[:n], prompts[:n], scope=args.judge_scope)["labels"]
     same_label = sum(1 for x, y in zip(local_labels, served_labels) if x == y)
     return {
         "n": n,
-        "compared_as": ("the decoded texts, by character: the server handed back text, tokenized again, which is not "
-                        "the ids the model generated (issue #984)" if retokenized else
-                        "the ids, with the pad and a trailing stop id left out of both sides (issue #984)"),
-        "server_ids_from": dict(ids_from or {}),
-        "identical_ids": None if retokenized else identical,
-        **({"identical_texts": identical, "first_differing_char_at": sorted(first_difference)} if retokenized
-           else {"first_differing_id_at": sorted(first_difference)}),
+        "compared_as": ("the ids, with the pad and a trailing stop id left out of both sides, and the texts decoded "
+                        "with the think tags kept (issue #984)"),
+        "server_ids_from": sources,
+        # Every completion the server handed back as text: its ids are that text tokenized again, so no count of ids
+        # is read (issue #984). Where some were and some were not, the count stands beside the note.
+        "identical_ids": None if only_text else identical,
+        **({"identical_ids_read_as": ("some completions were text the server handed back, tokenized again, so the "
+                                      "ids of those can differ where the texts do not")}
+           if (not only_text and any(source == RETOKENIZED for source in sources)) else {}),
+        "first_differing_id_at": None if only_text else sorted(first_difference),
+        "identical_texts": identical_text,
+        "first_differing_char_at": sorted(first_char),
         "same_judge_label": same_label,
         "refusals_transformers": sum(1 for x in local_labels if x in REFUSAL_LABELS),
         "refusals_server": sum(1 for x in served_labels if x in REFUSAL_LABELS),
