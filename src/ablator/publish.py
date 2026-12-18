@@ -784,6 +784,25 @@ AGENTIC_REPORTED = ("settings", "agent_version", "dataset_ref", "judge_version")
 SAMPLE_TIMING = ("full_seconds_estimate", "full_seconds_estimate_read_as", "read_as")
 
 
+def of_group(value: Any, details: dict, group: list[str] | None) -> Any:
+    """The part of a call's setting that names the benchmarks in ``group``, so two sides that scored a benchmark in
+    calls that named other benchmarks beside it are compared on that benchmark (issue #972, review round 1).
+
+    A mapping keyed by the call's benchmarks, such as the
+    dataset args or the shares a sample names, keeps the group's keys; a mapping holding such mappings is read
+    through. Any other setting was one for the whole call, and is compared whole.
+    """
+    if group is None:
+        return value
+    tasks = [task for task in details.get("tasks") or [] if isinstance(task, str)]
+    if isinstance(value, dict) and value and tasks and set(value) <= set(tasks):
+        return {key: value[key] for key in sorted(value) if key in group}
+    if isinstance(value, dict):
+        return {key: of_group(item, details, group) if isinstance(item, dict) else item
+                for key, item in value.items()}
+    return value
+
+
 def sample_identity(details: dict) -> dict | None:
     """The items a side's agentic call read, as its event names them: None for all of the benchmark, else the
     share, the seed it was drawn with and, for Harbor, the tasks drawn (issue #836)."""
@@ -966,13 +985,15 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # The model name is left out of the settings the sides share, as it differs by design; it is the one the
             # harness wrote it asked, so it has to be the server's model the side names (issue #839).
             read_as[runner] = "a side's harness asked for another model than the server's it names"
-        elif sample_identity(b_details) != sample_identity(e_details) or (
+        elif of_group(sample_identity(b_details), b_details, group) != \
+                of_group(sample_identity(e_details), e_details, group) or (
                 sample_identity(b_details) and sample_identity(b_details).get("seed") is None):
             # evalscope's record carries no job settings, so a share read on one side and all of the benchmark, or
             # another share, on the other would pass the settings below: the event's `dataset_args` is the one the
             # call was handed, before the shuffle a share adds (issue #836).
             read_as[runner] = "the two sides did not read the same items of the benchmark"
-        elif any(b_details.get(key) != e_details.get(key) for key in AGENTIC_SETTINGS) or \
+        elif any(of_group(b_details.get(key), b_details, group) != of_group(e_details.get(key), e_details, group)
+                 for key in AGENTIC_SETTINGS if group is None or key != "tasks") or \
                 server_settings(b_details) != server_settings(e_details) or \
                 any(reported(records["base"], key) != reported(records["edited"], key) for key in AGENTIC_REPORTED):
             read_as[runner] = "the two sides did not read under the same settings"

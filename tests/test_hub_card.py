@@ -1030,3 +1030,40 @@ def test_a_record_file_outside_the_run_is_not_read(tmp_path):
     result, _, _ = run(tmp_path, events=events)
     assert result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"] == \
         "a record is not the one its last event wrote"
+
+
+def test_a_benchmark_one_side_scored_with_another_and_the_other_side_alone_is_read(tmp_path):
+    """Issue #972 (review round 1): the base side scored two benchmarks in one call and the edited side in a call
+    each; each benchmark is compared on its own settings, not on the call's benchmark list."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability")
+
+    def call(side, model, scores, record_id):
+        event = agentic_side(tmp_path, side, model, 0.0, record_id=record_id)
+        record = json.loads((tmp_path / "agentic" / side / "agentic_harbor.json").read_text(encoding="utf-8"))
+        report = record["scores"].pop("terminal_bench")
+        record["scores"] = {task: {**report, "name": task, "metrics": [{**report["metrics"][0], "score": score}]}
+                            for task, score in scores.items()}
+        folder = tmp_path / "agentic" / side / "records"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{record_id}.json").write_text(json.dumps(record), encoding="utf-8")
+        event["details"].update(tasks=list(scores), record_file=f"agentic/{side}/records/{record_id}.json",
+                                dataset_args={task: {"few_shot_num": 0} for task in scores})
+        return event
+
+    events += [call("base", "test/fixture-base", {"terminal_bench": 0.40, "other_bench": 0.70}, "base-0")]
+    events += [call("edited", str(tmp_path / "artifacts"), {"terminal_bench": 0.35}, "edited-0"),
+               call("edited", str(tmp_path / "artifacts"), {"other_bench": 0.60}, "edited-1")]
+    result, _, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {
+        "harbor": "terminal_bench: shown; other_bench: shown"}
+
+
+def test_a_setting_keyed_by_benchmark_is_read_for_the_benchmarks_compared():
+    """Issue #972 (review round 1)."""
+    details = {"tasks": ["a", "b"]}
+    assert publish.of_group({"a": 1, "b": 2}, details, ["a"]) == {"a": 1}
+    assert publish.of_group({"fractions": {"a": 0.5, "b": 0.1}, "seed": 0}, details, ["a"]) == \
+        {"fractions": {"a": 0.5}, "seed": 0}
+    assert publish.of_group({"x": 1}, details, ["a"]) == {"x": 1}
+    assert publish.of_group({"a": 1, "b": 2}, details, None) == {"a": 1, "b": 2}

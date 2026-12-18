@@ -185,7 +185,7 @@ uv run --no-sync ablator reproduce --run-dir $RUN --into <new run dir>
 uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
     --judge <judge model id> --endpoint http://127.0.0.1:8000/v1 \
     --server-args "--max-model-len 131072" --max-context 131072 --no-timestamp
-uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic/harbor \
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic/evalscope \
     --tasks aa_lcr --noise-record <null repeat record> --no-timestamp
 
 # SciCode（科学計算のコードをテストで採点、#90）
@@ -211,7 +211,7 @@ uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscop
 uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner harbor \
     --tasks terminal_bench --agent terminus-2 --environment docker --endpoint http://127.0.0.1:8000/v1 \
     --trials-per-task 5 --n-concurrent 8
-uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic/harbor \
     --tasks terminal_bench --noise-record <null repeat record>
 ```
 
