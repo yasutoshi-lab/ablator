@@ -129,3 +129,20 @@ def test_a_shared_mlp_the_scope_leaves_out_is_not_read():
     refuse_unread_mlp_output(model, "none")
     with pytest.raises(ValueError, match="issue #976"):
         refuse_unread_mlp_output(model, "shared")
+
+
+def test_a_layer_inside_a_router_is_not_read_as_an_mlp_projection():
+    """Issue #976 (review round 3)."""
+    class Block(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = torch.nn.Module()
+            self.self_attn.o_proj = torch.nn.Linear(8, 8)
+            self.mlp = torch.nn.Module()
+            self.mlp.router = torch.nn.Module()
+            self.mlp.router.proj = torch.nn.Linear(8, 4)
+
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([Block()])
+    refuse_unread_mlp_output(model)

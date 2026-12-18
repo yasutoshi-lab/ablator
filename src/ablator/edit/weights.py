@@ -625,7 +625,9 @@ def refuse_unread_mlp_output(model, moe_experts: str = "shared") -> None:
         if at is None or _decoder_layer_number(name) is None:
             continue
         kind = classify_expert(name)
-        if is_gate(name) or parts[-1] == "router" or kind == "routed" or not reaches(kind, moe_experts):
+        # A router, and any layer inside one, picks experts; it is not a projection the edit writes (review round 3).
+        routing = any(part == "router" or part.endswith("_router") for part in parts[at + 1:])
+        if is_gate(name) or routing or kind == "routed" or not reaches(kind, moe_experts):
             continue
         block = blocks.setdefault(".".join(parts[:at + 1]), {"read": False, "leaves": []})
         block["read"] = block["read"] or is_mlp_output(name)
