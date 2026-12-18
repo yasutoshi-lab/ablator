@@ -29,7 +29,8 @@ def test_no_spread_between_items_reads_no_interval(tmp_path, monkeypatch, before
     entry = _compare(tmp_path, monkeypatch, before, after)
     assert entry["method"] == "bootstrap_ci"
     assert entry["ci_95_pp"] is None and entry["ci_corrected_pp"] is None
-    assert entry["decidable"] is False and reason in entry["ci_read_as"]
+    # nothing was decided, and the record says why rather than naming an interval it did not read (issue #981)
+    assert entry["decidable"] is None and reason in entry["ci_read_as"] and reason in entry["decided_on"]
 
 
 def test_pairs_with_a_spread_still_read_an_interval(tmp_path, monkeypatch):

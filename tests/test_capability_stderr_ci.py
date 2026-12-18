@@ -35,14 +35,17 @@ def test_an_arm_with_no_stderr_on_the_key_gives_no_interval():
     after = {"scores": {"gsm8k": {"exact_match,flexible-extract": 0.2,
                                   "exact_match_stderr,flexible-extract": "N/A"}}}
     entry = compare(_scores(0.80, 0.01), after)["deltas"]["gsm8k"]
-    assert entry["ci_95_pp"] is None and entry["decidable"] is False
+    # no interval was read, so the record says nothing was decided rather than naming one (issue #981)
+    assert entry["ci_95_pp"] is None and entry["decidable"] is None
+    assert entry["decided_on"].startswith("not decided: no corrected interval was read")
 
 
 def test_a_zero_stderr_decides_nothing():
     """A boundary score carries a stderr of zero, which is not a measurement with no sampling error (PR #332
     review round 1)."""
     entry = compare(_scores(0.0, 0.0), _scores(1.0, 0.0))["deltas"]["gsm8k"]
-    assert entry["ci_95_pp"] is None and entry["decidable"] is False
+    assert entry["ci_95_pp"] is None and entry["decidable"] is None
+    assert "stderr is zero" in entry["decided_on"]
 
 
 def test_the_bound_holds_for_a_negative_correlation():
