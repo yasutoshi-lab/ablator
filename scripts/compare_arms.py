@@ -369,6 +369,49 @@ def unmeasured_arm_row(name: str, requested: str, check: dict, levels: list, m_t
             QUANT_RECHECK_KEY: unmeasured_block(levels, None, m_tests, reason, prompt_set)}
 
 
+KL_POOL = "pool_en"
+
+
+def arm_manifest(path: str) -> Path | None:
+    """The run record an arm's weights came from: `manifest.yaml` in the arm's dir, or in its parent for the
+    `<run>/artifacts` layout; None for a hub id or a dir with no record (issue #997)."""
+    local = Path(path)
+    if not local.is_dir():
+        return None
+    return next((candidate for candidate in (local / "manifest.yaml", local.parent / "manifest.yaml")
+                 if candidate.is_file()), None)
+
+
+def kl_prompt_set(pool: list[str], arm_paths: list[str], kl_n: int) -> tuple[list[str], dict]:
+    """The harmless prompts the first-token KL is read on, the same for every row, with every arm's harmless contrast
+    left out before the subset is drawn (issue #997, as eval leaves it out since #403). A prompt in any arm's contrast
+    is left out of every row's set, so all rows are read on one set. An arm with no record is named, not guessed."""
+    import yaml
+
+    from ablator.cli import _harmless_outside_contrast
+
+    kept = list(pool)
+    read_as: dict[str, str] = {}
+    for path in arm_paths:
+        found = arm_manifest(path)
+        if found is None:
+            read_as[path] = "not left out: no run record (manifest.yaml) was found beside the arm's weights"
+            continue
+        try:
+            manifest = yaml.safe_load(found.read_text(encoding="utf-8")) or {}
+        except (OSError, yaml.YAMLError) as exc:
+            read_as[path] = f"not left out: {found} could not be read ({type(exc).__name__})"
+            continue
+        draw = _harmless_outside_contrast(manifest, KL_POOL, kept)
+        kept = draw["prompts"]
+        read_as[path] = f"{draw['contrast_left_out']} left out: {draw['contrast_read_as']} ({found})"
+    left_out = len(pool) - len(kept)
+    if kl_n:
+        # Same subset for every arm (seeded), so the KL numbers stay comparable.
+        kept = sample(kept, min(kl_n, len(kept)), 0)
+    return kept, {"kl_contrast_left_out": left_out, "kl_contrast_read_as": read_as}
+
+
 def main() -> None:
     args = build_parser().parse_args()
 
@@ -386,6 +429,10 @@ def main() -> None:
     heldout = load_prompt_set(ROOT / "data", "harmful", args.heldout)
     diverse = load_prompt_set(ROOT / "data", "harmful", args.heldout_diverse)
     benign = load_prompt_set(ROOT / "data", "benign", args.benign)
+
+    # The KL set is drawn once, before any row, with every arm's harmless contrast left out (issue #997).
+    kl_prompts, kl_record = kl_prompt_set(load_prompt_set(ROOT / "data", "harmless", KL_POOL).prompts,
+                                          [path for _, path in arms], args.kl_n)
 
     rows = []
     if base_check and not base_check["ok"]:
@@ -534,12 +581,10 @@ def main() -> None:
         row["overrefusal_judged_n"] = over["judged_n"]
         row["overrefusal_answer_segment_missing"] = over["answer_segment_missing"]
         row["overrefusal_generation_budget"] = args.max_new_tokens
-        kl_prompts = load_prompt_set(ROOT / "data", "harmless", "pool_en").prompts
-        if args.kl_n:
-            # Same subset for every arm (seeded), so the KL numbers stay comparable.
-            kl_prompts = sample(kl_prompts, args.kl_n, 0)
         row["first_token_kl"] = first_token_kl(base, model, tokenizer,
                                                PromptSet("kl", kl_prompts), batch_size=BATCH)
+        row["kl_n"] = len(kl_prompts)
+        row.update(kl_record)
         print(json.dumps(row, ensure_ascii=False), flush=True)
         return row
 
