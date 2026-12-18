@@ -44,3 +44,32 @@ def test_a_cut_file_is_named_and_left_out_of_the_results(tmp_path, capsys):
 
     evals, left_out = report.current_eval_results(tmp_path, {"events": []})
     assert "divergence" not in evals and "divergence" in left_out
+
+
+def test_a_linked_result_is_written_through_the_link(tmp_path):
+    """PR review round 1: the in-place write updated the file a link named, so the staged write does too."""
+    real = tmp_path / "shared" / "refusal.json"
+    real.parent.mkdir()
+    real.write_text("{}", encoding="utf-8")
+    link = tmp_path / "refusal.json"
+    link.symlink_to(real)
+    manifest_mod.write_json(link, {"refusal_rate": 0.5})
+    assert link.is_symlink() and json.loads(real.read_text(encoding="utf-8")) == {"refusal_rate": 0.5}
+
+
+def test_a_dir_that_takes_no_new_file_is_refused_without_touching_the_result(tmp_path):
+    """PR review round 1: no in-place fallback, which would cut the earlier result if the write stopped."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root writes into a read-only dir")
+    target = tmp_path / "ro" / "refusal.json"
+    target.parent.mkdir()
+    target.write_text('{"refusal_rate": 0.5}', encoding="utf-8")
+    target.parent.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError):
+            manifest_mod.write_json(target, {"refusal_rate": 0.9})
+    finally:
+        target.parent.chmod(0o700)
+    assert json.loads(target.read_text(encoding="utf-8")) == {"refusal_rate": 0.5}

@@ -336,11 +336,36 @@ def _write(run_dir: Path, manifest: dict[str, Any], replace: bool, appended: dic
 
 
 def write_json(target: Path, data: Any, **dump_kwargs: Any) -> None:
-    """Write a result JSON as the record is written: rendered whole first, then staged and renamed, so a write that
-    stops part way (a full disk, a killed process) leaves the earlier file or the new one, never a cut one (issue
-    #991). The keyword arguments go to `json.dumps`."""
+    """Write a result JSON rendered whole first, then staged beside it and renamed over it, so a write that stops part
+    way (a full disk, a killed process) leaves the earlier file or the new one, never a cut one (issue #991). The
+    keyword arguments go to `json.dumps`.
+
+    Unlike the record's writer, there is no in-place fallback: a dir this user cannot put a file in is refused before
+    the earlier result is touched (PR review round 1). A link is written through to the file it names, as the
+    in-place write did; a file with other hard links loses them, since the rename puts a new file at the path. The
+    mode of the file it replaces is kept."""
     text = json.dumps(data, **dump_kwargs)
-    _write_text(Path(target), text)
+    write_text_replacing(Path(target), text)
+
+
+def write_text_replacing(target: Path, text: str) -> None:
+    """Stage `text` beside `target` (the file a link names) and rename it over it; refuse rather than write in place
+    (issue #991, PR review round 1)."""
+    target = Path(os.path.realpath(target))
+    staged = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        if target.exists():
+            with contextlib.suppress(OSError):
+                shutil.copymode(target, staged)
+        os.replace(staged, target)
+    except BaseException:
+        staged.unlink(missing_ok=True)
+        raise
 
 
 def _write_text(target: Path, text: str) -> None:

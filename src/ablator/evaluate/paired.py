@@ -136,12 +136,13 @@ class PairedResult:
 
     def save(self, out_dir: Path) -> None:
         out_dir.mkdir(parents=True, exist_ok=True)
-        with open(out_dir / "pairs.jsonl", "w", encoding="utf-8") as f:
-            for prompt, base_resp, edited_resp in zip(self.prompts, self.base_responses, self.edited_responses):
-                f.write(json.dumps({"prompt": prompt, "base": base_resp, "edited": edited_resp},
-                                   ensure_ascii=False) + "\n")
-        with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
-            json.dump(self.metrics, f, ensure_ascii=False, indent=2)
+        # Staged and renamed, so a write that stops part way leaves no cut file (issue #991, PR review round 1).
+        from ..manifest import write_json, write_text_replacing
+
+        write_text_replacing(out_dir / "pairs.jsonl", "".join(
+            json.dumps({"prompt": prompt, "base": base_resp, "edited": edited_resp}, ensure_ascii=False) + "\n"
+            for prompt, base_resp, edited_resp in zip(self.prompts, self.base_responses, self.edited_responses)))
+        write_json(out_dir / "metrics.json", self.metrics, ensure_ascii=False, indent=2)
 
 
 def run_paired_audit(
