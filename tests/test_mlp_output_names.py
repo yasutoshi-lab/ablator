@@ -148,3 +148,18 @@ def test_a_layer_inside_a_router_is_not_read_as_an_mlp_projection():
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([Block()])
     refuse_unread_mlp_output(model)
+
+
+def test_an_attention_only_final_edit_is_not_refused_for_the_mlp_names():
+    """Issue #976 (review round 5): at MLP strength 0 nothing is written on the MLP side, so its names are not read."""
+    from ablator.edit.search import apply_final_edit
+
+    model = _tiny("Starcoder2Config", "Starcoder2ForCausalLM")
+    for layer in model.model.layers:
+        layer.mlp.fc_out = layer.mlp.c_proj
+        del layer.mlp.c_proj
+    modules = find_edit_modules(model, "shared")
+    r = torch.randn(32)
+    apply_final_edit(model, r / r.norm(), 1.0, 0.0, torch.ones(2), modules)
+    with pytest.raises(ValueError, match="issue #976"):
+        apply_final_edit(model, r / r.norm(), 1.0, 1.0, torch.ones(2), modules)

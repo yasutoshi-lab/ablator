@@ -566,7 +566,7 @@ def refuse_empty_input_side(modules: dict) -> None:
 
 
 def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, input_active: bool = True,
-                      excluded_layers: set[int] | None = None) -> None:
+                      excluded_layers: set[int] | None = None, mlp_active: bool = True) -> None:
     """Raise when the edit reaches no tensor at all (issue #673).
 
     The modules are found by their leaf names, so a model whose output projections carry other names (Phi's `dense`
@@ -585,7 +585,10 @@ def refuse_empty_edit(modules: dict, model=None, hidden: int | None = None, inpu
 
     fused = [entry for entry in modules.get("fused") or [] if writes(entry)]
     if modules.get("attn") or modules.get("mlp") or (input_active and modules.get("attn_in")) or fused:
-        refuse_unread_mlp_output(model, modules.get("moe_experts") or "shared", excluded_layers)
+        # An edit that puts no strength on the MLP side writes nothing there, so its names are not read (review
+        # round 5).
+        if mlp_active:
+            refuse_unread_mlp_output(model, modules.get("moe_experts") or "shared", excluded_layers)
         return
     seen: list[str] = []
     if model is not None and hasattr(model, "named_modules"):

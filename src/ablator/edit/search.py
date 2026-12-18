@@ -1833,8 +1833,12 @@ class StrengthSearch:
         best_mlp = 0.0
         # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
         # were, and the search would record a strength that moved nothing (issue #976).
-        mlp_reached = (bool((getattr(self, "modules", None) or {}).get("mlp"))
-                       or bool(getattr(self, "_fused_names", None)))
+        # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
+        # either (review round 5).
+        skip = set((getattr(self, "excluded", None) or {}).get("excluded") or [])
+        mlp_reached = any(_decoder_layer_number(name) not in skip
+                          for name in list((getattr(self, "modules", None) or {}).get("mlp") or [])
+                          + list(getattr(self, "_fused_names", None) or []))
         self._mlp_side_searched = (None if mlp_reached else
                                    "not searched: the MLP side reaches no tensor under the scope the run named, so "
                                    "every strength there would leave the weights as they were (issue #976)")
@@ -2904,7 +2908,7 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
     # A model the edit reaches nothing on would be saved unchanged as the applied edit (issue #673). The width the
     # fused parameters are checked on is the direction's (PR #737 review round 1).
     refuse_empty_edit(modules, model, int(direction.shape[-1]) if hasattr(direction, "shape") else None,
-                      excluded_layers=set(excluded or []))
+                      excluded_layers=set(excluded or []), mlp_active=float(alpha_mlp) != 0.0)
     num_layers = len(kernel_weights)
     skip = set(excluded or [])
     # The gain the record's classification put per module (issue #508). This is the rebuild path, so the reading is
