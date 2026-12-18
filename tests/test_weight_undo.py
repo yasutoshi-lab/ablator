@@ -15,7 +15,7 @@ import pytest
 import torch
 from torch import nn
 
-from ablator.edit.undo import WeightUndo
+from ablator.edit.undo import WeightUndo, _neighbour, _pack, _unpack
 from ablator.edit.weights import apply_edit, find_edit_modules
 
 
@@ -112,15 +112,18 @@ def test_the_input_side_is_put_back_bit_for_bit(with_gain):
     _same(model, held)
 
 
-def test_a_column_rescale_is_held_whole_and_named():
+def test_a_column_rescale_is_put_back_and_its_form_named():
     model = _stub()
     held = _held(model)
     undo = WeightUndo()
     _edit(model, _direction(256), undo, norm_mode="full")
+    summary = undo.summary()
     undo.restore()
     _same(model, held)
-    # The rescale changes every column, so the change is not low rank and the record says which form it took.
-    assert undo.summary()["writes_held_whole"] > 0, undo.summary()
+    # The rescale moves every column a little, off the low-rank term: most of that is one step of the dtype, which
+    # the bits hold, and a tensor it is not is held whole. Either way the record names the form each write took.
+    assert summary["writes_held_low_rank"] + summary["writes_held_whole"] == 4, summary
+    assert summary["writes_held_as_bits"] + summary["writes_held_whole"] == 4, summary
 
 
 def test_a_tensor_written_twice_is_put_back_through_both_writes():
@@ -204,5 +207,94 @@ def test_the_record_is_held_on_the_cpu():
     undo = WeightUndo()
     _edit(model, _direction(256), undo)
     for entry in undo._entries:
-        held = [entry["value"]] if entry["form"] == "whole" else [entry[k] for k in ("Q", "B", "index", "values")]
+        held = ([entry["value"]] if entry["form"] == "whole"
+                else [entry[k] for k in ("Q", "B", "index", "values")] + list((entry["bits"] or ())[:2]))
         assert all(t.device.type == "cpu" for t in held), entry["form"]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_the_neighbour_is_the_next_value_the_dtype_holds(dtype):
+    """Read against every finite value the dtype holds, so the step on the bits is the step on the values, the two
+    zeros and the signs included (issue #1048)."""
+    every = torch.arange(-(2 ** 15), 2 ** 15, dtype=torch.int32).to(torch.int16).view(dtype)
+    every = every[torch.isfinite(every)]
+    ordered = torch.unique(every.float()).sort().values
+    for toward, offset in ((1.0, 1), (-1.0, -1)):
+        stepped = _neighbour(every, torch.full(every.shape, toward)).float()
+        place = torch.searchsorted(ordered, every.float())
+        inside = (place + offset >= 0) & (place + offset < ordered.numel())
+        assert torch.equal(stepped[inside], ordered[(place + offset)[inside]]), (dtype, toward)
+    assert torch.equal(_neighbour(every, torch.zeros(every.shape)).view(torch.int16), every.view(torch.int16))
+
+
+def test_the_neighbour_matches_nextafter_in_float32():
+    x = torch.cat([torch.randn(4096), torch.tensor([0.0, -0.0, 1e-45, -1e-45])])
+    for toward in (1.0, -1.0):
+        expected = torch.nextafter(x, torch.full_like(x, toward * float("inf")))
+        assert torch.equal(_neighbour(x, torch.full_like(x, toward)), expected), toward
+
+
+@pytest.mark.parametrize("count", [1, 7, 8, 9, 1000])
+def test_the_bits_unpack_to_the_mask_they_were_packed_from(count):
+    mask = torch.rand(count, generator=torch.Generator().manual_seed(count)) < 0.3
+    packed = _pack(mask)
+    assert packed.dtype == torch.uint8 and packed.numel() == (count + 7) // 8
+    assert torch.equal(_unpack(packed, count), mask)
+
+
+def test_a_rank_four_record_holds_its_corrections_as_bits():
+    """At rank 4 one element in a few dozen needs correcting, so a bit per element is smaller than a position and a
+    value per element corrected, and the restore through the bits is exact (issue #1048)."""
+    model = _stub()
+    held = _held(model)
+    undo = WeightUndo()
+    _edit(model, _direction(256, rank=4), undo, alpha=1.5)
+    summary = undo.summary()
+    undo.restore()
+    _same(model, held)
+    assert summary["writes_held_as_bits"] > 0, summary
+    assert summary["elements_corrected_by_bit"] > 0, summary
+    assert summary["elements_corrected_by_bit"] + summary["elements_held_by_position"] == \
+        summary["elements_corrected"], summary
+    # Most corrections are one step of the dtype; the rest are held by position.
+    assert summary["elements_held_by_position"] < summary["elements_corrected_by_bit"], summary
+
+
+def test_a_record_with_few_corrections_keeps_them_by_position():
+    """A change so small that almost nothing needs correcting is held by position, which is then the smaller form."""
+    target = (torch.randn(256, 256) * 0.05).to(torch.bfloat16)
+    old = target.clone()
+    left = torch.zeros(256, 1)
+    left[0, 0] = 1.0
+    undo = WeightUndo()
+    new = undo.record(target, old.float() + left @ torch.randn(1, 256) * 1e-3, left=left)
+    target.copy_(new)
+    assert undo.summary()["writes_held_as_bits"] == 0, undo.summary()
+    undo.restore()
+    assert torch.equal(target, old)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_weight_read_in_many_blocks_is_put_back_bit_for_bit(monkeypatch, side):
+    """The record and the restore read a weight a block of rows at a time; with blocks of eight rows over a weight
+    whose row count is not a multiple of eight, the bits of every block and the last short one land where they
+    belong (PR #1053 review round 1)."""
+    from ablator.edit import undo as undo_module
+
+    monkeypatch.setattr(undo_module, "BLOCK_ELEMENTS", 1000)
+    g = torch.Generator().manual_seed(3)
+    target = (torch.randn(100, 256, generator=g) * 0.05).to(torch.bfloat16)
+    old = target.clone()
+    basis, _ = torch.linalg.qr(torch.randn(256 if side == "right" else 100, 4, generator=g))
+    if side == "left":
+        change = basis @ torch.randn(4, 256, generator=g) * 0.05
+        kw = {"left": basis}
+    else:
+        change = torch.randn(100, 4, generator=g) @ basis.T * 0.05
+        kw = {"right": basis.T}
+    undo = WeightUndo()
+    target.copy_(undo.record(target, old.float() + change, **kw))
+    assert len(undo_module._row_blocks(target)) == 13
+    assert undo.summary()["writes_held_as_bits"] == 1, undo.summary()
+    undo.restore()
+    assert torch.equal(target, old)

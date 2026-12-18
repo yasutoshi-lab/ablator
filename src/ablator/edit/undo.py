@@ -11,7 +11,16 @@ side `W (I − α RᵀR)` with or without a gain, and a fused expert slice takes
 for each tensor written, a low-rank reading `Q B` of the change and the elements where `W_new − Q B`, rounded to the
 weight's dtype, is not the weight's old value bit for bit. Putting the weight back reads `W_new − Q B`, rounds it,
 and writes the old values over those elements, so the weight the next trial edits is the old weight exactly — the
-rule the search's trials are read under (issue #194). A tensor whose record would not be much smaller than the
+rule the search's trials are read under (issue #194).
+
+Almost every such element's old value is a neighbour of the rounded one, one step of the dtype above or below. So
+the record can hold one bit per element, set where the old value is a neighbour, and one bit per element so set for
+the side, and hold the position and value only of the few elements one step does not give back. The side is held
+rather than read from the residual the rounding dropped: on Qwen/Qwen3.6-35B-A3B at rank 4 that residual named the
+wrong side for about one corrected element in four. The bits cost an eighth of a byte per element whatever the rank,
+where a position and a value cost six bytes per element corrected; at rank 4 about one element in thirteen needs
+correcting, and the sparse record of every attention and routed-expert weight was 4.4 GB at a strength of 1 and
+about 4.9 GB at 1.5 (issue #1048). Each tensor takes the smaller form. A tensor whose record would not be much smaller than the
 tensor (a column rescale under `norm_mode: full` changes every column) is held whole instead, and the record names
 which form each tensor took.
 """
@@ -32,6 +41,56 @@ def _bits(t: torch.Tensor) -> torch.Tensor:
     return t.view(kind) if kind is not None and t.is_floating_point() else t
 
 
+def _neighbour(x: torch.Tensor, toward: torch.Tensor) -> torch.Tensor:
+    """The value next to each element of `x` in its own dtype, on the side `toward` is signed (issue #1048).
+
+    The step is taken on the bits: read as a signed integer, a positive float grows with its value and a negative
+    one shrinks, so one step up is `+1` on a positive value and `−1` on a negative one. The two zeros step to the
+    smallest value of the sign they step towards. An element whose `toward` is zero is left as it is.
+    """
+    kind = _BITS[x.element_size()]
+    wide = torch.int64 if x.element_size() >= 4 else torch.int32
+    b = x.contiguous().view(kind).to(wide)
+    up = toward > 0
+    down = toward < 0
+    sign = torch.where(b >= 0, 1, -1)
+    stepped = b + torch.where(up, sign, torch.where(down, -sign, 0))
+    # The bits of +0 are 0 and of −0 the type's minimum; a step away from either lands on the smallest subnormal of
+    # the side stepped towards, which the integer step above does not reach from −0 going up or +0 going down.
+    lowest = torch.iinfo(kind).min
+    stepped = torch.where((b == 0) & down, lowest + 1, stepped)
+    stepped = torch.where((b == lowest) & up, 1, stepped)
+    return stepped.to(kind).view(x.dtype).reshape(x.shape)
+
+
+_SHIFTS = torch.arange(8, dtype=torch.uint8)
+
+
+def _pack(mask: torch.Tensor) -> torch.Tensor:
+    """A flat boolean mask as one bit per element, eight to a byte."""
+    flat = mask.reshape(-1).to(torch.uint8)
+    pad = (-flat.numel()) % 8
+    if pad:
+        flat = torch.cat([flat, flat.new_zeros(pad)])
+    return (flat.view(-1, 8) << _SHIFTS.to(flat.device)).sum(dim=1, dtype=torch.uint8)
+
+
+# The elements of a weight read at once while the record is made or read back (PR #1053 review round 1).
+BLOCK_ELEMENTS = 1 << 22
+
+
+def _row_blocks(t: torch.Tensor) -> list[tuple[int, int]]:
+    """The blocks of rows a 2-D weight is read in: a multiple of eight rows each, so every block but the last
+    holds a whole number of bytes of bits, and the same blocks for the same shape at the record and the restore."""
+    rows, cols = t.shape
+    step = max(8, (BLOCK_ELEMENTS // max(cols, 1)) // 8 * 8)
+    return [(a, min(a + step, rows)) for a in range(0, rows, step)]
+
+
+def _unpack(packed: torch.Tensor, count: int) -> torch.Tensor:
+    return ((packed.unsqueeze(1) >> _SHIFTS.to(packed.device)) & 1).reshape(-1)[:count].bool()
+
+
 class WeightUndo:
     """The changes a trial wrote, in the order it wrote them, and how to take them back.
 
@@ -46,6 +105,10 @@ class WeightUndo:
         self.tensors_low_rank = 0
         self.tensors_held_whole = 0
         self.elements_corrected = 0
+        # Of the elements corrected, those the bits give back and those held by position and value (issue #1048).
+        self.tensors_held_as_bits = 0
+        self.elements_corrected_by_bit = 0
+        self.elements_held_by_position = 0
         # What the record holds now, and the most it held at once: a trial's writes are held until the restore
         # takes them back, so the peak is what the host has to find room for.
         self.bytes_held = 0
@@ -73,9 +136,13 @@ class WeightUndo:
         low = (self._low_rank(old, new, left, right, HOLD_WHOLE_ABOVE * whole_bytes)
                if old.dim() == 2 and old.is_floating_point() and (left is not None or right is not None) else None)
         if low is not None:
-            entry.update(form="low_rank", Q=low["Q"], B=low["B"], index=low["index"], values=low["values"])
+            entry.update(form="low_rank", Q=low["Q"], B=low["B"], bits=low["bits"], index=low["index"],
+                         values=low["values"])
             self.tensors_low_rank += 1
-            self.elements_corrected += int(low["index"].numel())
+            self.tensors_held_as_bits += low["bits"] is not None
+            self.elements_corrected += low["corrected"]
+            self.elements_corrected_by_bit += low["corrected"] - int(low["index"].numel())
+            self.elements_held_by_position += int(low["index"].numel())
             held = low["bytes"]
         else:
             # Held on the CPU, as the copy the search took before (issue #1046): on an offloaded card there is no
@@ -105,31 +172,78 @@ class WeightUndo:
     def _low_rank(old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
                   right: torch.Tensor | None, limit: float) -> dict | None:
         """The low-rank record, or None when it would hold more than `limit` bytes. The size is read before
-        anything is gathered or moved off the card, so a record that is not kept costs no host memory (PR #1047
-        review round 2)."""
+        anything is moved off the card, so a record that is not kept costs no host memory (PR #1047 review round 2).
+
+        Everything as large as the weight is read one block of rows at a time, so the memory this takes beyond the
+        record is a block's, not a multiple of the weight's (PR #1053 review round 1). The restore reads the same
+        blocks, so `W_new − Q B` is the same product there as here.
+        """
         wide = torch.promote_types(old.dtype, torch.float32)
-        change = new.to(wide) - old.to(wide)
+        device = old.device
+        blocks = _row_blocks(old)
         if left is not None:
             # The change is `L C` for the edit's own column basis, so it is read as its projection on that basis.
-            basis, _ = torch.linalg.qr(left.to(device=change.device, dtype=wide))
-            Q, B = basis, basis.T @ change
+            basis, _ = torch.linalg.qr(left.to(device=device, dtype=wide))
+            Q = basis
+            B = torch.zeros(basis.shape[1], old.shape[1], device=device, dtype=wide)
+            for a, b in blocks:
+                B += basis[a:b].T @ (new[a:b].to(wide) - old[a:b].to(wide))
         else:
-            basis, _ = torch.linalg.qr(right.to(device=change.device, dtype=wide).T)
-            Q, B = change @ basis, basis.T.contiguous()
-        del change
-        back = (new.to(wide) - Q @ B).to(old.dtype)
-        index = (_bits(back) != _bits(old)).reshape(-1).nonzero().reshape(-1)
-        if old.numel() < 2 ** 31:
-            index = index.to(torch.int32)
-        size = (Q.numel() + B.numel()) * Q.element_size() + index.numel() * (index.element_size()
-                                                                             + old.element_size())
+            basis, _ = torch.linalg.qr(right.to(device=device, dtype=wide).T)
+            Q = torch.cat([(new[a:b].to(wide) - old[a:b].to(wide)) @ basis for a, b in blocks])
+            B = basis.T.contiguous()
+        up_one = torch.ones((), device=device)
+
+        def read(a: int, b: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            # The elements of the block `W_new − Q B` does not give back, those one step does, and the side of each.
+            rounded = (new[a:b].to(wide) - Q[a:b] @ B).to(old.dtype).reshape(-1)
+            was = _bits(old[a:b]).reshape(-1)
+            wrong = _bits(rounded) != was
+            up = wrong & (_bits(_neighbour(rounded, up_one)) == was)
+            step = up | (wrong & (_bits(_neighbour(rounded, -up_one)) == was))
+            return wrong, step, up
+
+        # Counted first, so nothing as large as the corrections is held before the form is chosen (PR #1053 review
+        # round 2); the blocks are read again to gather what the chosen form holds.
+        corrected = stepped = 0
+        sides_bytes = 0
+        for a, b in blocks:
+            wrong, step, _ = read(a, b)
+            corrected += int(wrong.sum())
+            count = int(step.sum())
+            stepped += count
+            sides_bytes += (count + 7) // 8
+        position = 4 if old.numel() < 2 ** 31 else 8
+        each = position + old.element_size()
+        base = (Q.numel() + B.numel()) * Q.element_size()
+        sparse_size = base + corrected * each
+        bits_size = base + (old.numel() + 7) // 8 + sides_bytes + (corrected - stepped) * each
+        use_bits = bits_size < sparse_size
+        size = min(sparse_size, bits_size)
         if size > limit:
             return None
-        values = old.contiguous().reshape(-1)[index.long()].clone()
+        packed, sides, side_counts, index, values = [], [], [], [], []
+        for a, b in blocks:
+            wrong, step, up = read(a, b)
+            rest = wrong & ~step if use_bits else wrong
+            at = rest.nonzero().reshape(-1)
+            values.append(old[a:b].reshape(-1)[at].to("cpu"))
+            at = at + a * old.shape[1]
+            index.append((at.to(torch.int32) if position == 4 else at).to("cpu"))
+            if use_bits:
+                # The side of each stepped element, in the order the elements sit in the block, packed per block.
+                packed.append(_pack(step).to("cpu"))
+                sides.append(_pack(up[step]).to("cpu"))
+                side_counts.append(int(step.sum()))
+        index = torch.cat(index)
+        values = torch.cat(values)
+        # Every block but the last holds a multiple of eight elements, so the blocks' bytes put end to end are the
+        # tensor's bits; the sides are packed per block, and the count of each block says where the next begins.
+        bits = (torch.cat(packed), torch.cat(sides), side_counts) if use_bits else None
         # Held on the CPU until the restore reads it back: the record of a trial over many layers resident on the
         # card would otherwise take the room the generation needs (PR #1047 review round 1).
-        return {"Q": Q.to("cpu"), "B": B.to("cpu"), "index": index.to("cpu"), "values": values.to("cpu"),
-                "bytes": size}
+        return {"Q": Q.to("cpu"), "B": B.to("cpu"), "bits": bits, "index": index, "values": values,
+                "corrected": corrected, "bytes": size}
 
     def restore(self) -> None:
         """Put every recorded tensor back, the last write first, and empty the record."""
@@ -141,10 +255,28 @@ class WeightUndo:
                     continue
                 device = target.device
                 Q, B = entry["Q"].to(device), entry["B"].to(device)
-                back = (target.detach().to(Q.dtype) - Q @ B).to(target.dtype).contiguous()
-                flat = back.view(-1)
-                flat[entry["index"].to(device).long()] = entry["values"].to(device)
-                target.copy_(back)
+                index = entry["index"].to(device).long()
+                values = entry["values"].to(device)
+                if entry["bits"] is not None:
+                    stepped, sides, side_counts = entry["bits"]
+                    stepped, sides = stepped.to(device), sides.to(device)
+                side_at = 0
+                cols = target.shape[1]
+                for block, (a, b) in enumerate(_row_blocks(target)):
+                    back = (target[a:b].detach().to(Q.dtype) - Q[a:b] @ B).to(target.dtype).reshape(-1)
+                    if entry["bits"] is not None:
+                        # The blocks hold a multiple of eight elements up to the last, so each starts on a byte.
+                        where = _unpack(stepped[a * cols // 8:(b * cols + 7) // 8], back.numel()).nonzero()
+                        where = where.reshape(-1)
+                        count = side_counts[block]
+                        toward = _unpack(sides[side_at:side_at + (count + 7) // 8], count).to(torch.int8) * 2 - 1
+                        side_at += (count + 7) // 8
+                        back[where] = _neighbour(back[where], toward)
+                    # The positions are held in order, so the block's run of them is found by bisection.
+                    lo, hi = (int(i) for i in torch.searchsorted(
+                        index, torch.tensor([a * cols, b * cols], device=device)))
+                    back[index[lo:hi] - a * cols] = values[lo:hi]
+                    target[a:b].copy_(back.view(b - a, cols))
         self._entries.clear()
         self.bytes_held = 0
         self.bytes_whole = 0
@@ -152,9 +284,15 @@ class WeightUndo:
     def summary(self) -> dict:
         """How the record held what it held, for the run record (issue #1046)."""
         return {"form": "the change each write made: a low-rank term and the elements it does not give back bit for "
-                        "bit, or the whole tensor where that would not be much smaller (issue #1046)",
+                        "bit, or the whole tensor where that would not be much smaller (issue #1046); the elements "
+                        "are held as one bit each where that is smaller, set where the old value is one step of the "
+                        "dtype away, with one bit more for the side of each, and the rest by position and value "
+                        "(issue #1048)",
                 "writes_held_low_rank": self.tensors_low_rank,
+                "writes_held_as_bits": self.tensors_held_as_bits,
                 "writes_held_whole": self.tensors_held_whole,
                 "elements_corrected": self.elements_corrected,
+                "elements_corrected_by_bit": self.elements_corrected_by_bit,
+                "elements_held_by_position": self.elements_held_by_position,
                 "peak_bytes_held": self.peak_bytes_held,
                 "peak_bytes_a_whole_copy_would_hold": self.peak_bytes_whole}
