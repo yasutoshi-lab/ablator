@@ -993,3 +993,36 @@ def test_a_score_read_on_the_saved_weights_names_no_engine(tmp_path):
     """Issue #846: a server with no launcher's record read the weights as saved, so nothing is noted."""
     _, _, ja = run_agentic(tmp_path)
     assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in ja and "変換したファイル" not in ja
+
+
+def test_the_same_narrowing_harness_args_on_both_sides_are_left_off(tmp_path):
+    """Issue #970: `--n-tasks 10` on both sides reads ten tasks, which no share names, so the row would print their
+    rate as the benchmark's."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40, harness_args=["--n-tasks", "10"]),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35, harness_args=["--n-tasks", "10"])]
+    result, _, _ = run(tmp_path, events=events)
+    read_as = result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
+    assert "narrowed the items with --harness-args (--n-tasks)" in read_as
+    assert "| Terminal-Bench 2.1" not in (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+
+
+def test_a_config_file_on_both_sides_is_left_off_as_not_established(tmp_path):
+    """PR review round 2: a config file narrows the items only through what it holds, which the card does not read."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40, harness_args=["--config", "job.yaml"]),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35, harness_args=["--config", "job.yaml"])]
+    result, _, _ = run(tmp_path, events=events)
+    assert "cannot establish that they read all" in result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"]
+
+
+def test_the_harness_args_that_narrow_the_items_are_read_in_every_spelling():
+    """Issue #970: a flag with its value attached is read too, and an argument that narrows nothing is not."""
+    assert publish.narrowed_by_harness_args("harbor", {"harness_args": ["-l10"]}) == ["-l"]
+    assert publish.narrowed_by_harness_args("evalscope", {"harness_args": ["--limit=5"]}) == ["--limit"]
+    assert publish.narrowed_by_harness_args("harbor", {"harness_args": ["--n-concurrent", "2"]}) == []
+    assert publish.narrowed_by_harness_args("harbor", {}) == []
+    # PR review round 1: a seed or a repeat count alone reads every item.
+    assert publish.narrowed_by_harness_args("evalscope", {"harness_args": ["--seed", "1", "--repeats", "3"]}) == []
