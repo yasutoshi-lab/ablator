@@ -1052,7 +1052,7 @@ def resolve_gammas(model, modules: dict[str, list[str]]) -> dict[str, dict[int, 
     return out
 
 
-def refuse_not_exact(gammas: dict | None, kind: str, layer: int, alpha: float) -> None:
+def refuse_not_exact(gammas: dict | None, kind: str, layer: int, alpha: float, check_gain: bool = True) -> None:
     """Raise when an edit reaches a side whose post-norm correction cannot be exact (issue #380).
 
     A side with no strength is not edited, so it is not refused: an attention-only edit on a Gemma 4 MoE layer
@@ -1063,7 +1063,7 @@ def refuse_not_exact(gammas: dict | None, kind: str, layer: int, alpha: float) -
         raise ValueError(f"{reason}, and the edit runs it at strength {alpha}: it would leave the direction in the "
                          "update the residual takes (issue #380)")
     gain = (((gammas or {}).get(kind) or {}) if kind in ("attn", "mlp") else {}).get(layer)
-    if isinstance(gain, torch.Tensor) and float(alpha) != 0.0:
+    if check_gain and isinstance(gain, torch.Tensor) and float(alpha) != 0.0:
         read = output_gain_read(gain)
         if not read["divisible"]:
             raise ValueError(f"the post-norm gain of the {kind} side of layer {layer} has "
@@ -1511,14 +1511,16 @@ def apply_edit(
         refuse_not_exact(gammas, "mlp", _layer_index(name), mlp_alphas.get(_layer_index(name), 0.0))
     for entry in (fused_modules or []):
         layer = _layer_index(entry["parameter"])
-        refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0))
+        refuse_not_exact(gammas, "mlp", layer, mlp_alphas.get(layer, 0.0),
+                         check_gain=fused_entry_edits(model, entry, int(rows.shape[-1])))
     # The post-norm gains the correction divides by on the sides this call edits, with their condition against the
     # limit the input side refuses at: a condition over it is kept and named rather than refused (issue #975).
     reached: dict[str, dict[int, dict]] = {}
     for kind, layers_reached, alphas in (
             ("attn", [_layer_index(name) for name in attn_modules], attn_alphas),
             ("mlp", [_layer_index(name) for name in mlp_modules]
-             + [_layer_index(entry["parameter"]) for entry in (fused_modules or [])], mlp_alphas)):
+             + [_layer_index(entry["parameter"]) for entry in (fused_modules or [])
+                if fused_entry_edits(model, entry, int(rows.shape[-1]))], mlp_alphas)):
         for layer in layers_reached:
             gain = (gammas.get(kind) or {}).get(layer)
             if isinstance(gain, torch.Tensor) and float(alphas.get(layer, 0.0)) != 0.0:

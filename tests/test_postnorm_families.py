@@ -229,3 +229,18 @@ def test_the_shard_path_refuses_an_output_side_gain_under_the_floor(tmp_path):
     # the attention side at strength 0 is not reached, so the export goes on
     info = export_by_shard(src, tmp_path / "out-mlp", torch.ones(4), {0: 0.0}, {0: 1.0}, "none", "olmo3")
     assert info["streamed"] is True, info.get("reason")
+    assert list(info["post_norm_gain"]["by_tensor"]) == ["model.layers.0.mlp.down_proj.weight"]
+    assert info["post_norm_gain"]["over_condition_limit"] == []
+
+
+def test_a_fused_parameter_the_edit_cannot_write_does_not_refuse_the_edit(monkeypatch):
+    """Issue #975 (review round 2): a fused parameter the edit skips does not divide by its gain."""
+    from ablator.edit import weights
+
+    model, modules, gammas = _olmo3_with_gain(1.0)
+    gammas["mlp"][0] = torch.zeros(32)
+    entry = {"parameter": "model.layers.0.mlp.down_proj.weight", "axis": None,
+             "named": {"shape": [32, 64], "read_as": "no axis"}}
+    r = torch.randn(32)
+    weights.apply_edit(model, r / r.norm(), attn_alphas={0: 1.0}, mlp_alphas={0: 1.0},
+                       attn_modules=modules["attn"], mlp_modules=[], gammas=gammas, fused_modules=[entry])
