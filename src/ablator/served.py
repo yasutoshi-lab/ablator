@@ -106,14 +106,21 @@ RETOKENIZED = "the returned text, tokenized again"
 
 
 def endpoint_root(url: str) -> str:
-    """The server's root, with any path, query, fragment and credentials left out, so the record names no secret and a
-    URL given with `/v1` or without it reads the same server."""
+    """The server's root, with the query, fragment and credentials left out, so the record names no secret, and a
+    trailing `/v1` left out, so a URL given with it or without it reads the same server.
+
+    The path before `/v1` is kept: a server behind a proxy that routes on the path (`/llm/qwen/v1`) is asked under
+    that path, not at the proxy's own root, where another server or none answers (issue #982).
+    """
     parts = urlsplit(url.strip())
     if parts.scheme not in ("http", "https") or not parts.hostname:
         raise ValueError(f"--generation-server names {url!r}, which is not an http(s) URL with a host (issue #957)")
     # The host and port as written (an IPv6 host keeps its brackets), without any `user:password@` in front.
     netloc = parts.netloc.rsplit("@", 1)[-1]
-    return urlunsplit((parts.scheme, netloc, "", "", ""))
+    path = parts.path.rstrip("/")
+    if path.endswith("/v1"):
+        path = path[:-len("/v1")].rstrip("/")
+    return urlunsplit((parts.scheme, netloc, path, "", ""))
 
 
 def _default_post(url: str, body: dict, timeout: float, headers: dict) -> dict:
