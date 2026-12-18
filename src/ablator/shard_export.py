@@ -633,6 +633,11 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
         held_gain = retained.get(gains.get(name))
         if held_gain is None:
             continue
+        with safe_open(artifact / mapping[name], framework="pt") as f:
+            fused = len(f.get_slice(name).get_shape()) == 3
+        if fused and fused_weight_not_edited(name) is not None:
+            # A fused tensor the write loop leaves as stored is not divided by its gain (review round 3).
+            continue
         read = output_gain_read(norm_gain(held_gain.to(torch.bfloat16), model_type))
         post_norm_gain[name] = {"gain": gains.get(name), **{key: read[key] for key in
                                                            ("min_abs", "condition", "over_condition_limit")}}

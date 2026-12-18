@@ -244,3 +244,24 @@ def test_a_fused_parameter_the_edit_cannot_write_does_not_refuse_the_edit(monkey
     r = torch.randn(32)
     weights.apply_edit(model, r / r.norm(), attn_alphas={0: 1.0}, mlp_alphas={0: 1.0},
                        attn_modules=modules["attn"], mlp_modules=[], gammas=gammas, fused_modules=[entry])
+
+
+def test_the_shard_path_does_not_refuse_on_a_fused_tensor_it_leaves_as_stored(tmp_path):
+    """Issue #975 (review round 3): a fused tensor whose expert axis the shape cannot name is not written, so its
+    gain is not divided by and does not refuse the export."""
+    from safetensors.torch import save_file
+
+    from ablator.shard_export import export_by_shard, kind_of
+
+    name = "model.layers.0.mlp.experts.down_proj"
+    assert kind_of(name, "all", model_type="olmo3") == "mlp"
+    src = tmp_path / "ckpt"
+    src.mkdir()
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(4, 4),
+               name: torch.ones(4, 4, 4),
+               "model.layers.0.post_attention_layernorm.weight": torch.ones(4),
+               "model.layers.0.post_feedforward_layernorm.weight": torch.zeros(4)}, src / "model.safetensors")
+    info = export_by_shard(src, tmp_path / "out", torch.ones(4), {0: 0.0}, {0: 1.0}, "none", "olmo3",
+                           moe_experts="all", layer_count=1)
+    assert info["streamed"] is True, info.get("reason")
+    assert name in info["fused_tensors_not_read"]
