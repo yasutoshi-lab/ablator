@@ -208,7 +208,7 @@ def test_the_record_is_held_on_the_cpu():
     _edit(model, _direction(256), undo)
     for entry in undo._entries:
         held = ([entry["value"]] if entry["form"] == "whole"
-                else [entry[k] for k in ("Q", "B", "bits", "index", "values") if entry[k] is not None])
+                else [entry[k] for k in ("Q", "B", "index", "values")] + list((entry["bits"] or ())[:2]))
         assert all(t.device.type == "cpu" for t in held), entry["form"]
 
 
@@ -256,7 +256,7 @@ def test_a_rank_four_record_holds_its_corrections_as_bits():
     assert summary["elements_corrected_by_bit"] > 0, summary
     assert summary["elements_corrected_by_bit"] + summary["elements_held_by_position"] == \
         summary["elements_corrected"], summary
-    # Most corrections are the neighbour the rounding dropped; the rest are held by position.
+    # Most corrections are one step of the dtype; the rest are held by position.
     assert summary["elements_held_by_position"] < summary["elements_corrected_by_bit"], summary
 
 

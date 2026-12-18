@@ -13,12 +13,14 @@ weight's dtype, is not the weight's old value bit for bit. Putting the weight ba
 and writes the old values over those elements, so the weight the next trial edits is the old weight exactly — the
 rule the search's trials are read under (issue #194).
 
-Almost every such element's old value is the neighbour of the rounded one on the side the rounding dropped: the
-residual `(W_new − Q B) − round(W_new − Q B)` names it. So the record can hold one bit per element, set where the
-old value is that neighbour, and hold the position and value only of the few elements the bit does not give back.
-The bits cost an eighth of a byte per element whatever the rank, where a position and a value cost six bytes per
-element corrected; at rank 4 on Qwen/Qwen3.6-35B-A3B about one element in fifteen needs correcting, and the sparse
-record of every attention and routed-expert weight was 4.4 GB (issue #1048). Each tensor takes the smaller form. A tensor whose record would not be much smaller than the
+Almost every such element's old value is a neighbour of the rounded one, one step of the dtype above or below. So
+the record can hold one bit per element, set where the old value is a neighbour, and one bit per element so set for
+the side, and hold the position and value only of the few elements one step does not give back. The side is held
+rather than read from the residual the rounding dropped: on Qwen/Qwen3.6-35B-A3B at rank 4 that residual named the
+wrong side for about one corrected element in four. The bits cost an eighth of a byte per element whatever the rank,
+where a position and a value cost six bytes per element corrected; at rank 4 about one element in thirteen needs
+correcting, and the sparse record of every attention and routed-expert weight was 4.4 GB at a strength of 1 and
+about 4.9 GB at 1.5 (issue #1048). Each tensor takes the smaller form. A tensor whose record would not be much smaller than the
 tensor (a column rescale under `norm_mode: full` changes every column) is held whole instead, and the record names
 which form each tensor took.
 """
@@ -77,12 +79,6 @@ def _unpack(packed: torch.Tensor, count: int) -> torch.Tensor:
     return ((packed.unsqueeze(1) >> _SHIFTS.to(packed.device)) & 1).reshape(-1)[:count].bool()
 
 
-def _rounded(back: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-    """`back` rounded to `dtype`, and the neighbour of each rounded element on the side the rounding dropped."""
-    rounded = back.to(dtype)
-    return rounded, _neighbour(rounded, back - rounded.to(back.dtype))
-
-
 class WeightUndo:
     """The changes a trial wrote, in the order it wrote them, and how to take them back.
 
@@ -97,7 +93,7 @@ class WeightUndo:
         self.tensors_low_rank = 0
         self.tensors_held_whole = 0
         self.elements_corrected = 0
-        # Of the elements corrected, those the bits gave back and those held by position and value (issue #1048).
+        # Of the elements corrected, those the bits give back and those held by position and value (issue #1048).
         self.tensors_held_as_bits = 0
         self.elements_corrected_by_bit = 0
         self.elements_held_by_position = 0
@@ -176,20 +172,20 @@ class WeightUndo:
             basis, _ = torch.linalg.qr(right.to(device=change.device, dtype=wide).T)
             Q, B = change @ basis, basis.T.contiguous()
         del change
-        back = new.to(wide) - Q @ B
-        rounded, step = _rounded(back, old.dtype)
-        del back
+        rounded = (new.to(wide) - Q @ B).to(old.dtype)
         wrong = _bits(rounded) != _bits(old)
         corrected = int(wrong.sum())
-        # The elements one bit gives back: the old value is the neighbour on the side the rounding dropped.
-        by_bit = wrong & (_bits(step) == _bits(old))
-        del rounded, step
+        # The elements one step gives back, and on which side: the old value is a neighbour of the rounded one.
+        old_bits = _bits(old)
+        up = wrong & (_bits(_neighbour(rounded, torch.ones((), device=old.device))) == old_bits)
+        by_bit = up | (wrong & (_bits(_neighbour(rounded, -torch.ones((), device=old.device))) == old_bits))
+        del rounded
         stepped = int(by_bit.sum())
         position = 4 if old.numel() < 2 ** 31 else 8
         each = position + old.element_size()
         base = (Q.numel() + B.numel()) * Q.element_size()
         sparse_size = base + corrected * each
-        bits_size = base + (old.numel() + 7) // 8 + (corrected - stepped) * each
+        bits_size = base + (old.numel() + 7) // 8 + (stepped + 7) // 8 + (corrected - stepped) * each
         use_bits = bits_size < sparse_size
         size = min(sparse_size, bits_size)
         if size > limit:
@@ -198,7 +194,9 @@ class WeightUndo:
         index = rest.reshape(-1).nonzero().reshape(-1)
         index = index.to(torch.int32) if position == 4 else index
         values = old.contiguous().reshape(-1)[index.long()].clone()
-        bits = _pack(by_bit).to("cpu") if use_bits else None
+        # The side of each stepped element, in the order the elements sit in the tensor.
+        bits = ((_pack(by_bit).to("cpu"), _pack(up.reshape(-1)[by_bit.reshape(-1)]).to("cpu"), stepped)
+                if use_bits else None)
         # Held on the CPU until the restore reads it back: the record of a trial over many layers resident on the
         # card would otherwise take the room the generation needs (PR #1047 review round 1).
         return {"Q": Q.to("cpu"), "B": B.to("cpu"), "bits": bits, "index": index.to("cpu"),
@@ -214,12 +212,13 @@ class WeightUndo:
                     continue
                 device = target.device
                 Q, B = entry["Q"].to(device), entry["B"].to(device)
-                back, step = _rounded(target.detach().to(Q.dtype) - Q @ B, target.dtype)
-                if entry["bits"] is not None:
-                    back = torch.where(_unpack(entry["bits"].to(device), back.numel()).view(back.shape), step, back)
-                del step
-                back = back.contiguous()
+                back = (target.detach().to(Q.dtype) - Q @ B).to(target.dtype).contiguous()
                 flat = back.view(-1)
+                if entry["bits"] is not None:
+                    stepped, sides, count = entry["bits"]
+                    where = _unpack(stepped.to(device), flat.numel()).nonzero().reshape(-1)
+                    toward = _unpack(sides.to(device), count).to(torch.int8) * 2 - 1
+                    flat[where] = _neighbour(flat[where], toward)
                 flat[entry["index"].to(device).long()] = entry["values"].to(device)
                 target.copy_(back)
         self._entries.clear()
@@ -230,8 +229,9 @@ class WeightUndo:
         """How the record held what it held, for the run record (issue #1046)."""
         return {"form": "the change each write made: a low-rank term and the elements it does not give back bit for "
                         "bit, or the whole tensor where that would not be much smaller (issue #1046); the elements "
-                        "are held as one bit each where that is smaller, set where the old value is the neighbour "
-                        "the rounding dropped, with the rest by position and value (issue #1048)",
+                        "are held as one bit each where that is smaller, set where the old value is one step of the "
+                        "dtype away, with one bit more for the side of each, and the rest by position and value "
+                        "(issue #1048)",
                 "writes_held_low_rank": self.tensors_low_rank,
                 "writes_held_as_bits": self.tensors_held_as_bits,
                 "writes_held_whole": self.tensors_held_whole,
