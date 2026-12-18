@@ -508,7 +508,8 @@ class ServedGeneration:
     def release(self, command: str, timeout: float = 300.0, *, run: Callable | None = None,
                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
                 answers: Callable[[], bool] | None = None, settle: float | None = None,
-                free_memory: Callable[[], dict | None] | None = None) -> dict:
+                free_memory: Callable[[], dict | None] | None = None,
+                on_ran: Callable[[dict], None] | None = None) -> dict:
         """Run the command the call named to stop the server, and wait until nothing answers on it (issue #957).
 
         The weights are loaded on the same card and in the same memory the server held, so a server that still answers
@@ -545,6 +546,10 @@ class ServedGeneration:
         self.release_attempt = {"command": command, "launch_tried": True, "ran": None, "exit_code": None}
         code = run(command)
         self.release_attempt.update(ran=True, exit_code=code)
+        if on_ran is not None:
+            # Handed over before the wait for the server to stop, which can last the whole timeout, so a run killed in
+            # it has the command recorded already (issue #1000, PR review round 2).
+            on_ran(dict(self.release_attempt))
         if code != 0:
             raise SystemExit(f"--generation-server-release {command!r} exited with {code}, so the server may still "
                              "hold the card the weights are loaded on (issue #957)")
