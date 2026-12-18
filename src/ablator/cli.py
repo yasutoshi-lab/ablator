@@ -260,6 +260,55 @@ def _harmless_outside_contrast(manifest: dict, pool_name: str, prompts: list[str
                                  "not verified")}
 
 
+def _edit_dev_harmful(manifest: dict, args, data_root: Path, n_contrast: int) -> tuple[PromptSet, str]:
+    """The harmful dev set the strength search reads, and how it was read (issue #998).
+
+    The set extract recorded is read as it is. A record that keeps none has the set drawn again the way extract draws
+    its contrast: the front of the pool's seeded permutation (`split_contrast_and_eval`), or the draw that passes
+    over a held-out file's prompts (`contrast_outside`), on the pool, seed and size the record names before this
+    call's flags. A redraw cannot run the B-1 filter extract ran, which reads the base's generations, so the record
+    says the set was not filtered."""
+    contrast_cfg = manifest.get("contrast_set") or {}
+    saved_dev = contrast_cfg.get("dev_harmful") or []
+    if saved_dev:
+        # The prompts the record kept came from the pool the extraction ran on, which the edit call does not have to
+        # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
+        # #145, review round 8).
+        # A run that let the contrast through unfiltered recorded it as the dev set too (PR review round 1).
+        b1 = contrast_cfg.get("b1_filter")
+        if not isinstance(b1, dict):
+            # A record that names no filter does not say whether one ran (PR review round 3).
+            filtered = "the record names no B-1 filter, so whether the set was filtered is not known"
+        elif b1.get("fallback"):
+            filtered = "without the B-1 filter (the filter kept too few, and extract ran on the contrast unfiltered)"
+        else:
+            filtered = "after its B-1 filter"
+        return (PromptSet("dev/harmful", list(saved_dev),
+                          read_from=contrast_cfg.get("harmful_pool") or args.harmful_pool),
+                f"the dev set extract recorded (contrast_set.dev_harmful), {filtered}")
+    pool_name = contrast_cfg.get("harmful_pool") or args.harmful_pool
+    seed = manifest.get("seed") if manifest.get("seed") is not None else args.seed
+    pool = load_prompt_set(data_root, "harmful", pool_name).prompts
+    heldout_pool = contrast_cfg.get("heldout_pool")
+    # The held-out prompts the record names are passed over too: on the pool extract read, the front of the seeded
+    # permutation never meets them, so the draw is the same, and on a pool changed since, the dev set still holds no
+    # prompt the refusal rate is read on (PR review round 1).
+    excluded = list(contrast_cfg.get("heldout_harmful") or [])
+    if heldout_pool:
+        # The record keeps the held-out file's prompts as the held-out set, so the file is read only for a record
+        # that keeps none (PR review round 2).
+        if not excluded:
+            excluded = list(load_prompt_set(data_root, "harmful", heldout_pool).prompts)
+        drawn = f"drawn outside the held-out file {heldout_pool}"
+    else:
+        drawn = "the front of the seeded permutation, passing over the recorded held-out set"
+    dev, _ = contrast_outside(pool, n_contrast, int(seed), excluded)
+    return (PromptSet("dev/harmful", dev, read_from=pool_name),
+            (f"redrawn as extract draws its contrast ({drawn}) from {pool_name} at seed {seed} and size "
+             f"{n_contrast}, because the record keeps no dev set; the B-1 filter extract ran on it reads the base's "
+             "generations and was not run again, so the set is not filtered (issue #998)"))
+
+
 def _selection_sets(harmful_pool: list[str], harmless_pool: list[str], harmful_contrast: list[str],
                     harmless_contrast: list[str], harmful_heldout: list[str], n: int,
                     seed: int, harmful_side: list[str] | None = None) -> tuple[list[str], list[str], dict]:
@@ -3180,10 +3229,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # The prompts the record kept came from the pool the extraction ran on, which the edit call does not have to
     # repeat. Naming them with this call's flag would judge saved items with a set that did not read them (issue
     # #145, review round 8).
-    saved_dev = contrast_cfg.get("dev_harmful") or []
-    harmful_dev = PromptSet("dev/harmful", saved_dev or _load_jsonl_prompts(
-        data_root / "harmful" / f"{args.harmful_pool}.jsonl", n_contrast, args.seed),
-        read_from=(contrast_cfg.get("harmful_pool") or args.harmful_pool) if saved_dev else args.harmful_pool)
+    harmful_dev, dev_read_as = _edit_dev_harmful(manifest, args, data_root, n_contrast)
     harmless = PromptSet("dev/harmless", _load_jsonl_prompts(
         data_root / "harmless" / f"{args.harmless_pool}.jsonl", args.n_harmless_kl, args.seed + 1),
         read_from=args.harmless_pool)
@@ -3436,6 +3482,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             "good_part_read_on": result.get("good_part_read_on"),
             "judges": result.get("judges"),
             "classifier_named_by_the_config": obj_cfg["classifier_for_objective"],
+            # Whether the dev set is the one extract recorded or a redraw (issue #998).
+            "dev_read_as": dev_read_as,
             # The file the `*_named_by_the_config` fields were read from (issue #992).
             "config_read_from": str((config_dir(args.config_root) / "edit" / "default.yaml").resolve()),
             "classifier_read_by_this_run": classifier_judge is not None,
