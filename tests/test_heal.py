@@ -555,3 +555,55 @@ def _weights(artifacts):
     from safetensors.torch import save_file
 
     save_file({"w": torch.zeros(1)}, str(artifacts / "model.safetensors"))
+
+
+def _stale_audit_run(tmp_path, paired_in_last_eval):
+    """eval (with the paired section) -> edit -> eval (with or without it), the audit on disk."""
+    import yaml
+
+    run_dir = tmp_path / "run"
+    init_manifest(run_dir, model="fixture", config="heal")
+    eval_dir = run_dir / "eval"
+    (eval_dir / "paired").mkdir(parents=True)
+    (eval_dir / "refusal.json").write_text(json.dumps({
+        "judged_n": 40, "refusal_rate": 0.55, "degeneration": {"count": 8, "rate": 0.20}, "scope": "answer_segment",
+    }), encoding="utf-8")
+    (eval_dir / "divergence.json").write_text(json.dumps({"teacher_forced_divergence": 2.4}), encoding="utf-8")
+    (eval_dir / "paired_metrics.json").write_text(json.dumps({"n": 1}), encoding="utf-8")
+    (eval_dir / "paired" / "pairs.jsonl").write_text(
+        json.dumps({"prompt": "p1", "base": NORMAL, "edited": COLLAPSED}) + "\n", encoding="utf-8")
+    path = run_dir / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    edit = {"event": "edit", "status": "ok", "time": "t2", "details": {"applied": True, "arm": "a"}}
+    manifest["events"] = [
+        {"event": "edit", "status": "ok", "time": "t0", "details": {"applied": True, "arm": "a"}},
+        {"event": "eval", "status": "ok", "time": "t1",
+         "details": {"arm": "a", "sections": ["refusal", "divergence", "paired"]}},
+        edit,
+        {"event": "eval", "status": "ok", "time": "t3",
+         "details": {"arm": "a", "sections": ["refusal", "divergence"] + (["paired"] if paired_in_last_eval else [])}}]
+    path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    return run_dir
+
+
+def test_an_audit_an_earlier_edit_was_measured_on_is_not_the_training_set(tmp_path, capsys):
+    """Issue #974: the last eval left the paired section alone, so the audit on disk is the earlier weights'."""
+    import yaml
+
+    run_dir = _stale_audit_run(tmp_path, paired_in_last_eval=False)
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run_dir)]) == 0
+    assert not (run_dir / "heal" / "pairs.jsonl").exists()
+    assert "is not an audit of the weights in play" in capsys.readouterr().err
+    event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"] if e["event"] == "heal"][-1]
+    assert event["details"]["pairs"] == 0 and event["details"]["audit_from"] is None
+
+
+def test_an_audit_the_current_eval_wrote_is_the_training_set_and_named(tmp_path):
+    """Issue #974: the eval of the weights in play wrote the audit, and the record names it."""
+    import yaml
+
+    run_dir = _stale_audit_run(tmp_path, paired_in_last_eval=True)
+    assert main(["heal", "--model", "fixture", "--run-dir", str(run_dir)]) == 0
+    assert (run_dir / "heal" / "pairs.jsonl").exists()
+    event = [e for e in yaml.safe_load((run_dir / "manifest.yaml").read_text())["events"] if e["event"] == "heal"][-1]
+    assert event["details"]["pairs"] == 1 and event["details"]["audit_from"]["eval_time"] == "t3"

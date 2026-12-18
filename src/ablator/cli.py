@@ -8897,6 +8897,21 @@ def cmd_heal(args: argparse.Namespace) -> int:
     # so the section's status does not decide it (issue #153, PR #155 review round 5).
     if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists():
         will_write_training_set = False
+    # An eval that did not run the paired section leaves the audit an earlier eval wrote, and the weights it read can
+    # be an earlier edit's. The heal repairs the weights in play, so an audit their eval did not write is not its
+    # training set (issue #974). The section is read as the report reads it (issue #964).
+    from .publish import section_producer
+    from .report import artifact_on_disk, sections_not_of_the_current_edit
+
+    stale_audit = (None if args.pairs else
+                   sections_not_of_the_current_edit(manifest, None, artifact_on_disk(run_dir)).get("paired"))
+    if stale_audit and pairs_path.exists():
+        will_write_training_set = False
+    audit_producer = None if args.pairs else section_producer(
+        [e for e in manifest.get("events") or [] if e.get("event") == "eval" and e.get("status") == "ok"], "paired")
+    audit_from = ({"file": str(pairs_path), "named_by": "the --pairs flag"} if args.pairs else
+                  {"file": str(pairs_path), "eval_time": (audit_producer or {}).get("time")}
+                  if will_write_training_set else None)
     pairs = heal_mod.pairs_from_file(pairs_path, only_collapsed=not args.all_pairs) if will_write_training_set else []
     # The teacher answers are counted before the set is chosen, so the record names the set the run decided on,
     # not the rows it kept after a filter it may have applied (issue #199).
@@ -8926,6 +8941,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
     elif t["candidate"]:
         reason = (f"the paired section names itself unmeasured, so {pairs_path} is an earlier call's data"
                   if not args.pairs and paired_record.get("status") == "unmeasured" and pairs_path.exists()
+                  else f"{pairs_path} is not an audit of the weights in play: {stale_audit} (issue #974)"
+                  if stale_audit and pairs_path.exists()
                   else f"no paired audit on disk ({pairs_path})")
         print(f"heal: no training set written ({reason}); the paired section of `ablator eval` has to run first "
               "(issue #14)", file=sys.stderr)
@@ -9056,6 +9073,8 @@ def cmd_heal(args: argparse.Namespace) -> int:
     manifest_mod.append_event(run_dir, manifest, "heal",
                               status="ok" if decision is None or decision["passed"] else "error",
                               trigger=t, pairs=len(pairs), trained=trained, decision=decision,
+                              # the audit the training set was made from, and the eval that wrote it (issue #974)
+                              audit_from=audit_from,
                               # The mixing rate is counted on the set the run decided on, before any filter the
                               # run chose, so the record can say what the training set carried and what the run
                               # did with it (issue #199).
