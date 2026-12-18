@@ -848,7 +848,8 @@ def test_the_record_names_how_the_prompts_sent_were_made():
     assert served.record()["prompt_sent_as"].endswith("no prompt was sent")
     served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template=None))
     raw = served.record()["prompt_sent_as"]
-    assert "raw prompt" in raw and "with the tokenizer's own special tokens" in raw and "the run's chat template" not in raw
+    assert "raw prompt" in raw and "with the tokenizer's own special tokens" in raw
+    assert "the run's chat template" not in raw
     served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template="{{ messages }}"))
     both = served.record()["prompt_sent_as"]
     assert "the run's chat template" in both and "raw prompt" in both
