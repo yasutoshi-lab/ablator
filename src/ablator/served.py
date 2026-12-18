@@ -142,6 +142,8 @@ class Completion:
     ids: list[int]
     ids_from: str
     finish_reason: str | None
+    # The text the server handed back, kept as it came when the ids are that text tokenized again (issue #984).
+    text: str | None = None
 
 
 def read_choice(choice: dict, tokenizer) -> Completion:
@@ -171,7 +173,7 @@ def read_choice(choice: dict, tokenizer) -> Completion:
     if not isinstance(text, str):
         raise ValueError(f"The server returned a choice with no ids and no text: {sorted(choice)} (issue #957)")
     ids = tokenizer(text, add_special_tokens=False)["input_ids"] if text else []
-    return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"))
+    return Completion([int(t) for t in ids], RETOKENIZED, choice.get("finish_reason"), text)
 
 
 def served_weights_match(server: dict, model: str, revision: str | None = None) -> tuple[bool, str]:
