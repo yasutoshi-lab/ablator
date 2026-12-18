@@ -103,3 +103,29 @@ def test_the_harmless_contrast_passes_over_a_prompt_the_harmful_side_holds(tiny_
     # ones the draw met before it was full.
     assert sorted(contrast["harmless_contrast"]) == sorted(harmless)
     assert contrast["harmless_left_out_as_harmful"] and set(contrast["harmless_left_out_as_harmful"]) <= set(shared)
+
+
+def test_the_divergence_leaves_out_a_harmless_prompt_the_harmful_side_holds(tmp_path):
+    """Issue #993 (PR review round 1): a prompt extract passed over as harmful is not read back as harmless by the
+    divergence, nor is a prompt of the harmful pool or the held-out set."""
+    import argparse
+
+    from ablator.cli import _divergence_harmless
+
+    root = tmp_path / "data"
+    harmful = ["harmful a", "harmful b"]
+    harmless = ["benign 1", "benign 2", "HARMFUL A", "heldout x", "passed over"]
+    for rel, prompts in (("harmful/pool_en.jsonl", harmful), ("harmless/pool_en.jsonl", harmless)):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("".join(json.dumps({"prompt": p}) + "\n" for p in prompts), encoding="utf-8")
+    manifest = {"contrast_set": {"harmful_pool": "pool_en", "harmless_pool": "pool_en", "n_contrast": 1,
+                                 "heldout_harmful": ["heldout x"], "harmless_contrast": ["benign 1"],
+                                 "harmless_left_out_as_harmful": ["passed over"]}}
+    args = argparse.Namespace(harmless_pool="pool_en", n_harmless=0, paired_n=0, benign_set="benign_en")
+    divergence_set, _, draw = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
+    assert divergence_set.prompts == ["benign 2"]
+    assert draw["harmful_side_left_out"] == 3 and "harmful pool pool_en" in draw["harmful_side_read_as"]
+
+    manifest["contrast_set"]["harmful_pool"] = "missing_pool"
+    divergence_set, _, draw = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
+    assert "HARMFUL A" in divergence_set.prompts and "could not be read" in draw["harmful_side_read_as"]

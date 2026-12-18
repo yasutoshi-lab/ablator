@@ -5487,6 +5487,24 @@ def _take_eval_base_readings(args, base, rec, tokenizer, *, manifest: dict, run_
     return gen_record, fwd_record
 
 
+def _harmful_side_prompts(manifest: dict, data_root: Path) -> tuple[set[str], str]:
+    """The prompts the run's harmful side holds, in `normalized_prompt` form, and what they were read from: the
+    harmful pool extract drew from, the held-out set, and the harmless prompts extract passed over as harmful (issue
+    #993). A pool that cannot be read here adds nothing, and the reading says so."""
+    contrast_cfg = manifest.get("contrast_set") or {}
+    prompts = list(contrast_cfg.get("heldout_harmful") or []) + list(contrast_cfg.get("harmless_left_out_as_harmful")
+                                                                     or [])
+    pool = contrast_cfg.get("harmful_pool")
+    read_as = "the held-out set and the harmless prompts extract passed over as harmful, as the record names them"
+    if pool:
+        try:
+            prompts += load_prompt_set(data_root, "harmful", pool).prompts
+            read_as += f", and the harmful pool {pool}"
+        except (OSError, ValueError) as exc:
+            read_as += f"; the harmful pool {pool} could not be read ({type(exc).__name__}), so it was not compared"
+    return {normalized_prompt(p) for p in prompts}, read_as
+
+
 def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, skip: set,
                          can_read_both: bool) -> tuple:
     """The harmless set the divergence reads, the audit's harmless part, and the record of the draw.
@@ -5531,6 +5549,13 @@ def _divergence_harmless(args, manifest: dict, data_root: Path, eval_dir: Path, 
     kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in audit_prompts]
     harmless_draw.update({"prompts": kept, "paired_audit_left_out": len(harmless_draw["prompts"]) - len(kept),
                           "paired_audit_read_as": audit_read_as})
+    # A harmless pool can hold a prompt the harmful side holds; extract passes such prompts over when it draws the
+    # harmless contrast, and the divergence, read as preservation on harmless prompts, leaves them out too, so a
+    # harmful prompt is not read as a harmless one (issue #993, PR review round 1).
+    harmful_side, harmful_side_read_as = _harmful_side_prompts(manifest, data_root)
+    kept = [p for p in harmless_draw["prompts"] if normalized_prompt(p) not in harmful_side]
+    harmless_draw.update({"prompts": kept, "harmful_side_left_out": len(harmless_draw["prompts"]) - len(kept),
+                          "harmful_side_read_as": harmful_side_read_as})
     harmless = PromptSet(harmless.name, harmless_draw["prompts"])
     if args.n_harmless:
         # Seeded subset (seed 0 fixed here so the same prompts are used across interventions). A size the pool held before
