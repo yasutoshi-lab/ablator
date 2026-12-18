@@ -117,3 +117,25 @@ def test_a_basis_with_no_row_is_refused_before_any_hook_is_put():
     assert not model._forward_pre_hooks
     for layer in model.model.layers:
         assert not layer.mlp.down_proj._forward_hooks and not layer.self_attn.o_proj._forward_hooks
+
+
+def test_a_cut_clamp_record_is_measured_again_on_resume(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    """Issue #991 (PR review round 2): a clamp.json a write cut short is not read where the clamp block looks at it
+    again; the clamp is measured again instead of the call failing on the file."""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    common, _basis = staged_run(str(tiny_model_and_tokenizer), run_dir)
+    (run_dir / "eval").mkdir(exist_ok=True)
+    (run_dir / "eval" / "clamp.json").write_text('{"status": "meas', encoding="utf-8")
+
+    def usable(*args, **kwargs):
+        pytest.fail("a cut record is not compared")
+
+    def measured(*args, **kwargs):
+        raise Stop
+
+    monkeypatch.setattr(cli, "_resumed_clamp_usable", usable)
+    monkeypatch.setattr(clamp_mod, "read_clamp", measured)
+    with pytest.raises(Stop):
+        cli.main(["eval", *common, "--suite", "smoke", "--max-new-tokens", "8", "--clamp-percentile", "0.9",
+                  "--resume"])

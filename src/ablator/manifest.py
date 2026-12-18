@@ -354,14 +354,18 @@ def write_text_replacing(target: Path, text: str) -> None:
     target = Path(os.path.realpath(target))
     staged = target.parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     try:
-        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        # A file that replaces one is created readable by its owner alone and given the mode of the file it replaces
+        # before anything is written into it, so a private result is never readable under another mode, even for a
+        # moment (PR review round 2). A new file is created as `open(..., "w")` creates one, under the umask.
+        existing = target.exists()
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600 if existing else 0o666)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if existing:
+                with contextlib.suppress(OSError):
+                    os.fchmod(f.fileno(), stat.S_IMODE(os.stat(target).st_mode))
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        if target.exists():
-            with contextlib.suppress(OSError):
-                shutil.copymode(target, staged)
         os.replace(staged, target)
     except BaseException:
         staged.unlink(missing_ok=True)

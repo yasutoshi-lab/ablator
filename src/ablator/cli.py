@@ -7050,8 +7050,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         intervention = clamp_intervention(edit_cfg)
         clamp_path = eval_dir / SECTION_FILES["clamp"]
         record = None
-        if args.resume and clamp_path.exists():
-            stored = json.loads(clamp_path.read_text(encoding="utf-8"))
+        try:
+            stored = (json.loads(clamp_path.read_text(encoding="utf-8"))
+                      if args.resume and clamp_path.exists() else None)
+        except (OSError, ValueError):
+            # A file a write cut short is measured again; the section loop named it when it looked at the file
+            # (issue #991, PR review round 2).
+            stored = None
+        if isinstance(stored, dict):
             disagreed = _resumed_clamp_usable(stored, clamp_reading, args.judge_scope, judge,
                                               {name: prompt_set_id(items) for name, items in sets.items()},
                                               args.max_new_tokens, intervention, languages=clamp_languages)

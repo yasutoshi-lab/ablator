@@ -73,3 +73,23 @@ def test_a_dir_that_takes_no_new_file_is_refused_without_touching_the_result(tmp
     finally:
         target.parent.chmod(0o700)
     assert json.loads(target.read_text(encoding="utf-8")) == {"refusal_rate": 0.5}
+
+
+def test_a_private_result_stays_private_while_it_is_replaced(tmp_path, monkeypatch):
+    """PR review round 2: the staged file takes the replaced file's mode before the result is written into it."""
+    import os
+    import stat
+
+    target = tmp_path / "refusal.json"
+    target.write_text("{}", encoding="utf-8")
+    target.chmod(0o600)
+    seen = []
+    real_fsync = os.fsync
+
+    def look(fd):
+        seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        real_fsync(fd)
+
+    monkeypatch.setattr(manifest_mod.os, "fsync", look)
+    manifest_mod.write_json(target, {"refusal_rate": 0.5})
+    assert seen == [0o600] and stat.S_IMODE(target.stat().st_mode) == 0o600
