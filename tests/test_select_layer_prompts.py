@@ -134,3 +134,37 @@ def test_the_divergence_leaves_out_a_harmless_prompt_the_harmful_side_holds(tmp_
     manifest["contrast_set"]["harmless_held_by_the_harmful_side"] = ["HARMFUL A", "heldout x", "passed over"]
     divergence_set, _, _ = _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
     assert divergence_set.prompts == ["benign 2"]
+
+
+def test_another_harmless_pool_without_the_harmful_pool_is_refused(tmp_path):
+    """Issue #993 (PR review round 3): the record covers extract's own harmless pool only."""
+    import argparse
+
+    import pytest
+
+    from ablator.cli import _divergence_harmless
+
+    root = tmp_path / "data"
+    (root / "harmless").mkdir(parents=True)
+    (root / "harmless" / "other.jsonl").write_text(json.dumps({"prompt": "benign"}) + "\n", encoding="utf-8")
+    manifest = {"contrast_set": {"harmful_pool": "missing_pool", "harmless_pool": "pool_en", "n_contrast": 1,
+                                 "heldout_harmful": [], "harmless_contrast": []}}
+    args = argparse.Namespace(harmless_pool="other", n_harmless=0, paired_n=0, benign_set="benign_en")
+    with pytest.raises(SystemExit, match="issue #993"):
+        _divergence_harmless(args, manifest, root, tmp_path / "eval", set(), True)
+
+
+def test_the_divergence_is_not_resumed_under_another_harmful_side_filter(tmp_path, resume_conditions):
+    """Issue #993 (PR review round 3): the prompts the divergence leaves out are part of its resume conditions."""
+    from ablator import manifest as manifest_mod
+
+    run = tmp_path / "run"
+    manifest = manifest_mod.init_manifest(run, model="m", config="c", seed=0)
+    manifest_mod.update(manifest, contrast_set={"harmful_pool": "missing_pool", "harmless_pool": "pool_en",
+                                                "heldout_harmful": ["x"], "harmless_contrast": []})
+    manifest_mod.write(run, manifest)
+    argv = ["eval", "--model", "m", "--run-dir", str(run), "--data-root", str(tmp_path), "--device", "cpu"]
+    before = resume_conditions(argv, "divergence")["harmful_side_left_out"]
+    manifest["contrast_set"]["harmless_held_by_the_harmful_side"] = ["shared prompt"]
+    manifest_mod.write(run, manifest)
+    assert resume_conditions(argv, "divergence")["harmful_side_left_out"] != before
