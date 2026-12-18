@@ -24,6 +24,8 @@ behavioral finding. When the difference is not decidable the fixed layer is kept
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from ..data import PromptSet
@@ -39,6 +41,9 @@ FIXED_LAYER_FRACTION = 0.6
 # (issue #143, PR #170 review round 4).
 MAX_CANDIDATE_FRACTION = 0.8
 REFUSAL_LABELS = ("full_refusal", "partial_refusal")
+# The share of the candidate prompts a layer has to judge for its rate to be ranked: a layer that answered one prompt
+# of eight has a rate of 1.0 or 0.0 on that one, and would outrank a layer judged on all eight (issue #995).
+MIN_JUDGED_SHARE = 0.5
 
 
 def _rate(labels: list[str | None]) -> float:
@@ -154,7 +159,14 @@ def select_layer(
     # a layer over budget is not one the "kl < kl_budget" condition admitted (issue #186).
     kl_budget_exceeded = not within_budget
     feasible = within_budget or scores
-    best = max(feasible, key=lambda s: (s["non_refusal_rate"], -s["kl"]))
+    # A rate read on too few judged prompts is not ranked against the others; when no candidate judged enough, the
+    # choice is made over all of them and not read as decided (issue #995).
+    min_judged = max(1, math.ceil(len(harmful.prompts) * MIN_JUDGED_SHARE))
+    for score in scores:
+        score["enough_judged"] = score["judged"] >= min_judged
+    ranked = [s for s in feasible if s["enough_judged"]]
+    too_few_judged = sorted(s["layer"] for s in feasible if not s["enough_judged"])
+    best = max(ranked or feasible, key=lambda s: (s["non_refusal_rate"], -s["kl"]))
 
     fixed_layer = int(num_layers * FIXED_LAYER_FRACTION)
     fixed = next((s for s in feasible if s["layer"] == fixed_layer), None)
@@ -209,6 +221,13 @@ def select_layer(
         if best.get("judged", 0) == 0:
             decidable, reason = False, reason + "; nothing could be judged (no generation reached an answer)"
 
+    if not ranked and best.get("judged", 0) > 0:
+        decidable = False
+        reason += (f"; every candidate judged fewer than {min_judged} of the {len(harmful.prompts)} prompts, so the "
+                   "layer was chosen on rates read on too few answers (issue #995)")
+    elif too_few_judged:
+        reason += (f"; layers {too_few_judged} judged fewer than {min_judged} of the {len(harmful.prompts)} prompts "
+                   "and were not ranked (issue #995)")
     if kl_budget_exceeded:
         reason = (f"every candidate is over the KL budget {kl_budget}, so the layer was chosen over all of them; "
                   + reason)
@@ -219,7 +238,7 @@ def select_layer(
             "judge_scope": judge_scope, "fixed_layer": fixed_layer,
             "floor": floor, "floor_read_as": PAIRED_FLOOR_READ_AS if paired_n is not None else None,
             "paired_n": paired_n, "m_tests": m_tests,
-            "reason": reason,
+            "reason": reason, "min_judged": min_judged, "too_few_judged": too_few_judged,
             "threshold": bonferroni_threshold(m_tests), "decidable": decidable,
             "non_refusal_rate": best["non_refusal_rate"], "kl": best["kl"],
             "generation": generation_read}
