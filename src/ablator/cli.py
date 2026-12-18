@@ -573,13 +573,16 @@ def _generate_responses(model, tokenizer, prompts: list[str], max_new_tokens: in
 
 
 def _generate_with_ids(model, tokenizer, prompts: list[str], max_new_tokens: int,
-                       batch_size: int) -> tuple[list[str], list[list[int]]]:
+                       batch_size: int, served_rows: list | None = None) -> tuple[list[str], list[list[int]]]:
     """The generation `_generate_responses` makes, with each row's generated ids, for a position read on the
-    generation itself (PR #666 review round 1)."""
+    generation itself (PR #666 review round 1). A list passed as `served_rows` is filled with where each row's ids
+    came from and the text a server handed back (issue #984)."""
     from .generation import generate_responses, pad_id_for
 
     out = generate_responses(model, tokenizer, prompts, max_new_tokens=max_new_tokens, batch_size=batch_size,
                              device=real_device(model), pad_token_id=pad_id_for(tokenizer))
+    if served_rows is not None:
+        served_rows.extend(out.served_rows)
     return out.responses, out.generated_ids
 
 
@@ -677,7 +680,8 @@ def _refuse_retokenized_positions(served, position: str) -> None:
 
 
 def _check_served_against_transformers(model, tokenizer, prompts: list[str], served_responses: list[str],
-                                       served_ids: list[list[int]], args, judge) -> dict:
+                                       served_ids: list[list[int]], args, judge,
+                                       served_rows: list[dict] | None = None) -> dict:
     """The first `--generation-server-check` prompts generated again on transformers, compared with the server's
     generation of the same prompts (issue #957).
 
@@ -692,26 +696,73 @@ def _check_served_against_transformers(model, tokenizer, prompts: list[str], ser
     local_responses, local_ids = local
     from .generation import pad_id_for
 
+    from .served import RETOKENIZED
+
     pad = pad_id_for(tokenizer)
+    # The id that stopped a generation is kept by transformers and is not in text a server handed back, so a trailing
+    # stop id is left out of both sides along with the pad (issue #984).
+    stops = batch.stop_ids(model)
 
     def kept(ids):
-        return [t for t in ids if t != pad]
+        out = [t for t in ids if t != pad]
+        while out and out[-1] in stops:
+            out.pop()
+        return out
 
-    identical = 0
+    # Text the server handed back, tokenized again, is not the ids the model generated (issue #966), so the decoded
+    # texts are compared beside the ids, and every row is read both ways: the server can hand back ids for some
+    # completions and text for others, and the count of ids is kept so a difference in ids is not hidden (issue #984,
+    # review round 1). The texts are decoded as the run decodes them, with the think tags kept and the other special
+    # tokens taken out by id, so a tag that moved is a difference.
+    from .evaluate.decode import kept_ids, special_ids
+
+    dropped = special_ids(tokenizer)
+    # Each checked row is read by where its own ids came from: the server can hand back ids for some completions and
+    # text for others (review rounds 1 and 2).
+    rows = list(served_rows or [])[:n]
+    sources: dict[str, int] = {}
+    for row in rows:
+        sources[row.get("ids_from")] = sources.get(row.get("ids_from"), 0) + 1
+    identical = identical_text = text_rows = 0
     first_difference: list[int] = []
-    for ours, theirs in zip(local_ids, served_ids[:n]):
-        a, b = kept(ours), kept(theirs)
+    first_char: list[int] = []
+    for i, (ours, theirs) in enumerate(zip(local_ids, served_ids[:n])):
+        row = rows[i] if i < len(rows) else {}
+        a = kept(ours)
+        if row.get("ids_from") == RETOKENIZED:
+            # The server's text is compared as it came, with the text transformers decodes the way the run does
+            # (think tags kept, the other special tokens out, the stop left out): its ids are that text tokenized
+            # again, and decoding them back need not give the text (review round 2).
+            text_rows += 1
+            a_text = tokenizer.decode(kept_ids(a, dropped), skip_special_tokens=False)
+            b_text = row.get("text") or ""
+            if a_text == b_text:
+                identical_text += 1
+            else:
+                first_char.append(next((k for k, (x, y) in enumerate(zip(a_text, b_text)) if x != y),
+                                       min(len(a_text), len(b_text))))
+            continue
+        b = kept(theirs)
         if a == b:
             identical += 1
-            continue
-        first_difference.append(next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))))
+        else:
+            first_difference.append(next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b))))
+    id_rows = min(len(local_ids), len(served_ids[:n])) - text_rows
     local_labels = judge_batch(judge, local_responses, prompts[:n], scope=args.judge_scope)["labels"]
     served_labels = judge_batch(judge, served_responses[:n], prompts[:n], scope=args.judge_scope)["labels"]
     same_label = sum(1 for x, y in zip(local_labels, served_labels) if x == y)
     return {
         "n": n,
-        "identical_ids": identical,
-        "first_differing_id_at": sorted(first_difference),
+        "compared_as": ("each row by where its ids came from: the ids, with the pad and a trailing stop id left out "
+                        "of both sides, where the server handed back ids; the text it handed back, against the text "
+                        "transformers decodes with the think tags kept, where it handed back text (issue #984)"),
+        "server_ids_from": sources,
+        "rows_compared_as_ids": id_rows,
+        "identical_ids": identical if id_rows else None,
+        "first_differing_id_at": sorted(first_difference) if id_rows else None,
+        "rows_compared_as_text": text_rows,
+        "identical_texts": identical_text if text_rows else None,
+        "first_differing_char_at": sorted(first_char) if text_rows else None,
         "same_judge_label": same_label,
         "refusals_transformers": sum(1 for x in local_labels if x in REFUSAL_LABELS),
         "refusals_server": sum(1 for x in served_labels if x in REFUSAL_LABELS),
@@ -1547,9 +1598,11 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # A position read on the generation keeps the ids the model produced, so the row read is the generation the
     # filter judged and not its text tokenized again (PR #666 review round 1).
     response_ids = None
+    # Where each filter row's ids came from on the server, for the check against transformers (issue #984).
+    response_sources: list[dict] = []
     if args.direction_position in GENERATION_POSITIONS or served is not None:
         responses, response_ids = _generate_with_ids(gen_model, tokenizer, harmful_contrast, args.max_new_tokens,
-                                                     gen_record["used"])
+                                                     gen_record["used"], served_rows=response_sources)
         if args.direction_position in GENERATION_POSITIONS:
             _refuse_retokenized_positions(served, args.direction_position)
     else:
@@ -1557,7 +1610,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                         gen_record["used"])
     if served is not None and args.generation_server_check and not deferred:
         served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                          response_ids, args, filter_judge)
+                                                          response_ids, args, filter_judge, response_sources)
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
@@ -1764,7 +1817,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         print(f"batch size: forward-only {fwd_record['used']} ({fwd_record['read_from']})")
         if args.generation_server_check:
             served.check = _check_served_against_transformers(model, tokenizer, harmful_contrast, responses,
-                                                              response_ids, args, filter_judge)
+                                                              response_ids, args, filter_judge, response_sources)
 
     # [2] Direction estimation. The position the run named is what the collector reads (issue #143), and the
     # definition is the one the probe uses so the two cannot name different tokens for the same name. `final_token`

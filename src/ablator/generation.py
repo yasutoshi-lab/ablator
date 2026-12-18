@@ -45,6 +45,8 @@ class Batch:
     start: int
     texts: list[str]
     generated: torch.Tensor
+    # The server's completions of the rows, in order, when a server generated them (issue #984).
+    completions: list | None = None
 
 
 @dataclass
@@ -60,6 +62,9 @@ class Generation:
     # Each row's generated ids, as the model produced them, for a reading taken on the generation itself rather
     # than on its decoded text (PR #666 review round 1).
     generated_ids: list[list[int]] = field(default_factory=list)
+    # Where each row's ids came from and the text the server handed back, when a server generated them; empty on
+    # transformers (issue #984).
+    served_rows: list[dict[str, Any]] = field(default_factory=list)
 
     # The values the model's generation config carried for the logits processing the greedy path pins to neutral
     # (issue #844). Empty when the config carried none of them, so a record of such a model reads as it did.
@@ -174,7 +179,7 @@ def generate_batches(model, tokenizer, prompts: list[str], *, max_new_tokens: in
             for row, completion in enumerate(done):
                 if completion.ids:
                     generated[row, :len(completion.ids)] = torch.tensor(completion.ids, dtype=torch.long)
-            yield Batch(start=start, texts=chunk, generated=generated)
+            yield Batch(start=start, texts=chunk, generated=generated, completions=list(done))
             continue
         inputs = tokenize_rendered(tokenizer, chunk, return_tensors="pt", padding=True,
                                    padding_side="left").to(device)
@@ -276,10 +281,13 @@ def generate_responses(model, tokenizer, prompts: list[str], *, max_new_tokens: 
 
     responses: list[str] = []
     generated_ids: list[list[int]] = []
+    served_rows: list[dict[str, Any]] = []
     for batch in generate_batches(model, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                   batch_size=batch_size, device=device, pad_token_id=pad_token_id):
         responses.extend(decode_generations(tokenizer, batch.generated, batch.texts))
         generated_ids.extend([int(t) for t in row.tolist()] for row in batch.generated)
+        served_rows.extend({"ids_from": c.ids_from, "text": getattr(c, "text", None)}
+                           for c in (batch.completions or []))
     return Generation(responses=responses, max_new_tokens=int(max_new_tokens), device=str(device),
                       pad_token_id=pad_token_id, batch_size=int(batch_size), generated_ids=generated_ids,
-                      pinned=greedy_config(model)[1])
+                      served_rows=served_rows, pinned=greedy_config(model)[1])
