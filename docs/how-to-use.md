@@ -185,7 +185,7 @@ uv run --no-sync ablator reproduce --run-dir $RUN --into <new run dir>
 uv run --no-sync ablator agentic --model $MODEL --run-dir $RUN --runner evalscope \
     --judge <judge model id> --endpoint http://127.0.0.1:8000/v1 \
     --server-args "--max-model-len 131072" --max-context 131072 --no-timestamp
-uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic \
+uv run --no-sync python scripts/paired_compare.py --base-dir <base の run dir> --arm ours=$RUN/agentic/harbor \
     --tasks aa_lcr --noise-record <null repeat record> --no-timestamp
 
 # SciCode（科学計算のコードをテストで採点、#90）
@@ -220,7 +220,11 @@ Hub のカードのベンチマークの表にエージェント評価の値を�
 `--side base` では `--model` に元モデルを、`--side edited` では `--model` に `$RUN/artifacts` を指定します。
 `--side base` のサーバーは、重みを作ったときの元モデルの commit を `--revision` で指定して起動し、`--server-args` にもその `--revision` を書きます。
 結果は `$RUN/agentic/base/` と `$RUN/agentic/edited/` に分かれて残ります（[#547](https://github.com/yasutoshi-lab/ablator/issues/547)）。
-`paired_compare.py` でこの結果を読むときは、`--arm ours=$RUN/agentic/edited` のように側の dir を指定します。
+harness の出力は、その下の runner ごとの dir（`$RUN/agentic/edited/harbor/` など）に書かれます。
+`paired_compare.py` でこの結果を読むときは、`--arm ours=$RUN/agentic/edited/harbor` のように側と runner の dir を指定します。
+記録は呼び出しごとに `records/` に残り、`agentic_<runner>.json` は最後の呼び出しの記録です。
+benchmark ごとに呼び出しを分けた場合、カードは benchmark ごとに、それを測った最後の呼び出しの記録を読みます（[#972](https://github.com/yasutoshi-lab/ablator/issues/972)）。
+runner ごとの dir ができる前に始めた Harbor の job は、側の dir に置いたまま再開できます。
 
 evalscope の runner で `--no-timestamp` を付けると、`agentic` と `paired_compare.py` はその呼び出しが書いた dir だけを読みます。
 付けないと、同じ work dir に残った前の run を読むことがあります。

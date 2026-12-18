@@ -154,7 +154,7 @@ def test_the_command_names_the_dataset_the_agent_the_environment_and_the_trials_
                  "--config-root", str(root), "--agent", AGENT, "--environment", "docker",
                  "--trials-per-task", "5", "--n-concurrent", "8", "--agent-kwarg", "reasoning_effort=high"])
     assert code == 0
-    assert calls[0] == ["harbor", "run", "-d", DATASET, "--jobs-dir", str(run_dir / "agentic"),
+    assert calls[0] == ["harbor", "run", "-d", DATASET, "--jobs-dir", str(run_dir / "agentic" / "harbor"),
                         "--agent", AGENT, "--env", "docker", "--base-url", "http://127.0.0.1:8000/v1",
                         "--model", "edited", "--skip-model-parsing-and-provider-mapping",
                         "--api-format", "openai_chat_completions",

@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -638,15 +639,17 @@ def harbor_task_name(task_toml: Path) -> str:
 def harbor_task_names(dataset: str, workdir: Path, run: Callable = subprocess.run) -> list[str]:
     """The task names a Harbor dataset holds, read by downloading it the way `harbor run -d` resolves it (issue #831).
 
-    The download goes to a dir of its own under ``workdir`` and is removed once listed.
+    The download goes to a dir of its own under ``workdir``, made for this call so a call running beside it does
+    not remove the listing it is reading (issue #972), and is removed once listed.
     """
-    target = Path(workdir) / ".harbor-task-listing"
-    shutil.rmtree(target, ignore_errors=True)
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+    target = Path(tempfile.mkdtemp(prefix=".harbor-task-listing-", dir=workdir))
     try:
-        proc = run(["harbor", "download", dataset, "-o", str(target)], capture_output=True, text=True, check=False)
-    except FileNotFoundError:
-        raise RuntimeError("Runner 'harbor' is not installed, so the tasks to draw from cannot be listed") from None
-    try:
+        try:
+            proc = run(["harbor", "download", dataset, "-o", str(target)], capture_output=True, text=True,
+                       check=False)
+        except FileNotFoundError:
+            raise RuntimeError("Runner 'harbor' is not installed, so the tasks to draw from cannot be listed") from None
         if proc.returncode != 0:
             raise RuntimeError(f"harbor download {dataset} failed (exit {proc.returncode}), so the tasks to draw "
                                f"from cannot be listed:\n{(proc.stderr or '')[-2000:]}")
@@ -2165,10 +2168,19 @@ def harbor_job_dir(arm_dir: Path) -> Path:
     root = Path(arm_dir)
     if not root.is_dir():
         return root
-    jobs = [p for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name)]
+    jobs = harbor_jobs(root) or [p for p in root.iterdir() if p.is_dir() and STAMP_RE.match(p.name)]
     if jobs:
         return max(jobs, key=lambda p: (stamp_order(p.name), str(p)))
     return root
+
+
+def harbor_jobs(root: Path) -> list[Path]:
+    """The timestamped dirs under ``root`` that hold a Harbor job config: another harness's timestamped dir beside
+    them is not one of its jobs (issue #972)."""
+    if not Path(root).is_dir():
+        return []
+    return [p for p in Path(root).iterdir()
+            if p.is_dir() and STAMP_RE.match(p.name) and (p / "config.json").is_file()]
 
 
 def _read_json(path: Path) -> dict:

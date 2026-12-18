@@ -185,7 +185,7 @@ def test_a_resumed_job_with_scaled_limits_and_no_reason_is_refused_before_it_run
     from tests.test_harbor_resume import _call as resume_call
 
     resume_call(tmp_path, monkeypatch, Harbor(stop=True))
-    config = next((tmp_path / "run" / "agentic").glob(f"{STAMP}/config.json"))
+    config = next((tmp_path / "run" / "agentic" / "harbor").glob(f"{STAMP}/config.json"))
     config.write_text(json.dumps({**json.loads(config.read_text()), "agent_timeout_multiplier": 3.0}),
                       encoding="utf-8")
     harbor = Harbor()

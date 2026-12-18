@@ -993,3 +993,40 @@ def test_a_score_read_on_the_saved_weights_names_no_engine(tmp_path):
     """Issue #846: a server with no launcher's record read the weights as saved, so nothing is noted."""
     _, _, ja = run_agentic(tmp_path)
     assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in ja and "変換したファイル" not in ja
+
+
+def test_benchmarks_a_side_scored_in_calls_of_their_own_are_all_read(tmp_path):
+    """Issue #972: a second call on the side keeps its own record, and the card reads each benchmark from the last
+    call on each side that scored it."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability")
+    for side, model, scores in (("base", "test/fixture-base", (0.40, 0.70)),
+                                ("edited", str(tmp_path / "artifacts"), (0.35, 0.60))):
+        for call, (task, score) in enumerate((("terminal_bench", scores[0]), ("other_bench", scores[1]))):
+            event = agentic_side(tmp_path, side, model, score, record_id=f"{side}-{call}")
+            record = json.loads((tmp_path / "agentic" / side / "agentic_harbor.json").read_text(encoding="utf-8"))
+            report = record["scores"].pop("terminal_bench")
+            record["scores"][task] = {**report, "name": task}
+            folder = tmp_path / "agentic" / side / "records"
+            folder.mkdir(exist_ok=True)
+            (folder / f"agentic_harbor.{side}-{call}.json").write_text(json.dumps(record), encoding="utf-8")
+            event["details"].update(tasks=[task], record_file=f"agentic/{side}/records/agentic_harbor.{side}-{call}.json")
+            events.append(event)
+    # the side's own file holds the last call's record, which names the other benchmark only
+    result, api, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"] == {"harbor": "terminal_bench: shown; other_bench: shown"}
+    card = (tmp_path / publish.CARD_NAME).read_text(encoding="utf-8")
+    assert "| Terminal-Bench 2.1 | 40.0% | 35.0% | -5.0 |" in card
+    assert "records/agentic/edited/records/agentic_harbor.edited-0.json" in api.took
+
+
+def test_a_record_file_outside_the_run_is_not_read(tmp_path):
+    """Issue #972: the record an event names is read only inside the run dir."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    events = recorded("edit", "save", "eval", "capability") + [
+        agentic_side(tmp_path, "base", "test/fixture-base", 0.40),
+        agentic_side(tmp_path, "edited", str(tmp_path / "artifacts"), 0.35)]
+    events[-1]["details"]["record_file"] = "../elsewhere.json"
+    result, _, _ = run(tmp_path, events=events)
+    assert result["base_card"]["evidence"]["agentic"]["read_as"]["harbor"] == \
+        "a record is not the one its last event wrote"

@@ -116,7 +116,7 @@ def test_a_resumed_job_reads_as_one_call_through(tmp_path, monkeypatch):
     code, event, run_dir = _call(tmp_path, monkeypatch, harbor, extra=["--resume"])
     assert code == 0 and event["status"] == "ok"
     # the job already there is continued, the cut-short trials run again, and nothing is started anew
-    job = run_dir / "agentic" / STAMP
+    job = run_dir / "agentic" / "harbor" / STAMP
     assert harbor.calls == [["harbor", "jobs", "resume", "-p", str(job), "-f", "CancelledError"]]
 
     one, resumed = _record(straight), _record(run_dir)
@@ -240,7 +240,7 @@ def test_a_call_killed_before_it_wrote_its_end_is_named(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         _call(tmp_path, monkeypatch, Harbor(killed=True))
     # the end was written on the way out; take it back to read as a call that could not write it
-    agentic = tmp_path / "run" / "agentic"
+    agentic = tmp_path / "run" / "agentic" / "harbor"
     sessions = capability._read_sessions(agentic)
     assert sessions[0]["exit"] == "interrupted" and sessions[0]["job_name"] == STAMP
     sessions[0].update(finished_at=None, elapsed_seconds=None, exit=None, job_name=None)
@@ -343,7 +343,7 @@ def test_a_harbor_run_to_its_end_returns_its_output(tmp_path):
 
 def test_a_trial_left_with_no_result_is_named_as_unfinished(tmp_path, monkeypatch):
     _call(tmp_path, monkeypatch, Harbor(stop=True))
-    job = tmp_path / "run" / "agentic" / STAMP
+    job = tmp_path / "run" / "agentic" / "harbor" / STAMP
     (job / "task-c__0").mkdir()
     (job / "task-c__0" / "config.json").write_text("{}", encoding="utf-8")
 
@@ -398,7 +398,7 @@ def test_a_call_stopped_by_a_signal_hands_harbor_the_same_stop(tmp_path, signame
 def test_a_job_whose_earlier_server_is_not_known_is_not_resumed(tmp_path, monkeypatch):
     """Review round 2: a call that recorded no server cannot be shown to have used this one."""
     _call(tmp_path, monkeypatch, Harbor(stop=True))
-    agentic = tmp_path / "run" / "agentic"
+    agentic = tmp_path / "run" / "agentic" / "harbor"
     sessions = capability._read_sessions(agentic)
     for entry in sessions:
         entry.pop("server", None)
@@ -411,7 +411,7 @@ def test_a_job_whose_earlier_server_is_not_known_is_not_resumed(tmp_path, monkey
 
 def test_a_job_with_no_recorded_call_is_not_resumed(tmp_path, monkeypatch):
     _call(tmp_path, monkeypatch, Harbor(stop=True))
-    (tmp_path / "run" / "agentic" / capability.HARBOR_SESSIONS).unlink()
+    (tmp_path / "run" / "agentic" / "harbor" / capability.HARBOR_SESSIONS).unlink()
     code, event, _ = _call(tmp_path, monkeypatch, Harbor(), extra=["--resume"])
     assert code == 1 and "no call of this job was recorded" in event["details"]["error"]
 
@@ -523,7 +523,7 @@ def test_a_job_started_with_harness_args_resumes_on_the_same_call(tmp_path, monk
     call's own flags do not name, so the same call is held to the first call's conditions and flags instead."""
     extra = ["--harness-args=--n-concurrent 8 --agent-kwarg temperature=0.2 -i task-a"]
     _call(tmp_path, monkeypatch, Harbor(stop=True), extra=extra)
-    config = json.loads((tmp_path / "run" / "agentic" / STAMP / "config.json").read_text(encoding="utf-8"))
+    config = json.loads((tmp_path / "run" / "agentic" / "harbor" / STAMP / "config.json").read_text(encoding="utf-8"))
     assert config["n_concurrent_trials"] == 8
     harbor = Harbor()
     code, event, _ = _call(tmp_path, monkeypatch, harbor, extra=["--resume", *extra])
@@ -558,3 +558,29 @@ def test_with_harness_args_a_share_still_reads_the_tasks_the_job_holds(tmp_path,
     code, event, _ = _call(tmp_path, monkeypatch, with_listing(harbor), extra=["--resume", *extra])
     assert code == 1 and "tasks drawn:" in event["details"]["error"]
     assert not any(cmd[:3] == ["harbor", "jobs", "resume"] for cmd in harbor.calls)
+
+
+def test_harbor_reads_its_own_job_beside_another_harness_dir(tmp_path):
+    """Issue #972: a timestamped dir another harness wrote is not read as the Harbor job."""
+    (tmp_path / "2026-12-15__09-00-00").mkdir()
+    (tmp_path / "2026-12-15__09-00-00" / "config.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "20261215_101500" / "configs").mkdir(parents=True)
+    assert capability.harbor_job_dir(tmp_path).name == "2026-12-15__09-00-00"
+    assert capability.harbor_jobs(tmp_path) == [tmp_path / "2026-12-15__09-00-00"]
+
+
+def test_a_job_started_in_the_side_dir_is_still_resumed_there(tmp_path, monkeypatch):
+    """Issue #972: a job written before each runner had a dir of its own is resumed where it is."""
+    init_manifest(tmp_path / "run", model="fixture", config="agentic")
+    legacy = tmp_path / "run" / "agentic" / STAMP
+    legacy.mkdir(parents=True)
+    (legacy / "config.json").write_text("{}", encoding="utf-8")
+    seen = {}
+
+    def fake(runner, endpoint, out_dir, **kwargs):
+        seen["out"] = Path(out_dir)
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(capability, "run_agentic", fake)
+    _call(tmp_path, monkeypatch, lambda *a, **k: None)
+    assert seen["out"] == tmp_path / "run" / "agentic"
