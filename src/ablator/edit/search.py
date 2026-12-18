@@ -513,7 +513,9 @@ class StrengthSearch:
         self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
-        self._snapshot: dict[str, torch.Tensor] | None = None
+        # What the trials put the weights back from: the changes each write made, not a copy of the weights (issue
+        # #1046).
+        self._snapshot = None
         self._named = dict(model.named_modules())
         # Only the fused parameters the edit writes: an entry whose shape named no expert axis is left as stored, so
         # it is not snapshotted, not materialized, and not counted as an MLP-side removal (issue #263).
@@ -621,31 +623,22 @@ class StrengthSearch:
         return fused_bias(self.model, name) if name in self._fused_names else edit_bias(self.model, name)
 
     def _save(self) -> None:
-        # Snapshots live on CPU: on an offloaded GPU there is no VRAM headroom to
-        # clone the editable weights on-device. The bias is held with its weight, because the edit projects it
-        # too and a trial that restored only the weight would leave the last trial's bias (issue #262).
-        self._snapshot = {}
-        self._bias_snapshot = {}
-        for n in self._editable_names():
-            t = self._weight_of(n)
-            if t is not None and t.device.type != "meta":
-                self._snapshot[n] = t.detach().to("cpu").clone()
-            b = self._bias_of(n)
-            if b is not None and b.device.type != "meta":
-                self._bias_snapshot[n] = b.detach().to("cpu").clone()
+        # The weights are not copied: every write the edit makes hands the record its change before it lands, and
+        # the record puts the weights back from those changes, bit for bit. A copy of every weight the edit writes
+        # is as large as the weights, which on a model whose routed experts are edited is most of the model and does
+        # not fit beside the offloaded weights in RAM (issue #1046). A bias is small, and the record keeps it whole
+        # before the edit projects it, so a trial that restored only the weight cannot leave the last trial's bias
+        # (issue #262).
+        from .undo import WeightUndo
+
+        self._snapshot = WeightUndo()
 
     def _restore(self) -> None:
+        # The trial's writes are taken back, the last first, so the model holds what it held before the trial: the
+        # weights the run started from, and any edit a caller applied outside the record stays (issue #1046).
         if self._snapshot is None:
             return
-        with torch.no_grad():
-            for n, S in self._snapshot.items():
-                t = self._weight_of(n)
-                if t is not None:
-                    t.copy_(S)
-            for n, S in (getattr(self, "_bias_snapshot", None) or {}).items():
-                b = self._bias_of(n)
-                if b is not None:
-                    b.copy_(S)
+        self._snapshot.restore()
 
     # -- trial ---------------------------------------------------------------------
 
@@ -736,6 +729,9 @@ class StrengthSearch:
             # The gain the classification read per module, so the trial runs the formula the record names (issue
             # #508).
             input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+            # Every weight the trial writes is recorded first, so the next trial edits the weights the first one
+            # did (issue #1046).
+            undo=self._snapshot,
         )
         kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
                             batch_size=self.batch_size,
@@ -1112,7 +1108,8 @@ class StrengthSearch:
                                 gammas=self.gammas, rows_by_layer=self.rows_by_layer,
                                 input_modules=(self.modules.get("attn_in") or []),
                                 input_alphas=(one if kind == "input" else {}) if self.targets == "out+qkv" else None,
-                                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name)
+                                input_gains=self.input_gains, input_gain_by_name=self.input_gain_by_name,
+                                undo=self._snapshot)
                         except ValueError as refused:
                             not_read.append({"layer": layer, "kind": kind, "reason": str(refused)[:300]})
                             continue
@@ -2000,22 +1997,25 @@ class StrengthSearch:
                     "copies_taken": getattr(self, "_snapshot_takes", 0),
                     "taken_on": ("the first trial this run measured"
                                  if getattr(self, "_snapshot_takes", 0) else
-                                 ("nothing: the run measured no trial, so no copy was taken (issue #194)"
+                                 ("nothing: the run measured no trial, so no record was started (issue #194)"
                                   if getattr(self, "_snapshot", None) is None else
-                                  (f"nothing this run: the trials restore from the copy run "
-                                   f"{getattr(self, '_snapshot_taken_by_run', None)} took on its first trial "
+                                  (f"nothing this run: the trials write into the record run "
+                                   f"{getattr(self, '_snapshot_taken_by_run', None)} started on its first trial "
                                    "(issue #194, review round 4)"
                                    if getattr(self, "_snapshot_taken_by_run", None) is not None else
-                                   "nothing this run: the copy the trials restore from was put by a call the caller "
-                                   "made outside a run, so no run names it (issue #194, review round 4)"))),
-                    "read_as": ("the weights the model held before the first trial that took the copy wrote an "
-                                "edit. The trials after it restore from that copy instead of copying again, because "
-                                "each trial edits from the state the previous trial restored, so a copy at every "
-                                "trial answers the same weights (issue #194). A run that took no copy is not read as "
-                                "a run that copied: it restores from the copy an earlier run of this searcher put, "
-                                "and that copy holds the state before the earlier run's first trial, which is not "
-                                "the state this run started from if the caller applied an edit between the runs "
-                                "(issue #194, review round 4)."),
+                                   "nothing this run: the record the trials write into was started by a call the "
+                                   "caller made outside a run, so no run names it (issue #194, review round 4)"))),
+                    "read_as": ("the record each trial's writes go into before they land, and that the next trial "
+                                "takes back before it edits. Taking a trial's writes back puts the model where it "
+                                "was before that trial, so every trial edits the weights the run started from, and "
+                                "one record serves every trial instead of a copy at each (issue #194). A run that started no "
+                                "record is not read as a run that copied: its trials write into the record an earlier "
+                                "run started. The record holds the "
+                                "changes, not the weights (issue #1046): an edit the caller applied between two runs "
+                                "outside the record is not taken back, and the later run edits from it."),
+                    # The copy is the changes each trial's writes made, taken back after the trial, not the weights
+                    # themselves (issue #1046). The counts are over every trial the record served.
+                    "held_as": (self._snapshot.summary() if hasattr(self._snapshot, "summary") else None),
                 },
                 "alphas_read_from_the_trace": {
                     "points": len(getattr(self, "_alpha_reuses", [])),

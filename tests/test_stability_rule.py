@@ -270,10 +270,16 @@ def test_the_trial_record_splits_the_removal_per_component(tiny_model_and_tokeni
 
     # Reading the same weights directly gives the same per-row energy, on the row basis the edit uses.
     layers = model.config.num_hidden_layers
+    # The reading writes the weights, so it is taken back before the next run: the search takes back only its own
+    # trials' writes, and a run after an edit left on the model edits from it (issue #1046).
+    from ablator.edit.undo import WeightUndo
+
+    reading = WeightUndo()
     stats = apply_edit(model, basis, attn_alphas={i: 1.0 for i in range(layers)},
                        mlp_alphas={i: 0.5 for i in range(layers)},
                        attn_modules=modules["attn"], mlp_modules=modules["mlp"],
-                       gammas=resolve_gammas(model, modules))
+                       gammas=resolve_gammas(model, modules), undo=reading)
+    reading.restore()
     # The rows are measured in one batched product, so the accumulation order differs from the row-by-row
     # reading; the values agree to the relative precision of the measurement.
     assert all(abs(a - b) < 1e-5 * max(1.0, abs(b)) for a, b in zip(stats["by_row"]["attn"], weight_energy("attn", 1.0)))
