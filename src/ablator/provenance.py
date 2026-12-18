@@ -581,8 +581,44 @@ def pinned_rounding_settings(environ) -> dict[str, str]:
     return named
 
 
+def _cgroup_mounts(mountinfo: Path) -> dict[str, tuple[str, Path]]:
+    """Where each cgroup hierarchy is mounted, as `/proc/self/mountinfo` names it: `v2`, or `memory` for the v1
+    memory controller, to the mount's root inside the hierarchy and its mount point (review round 2)."""
+    mounts: dict[str, tuple[str, Path]] = {}
+    try:
+        lines = mountinfo.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return mounts
+    for line in lines:
+        head, sep, tail = line.partition(" - ")
+        fields, after = head.split(), tail.split()
+        if not sep or len(fields) < 5 or len(after) < 3:
+            continue
+        root, point = fields[3], Path(fields[4].replace("\\040", " "))
+        if after[0] == "cgroup2":
+            mounts.setdefault("v2", (root, point))
+        elif after[0] == "cgroup" and "memory" in after[2].split(","):
+            mounts.setdefault("memory", (root, point))
+    return mounts
+
+
+def _cgroup_dir(path: str, mount: tuple[str, Path] | None, fallback: Path) -> tuple[Path, Path]:
+    """The directory a `/proc/self/cgroup` path names, and the directory the walk up stops at: read against the
+    mount's root when the mount is known, so a hierarchy mounted from below its root is read where it is mounted
+    (review round 2)."""
+    if mount is None:
+        return fallback / path.strip().lstrip("/"), fallback
+    root, point = mount
+    rel = path.strip()
+    root = root.rstrip("/")
+    if root and (rel == root or rel.startswith(root + "/")):
+        rel = rel[len(root):]
+    return point / rel.lstrip("/"), point
+
+
 def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: Path = Path("/sys/fs/cgroup"),
-                         self_cgroup: Path = Path("/proc/self/cgroup")) -> dict[str, Any]:
+                         self_cgroup: Path = Path("/proc/self/cgroup"),
+                         mountinfo: Path = Path("/proc/self/mountinfo")) -> dict[str, Any]:
     """The host memory a pin may still take: the kernel's MemAvailable, and under a cgroup v2 limit the least room
     any limit on the way up leaves (`memory.max` less `memory.current`) (issue #980). A value that cannot be read is
     None, and the smaller of the two that were read is the headroom."""
@@ -602,18 +638,20 @@ def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: 
         lines = []
     # cgroup v2 names one unified path (`0::/path`), cgroup v1 a path per controller (`N:memory:/path`) (review
     # round 1); each limit on the way up is read, and the tightest is the room.
+    mounts = _cgroup_mounts(mountinfo)
     places = []
     for line in lines:
         parts = line.split(":", 2)
         if len(parts) != 3:
             continue
         if parts[0] == "0" and parts[1] == "":
-            places.append((cgroup_root, parts[2], "memory.max", "memory.current"))
+            places.append((*_cgroup_dir(parts[2], mounts.get("v2"), cgroup_root), "memory.max", "memory.current"))
         elif "memory" in parts[1].split(","):
-            places.append((cgroup_root / "memory", parts[2], "memory.limit_in_bytes", "memory.usage_in_bytes"))
-    for base, path, limit_file, usage_file in places:
+            places.append((*_cgroup_dir(parts[2], mounts.get("memory"), cgroup_root / "memory"),
+                           "memory.limit_in_bytes", "memory.usage_in_bytes"))
+    for here, base, limit_file, usage_file in places:
         root = base.resolve()
-        here = (base / path.strip().lstrip("/")).resolve()
+        here = here.resolve()
         while True:
             try:
                 limit = (here / limit_file).read_text(encoding="utf-8").strip()
@@ -631,6 +669,33 @@ def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: 
     read = [v for v in (available, cgroup_room) if v is not None]
     return {"mem_available_bytes": available, "cgroup_room_bytes": cgroup_room, "cgroup_limited_by": limited_by,
             "headroom_bytes": min(read) if read else None}
+
+
+def _file_mapped_ranges(maps: Path = Path("/proc/self/maps")) -> list[tuple[int, int]]:
+    """The address ranges this process maps from a file (an inode, a path that is not `[heap]` or the like), sorted
+    (issue #980, review round 2). Empty where the maps cannot be read."""
+    ranges = []
+    try:
+        lines = maps.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ranges
+    for line in lines:
+        fields = line.split(maxsplit=5)
+        if len(fields) < 6 or fields[4] == "0" or fields[5].startswith("["):
+            continue
+        start, _, end = fields[0].partition("-")
+        try:
+            ranges.append((int(start, 16), int(end, 16)))
+        except ValueError:
+            continue
+    return sorted(ranges)
+
+
+def _in_ranges(address: int, ranges: list[tuple[int, int]]) -> bool:
+    import bisect
+
+    at = bisect.bisect_right(ranges, (address, float("inf"))) - 1
+    return at >= 0 and ranges[at][0] <= address < ranges[at][1]
 
 
 def _held_only_by(entries: list[tuple[dict, Any]]) -> bool:
@@ -735,7 +800,12 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     rounding = pinned_rounding_settings(environ)
     # A pageable storage the maps alone hold is freed once its entries read the pinned copy, so it adds only its
     # rounding; one something else still holds stays, and its whole allocation is added (review round 1).
-    freed = [_held_only_by(entries) for entries in groups.values()]
+    # A storage mapped from a file is page cache the host already reads as available, so dropping it frees no room
+    # the pin can use: it counts as held (review round 2).
+    mapped = _file_mapped_ranges()
+    freed = [_held_only_by(entries)
+             and not _in_ranges(dict.__getitem__(*entries[0]).untyped_storage().data_ptr(), mapped)
+             for entries in groups.values()]
     growth = (sum((a - n) if f else a for a, n, f in zip(allocated, sizes, freed))
               + max((a for a, f in zip(allocated, freed) if f), default=0))
     room = (headroom or host_memory_headroom)()
@@ -752,6 +822,8 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                            "something else still holds, and the largest allocation once while its pageable copy is "
                            "still held"),
         "storages_held_elsewhere": sum(1 for f in freed if not f),
+        "held_read_as": ("held by something besides the offload maps, or mapped from a file, whose pages the host "
+                         "already counts as available"),
         "host_headroom": room,
     }
     if groups and room.get("headroom_bytes") is not None and growth > int(room["headroom_bytes"]):

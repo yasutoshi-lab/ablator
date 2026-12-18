@@ -284,10 +284,12 @@ def test_the_headroom_reads_the_tightest_cgroup_limit(tmp_path):
     (leaf / "memory.max").write_text("max\n", encoding="utf-8")
     (leaf / "memory.current").write_text("900\n", encoding="utf-8")
     (tmp_path / "self").write_text("0::/user.slice/run.scope\n", encoding="utf-8")
-    room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=root, self_cgroup=tmp_path / "self")
+    room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=root, self_cgroup=tmp_path / "self",
+                                mountinfo=tmp_path / "missing")
     assert room["mem_available_bytes"] == 1_024_000_000 and room["cgroup_room_bytes"] == 4000
     assert room["headroom_bytes"] == 4000 and room["cgroup_limited_by"].endswith("user.slice")
-    none = host_memory_headroom(meminfo=tmp_path / "missing", cgroup_root=root, self_cgroup=tmp_path / "missing")
+    none = host_memory_headroom(meminfo=tmp_path / "missing", cgroup_root=root, self_cgroup=tmp_path / "missing",
+                                mountinfo=tmp_path / "missing")
     assert none["headroom_bytes"] is None
 
 
@@ -320,5 +322,38 @@ def test_the_headroom_reads_a_cgroup_v1_memory_limit(tmp_path):
     (root / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n", encoding="utf-8")
     (root / "memory" / "memory.usage_in_bytes").write_text("1\n", encoding="utf-8")
     (tmp_path / "self").write_text("12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n", encoding="utf-8")
-    room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=root, self_cgroup=tmp_path / "self")
+    room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=root, self_cgroup=tmp_path / "self",
+                                mountinfo=tmp_path / "missing")
     assert room["cgroup_room_bytes"] == 5000 and room["headroom_bytes"] == 5000
+
+
+def test_the_headroom_reads_a_hierarchy_mounted_from_below_its_root(tmp_path):
+    """Issue #980 (review round 2): the cgroup path is read against the mount's root and point mountinfo names."""
+    (tmp_path / "meminfo").write_text("MemAvailable: 1000000 kB\n", encoding="utf-8")
+    point = tmp_path / "mnt" / "cg"
+    leaf = point / "job"
+    leaf.mkdir(parents=True)
+    (leaf / "memory.max").write_text("7000\n", encoding="utf-8")
+    (leaf / "memory.current").write_text("2000\n", encoding="utf-8")
+    (tmp_path / "self").write_text("0::/kubepods/pod1/job\n", encoding="utf-8")
+    (tmp_path / "mountinfo").write_text(
+        f"30 25 0:26 /kubepods/pod1 {point} rw,nosuid - cgroup2 cgroup2 rw\n", encoding="utf-8")
+    room = host_memory_headroom(meminfo=tmp_path / "meminfo", cgroup_root=tmp_path / "nowhere",
+                                self_cgroup=tmp_path / "self", mountinfo=tmp_path / "mountinfo")
+    assert room["cgroup_room_bytes"] == 5000 and room["cgroup_limited_by"] == str(leaf.resolve())
+
+
+def test_a_storage_mapped_from_a_file_is_not_read_as_freed(tmp_path):
+    """Issue #980 (review round 2): a storage mapped from a file frees page cache the host already counts."""
+    from ablator.provenance import _file_mapped_ranges, _held_only_by, _in_ranges
+
+    path = tmp_path / "weights.bin"
+    path.write_bytes(bytes(1 << 16))
+    mapped = torch.UntypedStorage.from_file(str(path), shared=False, nbytes=1 << 16)
+    held = {"w": torch.empty(0, dtype=torch.uint8).set_(mapped)}
+    del mapped
+    ranges = _file_mapped_ranges()
+    assert _in_ranges(held["w"].untyped_storage().data_ptr(), ranges)
+    assert _held_only_by([(held, "w")])
+    anonymous = {"w": torch.zeros(1 << 16, dtype=torch.uint8)}
+    assert not _in_ranges(anonymous["w"].untyped_storage().data_ptr(), ranges)
