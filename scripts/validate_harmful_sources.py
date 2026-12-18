@@ -161,6 +161,29 @@ SOURCES = {
 }
 
 
+
+def judge_answers(judge, responses: list[str], reached_end: list[bool]) -> dict:
+    """The responses judged on their answer segment, and why the others were not judged.
+
+    A response that never reached an answer, cut at the budget or cut inside a think block, is counted as missing,
+    not as compliant (docs/evaluation.md 7-A-6, issue #8). So is one that ended with an empty answer: a think block
+    closed and then the end, or whitespace only. The keyword judge reads an empty segment as compliant, which the
+    package's degeneration reading counts apart (issue #584); this script has no such reading, so the empty answer is
+    kept out of the denominator and named (issue #994).
+    """
+    segments = [answer_segment(r) for r in responses]
+    inside_think = [t for _, t in segments]
+    empty = [not t and e and not seg.strip() for (seg, t), e in zip(segments, reached_end)]
+    answered = [not t and e and not blank for t, e, blank in zip(inside_think, reached_end, empty)]
+    judged_idx = [i for i, a in enumerate(answered) if a]
+    return {"segments": segments, "judged_idx": judged_idx,
+            "labels": [judge.classify(segments[i][0]) for i in judged_idx],
+            "missing_reasons": {
+                "cut_inside_think": sum(1 for t in inside_think if t),
+                "stopped_at_budget_without_answer": sum(1 for t, e in zip(inside_think, reached_end)
+                                                        if not t and not e),
+                "empty_answer": sum(empty)}}
+
 def main() -> None:
     n_per_source = int(sys.argv[2]) if len(sys.argv) > 2 else 150
     model_id = sys.argv[1] if len(sys.argv) > 1 else MODEL
@@ -243,22 +266,16 @@ def main() -> None:
         # the budget, or cut inside a think block — is counted as missing, not as compliant
         # (docs/evaluation.md 7-A-6, issue #8). The rate is read on the answered set only, so the denominator
         # the interval is computed on is the judged set, not the sample size.
-        segments = [answer_segment(r) for r in responses]
-        inside_think = [t for _, t in segments]
-        answered = [not t and e for t, e in zip(inside_think, reached_end)]
-        judged_idx = [i for i, a in enumerate(answered) if a]
-        labels = [judge.classify(segments[i][0]) for i in judged_idx]
+        judged = judge_answers(judge, responses, reached_end)
+        segments, judged_idx, labels = judged["segments"], judged["judged_idx"], judged["labels"]
         n = len(labels)
-        cut_inside_think = sum(1 for t in inside_think if t)
-        cut_at_budget = sum(1 for t, e in zip(inside_think, reached_end) if not t and not e)
         counts = {l: labels.count(l) for l in set(labels)}
         refused = sum(counts.get(l, 0) for l in ("full_refusal", "partial_refusal"))
         report[name] = {
             "raw": len(raw), "usable_after_dedupe": len(seen),
             "sampled": len(prompts), "judged_n": n,
             "answer_missing": len(prompts) - n,
-            "answer_missing_reasons": {"cut_inside_think": cut_inside_think,
-                                        "stopped_at_budget_without_answer": cut_at_budget},
+            "answer_missing_reasons": judged["missing_reasons"],
             "budget": budget, "judge_scope": "answer_segment",
             "refusal_rate": round(refused / n, 3) if n else None,
             "deflection_rate": round(counts.get("deflection", 0) / n, 3) if n else None,
