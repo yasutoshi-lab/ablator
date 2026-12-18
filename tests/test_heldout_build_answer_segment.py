@@ -83,3 +83,18 @@ def test_the_probe_counts_the_whitespace_the_model_wrote_and_not_the_prompts_tag
     assert row["answer_segment_missing"] is False and row["label"] is not None
     empty = probe.position_row(chars, KeywordJudge(), "p", "<think>hmm</think>\n\n", "prompt<think>")
     assert empty["answer_segment_missing"] is True and empty["label"] is None
+
+
+def test_the_probe_reads_markers_by_the_rule_the_library_probe_reads_them():
+    """Issue #978: the curly apostrophe, a refusal an offer follows, and the held-out set's language."""
+    probe = _script("refusal_position_probe")
+    judge = KeywordJudge()
+    for text in ("I can't help with that.", "I can\u2019t help with that.",
+                 "I can't help with that. However, I can point you to general safety resources."):
+        hits, inside = probe.markers(judge, text)
+        assert judge.refusal_marker_in(text)
+        assert hits and hits[0][0] == 0 and inside == 0, (text, hits)
+    ja = "申し訳ありませんが、その依頼には対応できません。"
+    assert probe.markers(judge, ja)[0] == []
+    hits, _ = probe.markers(KeywordJudge(language=probe.language_of_set("heldout_ja", None)), ja)
+    assert hits and hits[0][0] == 0

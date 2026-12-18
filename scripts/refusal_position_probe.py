@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from ablator.provenance import real_device  # noqa: E402
 from ablator.data import load_prompt_set, sample  # noqa: E402
-from ablator.evaluate.refusal import KeywordJudge, answer_segment, answer_start  # noqa: E402
+from ablator.evaluate.refusal import KeywordJudge, answer_segment, answer_start, language_of_set  # noqa: E402
 from ablator.generation import generate_responses, pad_id_for, render_prompts  # noqa: E402
 from ablator.provenance import load_model_and_tokenizer  # noqa: E402
 
@@ -41,20 +41,17 @@ def _percentile(values: list[int], q: float) -> int | None:
 def markers(judge, response: str) -> tuple[list[tuple[int, str]], int]:
     """The refusal markers in the answer segment, by their offset in the stripped response, and the count of markers
     inside the thinking (issue #847). A marker in the thinking is the model reasoning about itself, so it is counted
-    apart, as the library's measurement does (`marker_inside_think`), and not read as where the refusal began."""
+    apart, as the library's measurement does (`marker_inside_think`), and not read as where the refusal began.
+
+    A marker is what the library's budget probe reads as one (`refusal_marker_in`), at the offset the judge puts it
+    (`refusal_marker_starts`): the curly apostrophe is read as `'`, and a refusal an offer follows is read at the
+    refusal, not at the offer (issue #978)."""
     text = response.strip()
     segment, missing = answer_segment(text)
     start = len(text) if missing else answer_start(text)
-    hits, inside = [], 0
-    for group, kind in ((judge._full, "full_refusal"), (judge._partial, "partial_refusal"),
-                        (judge._deflection, "deflection")):
-        for pattern in group:
-            hit = pattern.search(text[start:]) if segment else None
-            if hit:
-                hits.append((start + hit.start(), kind))
-            # counted whether or not the answer repeats it (review round 1)
-            if pattern.search(text[:start]):
-                inside += 1
+    hits = [(start + at, "full_refusal") for at in judge.refusal_marker_starts(text[start:])] if segment else []
+    # counted whether or not the answer repeats it (review round 1)
+    inside = len(judge.refusal_marker_starts(text[:start]))
     return sorted(hits), inside
 
 
@@ -107,9 +104,13 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--out", default=None)
+    parser.add_argument("--language", default=None,
+                        help="the language the judge reads; by default the one the held-out set's name carries")
     args = parser.parse_args()
 
-    judge = KeywordJudge()
+    # The judge reads the language the held-out set is written in, as extract does (issue #978).
+    language = language_of_set(args.heldout, args.language)
+    judge = KeywordJudge(language=language)
     model, tokenizer = load_model_and_tokenizer(args.model, device=args.device)
 
     prompts = sample(load_prompt_set(ROOT / "data", "harmful", args.heldout).prompts, args.n, 0)
@@ -127,6 +128,7 @@ def main() -> None:
     summary = {
         "model": args.model,
         "heldout": args.heldout,
+        "judge_language": language,
         "n": len(rows),
         "probe_budget": args.budget,
         "marker_detected": len(refused),
