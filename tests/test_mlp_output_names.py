@@ -45,7 +45,9 @@ def test_the_name_is_read_under_its_parent_only():
     assert is_mlp_output("model.layers.0.mlp.c_proj")
     assert not is_mlp_output("transformer.h.0.attn.c_proj")
     assert not is_mlp_output("model.layers.0.mlp.output_linear")
-    assert set(MLP_OUTPUT_BY_PARENT) == {"c_proj", "output_linear"}
+    assert set(MLP_OUTPUT_BY_PARENT) == {"c_proj", "output_linear", "w2"}
+    assert is_mlp_output("model.layers.0.feed_forward.w2")
+    assert not is_mlp_output("model.layers.0.block_sparse_moe.experts.0.w2")
     assert kind_of("model.layers.0.mlp.c_proj.weight") == "mlp"
     assert kind_of("model.layers.0.mlp.c_proj.bias") == "mlp"
     assert kind_of("model.layers.0.self_attn.c_proj.weight") is None
@@ -65,7 +67,7 @@ def test_an_mlp_output_under_a_name_this_code_does_not_read_is_refused_by_name()
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([Block()])
     modules = {"attn": ["model.layers.0.self_attn.o_proj"], "mlp": []}
-    with pytest.raises(ValueError, match=r"`mlp` holds fc_in, fc_out.*issue #976"):
+    with pytest.raises(ValueError, match=r"model.layers.0.mlp holds fc_in, fc_out.*issue #976"):
         refuse_empty_edit(modules, model, 8)
     with pytest.raises(ValueError, match="issue #976"):
         refuse_unread_mlp_output(model)
@@ -98,3 +100,20 @@ def test_a_run_whose_mlp_side_reaches_nothing_does_not_search_it(tiny_model_and_
     edit = yaml.safe_load((run_dir / "manifest.yaml").read_text(encoding="utf-8"))["edit"]
     assert "issue #976" in edit["mlp_side_searched"]
     assert all(float(t.get("alpha_mlp") or 0.0) == 0.0 for t in edit["search_trace"])
+
+
+def test_a_layer_whose_mlp_output_is_not_read_is_refused_beside_layers_that_are(monkeypatch):
+    """Issue #976 (review round 1): blocks are read one by one, and only the text decoder's."""
+    model = _tiny("Starcoder2Config", "Starcoder2ForCausalLM")
+    layer = model.model.layers[1].mlp
+    layer.fc_out = layer.c_proj
+    del layer.c_proj
+    with pytest.raises(ValueError, match=r"1 MLP block\(s\).*model.layers.1.mlp holds c_fc, fc_out"):
+        refuse_unread_mlp_output(model)
+    # a tower outside the text decoder is not read
+    model = _tiny("Starcoder2Config", "Starcoder2ForCausalLM")
+    model.vision = torch.nn.Module()
+    model.vision.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.vision.layers[0].mlp = torch.nn.Module()
+    model.vision.layers[0].mlp.fc2 = torch.nn.Linear(4, 4)
+    refuse_unread_mlp_output(model)
