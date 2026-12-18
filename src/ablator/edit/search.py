@@ -391,7 +391,8 @@ class StrengthSearch:
         refuse_empty_input_side(self.modules)
         # A model whose projections carry no name either side reads would run every trial on unchanged weights
         # (issue #673).
-        refuse_empty_edit(self.modules, model, input_active=self._input_side_active())
+        refuse_empty_edit(self.modules, model, input_active=self._input_side_active(),
+                          excluded_layers={int(x) for x in (exclude_layers or [])})
         # A module the classification refused stops the run before any trial, so a strength the search would pick is
         # not recorded on a module the edit cannot read (issue #508). A module the run cannot put an input strength on
         # writes nothing there: the input side at zero, or a layer the caller took out of the edit set, is not read as
@@ -604,7 +605,8 @@ class StrengthSearch:
         # whose only targets are such parameters is refused here, before any trial (PR #737 review round 1).
         from .weights import refuse_empty_edit
 
-        refuse_empty_edit(modules, self.model, hidden, input_active=self._input_side_active())
+        refuse_empty_edit(modules, self.model, hidden, input_active=self._input_side_active(),
+                          excluded_layers=set((getattr(self, "excluded", None) or {}).get("excluded") or []))
 
     def _input_side_active(self) -> bool:
         """Whether a strength can reach the input side: a run that fixed it at 0 writes nothing there (PR #737
@@ -1829,7 +1831,18 @@ class StrengthSearch:
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
         # selection rule reports the choice as undecided rather than as a satisfied target.
         best_mlp = 0.0
-        if best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target:
+        # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
+        # were, and the search would record a strength that moved nothing (issue #976).
+        # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
+        # either (review round 5).
+        skip = set((getattr(self, "excluded", None) or {}).get("excluded") or [])
+        mlp_reached = any(_decoder_layer_number(name) not in skip
+                          for name in list((getattr(self, "modules", None) or {}).get("mlp") or [])
+                          + list(getattr(self, "_fused_names", None) or []))
+        self._mlp_side_searched = (None if mlp_reached else
+                                   "not searched: the MLP side reaches no tensor under the scope the run named, so "
+                                   "every strength there would leave the weights as they were (issue #976)")
+        if mlp_reached and (best["refusal_rate"] is None or best["refusal_rate"] > self.refusal_target):
             best_mlp = self._stage_search(
                 lambda m: self._evaluate_trial(best_attn, m, alpha_in=fixed_in), alpha_max, iterations, stage=2
             )
@@ -2051,6 +2064,8 @@ class StrengthSearch:
                                  "the run read the output side only, the way every recorded run did (issue #144)"),
             "input_side_modules_named_by": self.modules.get("input_side_named_by"),
             "input_side_decided_by": getattr(self, "_input_side_decided_by", None),
+            # why the MLP side's strength was not searched, or None when it was or the target was met (issue #976)
+            "mlp_side_searched": getattr(self, "_mlp_side_searched", None),
             "chosen": chosen,
             "edit_applied": edit_applied,
             "choice_read_on": choice_read_on,
@@ -2892,7 +2907,8 @@ def apply_final_edit(model, direction: torch.Tensor, alpha_attn: float, alpha_ml
 
     # A model the edit reaches nothing on would be saved unchanged as the applied edit (issue #673). The width the
     # fused parameters are checked on is the direction's (PR #737 review round 1).
-    refuse_empty_edit(modules, model, int(direction.shape[-1]) if hasattr(direction, "shape") else None)
+    refuse_empty_edit(modules, model, int(direction.shape[-1]) if hasattr(direction, "shape") else None,
+                      excluded_layers=set(excluded or []), mlp_active=float(alpha_mlp) != 0.0)
     num_layers = len(kernel_weights)
     skip = set(excluded or [])
     # The gain the record's classification put per module (issue #508). This is the rebuild path, so the reading is
