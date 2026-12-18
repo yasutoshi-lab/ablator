@@ -621,6 +621,22 @@ def export_by_shard(artifact: Path, out: Path, direction: torch.Tensor,
                     "input_not_reached": {k: input_not_reached[k] for k in sorted(input_not_reached)},
                     "input_gain_mode": input_gain_mode}
 
+    # The output side divides by the post-norm gain, so a side a pass reaches whose gain `1/g` cannot be named on is
+    # refused before anything is written, as the whole-model edit refuses it (issue #975).
+    from .edit.weights import output_gain_read
+
+    for name in sorted(n for n in targets if targets[n] in ("attn", "mlp") and passes_on(n)):
+        held_gain = retained.get(gains.get(name))
+        if held_gain is None:
+            continue
+        read = output_gain_read(norm_gain(held_gain.to(torch.bfloat16), model_type))
+        if not read["divisible"]:
+            return {"path": str(out), "streamed": False,
+                    "reason": (f"the post-norm gain {gains.get(name)} that {name} passes through has "
+                               + ("an entry that is not finite" if read["min_abs"] is None else
+                                  f"an entry {read['min_abs']} under the floor")
+                               + ", so `1/g` is not a factor this code can name (issue #975)")}
+
     # Nothing is written before the checks that can refuse the checkpoint, the input side's included, so a refusal
     # leaves no directory a reader would take for an artifact (issue #580).
     out.mkdir(parents=True, exist_ok=True)

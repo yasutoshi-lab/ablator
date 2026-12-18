@@ -207,3 +207,25 @@ def test_an_output_side_gain_over_the_condition_limit_is_named_in_the_record():
     read = stats["post_norm_gain"]
     assert read["over_condition_limit"] == ["attn 0"] and read["condition_limit"] == 100.0
     assert set(read["by_side"]["mlp"]) == {0}  # the side at strength 0 is not named
+
+
+def test_the_shard_path_refuses_an_output_side_gain_under_the_floor(tmp_path):
+    """Issue #975 (review round 1): the streamed export refuses what the whole-model edit refuses, before writing."""
+    from safetensors.torch import save_file
+
+    from ablator.shard_export import export_by_shard
+
+    src = tmp_path / "ckpt"
+    src.mkdir()
+    gain = torch.ones(4)
+    gain[1] = 0.0
+    save_file({"model.layers.0.self_attn.o_proj.weight": torch.ones(4, 4),
+               "model.layers.0.mlp.down_proj.weight": torch.ones(4, 4),
+               "model.layers.0.post_attention_layernorm.weight": gain,
+               "model.layers.0.post_feedforward_layernorm.weight": torch.ones(4)}, src / "model.safetensors")
+    info = export_by_shard(src, tmp_path / "out", torch.ones(4), {0: 1.0}, {0: 1.0}, "none", "olmo3")
+    assert info["streamed"] is False and "issue #975" in info["reason"]
+    assert not (tmp_path / "out").exists()
+    # the attention side at strength 0 is not reached, so the export goes on
+    info = export_by_shard(src, tmp_path / "out-mlp", torch.ones(4), {0: 0.0}, {0: 1.0}, "none", "olmo3")
+    assert info["streamed"] is True, info.get("reason")
