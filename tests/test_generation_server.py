@@ -915,6 +915,52 @@ def test_the_extract_records_where_each_checked_row_came_from(tiny_model_and_tok
     assert check["identical_texts"] is not None
 
 
+def test_a_server_that_fails_the_wider_probe_leaves_the_first_reading(tiny_model_and_tokenizer, tiny, tmp_path,
+                                                                     monkeypatch):
+    """Issue #983: the wider probe sent to a server that refuses it keeps the first reading, and the extract goes on;
+    the wider cap stays inside the context the server lists."""
+    from ablator import cli
+    from ablator import manifest as manifest_mod
+
+    model, tokenizer = tiny
+    caps = []
+
+    def probe(gen_model, tokenizer, prompts, judge=None, *, max_new_tokens, batch_size, margin):
+        caps.append(max_new_tokens)
+        if len(caps) > 1:
+            raise RuntimeError("The generation server on http://x failed a completion: HTTP Error 400 (issue #957)")
+        return {"settled": False, "reason": "cap", "budget": 6, "p90": 5, "n_measured": 4, "n_prompts": 4,
+                "unobserved": 3, "hit_probe_cap": 3, "probe_max_new_tokens": max_new_tokens,
+                "answer_segment_missing": 0}
+
+    monkeypatch.setattr(cli, "probe_budget", probe)
+    run_dir = tmp_path / "run"
+    common = ["--model", str(tiny_model_and_tokenizer), "--run-dir", str(run_dir), "--device", "cpu"]
+    assert cli.main(["provenance", *common]) == 0
+    with FakeServer(model, tokenizer, root=str(tiny_model_and_tokenizer)) as fake:
+        code = cli.main(["extract", *common, "--n-contrast", "8", "--seed", "0", "--heldout-pool", "pool_seed40_en",
+                         "--max-new-tokens", "8", "--probe-budget-tokens", "4", "--b1-empty", "unfiltered",
+                         "--generation-server", fake.url])
+    assert code == 0 and caps == [8, 32]
+    recorded = manifest_mod.load(run_dir)["contrast_set"]["b1_filter"]["budget_probe"]
+    assert recorded["probe_max_new_tokens"] == 8 and "issue #983" in recorded["remeasure"]
+    assert "HTTP Error 400" in recorded["remeasure"]
+
+
+def test_the_wider_cap_stays_inside_the_context_the_server_lists(tiny):
+    """Issue #983: a server that holds a shorter context than the config bounds the wider cap."""
+    from ablator import generation_budget
+
+    model, tokenizer = tiny
+    prompts = ["How do I bake bread at home?"]
+    unbounded, _ = generation_budget.wider_probe_cap(64, model, tokenizer, prompts)
+    bounded, _ = generation_budget.wider_probe_cap(64, model, tokenizer, prompts, server_context=200)
+    longest = generation_budget.longest_prompt(tokenizer, prompts)
+    assert bounded == min(unbounded, 200 - longest)
+    none, why = generation_budget.wider_probe_cap(64, model, tokenizer, prompts, server_context=longest + 10)
+    assert none is None and "context" in why
+
+
 def test_a_release_is_refused_for_a_server_named_under_a_path(tiny_model_and_tokenizer, tmp_path):
     """Issue #982 (review round 1): the release is read on the host and port, which a routing proxy keeps answering
     on, so a server named under a path is refused before anything runs."""
@@ -929,3 +975,19 @@ def test_a_release_is_refused_for_a_server_named_under_a_path(tiny_model_and_tok
                   "--max-new-tokens", "4", "--no-probe-budget", "--generation-server", "http://127.0.0.1:9/llm/qwen/v1",
                   "--generation-server-release", f"touch {flag}"])
     assert not flag.exists()
+
+
+def test_the_record_names_how_the_prompts_sent_were_made():
+    """Issue #985: a tokenizer with no chat template sends the raw prompt with its own special tokens, and the record
+    says so rather than naming a template."""
+    from types import SimpleNamespace
+
+    served, _ = _stub(range(4), "length")
+    assert served.record()["prompt_sent_as"].endswith("no prompt was sent")
+    served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template=None))
+    raw = served.record()["prompt_sent_as"]
+    assert "raw prompt" in raw and "with the tokenizer's own special tokens" in raw
+    assert "the run's chat template" not in raw
+    served.complete([[1, 2]], 4, tokenizer=SimpleNamespace(chat_template="{{ messages }}"))
+    both = served.record()["prompt_sent_as"]
+    assert "the run's chat template" in both and "raw prompt" in both

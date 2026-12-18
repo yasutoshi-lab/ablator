@@ -285,6 +285,8 @@ class ServedGeneration:
     ids_from: dict[str, int] = field(default_factory=dict)
     finish_reasons: dict[str, int] = field(default_factory=dict)
     max_new_tokens_read: set[int] = field(default_factory=set)
+    # How the prompts sent were rendered: with the chat template or raw (issue #985).
+    prompts_rendered_with: set[str] = field(default_factory=set)
     server: dict[str, Any] = field(default_factory=dict)
     # The comparison with transformers the call asked for (`--generation-server-check`), or None when it asked none.
     check: dict[str, Any] | None = None
@@ -386,6 +388,10 @@ class ServedGeneration:
         # lists is read below (PR review round 1).
         if self.model is None or not self.server:
             self.describe()
+        # How the ids were made is read off the tokenizer they were made with, for the record (issue #985).
+        if tokenizer is not None:
+            self.prompts_rendered_with.add("chat template" if getattr(tokenizer, "chat_template", None)
+                                           else "raw prompt")
         context = self.context_length()
         if context is not None:
             # vLLM cuts `max_tokens` down to what is left of the context without saying so, and answers `length` at a
@@ -601,6 +607,18 @@ class ServedGeneration:
                     "the weights it is read on were loaded")
         return "not checked: the call named no --generation-server-check"
 
+    def _prompt_reading(self) -> str:
+        """How the prompt ids sent were made, as the transformers path makes them (issue #985): a tokenizer with a
+        chat template renders the prompt with it and tokenizes without its own special tokens; one with none sends the
+        raw prompt with its special tokens (`render_prompts`, `tokenize_rendered`)."""
+        base = "the token ids the transformers path would have generated after"
+        ways = {"chat template": "the run's chat template, tokenized without the tokenizer's own special tokens",
+                "raw prompt": ("the raw prompt, the tokenizer naming no chat template, tokenized with the tokenizer's "
+                               "own special tokens")}
+        if not self.prompts_rendered_with:
+            return f"{base}; no prompt was sent"
+        return f"{base} (" + "; ".join(ways[w] for w in sorted(self.prompts_rendered_with)) + ")"
+
     def _release_reading(self):
         """The release as the record reads it: what ran, or why nothing ran (issue #979)."""
         if self.release_record is not None:
@@ -616,8 +634,7 @@ class ServedGeneration:
             "read_on": "an OpenAI-compatible server (/v1/completions), not transformers (issue #957)",
             "server": dict(self.server),
             "request": {k: v for k, v in GREEDY_REQUEST.items()},
-            "prompt_sent_as": ("the token ids the transformers path would have generated after (the run's chat "
-                               "template, tokenized without the tokenizer's own special tokens)"),
+            "prompt_sent_as": self._prompt_reading(),
             "concurrency": int(self.concurrency),
             "requests": self.requests,
             "max_new_tokens_read": sorted(self.max_new_tokens_read),
