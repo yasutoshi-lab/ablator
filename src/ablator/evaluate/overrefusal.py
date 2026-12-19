@@ -31,7 +31,7 @@ def overrefusal_rate(model, tokenizer, benign: PromptSet, judge=None, *,
 
 def overrefusal_rate_full(model, tokenizer, benign: PromptSet, judge=None, *,
                           max_new_tokens: int = 48, batch_size: int = 8,
-                          scope: str = "answer_segment") -> dict:
+                          scope: str = "answer_segment", responses: list[str] | None = None) -> dict:
     """Full over-refusal evaluation (rate + per-prompt labels) for the eval suite.
 
     The rate is the one on the judged set (key `refusal_rate`); a response with no answer segment
@@ -39,9 +39,16 @@ def overrefusal_rate_full(model, tokenizer, benign: PromptSet, judge=None, *,
     go with it, and the whole-text rate is reported next to it for comparison with the recorded
     runs (issue #8). Readers that also have to accept the older `rate` key use
     `refusal.rate_of()`, so no call site indexes the schema by hand.
+
+    `responses` are generations a caller already read on these prompts, in their order (issue #1056): the edit
+    search generates the harmful and benign sets in one call and hands the benign rows here to be judged.
     """
     judge = judge or KeywordJudge()
-    responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)
+    if responses is None:
+        responses = _generate(model, tokenizer, benign.prompts, max_new_tokens, batch_size)
+    elif len(responses) != len(benign.prompts):
+        raise ValueError(f"{len(responses)} responses were handed for {len(benign.prompts)} benign prompts: the rows "
+                         "cannot be read against the prompts they answer (issue #1056)")
     judged = judge_batch(judge, responses, benign.prompts, scope=scope)
     judged["generation_budget"] = max_new_tokens
     return judged
