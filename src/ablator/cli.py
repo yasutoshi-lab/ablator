@@ -909,8 +909,14 @@ def _trial_server(args, model, revision: str | None = None):
     text = getattr(config, "text_config", None) or config
     model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
     experts = None
-    num_experts = getattr(text, "num_experts", None) or getattr(text, "num_local_experts", None)
-    intermediate = getattr(text, "moe_intermediate_size", None)
+
+    def read(*keys):
+        return next((getattr(text, k) for k in keys if getattr(text, k, None)), None)
+
+    # The same keys the backend reads the expert count and width under (backend.py), so a family that names the
+    # width `expert_intermediate_size` or only `intermediate_size` is padded too (PR #1061 review round 8).
+    num_experts = read("num_experts", "num_local_experts", "n_routed_experts", "n_experts")
+    intermediate = read("moe_intermediate_size", "expert_intermediate_size", "intermediate_size")
     if num_experts and intermediate:
         experts = {"num_experts": int(num_experts), "hidden": int(text.hidden_size), "intermediate": int(intermediate)}
     return TrialServer(served, base_model=str(args.model), model_type=model_type,

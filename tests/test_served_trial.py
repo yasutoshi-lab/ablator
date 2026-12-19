@@ -381,3 +381,46 @@ def test_an_adapter_write_that_fails_leaves_no_files(tiny_model_and_tokenizer, t
     with pytest.raises(OSError, match="No space"):
         server.generate(undo.changes(), ["a"], tokenizer, max_new_tokens=4, pad_token_id=0, trial_key="0")
     assert not list(tmp_path.iterdir())
+
+
+def test_a_named_trial_batch_limits_the_prompts_sent_at_once(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    from ablator import generation
+
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    fake = _FakeServer(tokenizer)
+    served = ServedGeneration("http://127.0.0.1:8000", post=fake.post, get=fake.get, concurrency=8)
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    seen = []
+    real = generation.generate_responses
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["batch_size"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(generation, "generate_responses", spy)
+    undo, _ = _edited()
+    _, record = server.generate(undo.changes(), ["a", "b", "c", "d", "e"], tokenizer, max_new_tokens=16,
+                                pad_token_id=0, trial_key="0", batch_size=2)
+    assert seen == [2] and record["batch_size"] == 2
+
+
+def test_the_expert_width_is_read_under_the_backend_keys(monkeypatch):
+    import argparse
+    import types
+
+    from ablator import cli
+
+    captured = {}
+
+    class _Server:
+        def __init__(self, served, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr("ablator.edit.served_trial.TrialServer", _Server)
+    monkeypatch.setattr(ServedGeneration, "describe", lambda self: {"listed_model": {"id": "m"}, "endpoint": "e"})
+    monkeypatch.setattr(ServedGeneration, "accepts_completions", lambda self: None)
+    monkeypatch.setattr("ablator.served.served_weights_match", lambda *a: (True, "ok"))
+    config = types.SimpleNamespace(model_type="x_moe", n_routed_experts=8, expert_intermediate_size=12, hidden_size=4)
+    model = types.SimpleNamespace(config=config)
+    cli._trial_server(argparse.Namespace(trial_generation_server="http://127.0.0.1:8000", model="m"), model, None)
+    assert captured["experts"] == {"num_experts": 8, "hidden": 4, "intermediate": 12}

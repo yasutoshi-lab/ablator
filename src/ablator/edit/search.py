@@ -1706,8 +1706,11 @@ class StrengthSearch:
                                    "(issue #1058)")
             out, self._trial_served = self.trial_server.generate(
                 self._snapshot.changes(), prompts, self.tokenizer, max_new_tokens=self.max_new_tokens,
-                pad_token_id=pad_id_for(self.tokenizer), trial_key=str(self.trial_server.loaded))
-            self._trial_batch_used = len(prompts)
+                pad_token_id=pad_id_for(self.tokenizer), trial_key=str(self.trial_server.loaded),
+                # A trial batch the call named is the most prompts sent at once (PR #1061 review round 8).
+                batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            self._trial_batch_used = min(len(prompts), len(prompts) if self.trial_batch == "all"
+                                         else int(self.trial_batch))
             return out
         wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
         size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))

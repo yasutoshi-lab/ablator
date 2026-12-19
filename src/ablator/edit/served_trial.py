@@ -185,9 +185,14 @@ class TrialServer:
             response.read()
 
     def generate(self, changes: list[dict], prompts: list[str], tokenizer, *, max_new_tokens: int,
-                 pad_token_id: int | None, trial_key: str) -> tuple[list[str], dict]:
-        """The trial's generations on the server with its change as an adapter, and the record of the call."""
+                 pad_token_id: int | None, trial_key: str, batch_size: int | None = None) -> tuple[list[str], dict]:
+        """The trial's generations on the server with its change as an adapter, and the record of the call.
+
+        `batch_size` is the most prompts sent in one batch, the trial batch the call named; None sends them all.
+        """
         from ..generation import generate_responses
+
+        batch = max(1, int(batch_size) if batch_size else len(prompts))
 
         if self.base_name is None:
             self.served.describe()
@@ -196,10 +201,10 @@ class TrialServer:
             # A trial that wrote nothing (a strength of zero on every side) is the base model: it is generated there,
             # with no adapter (PR #1061 review round 2).
             out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
-                                     batch_size=max(1, len(prompts)), device="cpu",
+                                     batch_size=batch, device="cpu",
                                      pad_token_id=pad_token_id).responses
             record = {"server": self.served.root, "weights_match": self.weights_match, "adapter": None, "rank": 0,
-                      "modules": 0, "prompts": len(prompts),
+                      "modules": 0, "prompts": len(prompts), "batch_size": batch,
                       "named_by": "the trial wrote nothing, so it was generated on the server's base model with no "
                                   "adapter (issue #1058)"}
             self.records.append(record)
@@ -221,7 +226,7 @@ class TrialServer:
             self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
             self.served.model = name
             out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
-                                     batch_size=max(1, len(prompts)), device="cpu",
+                                     batch_size=batch, device="cpu",
                                      pad_token_id=pad_token_id).responses
         except BaseException:
             failed = True
@@ -239,7 +244,7 @@ class TrialServer:
             finally:
                 shutil.rmtree(directory, ignore_errors=True)
         record = {"server": self.served.root, "weights_match": self.weights_match, "adapter": name, **written,
-                  "prompts": len(prompts),
+                  "prompts": len(prompts), "batch_size": batch,
                   "named_by": ("the trial's change, read from the undo record as Q @ B, written as a LoRA adapter "
                                "and generated on the server (issue #1058). The engine applies it as x W + x A B at "
                                "its own precision, so the generations are not the process's token for token")}
