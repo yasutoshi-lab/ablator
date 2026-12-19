@@ -10,10 +10,18 @@ from __future__ import annotations
 import pytest
 import torch
 from accelerate import cpu_offload
-from transformers import AutoModelForCausalLM, Qwen3MoeConfig
+from transformers import AutoModelForCausalLM
 
 from ablator import expert_offload
 from ablator.edit.weights import edit_param
+
+# The project reads transformers from 4.44, which has no Qwen3-MoE (PR #1064 review round 1).
+try:
+    from transformers import Qwen3MoeConfig
+except ImportError:
+    Qwen3MoeConfig = None
+if Qwen3MoeConfig is None:
+    pytest.skip("this transformers has no Qwen3-MoE to offload", allow_module_level=True)
 
 
 def _tiny_moe():
@@ -69,3 +77,40 @@ def test_the_mode_is_read_from_the_environment(monkeypatch):
     monkeypatch.setenv(expert_offload.ENV, "fast")
     with pytest.raises(SystemExit, match="issue #763"):
         expert_offload.requested_mode()
+
+
+def test_the_offload_map_holds_the_pinned_tensor_and_nothing_twice():
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    experts = hooked.model.layers[0].mlp.experts
+    dataset = experts._hf_hook.weights_map.dataset
+    key = experts._hf_hook.weights_map.prefix + "down_proj"
+    expert_offload.pin_offloaded_experts(hooked)
+    # cpu_offload hands the hook a plain dict; its entry is the parameter's storage now.
+    assert dataset[key].data_ptr() == experts.down_proj.data_ptr()
+
+
+def test_two_parameters_of_one_shape_get_two_buffers():
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked)
+    for layer in hooked.model.layers:
+        buffers = layer.mlp.experts._ablator_pinned["buffers"]
+        assert len({b.data_ptr() for b in buffers.values()}) == len(buffers)
+
+
+def test_a_module_that_takes_no_router_indices_is_left_on_its_hook():
+    class SharedExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = torch.nn.Parameter(torch.zeros(3, 4, 5))
+
+        def forward(self, hidden_states, shared_weights):
+            return hidden_states
+
+    class RoutedExperts(SharedExperts):
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            return hidden_states
+
+    assert not expert_offload._takes_routed_indices(SharedExperts())
+    assert expert_offload._takes_routed_indices(RoutedExperts())

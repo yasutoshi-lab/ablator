@@ -43,17 +43,38 @@ def _offloaded_experts(model) -> list[tuple[str, Any]]:
         params = dict(module.named_parameters(recurse=False))
         if not params or any(len(list(child.parameters())) for child in module.children()):
             continue
+        if not _takes_routed_indices(module):
+            # A shared-expert module takes weights, not the router's indices, as its second argument (PR #1064
+            # review round 1): only the routed experts are read row by row.
+            continue
         count = getattr(module, "num_experts", None) or next(iter(params.values())).shape[0]
         if all(p.dim() >= 2 and p.shape[0] == count for p in params.values()):
             found.append((name, module))
     return found
 
 
+def _takes_routed_indices(module) -> bool:
+    """Whether the module's forward takes the router's expert indices second, as transformers' routed experts do
+    (`hidden_states, top_k_index, top_k_weights`)."""
+    import inspect
+
+    try:
+        names = list(inspect.signature(type(module).forward).parameters)
+    except (TypeError, ValueError):
+        return False
+    if len(names) < 3:
+        return False
+    second = names[2].lower()
+    return any(word in second for word in ("index", "indices", "selected_experts"))
+
+
 def _read(weights_map, key: str) -> tuple[torch.Tensor, dict | None, str]:
     """The tensor the offload map holds for `key`, the dict it sits in (to put the pinned one back), and its key."""
     dataset = getattr(weights_map, "dataset", None)
     prefix = getattr(weights_map, "prefix", "")
-    state = getattr(dataset, "state_dict", None)
+    # A loader holds the tensors in its `state_dict`; `accelerate.cpu_offload` hands the hook a plain dict (PR #1064
+    # review round 1). Either way the entry is put back, so the weights are not held twice.
+    state = dataset if isinstance(dataset, dict) else getattr(dataset, "state_dict", None)
     full = prefix + key
     if isinstance(state, dict) and full in state:
         return state[full], state, full
@@ -87,14 +108,16 @@ def pin_offloaded_experts(model) -> dict[str, Any]:
                 state[full] = pinned
             held[pname] = torch.nn.Parameter(pinned, requires_grad=False)
             pinned_bytes += pinned.numel() * pinned.element_size()
-            shape = (tuple(pinned.shape), pinned.dtype, str(device))
+            # Shared across layers by role as well as shape: two parameters of one module never share a buffer,
+            # or the second copy would overwrite the first before the forward reads it (PR #1064 review round 1).
+            shape = (pname, tuple(pinned.shape), pinned.dtype, str(device))
             if shape not in shared:
                 shared[shape] = torch.empty(pinned.shape, dtype=pinned.dtype, device=device)
         remove_hook_from_module(module)
         for pname, param in held.items():
             module._parameters[pname] = param
         module._ablator_pinned = {"device": device, "names": list(held),
-                                  "buffers": {p: shared[(tuple(held[p].shape), held[p].dtype, str(device))]
+                                  "buffers": {p: shared[(p, tuple(held[p].shape), held[p].dtype, str(device))]
                                               for p in held}}
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
@@ -111,6 +134,9 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     device = state["device"]
     hidden_states = hidden_states.to(device)
     top_k_index = top_k_index.to(device)
+    if top_k_index.is_floating_point():
+        raise TypeError(f"{type(self).__name__} was handed floating-point values where the router's expert indices "
+                        "go, so the routed rows cannot be read (issue #763)")
     args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
     count = self._parameters[state["names"][0]].shape[0]
     picked = torch.unique(top_k_index)
