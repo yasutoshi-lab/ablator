@@ -70,6 +70,11 @@ def _takes_routed_indices(module) -> bool:
 
 def _read(weights_map, key: str) -> tuple[torch.Tensor, dict | None, str]:
     """The tensor the offload map holds for `key`, the dict it sits in (to put the pinned one back), and its key."""
+    if isinstance(weights_map, dict):
+        # A hook whose map is itself a plain dict (ablator's own rekey, `edit/weights.py`) holds the key unprefixed
+        # (PR #1062 review round 3).
+        if key in weights_map:
+            return weights_map[key], weights_map, key
     dataset = getattr(weights_map, "dataset", None)
     prefix = getattr(weights_map, "prefix", "")
     # A loader holds the tensors in its `state_dict`; `accelerate.cpu_offload` hands the hook a plain dict (PR #1062
@@ -140,16 +145,18 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     picked = torch.unique(top_k_index)
     picked = picked[(picked >= 0) & (picked < count)].tolist()
     held = {}
-    for pname in state["names"]:
-        source = self._parameters[pname]
-        buffer = torch.empty(source.shape, dtype=source.dtype, device=device)
-        for e in picked:
-            buffer[e].copy_(source.data[e], non_blocking=True)
-        held[pname] = source
-        # The forward reads the buffer; rows of experts not picked hold whatever the block held before, and are not
-        # read.
-        self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
     try:
+        # The preparation is inside the restore's scope: a buffer that fails to allocate (out of memory) after an
+        # earlier one was put in place still leaves the module holding its CPU weights (PR #1062 review round 3).
+        for pname in state["names"]:
+            source = self._parameters[pname]
+            held[pname] = source
+            buffer = torch.empty(source.shape, dtype=source.dtype, device=device)
+            for e in picked:
+                buffer[e].copy_(source.data[e], non_blocking=True)
+            # The forward reads the buffer; rows of experts not picked hold whatever the block held before, and are
+            # not read.
+            self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
         return self._ablator_forward(hidden_states, top_k_index, *args, **kwargs)
     finally:
         for pname, source in held.items():

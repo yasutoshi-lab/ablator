@@ -117,3 +117,31 @@ def test_a_module_that_takes_no_router_indices_is_left_on_its_hook():
 
     assert not expert_offload._takes_routed_indices(SharedExperts())
     assert expert_offload._takes_routed_indices(RoutedExperts())
+
+
+def test_a_failed_buffer_leaves_the_cpu_weights_in_place(monkeypatch):
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked)
+    experts = hooked.model.layers[0].mlp.experts
+    before = {n: p.data_ptr() for n, p in experts.named_parameters(recurse=False)}
+    real = torch.empty
+    calls = []
+
+    def second_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(expert_offload.torch, "empty", second_fails)
+    with pytest.raises(torch.OutOfMemoryError):
+        experts(torch.zeros(2, 16), torch.zeros(2, 2, dtype=torch.long), torch.ones(2, 2))
+    assert {n: p.data_ptr() for n, p in experts.named_parameters(recurse=False)} == before
+
+
+def test_a_plain_dict_map_has_its_entry_replaced():
+    tensor = torch.ones(3, 4)
+    weights_map = {"down_proj": tensor}
+    found, state, key = expert_offload._read(weights_map, "down_proj")
+    assert found is tensor and state is weights_map and key == "down_proj"
