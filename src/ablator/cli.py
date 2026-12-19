@@ -868,6 +868,62 @@ def _trial_batch_value(text: str):
     return value
 
 
+def _trial_server(args, model, revision: str | None = None):
+    """The server `--trial-generation-server` names for the strength search's generations, or None (issue #1058).
+
+    The adapter is the change read on the local weights, so the server has to serve those weights: another revision
+    or a quantized checkpoint would put the change on a different model than the KL is read on. The check is the one
+    the extract's generation server is held to (issue #967), with the same way to vouch for the weights.
+    """
+    url = getattr(args, "trial_generation_server", None)
+    if not url:
+        return None
+    if getattr(args, "norm_mode", "none") == "full":
+        # Refused before the server is asked anything: the full norm mode's change is not low-rank (PR #1061 review
+        # round 5).
+        raise SystemExit("--trial-generation-server applies each trial's change as a low-rank adapter, and "
+                         "--norm-mode full rescales every column, so its change is not low-rank. Drop one of the two "
+                         "(issue #1058)")
+    from .edit.served_trial import TrialServer
+    from .served import ServedGeneration, served_weights_match
+
+    served = ServedGeneration(url, model=getattr(args, "trial_generation_server_model", None),
+                              concurrency=int(getattr(args, "trial_generation_server_concurrency", 64)),
+                              timeout=float(getattr(args, "generation_server_timeout", 3600)))
+    described = served.describe()
+    served.accepts_completions()
+    matched, read_as = served_weights_match(described, str(args.model), revision)
+    trusted = bool(getattr(args, "trial_generation_server_trust_model", False))
+    if not matched and not trusted:
+        raise SystemExit(f"--trial-generation-server: {read_as}, so the trial's change would be applied to other "
+                         "weights than the KL is read on. Serve the run's --model, or name "
+                         "--trial-generation-server-trust-model to read it anyway (issue #1058)")
+    weights_match = {
+        "matched": matched, "read_as": read_as,
+        "named_by": ("the names the server reports" if matched
+                     else "--trial-generation-server-trust-model: the call vouched for the weights the server did "
+                          "not name"),
+    }
+    served.server["weights_match"] = weights_match
+    config = getattr(model, "config", None)
+    text = getattr(config, "text_config", None) or config
+    model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
+    experts = None
+
+    def read(*keys):
+        return next((getattr(text, k) for k in keys if getattr(text, k, None)), None)
+
+    # The same keys the backend reads the expert count and width under (backend.py), so a family that names the
+    # width `expert_intermediate_size` or only `intermediate_size` is padded too (PR #1061 review round 8).
+    num_experts = read("num_experts", "num_local_experts", "n_routed_experts", "n_experts")
+    intermediate = read("moe_intermediate_size", "expert_intermediate_size", "intermediate_size")
+    if num_experts and intermediate:
+        experts = {"num_experts": int(num_experts), "hidden": int(text.hidden_size), "intermediate": int(intermediate)}
+    return TrialServer(served, base_model=str(args.model), model_type=model_type,
+                       adapter_root=getattr(args, "trial_adapter_dir", None), experts=experts,
+                       weights_match=weights_match)
+
+
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
                    seed_named_by: str, side: str | None = None, run_dir: Path | None = None,
                    manifest: dict | None = None, event: str | None = None,
@@ -3614,6 +3670,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
             # The batch a trial's generations are read in (issue #1056).
             trial_batch=getattr(args, "trial_batch_size", None),
+            # The server a trial's generations are read on, with its change as an adapter (issue #1058).
+            trial_server=_trial_server(args, model, load_revision),
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
@@ -10605,6 +10663,21 @@ def build_parser() -> argparse.ArgumentParser:
                         "GPU memory is halved, and the size that fit is kept for the later trials. Unnamed, the "
                         "two sets are generated in two calls at --batch-size, the way every recorded run read "
                         "them (issue #1056)")
+    p.add_argument("--trial-generation-server", default=None, metavar="URL",
+                   help="generate each strength-search trial on this OpenAI-compatible server (vLLM started with "
+                        "--enable-lora and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True), with the trial's change written as "
+                        "a LoRA adapter. The KL and the other logit readings stay in the process (issue #1058)")
+    p.add_argument("--trial-generation-server-model", default=None,
+                   help="the base model id the server lists; the one model it lists when unnamed (issue #1058)")
+    p.add_argument("--trial-generation-server-concurrency", type=int, default=64,
+                   help="requests sent to the server at a time (issue #1058)")
+    p.add_argument("--trial-generation-server-trust-model", action="store_true",
+                   help="read the trial server even when the model it lists is not the run's --model at its "
+                        "revision (issue #1058)")
+    p.add_argument("--trial-adapter-dir", default=None,
+                   help="where the trial adapters are written for the server to read; a private temporary directory "
+                        "when unnamed. The server has to see this path, and each adapter takes the access this "
+                        "directory grants: a server run as another user needs a directory it can read (issue #1058)")
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
                         "needs and the split-half rule decided no K: stop before the search (default), or search "

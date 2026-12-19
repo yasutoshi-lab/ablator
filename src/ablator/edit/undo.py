@@ -100,8 +100,12 @@ class WeightUndo:
     forward reads (an offload hook's map entry included).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, keep_factors: bool = False) -> None:
         self._entries: list[dict] = []
+        # A write held whole for the restore keeps its low-rank factors too only when a reader hands the change on
+        # as an adapter (issue #1058, PR #1061 review round 1): the factors cost memory a search without one does
+        # not spend.
+        self.keep_factors = bool(keep_factors)
         self.tensors_low_rank = 0
         self.tensors_held_whole = 0
         self.elements_corrected = 0
@@ -120,7 +124,8 @@ class WeightUndo:
         return len(self._entries)
 
     def record(self, target: torch.Tensor, new: torch.Tensor, *, left: torch.Tensor | None = None,
-               right: torch.Tensor | None = None) -> torch.Tensor:
+               right: torch.Tensor | None = None, name: str | None = None,
+               layout: str = "out_in") -> torch.Tensor:
         """Keep what `target` needs to be put back once `new` is written into it, and return `new` in the target's
         dtype: the value the caller writes has to be the value the record was read against.
 
@@ -128,11 +133,17 @@ class WeightUndo:
         (k × in) a basis of its rows, the side an input-side edit reads. The edit knows its own basis, so the change
         is read on it rather than estimated: an estimate taken from the rounded weights carries their rounding into
         the basis, and the elements it then gets wrong are a large share of the tensor (issue #1046).
+
+        `name` and `layout` say which weight the change is and how it is stored: `out_in` (rows are the output, as
+        `nn.Linear` holds it) or `in_out` (a fused expert stored output-last). They let the change be read back as an
+        adapter a generation server applies (issue #1058); the restore does not read them.
         """
+        if layout not in ("out_in", "in_out"):
+            raise ValueError(f"layout {layout!r}: give `out_in` or `in_out` (issue #1058)")
         new = new.detach().to(dtype=target.dtype, device=target.device)
         old = target.detach()
         whole_bytes = old.numel() * old.element_size()
-        entry: dict = {"target": target}
+        entry: dict = {"target": target, "name": name, "layout": layout}
         low = (self._low_rank(old, new, left, right, HOLD_WHOLE_ABOVE * whole_bytes)
                if old.dim() == 2 and old.is_floating_point() and (left is not None or right is not None) else None)
         if low is not None:
@@ -150,6 +161,13 @@ class WeightUndo:
             entry.update(form="whole", value=old.to("cpu").clone())
             self.tensors_held_whole += 1
             held = whole_bytes
+            if (self.keep_factors and old.dim() == 2 and old.is_floating_point()
+                    and (left is not None or right is not None)):
+                # The restore reads the whole copy, but the change is still the edit's low-rank one: its factors are
+                # kept for a reader that hands the change on as an adapter (issue #1058), and counted as held.
+                factors = self._factors(old, new, left, right)
+                entry.update(factors=factors)
+                held += sum(t.numel() * t.element_size() for t in factors)
         self.bytes_held += held
         self.bytes_whole += whole_bytes
         self.peak_bytes_held = max(self.peak_bytes_held, self.bytes_held)
@@ -161,12 +179,32 @@ class WeightUndo:
         """Keep `target` whole before a write the caller makes in parts: a bias is small, and is written one expert's
         slice at a time (issue #262)."""
         whole_bytes = target.numel() * target.element_size()
-        self._entries.append({"target": target, "form": "whole", "value": target.detach().to("cpu").clone()})
+        self._entries.append({"target": target, "form": "whole", "value": target.detach().to("cpu").clone(),
+                              "name": None, "layout": None})
         self.tensors_held_whole += 1
         self.bytes_held += whole_bytes
         self.bytes_whole += whole_bytes
         self.peak_bytes_held = max(self.peak_bytes_held, self.bytes_held)
         self.peak_bytes_whole = max(self.peak_bytes_whole, self.bytes_whole)
+
+    @staticmethod
+    def _factors(old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
+                 right: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
+        """`(Q, B)` with `new − old ≈ Q @ B` on the edit's own basis, on the CPU, read one block of rows at a time as
+        `_low_rank` reads them (issue #1058)."""
+        wide = torch.promote_types(old.dtype, torch.float32)
+        device = old.device
+        blocks = _row_blocks(old)
+        if left is not None:
+            Q, _ = torch.linalg.qr(left.to(device=device, dtype=wide))
+            B = torch.zeros(Q.shape[1], old.shape[1], device=device, dtype=wide)
+            for a, b in blocks:
+                B += Q[a:b].T @ (new[a:b].to(wide) - old[a:b].to(wide))
+        else:
+            basis, _ = torch.linalg.qr(right.to(device=device, dtype=wide).T)
+            Q = torch.cat([(new[a:b].to(wide) - old[a:b].to(wide)) @ basis for a, b in blocks])
+            B = basis.T.contiguous()
+        return Q.to("cpu"), B.to("cpu")
 
     @staticmethod
     def _low_rank(old: torch.Tensor, new: torch.Tensor, left: torch.Tensor | None,
@@ -244,6 +282,28 @@ class WeightUndo:
         # card would otherwise take the room the generation needs (PR #1047 review round 1).
         return {"Q": Q.to("cpu"), "B": B.to("cpu"), "bits": bits, "index": index, "values": values,
                 "corrected": corrected, "bytes": size}
+
+    def changes(self) -> list[dict]:
+        """The writes the record holds now, in the order they were made, as the adapter reads them (issue #1058).
+
+        A low-rank write is handed as its factors, `change = Q @ B` in the stored layout; so is a write held whole for
+        the restore whose edit named its basis. A write with no basis (a bias held whole) has no factors: it is handed
+        with `Q` and `B` as None, and the caller has to refuse to read it as an adapter.
+        """
+        out = []
+        for entry in self._entries:
+            if entry["form"] == "low_rank":
+                out.append({"name": entry.get("name"), "layout": entry.get("layout"), "Q": entry["Q"],
+                            "B": entry["B"], "form": "low_rank"})
+            elif entry.get("factors") is not None:
+                # Held whole for the restore, but written by a low-rank edit whose factors were kept (issue #1058).
+                Q, B = entry["factors"]
+                out.append({"name": entry.get("name"), "layout": entry.get("layout"), "Q": Q, "B": B,
+                            "form": "low_rank"})
+            else:
+                out.append({"name": entry.get("name"), "layout": entry.get("layout"), "Q": None, "B": None,
+                            "form": "whole"})
+        return out
 
     def restore(self) -> None:
         """Put every recorded tensor back, the last write first, and empty the record."""

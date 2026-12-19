@@ -1705,7 +1705,9 @@ def apply_edit(
                     # the columns of a slice stored output-first, the rows of one stored output-last (issue #1046).
                     basis = left_all.reshape(-1, left_all.shape[-1])
                     written = undo.record(moved[i], written, **({"right": basis} if side == "last"
-                                                                 else {"left": basis.T}))
+                                                                 else {"left": basis.T}),
+                                          name=f"{entry['parameter']}#{i}",
+                                          layout=("in_out" if side == "last" else "out_in"))
                 moved[i].copy_(written)
                 # A row's contribution is read as the product of two squared vector norms, the same way the
                 # module path reads it. `left_j` and `proj[j]` here are rows of the matrix, not scalars: the
@@ -1809,7 +1811,7 @@ def apply_edit(
                     basis = {"right": rows2d / safe_gain(gain_read) if gain_read is not None else rows2d}
                 else:
                     basis = {"left": (rows2d / safe_gain(gain_read) if gain_read is not None else rows2d).T}
-                written = undo.record(W, written, **basis)
+                written = undo.record(W, written, **basis, name=name)
             with torch.no_grad():
                 W.copy_(written)
             # The projection is measured on the base the edit actually used, at the precision the edit computes

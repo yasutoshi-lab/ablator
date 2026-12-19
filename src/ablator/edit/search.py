@@ -325,6 +325,9 @@ class StrengthSearch:
         # The batch a trial's generations are read in, and whether the harmful and benign sets are generated in one
         # call (issue #1056). None keeps the two calls at `batch_size`, the way every recorded run read them.
         trial_batch: int | str | None = None,
+        # The server a trial's generations are read on, with the trial's change as a LoRA adapter (issue #1058).
+        # None generates in the process.
+        trial_server=None,
         judge_scope: str = "answer_segment",
         judge_language: str = "en",
         component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
@@ -475,7 +478,18 @@ class StrengthSearch:
                                                                  or trial_batch < 1):
             raise ValueError(f"trial_batch names {trial_batch!r}: give `all` or a whole number of at least 1 "
                              "(issue #1056)")
+        # A server reads both sets in one call, so naming one puts the trial batch at the whole set (issue #1058).
+        self.trial_server = trial_server
+        if trial_server is not None and norm_mode == "full":
+            # The full norm mode rescales every column after the projection, so the change is not the projection's
+            # low-rank one and an adapter read on its basis would leave the rescaling out (PR #1061 review round 5).
+            raise ValueError("a trial generation server applies the trial's change as a low-rank adapter, and "
+                             "--norm-mode full rescales every column, so its change is not low-rank: generate in the "
+                             "process, or use --norm-mode none or pre (issue #1058)")
+        if trial_server is not None and trial_batch is None:
+            trial_batch = "all"
         self.trial_batch = trial_batch
+        self._trial_served: dict | None = None
         # The largest batch a trial's generation ran in without running out of memory, carried to the next trial so
         # the halving is not paid again (issue #1056).
         self._trial_batch_fit: int | None = None
@@ -641,7 +655,7 @@ class StrengthSearch:
         # (issue #262).
         from .undo import WeightUndo
 
-        self._snapshot = WeightUndo()
+        self._snapshot = WeightUndo(keep_factors=getattr(self, "trial_server", None) is not None)
 
     def _restore(self) -> None:
         # The trial's writes are taken back, the last first, so the model holds what it held before the trial: the
@@ -1684,6 +1698,20 @@ class StrengthSearch:
         """
         from ..generation import generate_responses, pad_id_for
 
+        if getattr(self, "trial_server", None) is not None:
+            # The change this trial wrote, read from the undo record, is the adapter the server applies (issue
+            # #1058). The record holds only this trial's writes: the previous trial's were restored before it.
+            if self._snapshot is None:
+                raise RuntimeError("the trial wrote no undo record, so its change cannot be handed to the server "
+                                   "(issue #1058)")
+            out, self._trial_served = self.trial_server.generate(
+                self._snapshot.changes(), prompts, self.tokenizer, max_new_tokens=self.max_new_tokens,
+                pad_token_id=pad_id_for(self.tokenizer), trial_key=str(self.trial_server.loaded),
+                # A trial batch the call named is the most prompts sent at once (PR #1061 review round 8).
+                batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            self._trial_batch_used = min(len(prompts), len(prompts) if self.trial_batch == "all"
+                                         else int(self.trial_batch))
+            return out
         wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
         size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))
         while True:
@@ -1710,6 +1738,11 @@ class StrengthSearch:
             return {"merged": False, "batch_size": self.batch_size,
                     "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
                                 "the way every recorded run read them"}
+        if getattr(self, "trial_server", None) is not None:
+            return {"merged": bool(merged), "served": dict(self._trial_served or {}),
+                    "batch_size": self._trial_batch_used,
+                    "named_by": "the generation server the call named, with the trial's change as a LoRA adapter "
+                                "(issue #1058)"}
         return {"merged": bool(merged), "trial_batch_named": self.trial_batch,
                 "batch_size": self._trial_batch_used, "limit_carried_from_memory": self._trial_batch_fit,
                 "halvings": list(halvings),
@@ -1836,6 +1869,20 @@ class StrengthSearch:
         one generation pass for the run instead of one per trial. Without it the trial's rate has no
         comparison, and a rate cannot be called a violation or a pass.
         """
+        if self._base_deg_rate is None and getattr(self, "trial_server", None) is not None:
+            # The trials are generated on the server, so the base they are compared with is generated there too,
+            # with no adapter: two engines can continue the same weights differently, and the gate would read that
+            # difference as the edit's (PR #1061 review round 9).
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
+            from ..generation import pad_id_for
+
+            texts, self._base_deg_served = self.trial_server.generate(
+                [], list(self.harmful_dev.prompts), self.tokenizer, max_new_tokens=self.max_new_tokens,
+                pad_token_id=pad_id_for(self.tokenizer), trial_key="base",
+                batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            if texts:
+                self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
+                                          for t in texts) / len(texts)
         if self._base_deg_rate is None:
             from ..evaluate.divergence import base_greedy_continuations
 
