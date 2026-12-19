@@ -80,6 +80,30 @@ def test_a_choice_the_kl_budget_bound_does_not_stop_the_ranks(tiny_model_and_tok
     assert _searched(result) == [1, 2, 3]
 
 
+def test_one_side_on_the_ceiling_beside_a_side_below_it_does_not_stop_the_ranks(tiny_model_and_tokenizer):
+    # The attention side reaches the ceiling, but the MLP side stops below it: a higher rank may move the side that
+    # stopped below, so the ranks after it are searched (PR #1060 review round 1).
+    search, basis, model = _search(tiny_model_and_tokenizer)
+    real = search._stage_search
+
+    def mlp_below(eval_fn, alpha_max, iterations, stage=1):
+        if stage == 2:
+            eval_fn(alpha_max / 2)
+            return alpha_max / 2
+        return real(eval_fn, alpha_max, iterations, stage=stage)
+
+    search._stage_search = mlp_below
+    result = search.run_rank_search(basis, model, max_rank=3, alpha_max=0.05, iterations=1, stop_when_far=0.5)
+    assert _searched(result) == [1, 2, 3], result["rank_trials"]
+
+
+def test_the_stop_names_the_sides_that_sat_on_the_ceiling(tiny_model_and_tokenizer):
+    search, basis, model = _search(tiny_model_and_tokenizer)
+    result = search.run_rank_search(basis, model, max_rank=2, alpha_max=0.05, iterations=1, stop_when_far=0.5)
+    sides = result["rank_stop"]["sides_on_the_ceiling"]
+    assert set(sides) == {"attn", "mlp"} and all(v == 0.05 for v in sides.values()), sides
+
+
 def test_the_last_rank_is_not_read_as_a_stop(tiny_model_and_tokenizer):
     search, basis, model = _search(tiny_model_and_tokenizer)
     result = search.run_rank_search(basis, model, max_rank=1, alpha_max=0.05, iterations=1, stop_when_far=0.5)

@@ -3946,7 +3946,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
         # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
         # numbers the last stage read.
-        for key in ("rank", "rank_trials", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
+        for key in ("rank", "rank_trials", "rank_stop", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
                     "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
             if key in result:
                 dis_result[key] = result[key]
@@ -4167,6 +4167,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
         "rank_trials": result.get("rank_trials"),
+        # The ranks the search left out after a rank that stopped on the ceiling far from the target (issue #1057).
+        "rank_stop": result.get("rank_stop"),
         # The basis of the selection: a difference that clears the corrected floor, or the
         # tie-break (issue #18).
         "rank_decision": result.get("rank_decision"),
@@ -4472,6 +4474,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # to a call that did not make it (issue #142, review round 14).
         shape_trials=result.get("shape_trials"),
         rank_trials=result.get("rank_trials"),
+        rank_stop=result.get("rank_stop"),
         rescored=result.get("rescored"),
         seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),

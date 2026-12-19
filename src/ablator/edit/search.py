@@ -1598,15 +1598,19 @@ class StrengthSearch:
     def _rank_stop_reading(self, result: dict, rank: int, n_ranks: int, stop_when_far: float | None) -> dict | None:
         """Whether the ranks after `rank` are left out (issue #1057), and the record that says why.
 
-        Only a rank whose chosen point sat on the strength ceiling and whose refusal rate was read is a reason to
-        stop: a choice bound by the KL budget says a larger strength would fail, which a higher rank may change, and a
+        Only a rank whose every searched side stopped on the strength ceiling, and whose refusal rate was read, is a
+        reason to stop. A side the KL budget bound says a larger strength would fail there, which a higher rank may
+        change, so one side on the ceiling beside a side the budget bound is not enough (PR #1060 review round 1). A
         rate that was not read says nothing about the distance.
         """
         if stop_when_far is None or rank >= n_ranks:
             return None
         chosen = result.get("chosen")
         rate = (chosen or {}).get("refusal_rate")
-        if result.get("binding") != "ceiling" or rate is None:
+        stages = dict(getattr(self, "_stages_searched", None) or {})
+        ceiling = float(getattr(self, "_alpha_max", 1.0))
+        if (result.get("binding") != "ceiling" or rate is None or not stages
+                or any(value < ceiling - 1e-12 for value in stages.values())):
             return None
         distance = float(rate) - float(self.refusal_target)
         if distance < float(stop_when_far):
@@ -1614,9 +1618,10 @@ class StrengthSearch:
         return {"named": stop_when_far, "stopped_after_rank": rank,
                 "ranks_not_searched": list(range(rank + 1, n_ranks + 1)), "ranks_planned": n_ranks,
                 "refusal_rate_at_stop": rate, "refusal_target": self.refusal_target,
+                "sides_on_the_ceiling": stages, "ceiling": ceiling,
                 "distance_above_target": round(distance, 6),
-                "named_by": (f"rank {rank} chose a point on the strength ceiling whose refusal rate {rate:.4f} sits "
-                             f"{distance:.4f} above the target {self.refusal_target}, at least the distance "
+                "named_by": (f"every side rank {rank} searched stopped on the strength ceiling, and its refusal rate "
+                             f"{rate:.4f} sits {distance:.4f} above the target {self.refusal_target}, at least the distance "
                              f"{stop_when_far} the call named, so ranks {rank + 1}-{n_ranks} were not searched "
                              "(issue #1057). A rank left out is not a rank that failed: it was not measured")}
 
@@ -1855,6 +1860,9 @@ class StrengthSearch:
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
         # selection rule reports the choice as undecided rather than as a satisfied target.
         best_mlp = 0.0
+        # The strength each side's search reached, for the sides this run searched (issue #1057, PR #1060 review
+        # round 1): the rank search stops only when every one of them stopped on the ceiling.
+        self._stages_searched = {"attn": float(best_attn)}
         # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
         # were, and the search would record a strength that moved nothing (issue #976).
         # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
@@ -1874,6 +1882,7 @@ class StrengthSearch:
                                         lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
                                                                       alpha_in=fixed_in))
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+            self._stages_searched["mlp"] = float(best_mlp)
 
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
         # strength, so the record can say how much of the change came from reading the residual and how much from
@@ -1898,6 +1907,7 @@ class StrengthSearch:
                 best_in = self._grid_check(3, alpha_max, best_in,
                                            lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
                                                                          alpha_in=a))
+                self._stages_searched["input"] = float(best_in)
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
