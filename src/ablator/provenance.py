@@ -579,7 +579,138 @@ def _offloaded_state_dicts(model) -> tuple[list[dict], list[dict], int]:
     return states, maps, on_disk
 
 
-def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None, clock=None) -> dict[str, Any]:
+# The allocator settings that change how a pinned allocation is sized (issue #980): torch rounds each one up to the
+# next power of two unless `pinned_max_round_threshold` or `pinned_max_cached_size` is set under it.
+PINNED_ROUNDING_KEYS = ("pinned_max_round_threshold", "pinned_max_cached_size", "pinned_use_cuda_host_register")
+ALLOC_CONF_ENVS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+
+
+def pinned_allocation_bytes(nbytes: int) -> int:
+    """What the caching host allocator takes for a pin of `nbytes` under torch's default settings: the next power of
+    two (issue #980, `ATen/core/CachingHostAllocator.h`, `PowerOf2Ceil`)."""
+    n = int(nbytes)
+    return 1 << (n - 1).bit_length() if n > 1 else n
+
+
+def pinned_rounding_settings(environ) -> dict[str, str]:
+    """The allocator settings the environment names that bear on how a pin is sized (issue #980)."""
+    named = {}
+    for env in ALLOC_CONF_ENVS:
+        for part in str(environ.get(env, "") or "").split(","):
+            key, _, value = part.partition(":")
+            if key.strip() in PINNED_ROUNDING_KEYS:
+                named[f"{env}:{key.strip()}"] = value.strip()
+    return named
+
+
+def _cgroup_mounts(mountinfo: Path) -> dict[str, tuple[str, Path]]:
+    """Where each cgroup hierarchy is mounted, as `/proc/self/mountinfo` names it: `v2`, or `memory` for the v1
+    memory controller, to the mount's root inside the hierarchy and its mount point (review round 2)."""
+    mounts: dict[str, tuple[str, Path]] = {}
+    try:
+        lines = mountinfo.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return mounts
+    for line in lines:
+        head, sep, tail = line.partition(" - ")
+        fields, after = head.split(), tail.split()
+        if not sep or len(fields) < 5 or len(after) < 3:
+            continue
+        root, point = fields[3], Path(fields[4].replace("\\040", " "))
+        if after[0] == "cgroup2":
+            mounts.setdefault("v2", (root, point))
+        elif after[0] == "cgroup" and "memory" in after[2].split(","):
+            mounts.setdefault("memory", (root, point))
+    return mounts
+
+
+def _cgroup_stat(path: Path, key: str) -> int:
+    """One value of a cgroup's `memory.stat`, 0 where it cannot be read (review round 6)."""
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            name, _, value = line.partition(" ")
+            if name == key:
+                return int(value.strip())
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def _cgroup_dir(path: str, mount: tuple[str, Path] | None, fallback: Path) -> tuple[Path, Path]:
+    """The directory a `/proc/self/cgroup` path names, and the directory the walk up stops at: read against the
+    mount's root when the mount is known, so a hierarchy mounted from below its root is read where it is mounted
+    (review round 2)."""
+    if mount is None:
+        return fallback / path.strip().lstrip("/"), fallback
+    root, point = mount
+    rel = path.strip()
+    root = root.rstrip("/")
+    if root and (rel == root or rel.startswith(root + "/")):
+        rel = rel[len(root):]
+    return point / rel.lstrip("/"), point
+
+
+def host_memory_headroom(*, meminfo: Path = Path("/proc/meminfo"), cgroup_root: Path = Path("/sys/fs/cgroup"),
+                         self_cgroup: Path = Path("/proc/self/cgroup"),
+                         mountinfo: Path = Path("/proc/self/mountinfo")) -> dict[str, Any]:
+    """The host memory a pin may still take: the kernel's MemAvailable, and under a cgroup limit the least room any
+    limit on the way up leaves (the limit less the usage, with the inactive file cache the usage counts read as room)
+    (issue #980). A value that cannot be read is
+    None, and the smaller of the two that were read is the headroom."""
+    available = None
+    try:
+        for line in meminfo.read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            if key.strip() == "MemAvailable":
+                available = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        available = None
+    cgroup_room = None
+    limited_by = None
+    try:
+        lines = self_cgroup.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    # cgroup v2 names one unified path (`0::/path`), cgroup v1 a path per controller (`N:memory:/path`) (review
+    # round 1); each limit on the way up is read, and the tightest is the room.
+    mounts = _cgroup_mounts(mountinfo)
+    places = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        if parts[0] == "0" and parts[1] == "":
+            places.append((*_cgroup_dir(parts[2], mounts.get("v2"), cgroup_root), "memory.max", "memory.current"))
+        elif "memory" in parts[1].split(","):
+            places.append((*_cgroup_dir(parts[2], mounts.get("memory"), cgroup_root / "memory"),
+                           "memory.limit_in_bytes", "memory.usage_in_bytes"))
+    for here, base, limit_file, usage_file in places:
+        root = base.resolve()
+        here = here.resolve()
+        # The inactive file cache the usage counts is reclaimed before the limit is hit, so it is room too (review
+        # round 6); the active file cache, mapped weights among it, is not read as room.
+        reclaimable_key = "inactive_file" if limit_file == "memory.max" else "total_inactive_file"
+        while True:
+            try:
+                limit = (here / limit_file).read_text(encoding="utf-8").strip()
+                used = int((here / usage_file).read_text(encoding="utf-8").strip())
+                # v2 writes `max` for no limit, v1 a number near 2**63
+                if limit != "max" and int(limit) < (1 << 62):
+                    room = max(0, int(limit) - used + _cgroup_stat(here / "memory.stat", reclaimable_key))
+                    if cgroup_room is None or room < cgroup_room:
+                        cgroup_room, limited_by = room, str(here)
+            except (OSError, ValueError):
+                pass
+            if here == root or root not in here.parents:
+                break
+            here = here.parent
+    read = [v for v in (available, cgroup_room) if v is not None]
+    return {"mem_available_bytes": available, "cgroup_room_bytes": cgroup_room, "cgroup_limited_by": limited_by,
+            "headroom_bytes": min(read) if read else None}
+
+
+def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None, clock=None,
+                          headroom=None) -> dict[str, Any]:
     """Put the weights of the CPU-offloaded modules in page-locked memory when the environment asks, and say what was
     done (issue #957).
 
@@ -594,6 +725,11 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
     storage reads the same place in its pinned copy, so tied weights and views into one buffer stay tied (PR #960
     review round 1). A pin that fails part way (the host refuses more page-locked memory) leaves the rest pageable
     and the record names how far it got; the run goes on as it would have without the pin.
+
+    The allocator rounds each pinned storage up to a power of two, so the record names what the pin takes beside the
+    bytes it holds (issue #980). Before each storage the room the host and any cgroup limit leave is read (`headroom`,
+    a callable for tests), and the pin stops at the first storage that does not fit: a limit can stop the process
+    before the allocator reports an error, and such a stop is not one the run can read and go on from.
     """
     environ = os.environ if environ is None else environ
     requested = environ.get(PIN_OFFLOADED_ENV, "")
@@ -631,11 +767,39 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
                 already.add(id(value))
                 continue
             groups.setdefault(value.untyped_storage().data_ptr(), []).append((d, key))
-    pinned_bytes = tensors = storages = entries_moved = 0
+    # This frame holds no tensor past here, so the reading of who holds a storage counts the maps alone (review
+    # round 1).
+    value = None
+    # What the pin takes, by the allocator's rounding (issue #980).
+    sizes = [dict.__getitem__(*entries[0]).untyped_storage().nbytes() for entries in groups.values()]
+    rounding = pinned_rounding_settings(environ)
+    record["allocation"] = {
+        "bytes_to_pin": sum(sizes),
+        "bytes_allocated_estimate": sum(pinned_allocation_bytes(n) for n in sizes),
+        "estimate_read_as": ("each storage rounded up to the next power of two, the caching host allocator's default"
+                             if not rounding else
+                             "each storage rounded up to the next power of two, an upper bound: the environment names "
+                             "allocator settings that can leave a size unrounded"),
+        "allocator_settings_named": rounding,
+        "room_read_as": ("before each storage, the host's room (MemAvailable, and the room the tightest cgroup limit "
+                         "leaves) is read again; a storage whose allocation does not fit stops the pin there"),
+    }
+    read_room = headroom or host_memory_headroom
+    room_stop = None
+    pinned_bytes = allocated_bytes = tensors = storages = entries_moved = 0
     error = None
     for entries in groups.values():
         first = dict.__getitem__(*entries[0])
         storage = first.untyped_storage()
+        # The room is read where the memory is, before each storage: what an earlier copy freed, or the allocator
+        # kept, is in the reading, so no estimate of either is needed (review rounds 1 to 4). A pin a limit would
+        # stop is not begun: a limit can kill the process before the allocator reports an error.
+        # The pageable copy is already in the reading, so only the new allocation has to fit (review round 5).
+        need = pinned_allocation_bytes(storage.nbytes())
+        room = read_room()
+        if room.get("headroom_bytes") is not None and need > int(room["headroom_bytes"]):
+            room_stop = {"needed_bytes": need, "room": room}
+            break
         try:
             pinned_storage = pin(torch.empty(0, dtype=torch.uint8).set_(storage)).untyped_storage()
         except RuntimeError as exc:
@@ -652,15 +816,25 @@ def pin_offloaded_weights(model, *, environ=None, cuda_available=None, pin=None,
             entries_moved += 1
         storages += 1
         pinned_bytes += storage.nbytes()
+        allocated_bytes += pinned_allocation_bytes(storage.nbytes())
         del first, storage, value, views
     dicts = states + maps
+    # `bytes_pinned` is what the pinned storages hold; `bytes_allocated_estimate` is what the allocator takes for
+    # them by its default rounding, an estimate read as `allocation.estimate_read_as` says (issue #980, review round
+    # 1).
     record.update({"pinned": tensors > 0 or bool(already), "tensors_pinned": tensors, "bytes_pinned": pinned_bytes,
+                   "bytes_allocated_estimate": allocated_bytes,
                    "storages_pinned": storages, "map_entries_moved": entries_moved,
                    "tensors_already_pinned": len(already), "maps_read": len(dicts),
                    "disk_offloaded_entries_left_pageable": on_disk, "seconds": round(clock() - start, 3),
-                   "stopped_by": error})
+                   "stopped_by": error or ("the host's room (issue #980)" if room_stop else None),
+                   "stopped_for_room": room_stop})
     if not dicts:
         record["reason"] = "no module was offloaded to the CPU, so there was nothing to pin"
+    elif room_stop:
+        record["reason"] = (f"the next storage needed {room_stop['needed_bytes']} bytes (its allocation) and the host had {room_stop['room'].get('headroom_bytes')} "
+                            "left, so page-locked memory, which cannot be swapped out, was not taken for it; it and "
+                            "the tensors not reached stay pageable (issue #980)")
     elif error:
         record["reason"] = ("the host refused more page-locked memory part way; the tensors not reached stay "
                             "pageable and are read the way an unpinned run reads them")
