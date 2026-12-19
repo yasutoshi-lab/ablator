@@ -35,7 +35,8 @@ def _edited(out=12, inp=10, k=2, dtype=torch.bfloat16, layout="out_in", name="mo
     W = torch.randn(out, inp).to(dtype)
     D = torch.linalg.qr(torch.randn(out, k))[0]
     new = (W.float() - D @ (D.T @ W.float())).to(dtype)
-    undo = WeightUndo()
+    # A tensor this small is held whole for the restore; the search keeps its factors when a server reads them.
+    undo = WeightUndo(keep_factors=True)
     target = W.clone()
     if layout == "out_in":
         undo.record(target, new, left=D, name=name, layout=layout)
@@ -146,10 +147,11 @@ def test_a_trial_loads_its_adapter_generates_on_it_and_unloads_it(tiny_model_and
     out, record = server.generate(undo.changes(), ["a", "b", "c"], tokenizer, max_new_tokens=16,
                                   pad_token_id=tokenizer.pad_token_id, trial_key="0")
     assert len(out) == 3 and all("help" in text for text in out)
-    assert fake.calls[0] == ("load", "trial-0") and fake.calls[-1] == ("unload", "trial-0")
-    assert [c for c in fake.calls[1:-1]] == [("complete", "trial-0")] * 3
+    name = f"trial-{server.namespace}-0"
+    assert fake.calls[0] == ("load", name) and fake.calls[-1] == ("unload", name)
+    assert [c for c in fake.calls[1:-1]] == [("complete", name)] * 3
     # The base model is named again for the next caller, and the adapter files are taken away.
-    assert served.model == "base" and not (tmp_path / "trial-0").exists() and not fake.adapters
+    assert served.model == "base" and not (tmp_path / name).exists() and not fake.adapters
     assert record["rank"] == 2 and record["modules"] == 1 and record["prompts"] == 3
 
 
@@ -174,7 +176,7 @@ def test_the_search_reads_a_trial_on_the_server_with_both_sets_in_one_call(tiny_
     assert search.trial_batch == "all"
     result = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
     completes = [c for c in fake.calls if c[0] == "complete"]
-    assert len(completes) == 7 and fake.calls.count(("load", "trial-0")) == 1
+    assert len(completes) == 7 and fake.calls.count(("load", f"trial-{server.namespace}-0")) == 1
     # Every prompt got the same canned answer, so every judged item reads the same on both sets. (The fixture's small
     # vocabulary does not decode the answer back to the words a judge reads, so the label itself is not asserted.)
     items = [v for v in result["refusal_by_item"] if v is not None]
@@ -183,3 +185,55 @@ def test_the_search_reads_a_trial_on_the_server_with_both_sets_in_one_call(tiny_
     served_record = result["trial_generation"]["served"]
     assert result["trial_generation"]["merged"] is True and served_record["prompts"] == 7, result["trial_generation"]
     assert served_record["modules"] > 0
+
+
+def test_two_searches_on_one_server_name_their_adapters_apart(tmp_path):
+    served = ServedGeneration("http://127.0.0.1:8000", post=lambda *a: {}, get=lambda *a: {})
+    first = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    second = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    assert first.namespace != second.namespace
+
+
+def test_a_failed_generation_still_unloads_the_adapter(tiny_model_and_tokenizer, tmp_path):
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    fake = _FakeServer(tokenizer)
+
+    def post(url, body, timeout, headers):
+        if url.endswith("/v1/completions"):
+            raise OSError("the server went away")
+        return fake.post(url, body, timeout, headers)
+
+    served = ServedGeneration("http://127.0.0.1:8000", post=post, get=fake.get, concurrency=1)
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    undo, _ = _edited()
+    with pytest.raises(Exception):
+        server.generate(undo.changes(), ["a"], tokenizer, max_new_tokens=4, pad_token_id=0, trial_key="0")
+    assert fake.calls[-1][0] == "unload" and not fake.adapters and not list(tmp_path.iterdir())
+
+
+def test_the_adapter_calls_read_a_plain_text_answer(tmp_path, monkeypatch):
+    """vLLM answers the adapter endpoints in plain text: the call does not parse it as JSON."""
+    import io
+    import urllib.request
+
+    class _Opener:
+        def open(self, request, timeout):
+            return io.BytesIO(b"Success: LoRA adapter 'x' added successfully.")
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a: _Opener())
+    served = ServedGeneration("http://127.0.0.1:8000")
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    server._post("/v1/load_lora_adapter", {"lora_name": "x", "lora_path": str(tmp_path)})
+
+
+def test_factors_are_kept_for_a_whole_write_only_when_asked():
+    torch.manual_seed(0)
+    W = torch.randn(4, 3)
+    D = torch.linalg.qr(torch.randn(4, 1))[0]
+    new = W - D @ (D.T @ W)
+    plain, kept = WeightUndo(), WeightUndo(keep_factors=True)
+    plain.record(W.clone(), new, left=D, name="w")
+    kept.record(W.clone(), new, left=D, name="w")
+    # A tensor this small is held whole; only the record that was asked keeps the factors, and counts them.
+    assert plain.changes()[0]["form"] == "whole" and kept.changes()[0]["form"] == "low_rank"
+    assert kept.bytes_held > plain.bytes_held

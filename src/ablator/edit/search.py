@@ -649,7 +649,7 @@ class StrengthSearch:
         # (issue #262).
         from .undo import WeightUndo
 
-        self._snapshot = WeightUndo()
+        self._snapshot = WeightUndo(keep_factors=self.trial_server is not None)
 
     def _restore(self) -> None:
         # The trial's writes are taken back, the last first, so the model holds what it held before the trial: the

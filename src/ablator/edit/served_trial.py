@@ -17,6 +17,7 @@ import json
 import re
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -122,9 +123,24 @@ class TrialServer:
         self.loaded = 0
         self.base_name: str | None = None
         self.records: list[dict] = []
+        # Adapter names unique to this search, so two searches on one server never load, read or unload each
+        # other's adapter (PR #1061 review round 1).
+        self.namespace = uuid.uuid4().hex[:12]
 
-    def _post(self, path: str, body: dict) -> Any:
-        return self.served.post(self.served.root + path, body, float(self.served.timeout), self.served._headers())
+    def _post(self, path: str, body: dict) -> None:
+        """Call an adapter endpoint. vLLM answers these in plain text, not JSON, so the answer is not parsed: a
+        failure is an HTTP error, which the opener raises (PR #1061 review round 1)."""
+        if self.served.post is not _json_post():
+            self.served.post(self.served.root + path, body, float(self.served.timeout), self.served._headers())
+            return
+        import urllib.request
+
+        request = urllib.request.Request(self.served.root + path, data=json.dumps(body).encode("utf-8"),
+                                         headers={"Content-Type": "application/json", **self.served._headers()},
+                                         method="POST")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=float(self.served.timeout)) as response:
+            response.read()
 
     def generate(self, changes: list[dict], prompts: list[str], tokenizer, *, max_new_tokens: int,
                  pad_token_id: int | None, trial_key: str) -> tuple[list[str], dict]:
@@ -135,12 +151,15 @@ class TrialServer:
             self.served.describe()
             self.base_name = self.served.model
         factors = adapter_factors(changes, self.model_type)
-        name = f"trial-{trial_key}"
+        name = f"trial-{self.namespace}-{trial_key}"
         directory = self.adapter_root / name
         written = write_adapter(directory, factors, base_model=self.base_model)
-        self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
-        self.loaded += 1
+        loaded = False
         try:
+            # A load that fails part way may still have registered the name, so the unload below runs for it too.
+            self.loaded += 1
+            loaded = True
+            self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
             self.served.model = name
             out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                      batch_size=max(1, len(prompts)), device="cpu",
@@ -148,7 +167,8 @@ class TrialServer:
         finally:
             self.served.model = self.base_name
             try:
-                self._post("/v1/unload_lora_adapter", {"lora_name": name})
+                if loaded:
+                    self._post("/v1/unload_lora_adapter", {"lora_name": name})
             finally:
                 shutil.rmtree(directory, ignore_errors=True)
         record = {"server": self.served.root, "adapter": name, **written, "prompts": len(prompts),
@@ -157,3 +177,10 @@ class TrialServer:
                                "its own precision, so the generations are not the process's token for token")}
         self.records.append(record)
         return out, record
+
+
+def _json_post():
+    """The served module's own JSON poster: a caller that put its own `post` keeps it for the adapter calls."""
+    from ..served import _default_post
+
+    return _default_post

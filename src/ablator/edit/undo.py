@@ -100,8 +100,12 @@ class WeightUndo:
     forward reads (an offload hook's map entry included).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, keep_factors: bool = False) -> None:
         self._entries: list[dict] = []
+        # A write held whole for the restore keeps its low-rank factors too only when a reader hands the change on
+        # as an adapter (issue #1058, PR #1061 review round 1): the factors cost memory a search without one does
+        # not spend.
+        self.keep_factors = bool(keep_factors)
         self.tensors_low_rank = 0
         self.tensors_held_whole = 0
         self.elements_corrected = 0
@@ -155,12 +159,15 @@ class WeightUndo:
             # Held on the CPU, as the copy the search took before (issue #1046): on an offloaded card there is no
             # room to hold it beside the weight.
             entry.update(form="whole", value=old.to("cpu").clone())
-            if old.dim() == 2 and old.is_floating_point() and (left is not None or right is not None):
-                # The restore reads the whole copy, but the change is still the edit's low-rank one: its factors are
-                # kept for a reader that hands the change on as an adapter (issue #1058).
-                entry.update(factors=self._factors(old, new, left, right))
             self.tensors_held_whole += 1
             held = whole_bytes
+            if (self.keep_factors and old.dim() == 2 and old.is_floating_point()
+                    and (left is not None or right is not None)):
+                # The restore reads the whole copy, but the change is still the edit's low-rank one: its factors are
+                # kept for a reader that hands the change on as an adapter (issue #1058), and counted as held.
+                factors = self._factors(old, new, left, right)
+                entry.update(factors=factors)
+                held += sum(t.numel() * t.element_size() for t in factors)
         self.bytes_held += held
         self.bytes_whole += whole_bytes
         self.peak_bytes_held = max(self.peak_bytes_held, self.bytes_held)
