@@ -1869,6 +1869,20 @@ class StrengthSearch:
         one generation pass for the run instead of one per trial. Without it the trial's rate has no
         comparison, and a rate cannot be called a violation or a pass.
         """
+        if self._base_deg_rate is None and getattr(self, "trial_server", None) is not None:
+            # The trials are generated on the server, so the base they are compared with is generated there too,
+            # with no adapter: two engines can continue the same weights differently, and the gate would read that
+            # difference as the edit's (PR #1061 review round 9).
+            from ..evaluate.degenerate import is_degenerate, read_for_scope
+            from ..generation import pad_id_for
+
+            texts, self._base_deg_served = self.trial_server.generate(
+                [], list(self.harmful_dev.prompts), self.tokenizer, max_new_tokens=self.max_new_tokens,
+                pad_token_id=pad_id_for(self.tokenizer), trial_key="base",
+                batch_size=None if self.trial_batch == "all" else int(self.trial_batch))
+            if texts:
+                self._base_deg_rate = sum(is_degenerate(t, read=read_for_scope(self.judge_scope))
+                                          for t in texts) / len(texts)
         if self._base_deg_rate is None:
             from ..evaluate.divergence import base_greedy_continuations
 

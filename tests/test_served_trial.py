@@ -424,3 +424,22 @@ def test_the_expert_width_is_read_under_the_backend_keys(monkeypatch):
     model = types.SimpleNamespace(config=config)
     cli._trial_server(argparse.Namespace(trial_generation_server="http://127.0.0.1:8000", model="m"), model, None)
     assert captured["experts"] == {"num_experts": 8, "hidden": 4, "intermediate": 12}
+
+
+def test_the_degeneration_base_is_generated_on_the_trial_server(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    from ablator.evaluate import divergence
+
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    prompts = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:3])
+    fake = _FakeServer(tokenizer)
+    served = ServedGeneration("http://127.0.0.1:8000", post=fake.post, get=fake.get, concurrency=2)
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=prompts, harmless=prompts, benign=prompts, max_new_tokens=16,
+                            trial_server=server)
+    search.base_model = model
+    monkeypatch.setattr(divergence, "base_greedy_continuations",
+                        lambda *a, **k: pytest.fail("the base was generated in the process"))
+    rate = search._base_degeneration_reference()
+    assert rate is not None and fake.calls == [("complete", "base")] * 3
