@@ -149,7 +149,13 @@ class TrialServer:
         self.model_type = model_type
         # `{"num_experts", "hidden", "intermediate"}` of the routed experts, for the padding the engine needs.
         self.experts = experts
-        self.adapter_root = Path(adapter_root) if adapter_root else Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+        if adapter_root:
+            self.adapter_root = Path(adapter_root)
+        else:
+            # mkdtemp makes the directory for its owner alone (0700), and a server run as another user could not read
+            # the adapters in it (PR #1061 review round 4). They hold a change to public weights, not a secret.
+            self.adapter_root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+            self.adapter_root.chmod(0o755)
         self.loaded = 0
         self.base_name: str | None = None
         self.records: list[dict] = []

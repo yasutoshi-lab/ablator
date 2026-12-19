@@ -303,3 +303,12 @@ def test_a_server_that_serves_other_weights_is_refused(monkeypatch):
     args = argparse.Namespace(trial_generation_server="http://127.0.0.1:8000", model="org/model")
     with pytest.raises(SystemExit, match="other weights"):
         cli._trial_server(args, None, None)
+
+
+def test_the_default_adapter_directory_is_readable_by_another_user():
+    served = ServedGeneration("http://127.0.0.1:8000", post=lambda *a: {}, get=lambda *a: {})
+    server = TrialServer(served, base_model="m", model_type=None)
+    try:
+        assert server.adapter_root.stat().st_mode & 0o055 == 0o055
+    finally:
+        server.adapter_root.rmdir()
