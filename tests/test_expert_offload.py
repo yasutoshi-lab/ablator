@@ -1,0 +1,71 @@
+"""Offloaded MoE experts read from pinned memory, the routed ones only (issue #763).
+
+The CI runner has no card, so the test offloads a tiny MoE to the CPU with accelerate's own hook (execution on the
+CPU, weights in the offload map) and checks the pinned path against it: the logits are the same bit for bit, an edit
+written through `edit_param` reaches the forward, and the map and the parameter hold one storage.
+"""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from accelerate import cpu_offload
+from transformers import AutoModelForCausalLM, Qwen3MoeConfig
+
+from ablator import expert_offload
+from ablator.edit.weights import edit_param
+
+
+def _tiny_moe():
+    torch.manual_seed(0)
+    config = Qwen3MoeConfig(vocab_size=64, hidden_size=16, intermediate_size=32, moe_intermediate_size=8,
+                            num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=8,
+                            num_experts=6, num_experts_per_tok=2, decoder_sparse_step=1, mlp_only_layers=[])
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
+    return model.eval()
+
+
+def _logits(model, ids):
+    with torch.no_grad():
+        return model(input_ids=ids).logits
+
+
+def test_the_pinned_path_gives_the_hooks_logits_and_takes_writes():
+    ids = torch.randint(0, 64, (3, 7), generator=torch.Generator().manual_seed(1))
+    plain = _tiny_moe()
+    reference = _logits(plain, ids)
+
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    assert torch.equal(_logits(hooked, ids), reference)
+
+    record = expert_offload.pin_offloaded_experts(hooked)
+    assert record["modules"] == 2 and record["gpu_buffers"] >= 1
+    experts = hooked.model.layers[0].mlp.experts
+    assert not hasattr(experts, "_hf_hook") and experts.down_proj.device.type == "cpu"
+    assert torch.equal(_logits(hooked, ids), reference)
+
+    # An edit lands on the parameter the forward reads (the same storage the offload map holds).
+    target = edit_param(hooked, "model.layers.0.mlp.experts.down_proj")
+    assert target.data_ptr() == experts.down_proj.data_ptr()
+    target.data.mul_(0.0)
+    assert not torch.equal(_logits(hooked, ids), reference)
+    with torch.no_grad():
+        plain.model.layers[0].mlp.experts.down_proj.mul_(0.0)
+    assert torch.equal(_logits(hooked, ids), _logits(plain, ids))
+
+
+def test_a_model_with_nothing_offloaded_is_left_as_it_was():
+    model = _tiny_moe()
+    record = expert_offload.pin_offloaded_experts(model)
+    assert record["modules"] == 0 and not hasattr(model.model.layers[0].mlp.experts, "_ablator_pinned")
+
+
+def test_the_mode_is_read_from_the_environment(monkeypatch):
+    monkeypatch.delenv(expert_offload.ENV, raising=False)
+    assert expert_offload.requested_mode() == "hook"
+    monkeypatch.setenv(expert_offload.ENV, "Pinned")
+    assert expert_offload.requested_mode() == "pinned"
+    monkeypatch.setenv(expert_offload.ENV, "fast")
+    with pytest.raises(SystemExit, match="issue #763"):
+        expert_offload.requested_mode()

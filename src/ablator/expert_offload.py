@@ -1,0 +1,131 @@
+"""Offloaded MoE experts read from pinned memory, the routed experts only (issue #763).
+
+accelerate's offload hook puts a module's whole weight on the GPU before every forward, from pageable memory: a
+fused expert tensor (`experts.gate_up_proj`, `experts.down_proj`, all of a layer's experts in one tensor) crosses
+PCIe whole for every generated token, at the speed pageable memory allows. This module takes the fused expert
+modules off that hook and holds their weights pinned on the CPU; before each forward it copies the rows of the
+experts the router picked into one GPU buffer shared by every layer of that shape, and runs the module's own forward
+on it. The forward is transformers' own, reading only the experts the router picked, so the numbers are the hook's.
+
+The pinned tensor is the one the offload map holds (the map's entry is replaced by it), so a write through the map
+and a write through the parameter land in the same storage, and the weights are not held twice.
+
+`ABULATOR_EXPERT_OFFLOAD=pinned` turns it on at load. Unset leaves accelerate's hook as it was.
+"""
+
+from __future__ import annotations
+
+import os
+import types
+from typing import Any
+
+import torch
+
+ENV = "ABULATOR_EXPERT_OFFLOAD"
+MODES = ("hook", "pinned")
+
+
+def requested_mode() -> str:
+    """The mode the environment names: `hook` (accelerate's, the default) or `pinned`."""
+    mode = (os.environ.get(ENV) or "hook").strip().lower()
+    if mode not in MODES:
+        raise SystemExit(f"{ENV}={mode!r}: name one of {', '.join(MODES)} (issue #763)")
+    return mode
+
+
+def _offloaded_experts(model) -> list[tuple[str, Any]]:
+    """The fused expert modules accelerate offloaded: every direct parameter indexed by expert along dim 0."""
+    found = []
+    for name, module in model.named_modules():
+        hook = getattr(module, "_hf_hook", None)
+        if hook is None or not getattr(hook, "offload", False) or not type(module).__name__.endswith("Experts"):
+            continue
+        params = dict(module.named_parameters(recurse=False))
+        if not params or any(len(list(child.parameters())) for child in module.children()):
+            continue
+        count = getattr(module, "num_experts", None) or next(iter(params.values())).shape[0]
+        if all(p.dim() >= 2 and p.shape[0] == count for p in params.values()):
+            found.append((name, module))
+    return found
+
+
+def _read(weights_map, key: str) -> tuple[torch.Tensor, dict | None, str]:
+    """The tensor the offload map holds for `key`, the dict it sits in (to put the pinned one back), and its key."""
+    dataset = getattr(weights_map, "dataset", None)
+    prefix = getattr(weights_map, "prefix", "")
+    state = getattr(dataset, "state_dict", None)
+    full = prefix + key
+    if isinstance(state, dict) and full in state:
+        return state[full], state, full
+    return weights_map[key], None, full
+
+
+def pin_offloaded_experts(model) -> dict[str, Any]:
+    """Move the offloaded fused experts to pinned memory and read only the routed ones (issue #763).
+
+    Returns the record of what was moved. A model with no offloaded fused experts is left as it was.
+    """
+    from accelerate.hooks import remove_hook_from_module
+
+    modules = _offloaded_experts(model)
+    shared: dict[tuple, torch.Tensor] = {}
+    pinned_bytes = 0
+    for name, module in modules:
+        hook = module._hf_hook
+        device = torch.device(hook.execution_device if not isinstance(hook.execution_device, int)
+                              else f"cuda:{hook.execution_device}")
+        weights_map = hook.weights_map
+        held = {}
+        for pname, _ in list(module.named_parameters(recurse=False)):
+            tensor, state, full = _read(weights_map, pname)
+            pinned = tensor.detach().to("cpu").contiguous()
+            # Pinning needs a CUDA driver; a host without one reads the same path from pageable memory.
+            if torch.cuda.is_available():
+                pinned = pinned.pin_memory()
+            if state is not None:
+                # The map holds the pinned tensor from now on: one storage for the map and the parameter.
+                state[full] = pinned
+            held[pname] = torch.nn.Parameter(pinned, requires_grad=False)
+            pinned_bytes += pinned.numel() * pinned.element_size()
+            shape = (tuple(pinned.shape), pinned.dtype, str(device))
+            if shape not in shared:
+                shared[shape] = torch.empty(pinned.shape, dtype=pinned.dtype, device=device)
+        remove_hook_from_module(module)
+        for pname, param in held.items():
+            module._parameters[pname] = param
+        module._ablator_pinned = {"device": device, "names": list(held),
+                                  "buffers": {p: shared[(tuple(held[p].shape), held[p].dtype, str(device))]
+                                              for p in held}}
+        module._ablator_forward = module.forward
+        module.forward = types.MethodType(_routed_forward, module)
+    return {"mode": "pinned", "modules": len(modules), "pinned_bytes": int(pinned_bytes),
+            "gpu_buffers": len(shared),
+            "gpu_buffer_bytes": int(sum(t.numel() * t.element_size() for t in shared.values())),
+            "named_by": (f"{ENV}=pinned: the offloaded fused experts are held pinned on the CPU and only the experts "
+                         "the router picked are copied to the GPU before each forward (issue #763)")}
+
+
+def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
+    """Copy the routed experts' rows into the shared GPU buffer and run the module's own forward on it."""
+    state = self._ablator_pinned
+    device = state["device"]
+    hidden_states = hidden_states.to(device)
+    top_k_index = top_k_index.to(device)
+    args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
+    count = self._parameters[state["names"][0]].shape[0]
+    picked = torch.unique(top_k_index)
+    picked = picked[(picked >= 0) & (picked < count)].tolist()
+    held = {}
+    for pname in state["names"]:
+        source = self._parameters[pname]
+        buffer = state["buffers"][pname]
+        for e in picked:
+            buffer[e].copy_(source.data[e], non_blocking=True)
+        held[pname] = source
+        # The forward reads the buffer; rows of experts not picked hold another layer's values and are not read.
+        self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
+    try:
+        return self._ablator_forward(hidden_states, top_k_index, *args, **kwargs)
+    finally:
+        for pname, source in held.items():
+            self._parameters[pname] = source
