@@ -443,3 +443,16 @@ def test_the_degeneration_base_is_generated_on_the_trial_server(tiny_model_and_t
                         lambda *a, **k: pytest.fail("the base was generated in the process"))
     rate = search._base_degeneration_reference()
     assert rate is not None and fake.calls == [("complete", "base")] * 3
+
+
+def test_the_adapter_files_are_readable_under_a_private_umask(tmp_path):
+    import os
+
+    old = os.umask(0o077)
+    try:
+        write_adapter(tmp_path / "ad", {"m.a": (torch.ones(1, 4), torch.ones(5, 1))}, base_model="m")
+    finally:
+        os.umask(old)
+    assert (tmp_path / "ad").stat().st_mode & 0o055 == 0o055
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        assert (tmp_path / "ad" / name).stat().st_mode & 0o044 == 0o044

@@ -131,6 +131,11 @@ def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.
     directory.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(directory / "adapter_model.safetensors"))
     (directory / "adapter_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    # Readable by a server run as another user whatever the caller's umask (PR #1061 review round 10): the files hold
+    # a change to public weights, not a secret.
+    directory.chmod(0o755)
+    for name in ("adapter_model.safetensors", "adapter_config.json"):
+        (directory / name).chmod(0o644)
     return {"rank": int(rank), "modules": len(factors), "target_modules": leaves}
 
 
