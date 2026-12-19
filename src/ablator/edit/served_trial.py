@@ -131,11 +131,12 @@ def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.
     directory.mkdir(parents=True, exist_ok=True)
     save_file(tensors, str(directory / "adapter_model.safetensors"))
     (directory / "adapter_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    # Readable by a server run as another user whatever the caller's umask (PR #1061 review round 10): the files hold
-    # a change to public weights, not a secret.
-    directory.chmod(0o755)
+    # The access is the one the directory above grants, whatever the caller's umask (PR #1061 review rounds 10 and
+    # 11): a shared directory the call named shares the adapters, and the default private one keeps them private.
+    granted = directory.parent.stat().st_mode & 0o777
+    directory.chmod(granted)
     for name in ("adapter_model.safetensors", "adapter_config.json"):
-        (directory / name).chmod(0o644)
+        (directory / name).chmod(granted & 0o666)
     return {"rank": int(rank), "modules": len(factors), "target_modules": leaves}
 
 
@@ -164,10 +165,10 @@ class TrialServer:
             # directory (PR #1061 review round 7).
             self.adapter_root = Path(adapter_root).expanduser().resolve()
         else:
-            # mkdtemp makes the directory for its owner alone (0700), and a server run as another user could not read
-            # the adapters in it (PR #1061 review round 4). They hold a change to public weights, not a secret.
+            # mkdtemp makes the directory for its owner alone (0700), and the adapters stay that private: they are
+            # read from the weights, which may not be public (PR #1061 review round 11). A server run as another
+            # user reads them from a directory the call names, with the access that directory grants.
             self.adapter_root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
-            self.adapter_root.chmod(0o755)
         self.loaded = 0
         self.records: list[dict] = []
         # Adapter names unique to this search, so two searches on one server never load, read or unload each

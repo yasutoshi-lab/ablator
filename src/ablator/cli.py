@@ -10675,8 +10675,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="read the trial server even when the model it lists is not the run's --model at its "
                         "revision (issue #1058)")
     p.add_argument("--trial-adapter-dir", default=None,
-                   help="where the trial adapters are written for the server to read; a temporary directory when "
-                        "unnamed. The server has to see this path (issue #1058)")
+                   help="where the trial adapters are written for the server to read; a private temporary directory "
+                        "when unnamed. The server has to see this path, and each adapter takes the access this "
+                        "directory grants: a server run as another user needs a directory it can read (issue #1058)")
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
                         "needs and the split-half rule decided no K: stop before the search (default), or search "

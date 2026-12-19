@@ -305,11 +305,11 @@ def test_a_server_that_serves_other_weights_is_refused(monkeypatch):
         cli._trial_server(args, None, None)
 
 
-def test_the_default_adapter_directory_is_readable_by_another_user():
+def test_the_default_adapter_directory_is_private():
     served = ServedGeneration("http://127.0.0.1:8000", post=lambda *a: {}, get=lambda *a: {})
     server = TrialServer(served, base_model="m", model_type=None)
     try:
-        assert server.adapter_root.stat().st_mode & 0o055 == 0o055
+        assert server.adapter_root.stat().st_mode & 0o077 == 0
     finally:
         server.adapter_root.rmdir()
 
@@ -445,14 +445,27 @@ def test_the_degeneration_base_is_generated_on_the_trial_server(tiny_model_and_t
     assert rate is not None and fake.calls == [("complete", "base")] * 3
 
 
-def test_the_adapter_files_are_readable_under_a_private_umask(tmp_path):
+def test_the_adapter_files_take_the_access_the_directory_grants(tmp_path):
     import os
 
+    shared, private = tmp_path / "shared", tmp_path / "private"
+    shared.mkdir()
+    private.mkdir()
+    shared.chmod(0o755)
+    private.chmod(0o700)
     old = os.umask(0o077)
     try:
-        write_adapter(tmp_path / "ad", {"m.a": (torch.ones(1, 4), torch.ones(5, 1))}, base_model="m")
+        write_adapter(shared / "ad", {"m.a": (torch.ones(1, 4), torch.ones(5, 1))}, base_model="m")
     finally:
         os.umask(old)
-    assert (tmp_path / "ad").stat().st_mode & 0o055 == 0o055
-    for name in ("adapter_model.safetensors", "adapter_config.json"):
-        assert (tmp_path / "ad" / name).stat().st_mode & 0o044 == 0o044
+    old = os.umask(0o022)
+    try:
+        write_adapter(private / "ad", {"m.a": (torch.ones(1, 4), torch.ones(5, 1))}, base_model="m")
+    finally:
+        os.umask(old)
+    # A shared directory shares the adapters under a private umask, and a private one keeps them private under an
+    # open umask.
+    assert (shared / "ad").stat().st_mode & 0o777 == 0o755
+    assert (shared / "ad" / "adapter_model.safetensors").stat().st_mode & 0o777 == 0o644
+    assert (private / "ad").stat().st_mode & 0o777 == 0o700
+    assert (private / "ad" / "adapter_config.json").stat().st_mode & 0o777 == 0o600
