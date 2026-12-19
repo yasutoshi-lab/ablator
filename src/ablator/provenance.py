@@ -794,6 +794,15 @@ def load_model_and_tokenizer(
         None if Path(source).is_dir() else quantized_files(source, revision))
     if named_by:
         refuse_quantized(source, named_by)
+    # The offloaded fused experts are read from pinned memory, the routed ones only, when the environment asks for
+    # it (issue #763). The forward is the model's own, so the numbers are the ones the offload hook gives.
+    from .expert_offload import pin_offloaded_experts, requested_mode
+
+    if requested_mode() == "pinned":
+        model._ablator_expert_offload = pin_offloaded_experts(model)
+        offload = model._ablator_expert_offload
+        print(f"expert offload: {offload['modules']} fused expert modules pinned "
+              f"({offload['pinned_bytes'] / 2**30:.2f} GiB), routed experts copied per forward (issue #763)")
     return model, tokenizer
 
 
@@ -825,6 +834,8 @@ def loader_record(model: Any, *, named_by: str,
             "lm_head_named": head is not None,
             "output_embedding_answered": embedding is not None,
             "logits_can_be_read": can_read,
+            # How the offloaded experts were read (issue #763): None for accelerate's own hook.
+            "expert_offload": getattr(model, "_ablator_expert_offload", None),
             "reason": (None if can_read else
                        "the resolved class has no output head, so no logits were read on this call. A rate cannot "
                        "be written as a property of the model when the load resolved a class that cannot produce "
