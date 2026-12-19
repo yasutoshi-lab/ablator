@@ -21,7 +21,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "src"))
 from ablator.data import PromptSet, load_jsonl
 from ablator.edit.search import StrengthSearch
 from ablator.edit.served_trial import (AdapterNotWritable, TrialServer, adapter_factors, engine_module_name,
-                                       write_adapter)
+                                       pad_experts, write_adapter)
 from ablator.edit.undo import WeightUndo
 from ablator.extract.direction import difference_of_means
 from ablator.extract.residuals import collect_hidden_states
@@ -265,3 +265,41 @@ def test_a_rejected_load_raises_the_load_error_not_the_unload_one(tiny_model_and
     with pytest.raises(RuntimeError, match="max-lora-rank"):
         server.generate(undo.changes(), ["a"], tokenizer, max_new_tokens=4, pad_token_id=0, trial_key="0")
     assert not list(tmp_path.iterdir())
+
+
+def test_a_layer_whose_experts_were_written_carries_every_expert_and_projection():
+    """The engine packs a layer's experts and reads gate, output and up for each (vLLM 0.35 `pack_moe`)."""
+    written = {"model.layers.3.feed_forward.experts.1.w2": (torch.ones(2, 6), torch.ones(4, 2)),
+               "model.layers.2.self_attn.out_proj": (torch.ones(1, 4), torch.ones(4, 1))}
+    padded = pad_experts(written, model_type="lfm2_moe", num_experts=3, hidden=4, intermediate=6)
+    layer = "model.layers.3.feed_forward.experts"
+    assert set(padded) == {"model.layers.2.self_attn.out_proj"} | {
+        f"{layer}.{e}.{n}" for e in range(3) for n in ("w1", "w2", "w3")}
+    # The written change is kept; what was added changes nothing, at the shape the engine reads.
+    assert padded[f"{layer}.1.w2"] is written[f"{layer}.1.w2"]
+    a, b = padded[f"{layer}.0.w2"]
+    assert a.shape == (2, 6) and b.shape == (4, 2) and not (b @ a).any()
+    a, b = padded[f"{layer}.2.w1"]
+    assert a.shape == (2, 4) and b.shape == (6, 2) and not (b @ a).any()
+    # A trial that wrote no expert is left as it was.
+    assert pad_experts({"m.o": written["model.layers.2.self_attn.out_proj"]}, model_type=None, num_experts=3,
+                       hidden=4, intermediate=6) == {"m.o": written["model.layers.2.self_attn.out_proj"]}
+
+
+def test_a_server_that_serves_other_weights_is_refused(monkeypatch):
+    import argparse
+
+    from ablator import cli
+
+    def get(url, timeout, headers):
+        return {"data": [{"id": "org/other-model", "max_model_len": 4096}]}
+
+    real = ServedGeneration.__init__
+
+    def init(self, url, **kwargs):
+        real(self, url, get=get, post=lambda *a: {"choices": [{"text": "", "token_ids": []}]}, **kwargs)
+
+    monkeypatch.setattr(ServedGeneration, "__init__", init)
+    args = argparse.Namespace(trial_generation_server="http://127.0.0.1:8000", model="org/model")
+    with pytest.raises(SystemExit, match="other weights"):
+        cli._trial_server(args, None, None)

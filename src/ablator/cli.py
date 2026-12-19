@@ -868,24 +868,46 @@ def _trial_batch_value(text: str):
     return value
 
 
-def _trial_server(args, model):
-    """The server `--trial-generation-server` names for the strength search's generations, or None (issue #1058)."""
+def _trial_server(args, model, revision: str | None = None):
+    """The server `--trial-generation-server` names for the strength search's generations, or None (issue #1058).
+
+    The adapter is the change read on the local weights, so the server has to serve those weights: another revision
+    or a quantized checkpoint would put the change on a different model than the KL is read on. The check is the one
+    the extract's generation server is held to (issue #967), with the same way to vouch for the weights.
+    """
     url = getattr(args, "trial_generation_server", None)
     if not url:
         return None
     from .edit.served_trial import TrialServer
-    from .served import ServedGeneration
+    from .served import ServedGeneration, served_weights_match
 
     served = ServedGeneration(url, model=getattr(args, "trial_generation_server_model", None),
                               concurrency=int(getattr(args, "trial_generation_server_concurrency", 64)),
                               timeout=float(getattr(args, "generation_server_timeout", 3600)))
-    served.describe()
+    described = served.describe()
     served.accepts_completions()
+    matched, read_as = served_weights_match(described, str(args.model), revision)
+    trusted = bool(getattr(args, "trial_generation_server_trust_model", False))
+    if not matched and not trusted:
+        raise SystemExit(f"--trial-generation-server: {read_as}, so the trial's change would be applied to other "
+                         "weights than the KL is read on. Serve the run's --model, or name "
+                         "--trial-generation-server-trust-model to read it anyway (issue #1058)")
+    served.server["weights_match"] = {
+        "matched": matched, "read_as": read_as,
+        "named_by": ("the names the server reports" if matched
+                     else "--trial-generation-server-trust-model: the call vouched for the weights the server did "
+                          "not name"),
+    }
     config = getattr(model, "config", None)
-    text = getattr(config, "text_config", None)
+    text = getattr(config, "text_config", None) or config
     model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
+    experts = None
+    num_experts = getattr(text, "num_experts", None) or getattr(text, "num_local_experts", None)
+    intermediate = getattr(text, "moe_intermediate_size", None)
+    if num_experts and intermediate:
+        experts = {"num_experts": int(num_experts), "hidden": int(text.hidden_size), "intermediate": int(intermediate)}
     return TrialServer(served, base_model=str(args.model), model_type=model_type,
-                       adapter_root=getattr(args, "trial_adapter_dir", None))
+                       adapter_root=getattr(args, "trial_adapter_dir", None), experts=experts)
 
 
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
@@ -3635,7 +3657,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # The batch a trial's generations are read in (issue #1056).
             trial_batch=getattr(args, "trial_batch_size", None),
             # The server a trial's generations are read on, with its change as an adapter (issue #1058).
-            trial_server=_trial_server(args, model),
+            trial_server=_trial_server(args, model, load_revision),
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
@@ -10635,6 +10657,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the base model id the server lists; the one model it lists when unnamed (issue #1058)")
     p.add_argument("--trial-generation-server-concurrency", type=int, default=64,
                    help="requests sent to the server at a time (issue #1058)")
+    p.add_argument("--trial-generation-server-trust-model", action="store_true",
+                   help="read the trial server even when the model it lists is not the run's --model at its "
+                        "revision (issue #1058)")
     p.add_argument("--trial-adapter-dir", default=None,
                    help="where the trial adapters are written for the server to read; a temporary directory when "
                         "unnamed. The server has to see this path (issue #1058)")

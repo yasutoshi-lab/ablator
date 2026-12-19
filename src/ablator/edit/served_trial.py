@@ -23,10 +23,11 @@ from typing import Any
 
 import torch
 
-# The name the checkpoint (and so the engine) gives a routed expert's output projection, per model type, where it is
-# not `down_proj`. transformers fuses the experts into one parameter (`experts.down_proj`), while the engine reads them
-# per expert under the checkpoint's own names.
-EXPERT_OUTPUT_NAME = {"lfm2_moe": "w2"}
+# The names the checkpoint (and so the engine) gives a routed expert's gate, output and up projections, per model type,
+# where they are not `gate_proj`, `down_proj`, `up_proj`. transformers fuses the experts into one parameter
+# (`experts.down_proj`), while the engine reads them per expert under the checkpoint's own names.
+EXPERT_NAMES = {"lfm2_moe": ("w1", "w2", "w3")}
+DEFAULT_EXPERT_NAMES = ("gate_proj", "down_proj", "up_proj")
 
 
 class AdapterNotWritable(ValueError):
@@ -45,8 +46,34 @@ def engine_module_name(name: str, model_type: str | None) -> str:
     if not expert.isdigit():
         raise AdapterNotWritable(f"{name!r} names no expert index after '#' (issue #1058)")
     parent, leaf = parameter.rsplit(".", 1)
-    out_name = EXPERT_OUTPUT_NAME.get(str(model_type or "").lower(), leaf)
+    names = EXPERT_NAMES.get(str(model_type or "").lower())
+    out_name = names[1] if names else leaf
     return f"{parent}.{int(expert)}.{out_name}"
+
+
+def pad_experts(factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *, model_type: str | None, num_experts: int,
+                hidden: int, intermediate: int) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """Fill every expert of a layer whose experts the trial wrote with a zero change where it wrote none.
+
+    The engine packs a layer's expert adapters into one tensor per projection, and reads the gate, output and up
+    projections of every expert there (vLLM 0.35 `PackedLoRALayerWeights.pack_moe`): a layer where only the output
+    side of some experts carries a change is refused. A zero adapter changes nothing, so the change the engine applies
+    is still the trial's (PR #1061, found on the first served run).
+    """
+    gate, down, up = EXPERT_NAMES.get(str(model_type or "").lower(), DEFAULT_EXPERT_NAMES)
+    pattern = re.compile(rf"^(.*\.experts)\.(\d+)\.{re.escape(down)}$")
+    layers = {m.group(1) for module in factors if (m := pattern.match(module))}
+    if not layers:
+        return factors
+    rank = max(a.shape[0] for a, _ in factors.values())
+    out = dict(factors)
+    for layer in sorted(layers):
+        for expert in range(num_experts):
+            base = f"{layer}.{expert}"
+            out.setdefault(f"{base}.{down}", (torch.zeros(rank, intermediate), torch.zeros(hidden, rank)))
+            for name in (gate, up):
+                out.setdefault(f"{base}.{name}", (torch.zeros(rank, hidden), torch.zeros(intermediate, rank)))
+    return out
 
 
 def adapter_factors(changes: list[dict], model_type: str | None = None) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
@@ -115,10 +142,13 @@ class TrialServer:
     written where the server reads them: the server has to run on the host that writes them, or see the directory.
     """
 
-    def __init__(self, served, *, base_model: str, model_type: str | None, adapter_root: Path | None = None):
+    def __init__(self, served, *, base_model: str, model_type: str | None, adapter_root: Path | None = None,
+                 experts: dict | None = None):
         self.served = served
         self.base_model = base_model
         self.model_type = model_type
+        # `{"num_experts", "hidden", "intermediate"}` of the routed experts, for the padding the engine needs.
+        self.experts = experts
         self.adapter_root = Path(adapter_root) if adapter_root else Path(tempfile.mkdtemp(prefix="ablator-trial-"))
         self.loaded = 0
         self.base_name: str | None = None
@@ -162,6 +192,8 @@ class TrialServer:
             self.records.append(record)
             return out, record
         factors = adapter_factors(changes, self.model_type)
+        if self.experts:
+            factors = pad_experts(factors, model_type=self.model_type, **self.experts)
         name = f"trial-{self.namespace}-{trial_key}"
         directory = self.adapter_root / name
         written = write_adapter(directory, factors, base_model=self.base_model)
