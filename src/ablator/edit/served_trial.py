@@ -150,25 +150,42 @@ class TrialServer:
         if self.base_name is None:
             self.served.describe()
             self.base_name = self.served.model
+        if not changes:
+            # A trial that wrote nothing (a strength of zero on every side) is the base model: it is generated there,
+            # with no adapter (PR #1061 review round 2).
+            out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                     batch_size=max(1, len(prompts)), device="cpu",
+                                     pad_token_id=pad_token_id).responses
+            record = {"server": self.served.root, "adapter": None, "rank": 0, "modules": 0, "prompts": len(prompts),
+                      "named_by": "the trial wrote nothing, so it was generated on the server's base model with no "
+                                  "adapter (issue #1058)"}
+            self.records.append(record)
+            return out, record
         factors = adapter_factors(changes, self.model_type)
         name = f"trial-{self.namespace}-{trial_key}"
         directory = self.adapter_root / name
         written = write_adapter(directory, factors, base_model=self.base_model)
-        loaded = False
+        self.loaded += 1
+        failed = False
         try:
-            # A load that fails part way may still have registered the name, so the unload below runs for it too.
-            self.loaded += 1
-            loaded = True
             self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
             self.served.model = name
             out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                      batch_size=max(1, len(prompts)), device="cpu",
                                      pad_token_id=pad_token_id).responses
+        except BaseException:
+            failed = True
+            raise
         finally:
             self.served.model = self.base_name
             try:
-                if loaded:
-                    self._post("/v1/unload_lora_adapter", {"lora_name": name})
+                # A load that failed part way may still have registered the name, so the unload runs for it too.
+                self._post("/v1/unload_lora_adapter", {"lora_name": name})
+            except Exception:
+                # The unload of an adapter the server never registered fails as well: the error the trial met is the
+                # one raised, not this one (PR #1061 review round 2).
+                if not failed:
+                    raise
             finally:
                 shutil.rmtree(directory, ignore_errors=True)
         record = {"server": self.served.root, "adapter": name, **written, "prompts": len(prompts),

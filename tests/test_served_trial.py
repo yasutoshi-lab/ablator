@@ -237,3 +237,31 @@ def test_factors_are_kept_for_a_whole_write_only_when_asked():
     # A tensor this small is held whole; only the record that was asked keeps the factors, and counts them.
     assert plain.changes()[0]["form"] == "whole" and kept.changes()[0]["form"] == "low_rank"
     assert kept.bytes_held > plain.bytes_held
+
+
+def test_a_trial_that_wrote_nothing_is_generated_on_the_base_model(tiny_model_and_tokenizer, tmp_path):
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    fake = _FakeServer(tokenizer)
+    served = ServedGeneration("http://127.0.0.1:8000", post=fake.post, get=fake.get, concurrency=1)
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    out, record = server.generate([], ["a", "b"], tokenizer, max_new_tokens=16, pad_token_id=0, trial_key="0")
+    assert len(out) == 2 and fake.calls == [("complete", "base")] * 2 and record["adapter"] is None
+
+
+def test_a_rejected_load_raises_the_load_error_not_the_unload_one(tiny_model_and_tokenizer, tmp_path):
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    fake = _FakeServer(tokenizer)
+
+    def post(url, body, timeout, headers):
+        if url.endswith("/v1/load_lora_adapter"):
+            raise RuntimeError("rank 32 is above --max-lora-rank 16")
+        if url.endswith("/v1/unload_lora_adapter"):
+            raise RuntimeError("adapter not found")
+        return fake.post(url, body, timeout, headers)
+
+    served = ServedGeneration("http://127.0.0.1:8000", post=post, get=fake.get, concurrency=1)
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    undo, _ = _edited()
+    with pytest.raises(RuntimeError, match="max-lora-rank"):
+        server.generate(undo.changes(), ["a"], tokenizer, max_new_tokens=4, pad_token_id=0, trial_key="0")
+    assert not list(tmp_path.iterdir())
