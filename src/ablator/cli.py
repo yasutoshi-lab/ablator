@@ -3824,7 +3824,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # the subspace earned (issue #44).
             max_rank = min(max_rank, decided_k)
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
-                                        alpha_max=args.alpha_max, iterations=args.iterations)
+                                        alpha_max=args.alpha_max, iterations=args.iterations,
+                                        stop_when_far=getattr(args, "rank_stop_when_far", None))
         if not result.get("edit_applied", True):
             return _no_choice(result)
         edit_direction = direction[: result["rank"]]
@@ -10733,6 +10734,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "extract --rank auto that is the diagnosis's r90), so the range is the "
                         "stored basis and not the number passed here; a smaller value caps it, "
                         "1 included. Left unset, the stored rank is the range (issue #11, issue #256)")
+    p.add_argument("--rank-stop-when-far", type=float, default=None, metavar="DISTANCE",
+                   help="stop the rank search after a rank whose chosen point sat on the strength ceiling with a "
+                        "refusal rate at least DISTANCE above --refusal-target (e.g. 0.5: 50 points above). The "
+                        "ranks after it are not searched, and the record names them. Unnamed, every rank is "
+                        "searched (issue #1057)")
     p.add_argument("--stability-record", default=None,
                    help="a split-half stability record written by scripts/capability_stability.py. Its "
                         "decided K is recorded next to the rank this run used (issue #44). The record "
