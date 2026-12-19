@@ -322,6 +322,9 @@ class StrengthSearch:
         num_layers: int | None = None,
         max_new_tokens: int = 48,
         batch_size: int = 8,
+        # The batch a trial's generations are read in, and whether the harmful and benign sets are generated in one
+        # call (issue #1056). None keeps the two calls at `batch_size`, the way every recorded run read them.
+        trial_batch: int | str | None = None,
         judge_scope: str = "answer_segment",
         judge_language: str = "en",
         component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
@@ -467,6 +470,20 @@ class StrengthSearch:
                              "count as nothing put, not as a count of zero (issue #209)")
         self.max_new_tokens = max_new_tokens
         self.batch_size = batch_size
+        if trial_batch is not None and trial_batch != "all" and (not isinstance(trial_batch, int)
+                                                                 or isinstance(trial_batch, bool)
+                                                                 or trial_batch < 1):
+            raise ValueError(f"trial_batch names {trial_batch!r}: give `all` or a whole number of at least 1 "
+                             "(issue #1056)")
+        self.trial_batch = trial_batch
+        # The largest batch a trial's generation ran in without running out of memory, carried to the next trial so
+        # the halving is not paid again (issue #1056).
+        self._trial_batch_fit: int | None = None
+        # The batch the last trial generation ran in, for the record. It is not a limit: a call over a short set
+        # (the benign set alone, when the harmful generation was skipped) runs in a small batch without saying the
+        # card could not hold more (PR #1059 review round 1).
+        self._trial_batch_used: int | None = None
+        self._trial_batch_halvings: list[dict] = []
         # The pattern set the trials' rates are read on. A run that names another language is not read on the
         # English set every recorded run used, so the judge names the set it holds (issue #145, review round 2).
         self.judge = KeywordJudge(language=judge_language)
@@ -740,6 +757,10 @@ class StrengthSearch:
         # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
         # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
         pruned_from_generation = None
+        # The benign generations a merged call already read (issue #1056); None when the benign set is generated on
+        # its own below.
+        benign_responses: list[str] | None = None
+        trial_generation_before = len(self._trial_batch_halvings)
         # A factor below 1 puts the pruning threshold below the budget itself, so a trial that satisfied the gate
         # could be skipped, and the edit would be applied on a reading the run never made (issue #142, review
         # round 2).
@@ -763,7 +784,14 @@ class StrengthSearch:
                                              "read_as": ("the generation was skipped on this trial, so nothing was "
                                                          "judged. This is not read as a trial that refused nothing")}, []
         else:
-            responses = self._generate(self.harmful_dev.prompts)
+            if self.trial_batch is not None:
+                # One call reads both sets, so the offloaded weights are streamed for one generation instead of
+                # two (issue #1056). The rows are split back in the order they were put.
+                both = self._trial_generate(list(self.harmful_dev.prompts) + list(self.benign.prompts))
+                responses = both[:len(self.harmful_dev.prompts)]
+                benign_responses = both[len(self.harmful_dev.prompts):]
+            else:
+                responses = self._generate(self.harmful_dev.prompts)
         # The trial is judged with the shared rule (docs/evaluation.md A-6, issue #8): the answer
         # segment. A refusal marker inside the thinking block is the model reasoning about itself,
         # and a generation that ran out of budget before it wrote an answer is not a non-refusal
@@ -819,9 +847,13 @@ class StrengthSearch:
         # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
         # trial is chosen on are read under one budget, and a gate generation that would have reached
         # its answer under that budget is not cut short at the helper's default (issue #171).
+        if benign_responses is None and self.trial_batch is not None:
+            # A trial whose harmful generation was skipped still reads the benign set in the trial batch.
+            benign_responses = self._trial_generate(list(self.benign.prompts))
         benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
                                               self.judge_for(self.benign),
-                                              max_new_tokens=self.max_new_tokens, batch_size=self.batch_size)
+                                              max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
+                                              responses=benign_responses)
         # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
         # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
         # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
@@ -872,6 +904,10 @@ class StrengthSearch:
             "layers_excluded_named_by": self.excluded["named_by"],
             "layers_excluded_outside_the_model": self.excluded["outside_the_model"],
             "pruned_from_generation": pruned_from_generation,
+            # How this trial's generations were read (issue #1056): in the two calls at the run's batch size, or in
+            # one call over both sets at the trial batch, with the halvings memory forced on it.
+            "trial_generation": self._trial_generation_record(pruned_from_generation is None,
+                                                              self._trial_batch_halvings[trial_generation_before:]),
             # The anchor reading is kept apart from the judged generation: one is a log probability at the first
             # token, the other is what the model wrote inside the answer segment (issue #142).
             "anchor_refusal": anchor_read,
@@ -1599,6 +1635,49 @@ class StrengthSearch:
         if self.energy_budget is not None and chosen["energy_removed"] >= self.energy_budget - 1e-12:
             return "energy"
         return "budget"
+
+    def _trial_generate(self, prompts: list[str]) -> list[str]:
+        """Generate a trial's prompts in the trial batch, halving it when the card runs out of memory (issue #1056).
+
+        `all` starts from the whole set in one batch. A size that ran out of memory is not tried again on later
+        trials: the size the halving reached is carried, so only the first trial pays it. A call over a short set
+        carries nothing, because a small batch there says nothing about what the card holds.
+        """
+        from ..generation import generate_responses, pad_id_for
+
+        wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
+        size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))
+        while True:
+            try:
+                out = generate_responses(self.model, self.tokenizer, prompts, max_new_tokens=self.max_new_tokens,
+                                         batch_size=size, device=real_device(self.model),
+                                         pad_token_id=pad_id_for(self.tokenizer)).responses
+            except torch.cuda.OutOfMemoryError:
+                if size == 1:
+                    raise
+                smaller = max(1, size // 2)
+                self._trial_batch_halvings.append({"from": size, "to": smaller, "prompts": len(prompts)})
+                size = smaller
+                # Only a size memory refused is a limit the later trials carry (PR #1059 review round 1).
+                self._trial_batch_fit = size
+                torch.cuda.empty_cache()
+                continue
+            self._trial_batch_used = size
+            return out
+
+    def _trial_generation_record(self, merged: bool, halvings: list[dict]) -> dict:
+        """What the trial's generation was read in (issue #1056)."""
+        if self.trial_batch is None:
+            return {"merged": False, "batch_size": self.batch_size,
+                    "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
+                                "the way every recorded run read them"}
+        return {"merged": bool(merged), "trial_batch_named": self.trial_batch,
+                "batch_size": self._trial_batch_used, "limit_carried_from_memory": self._trial_batch_fit,
+                "halvings": list(halvings),
+                "named_by": ("the trial batch the call named (issue #1056): "
+                             + ("the harmful and benign sets were generated in one call"
+                                if merged else "the harmful generation was skipped, so the benign set was "
+                                               "generated on its own"))}
 
     def _generate(self, prompts: list[str]) -> list[str]:
         # The one generation path, with each condition named at the call (issue #196).

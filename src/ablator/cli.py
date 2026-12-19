@@ -855,6 +855,19 @@ def _write_batch_cache(args, record: dict, host: str, conditions: dict | None = 
         record["cache_not_written"] = {"path": str(path), "reason": f"{type(exc).__name__}: {exc}"}
 
 
+def _trial_batch_value(text: str):
+    """`--trial-batch-size`: `all`, or a whole number of at least 1 (issue #1056)."""
+    if str(text).strip().lower() == "all":
+        return "all"
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is neither `all` nor a whole number") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value} prompts per batch reads nothing: give at least 1")
+    return value
+
+
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
                    seed_named_by: str, side: str | None = None, run_dir: Path | None = None,
                    manifest: dict | None = None, event: str | None = None,
@@ -3599,6 +3612,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # The path the input side reads through, and whether the run named the check that reads it (issue #508).
             input_gain_mode=args.input_gain, path_check=not args.no_input_path_check,
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
+            # The batch a trial's generations are read in (issue #1056).
+            trial_batch=getattr(args, "trial_batch_size", None),
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
@@ -10580,6 +10595,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "above 1.0 the residual component flips sign (over-removal), so a KL budget that "
                         "alpha=1.0 cannot reach becomes reachable. Without this flag a larger budget is inert")
     p.add_argument("--refusal-target", type=float, default=0.05)
+    p.add_argument("--trial-batch-size", type=_trial_batch_value, default=None,
+                   help="generate each strength-search trial's harmful and benign prompts in one call, in batches "
+                        "of this many prompts, or `all` for the whole set in one batch. A batch that runs out of "
+                        "GPU memory is halved, and the size that fit is kept for the later trials. Unnamed, the "
+                        "two sets are generated in two calls at --batch-size, the way every recorded run read "
+                        "them (issue #1056)")
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
                         "needs and the split-half rule decided no K: stop before the search (default), or search "
