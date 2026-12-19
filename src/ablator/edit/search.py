@@ -649,7 +649,7 @@ class StrengthSearch:
         # (issue #262).
         from .undo import WeightUndo
 
-        self._snapshot = WeightUndo(keep_factors=self.trial_server is not None)
+        self._snapshot = WeightUndo(keep_factors=getattr(self, "trial_server", None) is not None)
 
     def _restore(self) -> None:
         # The trial's writes are taken back, the last first, so the model holds what it held before the trial: the
@@ -1692,7 +1692,7 @@ class StrengthSearch:
         """
         from ..generation import generate_responses, pad_id_for
 
-        if self.trial_server is not None:
+        if getattr(self, "trial_server", None) is not None:
             # The change this trial wrote, read from the undo record, is the adapter the server applies (issue
             # #1058). The record holds only this trial's writes: the previous trial's were restored before it.
             if self._snapshot is None:
@@ -1729,7 +1729,7 @@ class StrengthSearch:
             return {"merged": False, "batch_size": self.batch_size,
                     "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
                                 "the way every recorded run read them"}
-        if self.trial_server is not None:
+        if getattr(self, "trial_server", None) is not None:
             return {"merged": bool(merged), "served": dict(self._trial_served or {}),
                     "batch_size": self._trial_batch_used,
                     "named_by": "the generation server the call named, with the trial's change as a LoRA adapter "
