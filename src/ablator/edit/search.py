@@ -1622,6 +1622,45 @@ class StrengthSearch:
                                                ("input", alpha_in or 0.0, searched_in))
                 if read and float(value) >= self._alpha_max]
 
+    def _rank_stop_unread(self, stop_when_far: float | None, n_ranks: int) -> dict:
+        """The rank-stop record of a run that searched every rank (issue #1057)."""
+        return {"named": stop_when_far, "stopped_after_rank": None, "ranks_not_searched": [],
+                "ranks_planned": n_ranks,
+                "named_by": ("the call named no distance, so every rank was searched, the way every recorded run "
+                             "was" if stop_when_far is None else
+                             f"the distance {stop_when_far} the call named; no rank stopped on the ceiling that far "
+                             "from the target, so every rank was searched")}
+
+    def _rank_stop_reading(self, result: dict, rank: int, n_ranks: int, stop_when_far: float | None) -> dict | None:
+        """Whether the ranks after `rank` are left out (issue #1057), and the record that says why.
+
+        Only a rank whose every searched side stopped on the strength ceiling, and whose refusal rate was read, is a
+        reason to stop. A side the KL budget bound says a larger strength would fail there, which a higher rank may
+        change, so one side on the ceiling beside a side the budget bound is not enough (PR #1060 review round 1). A
+        rate that was not read says nothing about the distance.
+        """
+        if stop_when_far is None or rank >= n_ranks:
+            return None
+        chosen = result.get("chosen")
+        rate = (chosen or {}).get("refusal_rate")
+        stages = dict(getattr(self, "_stages_searched", None) or {})
+        ceiling = float(getattr(self, "_alpha_max", 1.0))
+        if (result.get("binding") != "ceiling" or rate is None or not stages
+                or any(value < ceiling - 1e-12 for value in stages.values())):
+            return None
+        distance = float(rate) - float(self.refusal_target)
+        if distance < float(stop_when_far):
+            return None
+        return {"named": stop_when_far, "stopped_after_rank": rank,
+                "ranks_not_searched": list(range(rank + 1, n_ranks + 1)), "ranks_planned": n_ranks,
+                "refusal_rate_at_stop": rate, "refusal_target": self.refusal_target,
+                "sides_on_the_ceiling": stages, "ceiling": ceiling,
+                "distance_above_target": round(distance, 6),
+                "named_by": (f"every side rank {rank} searched stopped on the strength ceiling, and its refusal rate "
+                             f"{rate:.4f} sits {distance:.4f} above the target {self.refusal_target}, at least the distance "
+                             f"{stop_when_far} the call named, so ranks {rank + 1}-{n_ranks} were not searched "
+                             "(issue #1057). A rank left out is not a rank that failed: it was not measured")}
+
     def _binding(self, chosen: dict | None) -> str | None:
         """Which constraint bound the chosen strength (issue #10).
 
@@ -1900,6 +1939,9 @@ class StrengthSearch:
         # rate, so the target cannot be read as met (issue #8): the search keeps going, and the
         # selection rule reports the choice as undecided rather than as a satisfied target.
         best_mlp = 0.0
+        # The strength each side's search reached, for the sides this run searched (issue #1057, PR #1060 review
+        # round 1): the rank search stops only when every one of them stopped on the ceiling.
+        self._stages_searched = {"attn": float(best_attn)}
         # A run whose MLP side reaches no tensor is not searched there: every strength would leave the weights as they
         # were, and the search would record a strength that moved nothing (issue #976).
         # A layer the run excluded is not written, so a side whose targets all sit in excluded layers reaches nothing
@@ -1919,6 +1961,7 @@ class StrengthSearch:
                                         lambda m: self._evaluate_trial(best_attn, m, from_grid=True,
                                                                       alpha_in=fixed_in))
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=fixed_in)
+            self._stages_searched["mlp"] = float(best_mlp)
 
         # Stage 3 is the input side (issue #144): the projections that read the residual are searched at their own
         # strength, so the record can say how much of the change came from reading the residual and how much from
@@ -1943,6 +1986,7 @@ class StrengthSearch:
                 best_in = self._grid_check(3, alpha_max, best_in,
                                            lambda a: self._evaluate_trial(best_attn, best_mlp, from_grid=True,
                                                                          alpha_in=a))
+                self._stages_searched["input"] = float(best_in)
             best = self._evaluate_trial(best_attn, best_mlp, alpha_in=best_in)
 
         # Selection rule over recorded feasible trials: min refusal, then min KL, or the removal
@@ -2190,7 +2234,7 @@ class StrengthSearch:
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
                         max_rank: int | None = None, alpha_max: float = 1.0,
-                        iterations: int = 6) -> dict:
+                        iterations: int = 6, stop_when_far: float | None = None) -> dict:
         """Rank selection over the stored subspace (案A): for each rank
         r = 1..max_rank, run the strength search on the top-r basis vectors and
         pick the feasible rank with the lowest residual refusal (ties: lower
@@ -2198,7 +2242,12 @@ class StrengthSearch:
 
         directions: (rank_stored, hidden) orthonormal basis, ordered by
         singular value. Returns the run() payload plus "rank" and
-        "rank_trials"."""
+        "rank_trials".
+
+        `stop_when_far` (issue #1057): when a rank's choice sat on the strength ceiling and its refusal rate is at
+        least this far above the target, the ranks after it are not searched. Each rank's search is as long as the
+        first, so a run whose every rank stops on the ceiling far from the target pays for all of them; the ranks
+        left out are named in `rank_stop`. None searches every rank, the way every recorded run did."""
         stored = directions.shape[0] if directions.dim() == 2 else 1
         # A cap of 0 is not "no cap": a caller that capped at a decided K of 0 would get the whole stored
         # basis back through `max_rank or stored` and still be recorded as having run under the cap
@@ -2206,6 +2255,9 @@ class StrengthSearch:
         if max_rank is not None and max_rank <= 0:
             raise ValueError(f"rank cap {max_rank} leaves no candidate to search: the caller has to "
                              f"record a run that applied no edit, not a run that searched the stored basis")
+        if stop_when_far is not None and not (float(stop_when_far) >= 0.0):
+            raise ValueError(f"stop_when_far names {stop_when_far!r}: give a distance above the refusal target of at "
+                             "least 0 (issue #1057)")
         max_rank = max_rank if max_rank is not None else stored
         # Each rank's trial projects onto the leading rows, which is a projection only on an orthonormal basis. Only
         # the rows a trial reaches are checked, so a row the cap leaves out (a deflection row, a row past `--rank`)
@@ -2230,6 +2282,7 @@ class StrengthSearch:
                                     "named, plus the rank candidates times the most trials one strength search can "
                                     "measure (issue #583, counted as the shape search counts it, issue #492)"),
         }
+        rank_stop = self._rank_stop_unread(stop_when_far, n_ranks)
         for rank in range(1, n_ranks + 1):
             # The trace must be per rank. A pooled trace lets rank r's "best" be a trial
             # measured under rank r-1, so rank_trials would not show each rank's own best
@@ -2273,6 +2326,10 @@ class StrengthSearch:
                 # on rank 3's front is not on rank 2's.
                 "pareto_front": result.get("pareto_front"),
             })
+            stop = self._rank_stop_reading(result, rank, n_ranks, stop_when_far)
+            if stop is not None:
+                rank_stop = stop
+                break
         # A candidate whose own rule reached no point has no trial for the rank pool. Putting one there would
         # read a tie as a choice the rank search made (issue #141).
         candidates = [t for t in rank_trials if t["chosen"]]
@@ -2296,6 +2353,7 @@ class StrengthSearch:
                 # are recorded at the level the record reads (issue #142, review round 8).
                 "seeded_from": self._seeded_record(),
                 "no_feasible_trial": True, "binding": None,
+                "rank_stop": rank_stop,
                 **self._scorer_record([]),
             }
         feasible = [t for t in candidates if self._feasible(t["chosen"])]
@@ -2314,6 +2372,9 @@ class StrengthSearch:
             # rebuilt with the intervention the gates were measured on (issue #144, review round 2).
             "alpha_in": best.get("chosen", {}).get("alpha_in"), "targets": getattr(self, "targets", "out"),
             "rank": best["rank"], "rank_trials": rank_trials,
+            # Whether the ranks after a rank that stopped on the ceiling far from the target were searched (issue
+            # #1057).
+            "rank_stop": rank_stop,
             # The basis of the rank choice, kept next to the per-rank trials so an undecided
             # selection is readable as undecided (issue #18).
             "rank_decision": {k: v for k, v in decision.items() if k != "picked"},

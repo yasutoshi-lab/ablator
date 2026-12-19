@@ -3839,7 +3839,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             # the subspace earned (issue #44).
             max_rank = min(max_rank, decided_k)
         result = search.run_rank_search(direction, base_model, max_rank=max_rank,
-                                        alpha_max=args.alpha_max, iterations=args.iterations)
+                                        alpha_max=args.alpha_max, iterations=args.iterations,
+                                        stop_when_far=getattr(args, "rank_stop_when_far", None))
         if not result.get("edit_applied", True):
             return _no_choice(result)
         edit_direction = direction[: result["rank"]]
@@ -3960,7 +3961,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # disclaimer row is not one of the rows the K counts, so a run that put it on top of a multi-row refusal
         # search is not a rank-1 run (issue #152, review round 2). The last stage's KL and refusal stay as the
         # numbers the last stage read.
-        for key in ("rank", "rank_trials", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
+        for key in ("rank", "rank_trials", "rank_stop", "alpha_attn", "alpha_mlp", "alpha_in", "rank_decision",
                     "shape_decision", "rank_against_decided_k", "kl_budget", "refusal_target"):
             if key in result:
                 dis_result[key] = result[key]
@@ -4181,6 +4182,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
         "alpha_attn": result["alpha_attn"], "alpha_mlp": result["alpha_mlp"],
         "rank": result.get("rank", 1),
         "rank_trials": result.get("rank_trials"),
+        # The ranks the search left out after a rank that stopped on the ceiling far from the target (issue #1057).
+        "rank_stop": result.get("rank_stop"),
         # The basis of the selection: a difference that clears the corrected floor, or the
         # tie-break (issue #18).
         "rank_decision": result.get("rank_decision"),
@@ -4486,6 +4489,7 @@ def cmd_edit(args: argparse.Namespace) -> int:
         # to a call that did not make it (issue #142, review round 14).
         shape_trials=result.get("shape_trials"),
         rank_trials=result.get("rank_trials"),
+        rank_stop=result.get("rank_stop"),
         rescored=result.get("rescored"),
         seeded_from=result.get("seeded_from"),
         energy_budget=args.energy_budget, energy_at_choice=result["chosen"].get("energy_removed"),
@@ -10754,6 +10758,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "extract --rank auto that is the diagnosis's r90), so the range is the "
                         "stored basis and not the number passed here; a smaller value caps it, "
                         "1 included. Left unset, the stored rank is the range (issue #11, issue #256)")
+    p.add_argument("--rank-stop-when-far", type=float, default=None, metavar="DISTANCE",
+                   help="stop the rank search after a rank whose chosen point sat on the strength ceiling with a "
+                        "refusal rate at least DISTANCE above --refusal-target (e.g. 0.5: 50 points above). The "
+                        "ranks after it are not searched, and the record names them. Unnamed, every rank is "
+                        "searched (issue #1057)")
     p.add_argument("--stability-record", default=None,
                    help="a split-half stability record written by scripts/capability_stability.py. Its "
                         "decided K is recorded next to the rank this run used (issue #44). The record "
