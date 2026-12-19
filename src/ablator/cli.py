@@ -878,6 +878,12 @@ def _trial_server(args, model, revision: str | None = None):
     url = getattr(args, "trial_generation_server", None)
     if not url:
         return None
+    if getattr(args, "norm_mode", "none") == "full":
+        # Refused before the server is asked anything: the full norm mode's change is not low-rank (PR #1061 review
+        # round 5).
+        raise SystemExit("--trial-generation-server applies each trial's change as a low-rank adapter, and "
+                         "--norm-mode full rescales every column, so its change is not low-rank. Drop one of the two "
+                         "(issue #1058)")
     from .edit.served_trial import TrialServer
     from .served import ServedGeneration, served_weights_match
 

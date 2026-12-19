@@ -312,3 +312,21 @@ def test_the_default_adapter_directory_is_readable_by_another_user():
         assert server.adapter_root.stat().st_mode & 0o055 == 0o055
     finally:
         server.adapter_root.rmdir()
+
+
+def test_the_full_norm_mode_is_refused_with_a_trial_server(tiny_model_and_tokenizer, tmp_path):
+    import argparse
+
+    from ablator import cli
+
+    args = argparse.Namespace(trial_generation_server="http://127.0.0.1:8000", model="m", norm_mode="full")
+    with pytest.raises(SystemExit, match="norm-mode full"):
+        cli._trial_server(args, None, None)
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    served = ServedGeneration("http://127.0.0.1:8000", post=lambda *a: {}, get=lambda *a: {})
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    prompts = PromptSet("p", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:2])
+    with pytest.raises(ValueError, match="norm-mode full"):
+        StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                       harmful_dev=prompts, harmless=prompts, benign=prompts, norm_mode="full", trial_server=server)

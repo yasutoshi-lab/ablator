@@ -480,6 +480,12 @@ class StrengthSearch:
                              "(issue #1056)")
         # A server reads both sets in one call, so naming one puts the trial batch at the whole set (issue #1058).
         self.trial_server = trial_server
+        if trial_server is not None and norm_mode == "full":
+            # The full norm mode rescales every column after the projection, so the change is not the projection's
+            # low-rank one and an adapter read on its basis would leave the rescaling out (PR #1061 review round 5).
+            raise ValueError("a trial generation server applies the trial's change as a low-rank adapter, and "
+                             "--norm-mode full rescales every column, so its change is not low-rank: generate in the "
+                             "process, or use --norm-mode none or pre (issue #1058)")
         if trial_server is not None and trial_batch is None:
             trial_batch = "all"
         self.trial_batch = trial_batch
