@@ -15,7 +15,7 @@ from transformers import AutoModelForCausalLM
 from ablator import expert_offload
 from ablator.edit.weights import edit_param
 
-# The project reads transformers from 4.44, which has no Qwen3-MoE (PR #1064 review round 1).
+# The project reads transformers from 4.44, which has no Qwen3-MoE (PR #1062 review round 1).
 try:
     from transformers import Qwen3MoeConfig
 except ImportError:
@@ -48,7 +48,7 @@ def test_the_pinned_path_gives_the_hooks_logits_and_takes_writes():
     assert torch.equal(_logits(hooked, ids), reference)
 
     record = expert_offload.pin_offloaded_experts(hooked)
-    assert record["modules"] == 2 and record["gpu_buffers"] >= 1
+    assert record["modules"] == 2 and record["gpu_bytes_per_forward"] > 0
     experts = hooked.model.layers[0].mlp.experts
     assert not hasattr(experts, "_hf_hook") and experts.down_proj.device.type == "cpu"
     assert torch.equal(_logits(hooked, ids), reference)
@@ -90,13 +90,16 @@ def test_the_offload_map_holds_the_pinned_tensor_and_nothing_twice():
     assert dataset[key].data_ptr() == experts.down_proj.data_ptr()
 
 
-def test_two_parameters_of_one_shape_get_two_buffers():
+def test_no_gpu_buffer_is_kept_between_forwards():
     hooked = _tiny_moe()
     cpu_offload(hooked, execution_device=torch.device("cpu"))
     expert_offload.pin_offloaded_experts(hooked)
+    _logits(hooked, torch.zeros(1, 3, dtype=torch.long))
+    # The module holds its pinned weights only; the buffers the forward read were given back.
     for layer in hooked.model.layers:
-        buffers = layer.mlp.experts._ablator_pinned["buffers"]
-        assert len({b.data_ptr() for b in buffers.values()}) == len(buffers)
+        experts = layer.mlp.experts
+        assert set(experts._ablator_pinned) == {"device", "names"}
+        assert all(p.device.type == "cpu" for p in experts.parameters(recurse=False))
 
 
 def test_a_module_that_takes_no_router_indices_is_left_on_its_hook():

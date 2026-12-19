@@ -4,7 +4,7 @@ accelerate's offload hook puts a module's whole weight on the GPU before every f
 fused expert tensor (`experts.gate_up_proj`, `experts.down_proj`, all of a layer's experts in one tensor) crosses
 PCIe whole for every generated token, at the speed pageable memory allows. This module takes the fused expert
 modules off that hook and holds their weights pinned on the CPU; before each forward it copies the rows of the
-experts the router picked into one GPU buffer shared by every layer of that shape, and runs the module's own forward
+experts the router picked into a GPU buffer made for that forward (and given back after it), and runs the module's own forward
 on it. The forward is transformers' own, reading only the experts the router picked, so the numbers are the hook's.
 
 The pinned tensor is the one the offload map holds (the map's entry is replaced by it), so a write through the map
@@ -44,7 +44,7 @@ def _offloaded_experts(model) -> list[tuple[str, Any]]:
         if not params or any(len(list(child.parameters())) for child in module.children()):
             continue
         if not _takes_routed_indices(module):
-            # A shared-expert module takes weights, not the router's indices, as its second argument (PR #1064
+            # A shared-expert module takes weights, not the router's indices, as its second argument (PR #1062
             # review round 1): only the routed experts are read row by row.
             continue
         count = getattr(module, "num_experts", None) or next(iter(params.values())).shape[0]
@@ -72,7 +72,7 @@ def _read(weights_map, key: str) -> tuple[torch.Tensor, dict | None, str]:
     """The tensor the offload map holds for `key`, the dict it sits in (to put the pinned one back), and its key."""
     dataset = getattr(weights_map, "dataset", None)
     prefix = getattr(weights_map, "prefix", "")
-    # A loader holds the tensors in its `state_dict`; `accelerate.cpu_offload` hands the hook a plain dict (PR #1064
+    # A loader holds the tensors in its `state_dict`; `accelerate.cpu_offload` hands the hook a plain dict (PR #1062
     # review round 1). Either way the entry is put back, so the weights are not held twice.
     state = dataset if isinstance(dataset, dict) else getattr(dataset, "state_dict", None)
     full = prefix + key
@@ -89,7 +89,6 @@ def pin_offloaded_experts(model) -> dict[str, Any]:
     from accelerate.hooks import remove_hook_from_module
 
     modules = _offloaded_experts(model)
-    shared: dict[tuple, torch.Tensor] = {}
     pinned_bytes = 0
     for name, module in modules:
         hook = module._hf_hook
@@ -108,28 +107,27 @@ def pin_offloaded_experts(model) -> dict[str, Any]:
                 state[full] = pinned
             held[pname] = torch.nn.Parameter(pinned, requires_grad=False)
             pinned_bytes += pinned.numel() * pinned.element_size()
-            # Shared across layers by role as well as shape: two parameters of one module never share a buffer,
-            # or the second copy would overwrite the first before the forward reads it (PR #1064 review round 1).
-            shape = (pname, tuple(pinned.shape), pinned.dtype, str(device))
-            if shape not in shared:
-                shared[shape] = torch.empty(pinned.shape, dtype=pinned.dtype, device=device)
         remove_hook_from_module(module)
         for pname, param in held.items():
             module._parameters[pname] = param
-        module._ablator_pinned = {"device": device, "names": list(held),
-                                  "buffers": {p: shared[(p, tuple(held[p].shape), held[p].dtype, str(device))]
-                                              for p in held}}
+        module._ablator_pinned = {"device": device, "names": list(held)}
         module._ablator_forward = module.forward
         module.forward = types.MethodType(_routed_forward, module)
     return {"mode": "pinned", "modules": len(modules), "pinned_bytes": int(pinned_bytes),
-            "gpu_buffers": len(shared),
-            "gpu_buffer_bytes": int(sum(t.numel() * t.element_size() for t in shared.values())),
+            # The most one forward holds on the GPU at once: the largest expert module's tensors, made for the forward.
+            "gpu_bytes_per_forward": int(max((sum(t.numel() * t.element_size() for t in m.parameters(recurse=False))
+                                               for _, m in modules), default=0)),
             "named_by": (f"{ENV}=pinned: the offloaded fused experts are held pinned on the CPU and only the experts "
                          "the router picked are copied to the GPU before each forward (issue #763)")}
 
 
 def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
-    """Copy the routed experts' rows into the shared GPU buffer and run the module's own forward on it."""
+    """Copy the routed experts' rows into GPU buffers made for this forward and run the module's own forward on them.
+
+    One buffer per parameter, given back after the forward as the hook's own copy is: a buffer kept for the whole run
+    would hold memory the other offloaded modules load into (PR #1062 review round 2). The caching allocator hands
+    the same block back on the next forward.
+    """
     state = self._ablator_pinned
     device = state["device"]
     hidden_states = hidden_states.to(device)
@@ -144,11 +142,12 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     held = {}
     for pname in state["names"]:
         source = self._parameters[pname]
-        buffer = state["buffers"][pname]
+        buffer = torch.empty(source.shape, dtype=source.dtype, device=device)
         for e in picked:
             buffer[e].copy_(source.data[e], non_blocking=True)
         held[pname] = source
-        # The forward reads the buffer; rows of experts not picked hold another layer's values and are not read.
+        # The forward reads the buffer; rows of experts not picked hold whatever the block held before, and are not
+        # read.
         self._parameters[pname] = torch.nn.Parameter(buffer, requires_grad=False)
     try:
         return self._ablator_forward(hidden_states, top_k_index, *args, **kwargs)
