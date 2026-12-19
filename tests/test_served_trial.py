@@ -330,3 +330,27 @@ def test_the_full_norm_mode_is_refused_with_a_trial_server(tiny_model_and_tokeni
     with pytest.raises(ValueError, match="norm-mode full"):
         StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
                        harmful_dev=prompts, harmless=prompts, benign=prompts, norm_mode="full", trial_server=server)
+
+
+def test_a_vouched_server_is_named_so_in_every_trial_record(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    import argparse
+
+    from ablator import cli
+
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    fake = _FakeServer(tokenizer)
+    real = ServedGeneration.__init__
+
+    def init(self, url, **kwargs):
+        real(self, url, get=fake.get, post=fake.post, **kwargs)
+
+    monkeypatch.setattr(ServedGeneration, "__init__", init)
+    args = argparse.Namespace(trial_generation_server="http://127.0.0.1:8000", model="org/model",
+                              trial_generation_server_trust_model=True, trial_adapter_dir=str(tmp_path))
+    server = cli._trial_server(args, None, None)
+    fake.calls.clear()
+    undo, _ = _edited()
+    _, record = server.generate(undo.changes(), ["a"], tokenizer, max_new_tokens=16, pad_token_id=0, trial_key="0")
+    assert record["weights_match"]["matched"] is False and "vouched" in record["weights_match"]["named_by"]
+    # The server described once at the start is not described again, so the record is the one the check read.
+    assert fake.calls[0][0] == "load"

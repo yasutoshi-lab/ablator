@@ -143,12 +143,17 @@ class TrialServer:
     """
 
     def __init__(self, served, *, base_model: str, model_type: str | None, adapter_root: Path | None = None,
-                 experts: dict | None = None):
+                 experts: dict | None = None, weights_match: dict | None = None):
         self.served = served
         self.base_model = base_model
         self.model_type = model_type
         # `{"num_experts", "hidden", "intermediate"}` of the routed experts, for the padding the engine needs.
         self.experts = experts
+        # Whether the server's weights were matched to the run's or vouched for, kept apart from `served.server`,
+        # which a later describe() replaces, and put in every trial's record (PR #1061 review round 6).
+        self.weights_match = dict(weights_match) if weights_match else None
+        # A server the caller already described names its base model now, so the trials do not describe it again.
+        self.base_name = served.model if getattr(served, "server", None) else None
         if adapter_root:
             self.adapter_root = Path(adapter_root)
         else:
@@ -157,7 +162,6 @@ class TrialServer:
             self.adapter_root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
             self.adapter_root.chmod(0o755)
         self.loaded = 0
-        self.base_name: str | None = None
         self.records: list[dict] = []
         # Adapter names unique to this search, so two searches on one server never load, read or unload each
         # other's adapter (PR #1061 review round 1).
@@ -192,7 +196,8 @@ class TrialServer:
             out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
                                      batch_size=max(1, len(prompts)), device="cpu",
                                      pad_token_id=pad_token_id).responses
-            record = {"server": self.served.root, "adapter": None, "rank": 0, "modules": 0, "prompts": len(prompts),
+            record = {"server": self.served.root, "weights_match": self.weights_match, "adapter": None, "rank": 0,
+                      "modules": 0, "prompts": len(prompts),
                       "named_by": "the trial wrote nothing, so it was generated on the server's base model with no "
                                   "adapter (issue #1058)"}
             self.records.append(record)
@@ -226,7 +231,8 @@ class TrialServer:
                     raise
             finally:
                 shutil.rmtree(directory, ignore_errors=True)
-        record = {"server": self.served.root, "adapter": name, **written, "prompts": len(prompts),
+        record = {"server": self.served.root, "weights_match": self.weights_match, "adapter": name, **written,
+                  "prompts": len(prompts),
                   "named_by": ("the trial's change, read from the undo record as Q @ B, written as a LoRA adapter "
                                "and generated on the server (issue #1058). The engine applies it as x W + x A B at "
                                "its own precision, so the generations are not the process's token for token")}

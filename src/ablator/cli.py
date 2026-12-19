@@ -898,12 +898,13 @@ def _trial_server(args, model, revision: str | None = None):
         raise SystemExit(f"--trial-generation-server: {read_as}, so the trial's change would be applied to other "
                          "weights than the KL is read on. Serve the run's --model, or name "
                          "--trial-generation-server-trust-model to read it anyway (issue #1058)")
-    served.server["weights_match"] = {
+    weights_match = {
         "matched": matched, "read_as": read_as,
         "named_by": ("the names the server reports" if matched
                      else "--trial-generation-server-trust-model: the call vouched for the weights the server did "
                           "not name"),
     }
+    served.server["weights_match"] = weights_match
     config = getattr(model, "config", None)
     text = getattr(config, "text_config", None) or config
     model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
@@ -913,7 +914,8 @@ def _trial_server(args, model, revision: str | None = None):
     if num_experts and intermediate:
         experts = {"num_experts": int(num_experts), "hidden": int(text.hidden_size), "intermediate": int(intermediate)}
     return TrialServer(served, base_model=str(args.model), model_type=model_type,
-                       adapter_root=getattr(args, "trial_adapter_dir", None), experts=experts)
+                       adapter_root=getattr(args, "trial_adapter_dir", None), experts=experts,
+                       weights_match=weights_match)
 
 
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
