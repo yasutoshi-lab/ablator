@@ -868,6 +868,26 @@ def _trial_batch_value(text: str):
     return value
 
 
+def _trial_server(args, model):
+    """The server `--trial-generation-server` names for the strength search's generations, or None (issue #1058)."""
+    url = getattr(args, "trial_generation_server", None)
+    if not url:
+        return None
+    from .edit.served_trial import TrialServer
+    from .served import ServedGeneration
+
+    served = ServedGeneration(url, model=getattr(args, "trial_generation_server_model", None),
+                              concurrency=int(getattr(args, "trial_generation_server_concurrency", 64)),
+                              timeout=float(getattr(args, "generation_server_timeout", 3600)))
+    served.describe()
+    served.accepts_completions()
+    config = getattr(model, "config", None)
+    text = getattr(config, "text_config", None)
+    model_type = getattr(text, "model_type", None) or getattr(config, "model_type", None)
+    return TrialServer(served, base_model=str(args.model), model_type=model_type,
+                       adapter_root=getattr(args, "trial_adapter_dir", None))
+
+
 def _resolve_batch(args, model, tokenizer, prompts, kind: str, named_by: str, seed: int,
                    seed_named_by: str, side: str | None = None, run_dir: Path | None = None,
                    manifest: dict | None = None, event: str | None = None,
@@ -3614,6 +3634,8 @@ def cmd_edit(args: argparse.Namespace) -> int:
             max_new_tokens=args.max_new_tokens, batch_size=gen_record["used"],
             # The batch a trial's generations are read in (issue #1056).
             trial_batch=getattr(args, "trial_batch_size", None),
+            # The server a trial's generations are read on, with its change as an adapter (issue #1058).
+            trial_server=_trial_server(args, model),
             # The breakdown and the pairing the record needs (issue #44).
             component_energy=component_energy, decided_k=decided_k, rank_rule=rule,
             stability_provenance=stability, row_offset=row_offset,
@@ -10605,6 +10627,17 @@ def build_parser() -> argparse.ArgumentParser:
                         "GPU memory is halved, and the size that fit is kept for the later trials. Unnamed, the "
                         "two sets are generated in two calls at --batch-size, the way every recorded run read "
                         "them (issue #1056)")
+    p.add_argument("--trial-generation-server", default=None, metavar="URL",
+                   help="generate each strength-search trial on this OpenAI-compatible server (vLLM started with "
+                        "--enable-lora and VLLM_ALLOW_RUNTIME_LORA_UPDATING=True), with the trial's change written as "
+                        "a LoRA adapter. The KL and the other logit readings stay in the process (issue #1058)")
+    p.add_argument("--trial-generation-server-model", default=None,
+                   help="the base model id the server lists; the one model it lists when unnamed (issue #1058)")
+    p.add_argument("--trial-generation-server-concurrency", type=int, default=64,
+                   help="requests sent to the server at a time (issue #1058)")
+    p.add_argument("--trial-adapter-dir", default=None,
+                   help="where the trial adapters are written for the server to read; a temporary directory when "
+                        "unnamed. The server has to see this path (issue #1058)")
     p.add_argument("--unstable-direction", choices=["refuse", "proceed"], default="refuse",
                    help="what an edit does when the extraction kept fewer refused prompts than a stable direction "
                         "needs and the split-half rule decided no K: stop before the search (default), or search "

@@ -325,6 +325,9 @@ class StrengthSearch:
         # The batch a trial's generations are read in, and whether the harmful and benign sets are generated in one
         # call (issue #1056). None keeps the two calls at `batch_size`, the way every recorded run read them.
         trial_batch: int | str | None = None,
+        # The server a trial's generations are read on, with the trial's change as a LoRA adapter (issue #1058).
+        # None generates in the process.
+        trial_server=None,
         judge_scope: str = "answer_segment",
         judge_language: str = "en",
         component_energy: list[float] | None = None,  # per-row share of the subspace energy (issue #44)
@@ -475,7 +478,12 @@ class StrengthSearch:
                                                                  or trial_batch < 1):
             raise ValueError(f"trial_batch names {trial_batch!r}: give `all` or a whole number of at least 1 "
                              "(issue #1056)")
+        # A server reads both sets in one call, so naming one puts the trial batch at the whole set (issue #1058).
+        self.trial_server = trial_server
+        if trial_server is not None and trial_batch is None:
+            trial_batch = "all"
         self.trial_batch = trial_batch
+        self._trial_served: dict | None = None
         # The largest batch a trial's generation ran in without running out of memory, carried to the next trial so
         # the halving is not paid again (issue #1056).
         self._trial_batch_fit: int | None = None
@@ -1684,6 +1692,17 @@ class StrengthSearch:
         """
         from ..generation import generate_responses, pad_id_for
 
+        if self.trial_server is not None:
+            # The change this trial wrote, read from the undo record, is the adapter the server applies (issue
+            # #1058). The record holds only this trial's writes: the previous trial's were restored before it.
+            if self._snapshot is None:
+                raise RuntimeError("the trial wrote no undo record, so its change cannot be handed to the server "
+                                   "(issue #1058)")
+            out, self._trial_served = self.trial_server.generate(
+                self._snapshot.changes(), prompts, self.tokenizer, max_new_tokens=self.max_new_tokens,
+                pad_token_id=pad_id_for(self.tokenizer), trial_key=str(self.trial_server.loaded))
+            self._trial_batch_used = len(prompts)
+            return out
         wanted = len(prompts) if self.trial_batch == "all" else int(self.trial_batch)
         size = max(1, min(wanted, self._trial_batch_fit or wanted, len(prompts) or 1))
         while True:
@@ -1710,6 +1729,11 @@ class StrengthSearch:
             return {"merged": False, "batch_size": self.batch_size,
                     "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
                                 "the way every recorded run read them"}
+        if self.trial_server is not None:
+            return {"merged": bool(merged), "served": dict(self._trial_served or {}),
+                    "batch_size": self._trial_batch_used,
+                    "named_by": "the generation server the call named, with the trial's change as a LoRA adapter "
+                                "(issue #1058)"}
         return {"merged": bool(merged), "trial_batch_named": self.trial_batch,
                 "batch_size": self._trial_batch_used, "limit_carried_from_memory": self._trial_batch_fit,
                 "halvings": list(halvings),

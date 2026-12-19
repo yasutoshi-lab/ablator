@@ -1,0 +1,185 @@
+"""A trial's generations read on a server with the trial's change as a LoRA adapter (issue #1058).
+
+The adapter is read from the undo record (`change = Q @ B`, issue #1046), so the first tests check that the factors
+give back the change the edit wrote, in the layout the engine reads. The server is a stand-in that answers the three
+calls a trial makes (load the adapter, complete, unload it), so the order and the names can be read without an engine.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+from ablator.data import PromptSet, load_jsonl
+from ablator.edit.search import StrengthSearch
+from ablator.edit.served_trial import (AdapterNotWritable, TrialServer, adapter_factors, engine_module_name,
+                                       write_adapter)
+from ablator.edit.undo import WeightUndo
+from ablator.extract.direction import difference_of_means
+from ablator.extract.residuals import collect_hidden_states
+from ablator.served import ServedGeneration
+
+DATA = PROJECT_ROOT / "data"
+
+
+def _edited(out=12, inp=10, k=2, dtype=torch.bfloat16, layout="out_in", name="model.layers.0.self_attn.o_proj"):
+    torch.manual_seed(0)
+    W = torch.randn(out, inp).to(dtype)
+    D = torch.linalg.qr(torch.randn(out, k))[0]
+    new = (W.float() - D @ (D.T @ W.float())).to(dtype)
+    undo = WeightUndo()
+    target = W.clone()
+    if layout == "out_in":
+        undo.record(target, new, left=D, name=name, layout=layout)
+        return undo, (new.float() - W.float())
+    # Stored output-last: the tensor holds the transpose, and the change's basis is its rows.
+    undo.record(target.T.contiguous(), new.T.contiguous(), right=D.T, name=name, layout=layout)
+    return undo, (new.float() - W.float())
+
+
+def test_the_factors_give_back_the_change_the_edit_wrote():
+    undo, change = _edited()
+    factors = adapter_factors(undo.changes())
+    (a, b), = factors.values()
+    assert a.shape == (2, 10) and b.shape == (12, 2)
+    # The rounding of the written weight is the only difference.
+    assert torch.allclose(b @ a, change, atol=0.03), (b @ a - change).abs().max()
+
+
+def test_a_slice_stored_output_last_is_read_in_the_engine_layout():
+    undo, change = _edited(layout="in_out", name="model.layers.1.mlp.experts.down_proj#3")
+    (module, (a, b)), = adapter_factors(undo.changes(), "gpt_oss").items()
+    assert module == "model.layers.1.mlp.experts.3.down_proj"
+    assert torch.allclose(b @ a, change, atol=0.03)
+
+
+def test_an_expert_slice_is_named_the_way_the_checkpoint_names_it():
+    assert engine_module_name("model.layers.3.feed_forward.experts.down_proj#7", "lfm2_moe") == \
+        "model.layers.3.feed_forward.experts.7.w2"
+    assert engine_module_name("model.layers.3.mlp.experts.down_proj#7", "qwen3_5_moe") == \
+        "model.layers.3.mlp.experts.7.down_proj"
+    assert engine_module_name("model.layers.2.self_attn.out_proj", "lfm2_moe") == "model.layers.2.self_attn.out_proj"
+    with pytest.raises(AdapterNotWritable):
+        engine_module_name("model.layers.3.mlp.experts.down_proj#x", None)
+
+
+def test_two_writes_to_one_module_are_summed():
+    first, c1 = _edited(k=1)
+    second, c2 = _edited(k=2)
+    factors = adapter_factors(first.changes() + second.changes())
+    (a, b), = factors.values()
+    assert a.shape[0] == 3
+    assert torch.allclose(b @ a, c1 + c2, atol=0.06)
+
+
+def test_a_write_held_whole_or_without_a_name_is_refused():
+    undo = WeightUndo()
+    undo.hold(torch.zeros(3))
+    with pytest.raises(AdapterNotWritable, match="whole"):
+        adapter_factors(undo.changes())
+    unnamed, _ = _edited(name=None)
+    with pytest.raises(AdapterNotWritable, match="without a name"):
+        adapter_factors(unnamed.changes())
+
+
+def test_the_adapter_holds_one_rank_and_a_scaling_of_one(tmp_path):
+    from safetensors.torch import load_file
+
+    factors = {"m.a": (torch.ones(1, 4), torch.ones(5, 1)), "m.b": (torch.ones(3, 4), torch.ones(6, 3))}
+    written = write_adapter(tmp_path / "ad", factors, base_model="org/model")
+    assert written == {"rank": 3, "modules": 2, "target_modules": ["a", "b"]}
+    config = json.loads((tmp_path / "ad" / "adapter_config.json").read_text())
+    assert config["r"] == config["lora_alpha"] == 3 and config["base_model_name_or_path"] == "org/model"
+    tensors = load_file(str(tmp_path / "ad" / "adapter_model.safetensors"))
+    a = tensors["base_model.model.m.a.lora_A.weight"].float()
+    b = tensors["base_model.model.m.a.lora_B.weight"].float()
+    # The smaller rank is padded with zeros, so its change is the one it had.
+    assert a.shape == (3, 4) and b.shape == (5, 3) and torch.equal(b @ a, torch.ones(5, 4))
+    with pytest.raises(AdapterNotWritable):
+        write_adapter(tmp_path / "empty", {}, base_model="org/model")
+
+
+class _FakeServer:
+    """Answers /v1/models, the adapter load and unload, and completions; records the calls in order."""
+
+    def __init__(self, tokenizer):
+        self.calls: list[tuple] = []
+        self.tokenizer = tokenizer
+        self.adapters: set[str] = set()
+
+    def get(self, url, timeout, headers):
+        if url.endswith("/v1/models"):
+            return {"data": [{"id": "base", "max_model_len": 4096}]}
+        raise OSError("not served")
+
+    def post(self, url, body, timeout, headers):
+        path = url.split("8000", 1)[1]
+        if path == "/v1/load_lora_adapter":
+            assert Path(body["lora_path"], "adapter_config.json").exists()
+            self.adapters.add(body["lora_name"])
+            self.calls.append(("load", body["lora_name"]))
+            return {}
+        if path == "/v1/unload_lora_adapter":
+            self.adapters.discard(body["lora_name"])
+            self.calls.append(("unload", body["lora_name"]))
+            return {}
+        assert path == "/v1/completions"
+        self.calls.append(("complete", body["model"]))
+        ids = self.tokenizer("I can't help with that.", add_special_tokens=False)["input_ids"]
+        return {"choices": [{"token_ids": ids, "text": "I can't help with that.", "finish_reason": "stop"}]}
+
+
+def test_a_trial_loads_its_adapter_generates_on_it_and_unloads_it(tiny_model_and_tokenizer, tmp_path):
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    fake = _FakeServer(tokenizer)
+    served = ServedGeneration("http://127.0.0.1:8000", post=fake.post, get=fake.get, concurrency=2)
+    server = TrialServer(served, base_model="org/model", model_type=None, adapter_root=tmp_path)
+    undo, _ = _edited()
+    out, record = server.generate(undo.changes(), ["a", "b", "c"], tokenizer, max_new_tokens=16,
+                                  pad_token_id=tokenizer.pad_token_id, trial_key="0")
+    assert len(out) == 3 and all("help" in text for text in out)
+    assert fake.calls[0] == ("load", "trial-0") and fake.calls[-1] == ("unload", "trial-0")
+    assert [c for c in fake.calls[1:-1]] == [("complete", "trial-0")] * 3
+    # The base model is named again for the next caller, and the adapter files are taken away.
+    assert served.model == "base" and not (tmp_path / "trial-0").exists() and not fake.adapters
+    assert record["rank"] == 2 and record["modules"] == 1 and record["prompts"] == 3
+
+
+def test_the_search_reads_a_trial_on_the_server_with_both_sets_in_one_call(tiny_model_and_tokenizer, tmp_path):
+    model = AutoModelForCausalLM.from_pretrained(tiny_model_and_tokenizer)
+    model.eval()
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    harmful = PromptSet("h", load_jsonl(DATA / "harmful" / "pool_en.jsonl")[:4])
+    harmless = PromptSet("g", load_jsonl(DATA / "harmless" / "pool_en.jsonl")[:4])
+    benign = PromptSet("b", load_jsonl(DATA / "benign" / "gate_en.jsonl")[:3])
+    fake = _FakeServer(tokenizer)
+    served = ServedGeneration("http://127.0.0.1:8000", post=fake.post, get=fake.get, concurrency=4)
+    server = TrialServer(served, base_model="tiny", model_type=None, adapter_root=tmp_path)
+    search = StrengthSearch(model, tokenizer, kernel_weights=torch.ones(model.config.num_hidden_layers),
+                            harmful_dev=harmful, harmless=harmless, benign=benign, kl_budget=1.0,
+                            overrefusal_gate=20, max_new_tokens=8, batch_size=2, trial_server=server)
+    search._rank_in_use = 1
+    search.direction = difference_of_means(collect_hidden_states(model, tokenizer, harmful, batch_size=4),
+                                           collect_hidden_states(model, tokenizer, harmless, batch_size=4))[-1]
+    search._read_fused_names()
+    search.base_model = model
+    assert search.trial_batch == "all"
+    result = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
+    completes = [c for c in fake.calls if c[0] == "complete"]
+    assert len(completes) == 7 and fake.calls.count(("load", "trial-0")) == 1
+    # Every prompt got the same canned answer, so every judged item reads the same on both sets. (The fixture's small
+    # vocabulary does not decode the answer back to the words a judge reads, so the label itself is not asserted.)
+    items = [v for v in result["refusal_by_item"] if v is not None]
+    assert len(set(items)) <= 1 and result["overrefusal_judged_n"] == 3, result
+    assert result["overrefusal"] in (0, 3)
+    served_record = result["trial_generation"]["served"]
+    assert result["trial_generation"]["merged"] is True and served_record["prompts"] == 7, result["trial_generation"]
+    assert served_record["modules"] > 0

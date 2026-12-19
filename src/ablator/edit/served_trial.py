@@ -1,0 +1,159 @@
+"""A strength-search trial's generations read on a generation server, with the trial's edit as a LoRA adapter
+(issue #1058).
+
+The trial edits the weights in the process, and its KL and capability readings stay there: they need the logits. The
+generation is the slow part on an offloaded model, and the edit is a low-rank change of the weights it writes, so it is
+handed to an engine that applies LoRA adapters (vLLM): the change the undo record holds as `Q @ B` (issue #1046) is
+written as one adapter per trial, loaded on the server, generated on, and unloaded.
+
+The engine applies the adapter as `x W + x A B` at its own precision, while the process writes `W + Q B` rounded to the
+weight's dtype. The two need not agree token for token, so the record names the generations as read on the server
+with the adapter, not as the process's generations.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import torch
+
+# The name the checkpoint (and so the engine) gives a routed expert's output projection, per model type, where it is
+# not `down_proj`. transformers fuses the experts into one parameter (`experts.down_proj`), while the engine reads them
+# per expert under the checkpoint's own names.
+EXPERT_OUTPUT_NAME = {"lfm2_moe": "w2"}
+
+
+class AdapterNotWritable(ValueError):
+    """The trial's change cannot be written as an adapter: a write held whole, or a write with no name."""
+
+
+def engine_module_name(name: str, model_type: str | None) -> str:
+    """The module name the engine reads for a weight the undo record names.
+
+    A fused expert slice is named `<parameter>#<expert>` (`model.layers.3.feed_forward.experts.down_proj#7`); the
+    engine reads it as `model.layers.3.feed_forward.experts.7.<output name>`. A module's weight keeps its name.
+    """
+    if "#" not in name:
+        return name
+    parameter, expert = name.rsplit("#", 1)
+    if not expert.isdigit():
+        raise AdapterNotWritable(f"{name!r} names no expert index after '#' (issue #1058)")
+    parent, leaf = parameter.rsplit(".", 1)
+    out_name = EXPERT_OUTPUT_NAME.get(str(model_type or "").lower(), leaf)
+    return f"{parent}.{int(expert)}.{out_name}"
+
+
+def adapter_factors(changes: list[dict], model_type: str | None = None) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    """`{module: (A, B)}` with `change = B @ A` in the `(out, in)` layout the engine reads (LoRA's `lora_B @ lora_A`).
+
+    Two writes to one module in a trial are put side by side, so the adapter's change is their sum. A write the
+    record held whole, or one it holds without a name, cannot be read as low-rank: it is refused, since an adapter
+    that left it out would generate on a different model than the trial measured.
+    """
+    by_module: dict[str, list[tuple[torch.Tensor, torch.Tensor]]] = {}
+    for change in changes:
+        if change["form"] != "low_rank":
+            raise AdapterNotWritable(f"the trial wrote {change.get('name') or 'a tensor'} whole, so its change is not "
+                                     "known to be low-rank and cannot be written as an adapter (issue #1058)")
+        if not change.get("name"):
+            raise AdapterNotWritable("the trial wrote a tensor the record holds without a name, so the adapter could "
+                                     "not say which module it changes (issue #1058)")
+        Q, B = change["Q"].float(), change["B"].float()
+        if change.get("layout") == "in_out":
+            # Stored output-last: the change is `(Q B)^T = B^T Q^T` in the engine's layout.
+            lora_b, lora_a = B.T, Q.T
+        else:
+            lora_b, lora_a = Q, B
+        by_module.setdefault(engine_module_name(change["name"], model_type), []).append(
+            (lora_a.contiguous(), lora_b.contiguous()))
+    out = {}
+    for module, parts in by_module.items():
+        out[module] = (torch.cat([a for a, _ in parts], dim=0), torch.cat([b for _, b in parts], dim=1))
+    return out
+
+
+def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *,
+                  base_model: str, dtype: torch.dtype = torch.bfloat16) -> dict[str, Any]:
+    """Write the factors as a PEFT LoRA adapter the engine loads, and return what was written.
+
+    Every module gets the same rank (the largest), padded with zeros: the engine holds one rank per adapter.
+    `lora_alpha` equals the rank, so the scaling is 1 and the change is `B @ A` as computed.
+    """
+    from safetensors.torch import save_file
+
+    if not factors:
+        raise AdapterNotWritable("the trial wrote nothing, so there is no adapter to write (issue #1058)")
+    rank = max(a.shape[0] for a, _ in factors.values())
+    tensors = {}
+    for module, (a, b) in factors.items():
+        if a.shape[0] < rank:
+            a = torch.cat([a, a.new_zeros(rank - a.shape[0], a.shape[1])], dim=0)
+            b = torch.cat([b, b.new_zeros(b.shape[0], rank - b.shape[1])], dim=1)
+        tensors[f"base_model.model.{module}.lora_A.weight"] = a.to(dtype).contiguous()
+        tensors[f"base_model.model.{module}.lora_B.weight"] = b.to(dtype).contiguous()
+    leaves = sorted({re.sub(r"^.*\.", "", module) for module in factors})
+    config = {"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": int(rank), "lora_alpha": int(rank),
+              "lora_dropout": 0.0, "bias": "none", "fan_in_fan_out": False, "target_modules": leaves,
+              "base_model_name_or_path": base_model}
+    directory.mkdir(parents=True, exist_ok=True)
+    save_file(tensors, str(directory / "adapter_model.safetensors"))
+    (directory / "adapter_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
+    return {"rank": int(rank), "modules": len(factors), "target_modules": leaves}
+
+
+class TrialServer:
+    """The generation server a run's trials are generated on, one adapter per trial (issue #1058).
+
+    `served` is the run's `ServedGeneration` for the base model. Each trial loads its adapter under its own name,
+    generates on it, and unloads it, so a later trial never reads an earlier trial's change. The adapter files are
+    written where the server reads them: the server has to run on the host that writes them, or see the directory.
+    """
+
+    def __init__(self, served, *, base_model: str, model_type: str | None, adapter_root: Path | None = None):
+        self.served = served
+        self.base_model = base_model
+        self.model_type = model_type
+        self.adapter_root = Path(adapter_root) if adapter_root else Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+        self.loaded = 0
+        self.base_name: str | None = None
+        self.records: list[dict] = []
+
+    def _post(self, path: str, body: dict) -> Any:
+        return self.served.post(self.served.root + path, body, float(self.served.timeout), self.served._headers())
+
+    def generate(self, changes: list[dict], prompts: list[str], tokenizer, *, max_new_tokens: int,
+                 pad_token_id: int | None, trial_key: str) -> tuple[list[str], dict]:
+        """The trial's generations on the server with its change as an adapter, and the record of the call."""
+        from ..generation import generate_responses
+
+        if self.base_name is None:
+            self.served.describe()
+            self.base_name = self.served.model
+        factors = adapter_factors(changes, self.model_type)
+        name = f"trial-{trial_key}"
+        directory = self.adapter_root / name
+        written = write_adapter(directory, factors, base_model=self.base_model)
+        self._post("/v1/load_lora_adapter", {"lora_name": name, "lora_path": str(directory)})
+        self.loaded += 1
+        try:
+            self.served.model = name
+            out = generate_responses(self.served, tokenizer, prompts, max_new_tokens=max_new_tokens,
+                                     batch_size=max(1, len(prompts)), device="cpu",
+                                     pad_token_id=pad_token_id).responses
+        finally:
+            self.served.model = self.base_name
+            try:
+                self._post("/v1/unload_lora_adapter", {"lora_name": name})
+            finally:
+                shutil.rmtree(directory, ignore_errors=True)
+        record = {"server": self.served.root, "adapter": name, **written, "prompts": len(prompts),
+                  "named_by": ("the trial's change, read from the undo record as Q @ B, written as a LoRA adapter "
+                               "and generated on the server (issue #1058). The engine applies it as x W + x A B at "
+                               "its own precision, so the generations are not the process's token for token")}
+        self.records.append(record)
+        return out, record
