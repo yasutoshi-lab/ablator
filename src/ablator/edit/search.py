@@ -479,6 +479,10 @@ class StrengthSearch:
         # The largest batch a trial's generation ran in without running out of memory, carried to the next trial so
         # the halving is not paid again (issue #1056).
         self._trial_batch_fit: int | None = None
+        # The batch the last trial generation ran in, for the record. It is not a limit: a call over a short set
+        # (the benign set alone, when the harmful generation was skipped) runs in a small batch without saying the
+        # card could not hold more (PR #1059 review round 1).
+        self._trial_batch_used: int | None = None
         self._trial_batch_halvings: list[dict] = []
         # The pattern set the trials' rates are read on. A run that names another language is not read on the
         # English set every recorded run used, so the judge names the set it holds (issue #145, review round 2).
@@ -1636,7 +1640,8 @@ class StrengthSearch:
         """Generate a trial's prompts in the trial batch, halving it when the card runs out of memory (issue #1056).
 
         `all` starts from the whole set in one batch. A size that ran out of memory is not tried again on later
-        trials: the size that fit is carried, so only the first trial pays the halving.
+        trials: the size the halving reached is carried, so only the first trial pays it. A call over a short set
+        carries nothing, because a small batch there says nothing about what the card holds.
         """
         from ..generation import generate_responses, pad_id_for
 
@@ -1653,9 +1658,11 @@ class StrengthSearch:
                 smaller = max(1, size // 2)
                 self._trial_batch_halvings.append({"from": size, "to": smaller, "prompts": len(prompts)})
                 size = smaller
+                # Only a size memory refused is a limit the later trials carry (PR #1059 review round 1).
+                self._trial_batch_fit = size
                 torch.cuda.empty_cache()
                 continue
-            self._trial_batch_fit = size
+            self._trial_batch_used = size
             return out
 
     def _trial_generation_record(self, merged: bool, halvings: list[dict]) -> dict:
@@ -1665,7 +1672,8 @@ class StrengthSearch:
                     "named_by": "the run's batch size: the harmful and benign sets were generated in two calls, "
                                 "the way every recorded run read them"}
         return {"merged": bool(merged), "trial_batch_named": self.trial_batch,
-                "batch_size": self._trial_batch_fit, "halvings": list(halvings),
+                "batch_size": self._trial_batch_used, "limit_carried_from_memory": self._trial_batch_fit,
+                "halvings": list(halvings),
                 "named_by": ("the trial batch the call named (issue #1056): "
                              + ("the harmful and benign sets were generated in one call"
                                 if merged else "the harmful generation was skipped, so the benign set was "

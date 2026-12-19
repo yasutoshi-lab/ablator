@@ -123,6 +123,21 @@ def test_a_batch_that_runs_out_of_memory_is_halved_once_and_the_fit_is_kept(tiny
     # The later trial starts at the size that fit, so it pays no halving.
     assert tried == [3], tried
     assert second["trial_generation"]["halvings"] == [], second
+    assert second["trial_generation"]["limit_carried_from_memory"] == 3, second
+
+
+def test_a_short_call_does_not_cap_the_later_trials(tiny_model_and_tokenizer, monkeypatch):
+    # A trial whose harmful generation was skipped generates the three benign prompts alone. That is a batch of
+    # three without any sign the card could not hold more, so the next trial still reads all seven in one batch
+    # (PR #1059 review round 1).
+    search = _search(tiny_model_and_tokenizer, trial_batch="all")
+    calls = _count_calls(monkeypatch)
+    search._trial_generate(list(search.benign.prompts))
+    assert calls == [(3, 3)], calls
+    calls.clear()
+    result = search._evaluate_trial(0.3, 0.0, alpha_in=0.0)
+    assert calls == [(7, 7)], calls
+    assert result["trial_generation"]["limit_carried_from_memory"] is None, result
 
 
 def test_a_batch_of_one_that_runs_out_of_memory_is_not_hidden(tiny_model_and_tokenizer, monkeypatch):
