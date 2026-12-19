@@ -354,3 +354,30 @@ def test_a_vouched_server_is_named_so_in_every_trial_record(tiny_model_and_token
     assert record["weights_match"]["matched"] is False and "vouched" in record["weights_match"]["named_by"]
     # The server described once at the start is not described again, so the record is the one the check read.
     assert fake.calls[0][0] == "load"
+
+
+def test_a_relative_adapter_directory_is_sent_as_an_absolute_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    served = ServedGeneration("http://127.0.0.1:8000", post=lambda *a: {}, get=lambda *a: {})
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root="adapters")
+    assert server.adapter_root == (tmp_path / "adapters").resolve()
+
+
+def test_an_adapter_write_that_fails_leaves_no_files(tiny_model_and_tokenizer, tmp_path, monkeypatch):
+    from ablator.edit import served_trial
+
+    tokenizer = AutoTokenizer.from_pretrained(tiny_model_and_tokenizer)
+    real = served_trial.write_adapter
+
+    def half_written(directory, factors, **kwargs):
+        real(directory, factors, **kwargs)
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(served_trial, "write_adapter", half_written)
+    served = ServedGeneration("http://127.0.0.1:8000", post=lambda *a: {}, get=lambda *a: {})
+    server = TrialServer(served, base_model="m", model_type=None, adapter_root=tmp_path)
+    server.base_name = "base"
+    undo, _ = _edited()
+    with pytest.raises(OSError, match="No space"):
+        server.generate(undo.changes(), ["a"], tokenizer, max_new_tokens=4, pad_token_id=0, trial_key="0")
+    assert not list(tmp_path.iterdir())

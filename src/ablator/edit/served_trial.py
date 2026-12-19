@@ -155,7 +155,9 @@ class TrialServer:
         # A server the caller already described names its base model now, so the trials do not describe it again.
         self.base_name = served.model if getattr(served, "server", None) else None
         if adapter_root:
-            self.adapter_root = Path(adapter_root)
+            # Sent to the server as an absolute path: a relative one would be read from the server's own working
+            # directory (PR #1061 review round 7).
+            self.adapter_root = Path(adapter_root).expanduser().resolve()
         else:
             # mkdtemp makes the directory for its owner alone (0700), and a server run as another user could not read
             # the adapters in it (PR #1061 review round 4). They hold a change to public weights, not a secret.
@@ -207,7 +209,12 @@ class TrialServer:
             factors = pad_experts(factors, model_type=self.model_type, **self.experts)
         name = f"trial-{self.namespace}-{trial_key}"
         directory = self.adapter_root / name
-        written = write_adapter(directory, factors, base_model=self.base_model)
+        try:
+            written = write_adapter(directory, factors, base_model=self.base_model)
+        except BaseException:
+            # A write that failed part way (a full disk) leaves no file behind (PR #1061 review round 7).
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
         self.loaded += 1
         failed = False
         try:
