@@ -91,13 +91,13 @@ if command -v flock >/dev/null 2>&1; then
   exec flock "$lock_file" "${run_cmd[@]}"
 elif command -v python3 >/dev/null 2>&1; then
   exec python3 -c '
-import fcntl, os, subprocess, sys
+import fcntl, os, sys
 lock_path = sys.argv[1]
 cmd = sys.argv[2:]
 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
 fcntl.flock(fd, fcntl.LOCK_EX)
-rc = subprocess.call(cmd)
-sys.exit(128 + (-rc) if rc < 0 else rc)
+os.set_inheritable(fd, True)
+os.execvp(cmd[0], cmd)
 ' "$lock_file" "${run_cmd[@]}"
 else
   echo "run_pytest.sh: neither flock nor python3 is available for locking" >&2
