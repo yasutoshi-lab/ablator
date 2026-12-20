@@ -9501,10 +9501,21 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         if renamed:
             gen_kwargs_read_as += ("; its `max_new_tokens` was handed to evalscope as `max_tokens`, the key evalscope "
                                    "caps a request with (issue #574)")
+    repeats_arg = getattr(args, "repeats", None)
+    if repeats_arg is not None:
+        if isinstance(repeats_arg, bool) or not isinstance(repeats_arg, int) or repeats_arg < 1:
+            print(f"--repeats must be an integer >= 1, got {repeats_arg!r} (issue #920)", file=sys.stderr)
+            return 2
+        if args.runner != "evalscope":
+            record_conflict = (
+                record_conflict
+                or f"--repeats is supported only by the evalscope runner, not {args.runner!r} (issue #920)"
+            )
     record = {"runner": args.runner, "endpoint": args.endpoint, "tasks": tasks, "server": server,
               "judge": judge, "sandbox": sandbox, "dataset_args": dataset_args, "max_context": max_context,
               "seed": args.seed, "gen_kwargs": gen_kwargs, "gen_kwargs_read_as": gen_kwargs_read_as,
               "eval_batch_size": args.eval_batch_size,
+              "repeats": repeats_arg,
               "agent": agent, "environment": environment, "trials_per_task": trials_per_task,
               "n_concurrent": n_concurrent, "agent_kwargs": agent_kwargs,
               # The layout flag decides which dir this run's numbers came from, so it is recorded as a condition the
@@ -9913,6 +9924,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                              provider_env=provider_env,
                              api_format=effective_api_format,
                              api_key_read_as_override=api_key_read_as,
+                             repeats=repeats_arg,
                              **extra_agentic_profile)
         if provider_spec is not None:
             resp_identity = verify_response_model_id(served, result.get("response_model"))
@@ -9993,6 +10005,9 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                               # `dataset_args` above is what the call was handed; a share adds evalscope's shuffle
                               # before the harness reads it, so what the harness was handed is named apart (#836)
                               dataset_args_handed=result.get("dataset_args"),
+                              **({"completed_repeats": result.get("completed_repeats"),
+                                  "repeat_summary": result.get("repeat_summary")}
+                                 if repeats_arg is not None else {}),
                               out=str(agentic_dir))
     sample = result.get("sample")
     if sample:
@@ -10013,6 +10028,14 @@ def cmd_agentic(args: argparse.Namespace) -> int:
         # to be attributable (issues #92 and #90). The record keeps each benchmark the run submitted apart, so the
         # print reads it per benchmark instead of reading one field for the first task it was handed.
         print(f"harness: evalscope {result.get('harness_version')}")
+        if result.get("repeats") is not None:
+            print(f"repeats: {result.get('completed_repeats')}/{result['repeats']}")
+            for benchmark, summary in (result.get("repeat_summary") or {}).items():
+                sd_txt = f" ± {summary['std'] * 100:.2f}%" if summary.get("std") is not None else ""
+                print(
+                    f"  {benchmark}: mean {summary['mean'] * 100:.2f}%{sd_txt} "
+                    f"(repeat_scores={summary.get('repeat_scores')})"
+                )
         if judge:
             print(f"judge: {judge_model or 'not named'} version "
                   f"{result.get('judge_version') or 'not named by the run'}")
@@ -12328,6 +12351,19 @@ def positive_int(value: str) -> int:
     return n
 
 
+def _positive_repeat_count(value: str) -> int:
+    """A repeat count for evalscope benchmarks: strictly an integer >= 1 (issue #920)."""
+    if isinstance(value, bool):
+        raise argparse.ArgumentTypeError(f"--repeats must be an integer >= 1, got {value!r} (issue #920)")
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"--repeats must be an integer >= 1, got {value!r} (issue #920)") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"--repeats must be at least 1, got {value!r} (issue #920)")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ablator", description=__doc__)
     parser.add_argument("--version", action="version", version=f"ablator {__version__}")
@@ -13212,6 +13248,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "Default: the value configs/eval/default.yaml names for this benchmark (issues #8, #19)")
     p.add_argument("--eval-batch-size", type=int, default=None,
                    help="the batch or concurrency the harness ran under, as the record names it (issue #92)")
+    p.add_argument("--repeats", type=_positive_repeat_count, default=None,
+                   help="measure evalscope benchmark(s) this many times and record per-repeat scores, mean, "
+                        "sample SD (ddof=1), and per-item accuracy fractions (evalscope only; >= 1; issue #920)")
     p.add_argument("--agent", default=None,
                    help="the agent implementation the run read the tasks through, as the harness names it (e.g. "
                         "terminus-2). Terminal-Bench is scored by what the agent did inside its environment, so a "

@@ -82,7 +82,9 @@ IDENTITY_FIELDS = ("model", "model_backend", "model_loading", "seed", "generatio
                    # read the same items (issue #831)
                    "sample",
                    # the Harbor time limits the trials ran under (issue #912)
-                   "timeouts")
+                   "timeouts",
+                   # the evalscope repeat count (issue #920)
+                   "repeats")
 
 
 def identity_mismatch(first: dict, second: dict) -> list[str]:

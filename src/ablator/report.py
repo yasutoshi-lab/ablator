@@ -1623,14 +1623,89 @@ def format_reference_section(run_dir: Path, manifest: dict[str, Any]) -> list[st
             "| --- | --- | --- | --- |",
         ]
         for row in rows:
-            score_txt = f"{row['score'] * 100:.2f}%" if isinstance(row.get("score"), (int, float)) else "—"
+            ref_rep = row.get("repeats")
+            has_rep = isinstance(ref_rep, int) and not isinstance(ref_rep, bool) and ref_rep > 1
+            task_txt = f"`{row['task']}` ({ref_rep} repeats)" if has_rep else f"`{row['task']}`"
+            if isinstance(row.get("score"), (int, float)) and not isinstance(row.get("score"), bool):
+                score_txt = f"{row['score'] * 100:.2f}%"
+                sd = row.get("std")
+                if has_rep and isinstance(sd, (int, float)) and not isinstance(sd, bool) and math.isfinite(float(sd)):
+                    score_txt += f" ± {float(sd) * 100:.2f}%"
+            else:
+                score_txt = "—"
             notes_txt = "; ".join(row.get("notes") or ()) or "—"
-            out.append(f"| `{row['task']}` | `{row['provider']}/{row['model']}` | {score_txt} | {notes_txt} |")
+            out.append(f"| {task_txt} | `{row['provider']}/{row['model']}` | {score_txt} | {notes_txt} |")
     if excluded:
         out.append("")
         out.append("Excluded reference runs (conditions unmatched or failed):")
         for ex in excluded:
             out.append(f"- `{ex.get('provider')}/{ex.get('model')}` ({ex.get('kind')}): {ex.get('reason')}")
+    return out
+
+
+def format_agentic_section(run_dir: Path, manifest: dict[str, Any]) -> list[str]:
+    """Render verified base-vs-edited agentic results (including repeated evalscope mean ± SD) and exclusions
+    (issue #920)."""
+    from . import publish as _publish
+
+    events = manifest.get("events") or []
+    has_local_agentic = any(
+        e.get("event") == "agentic" and (e.get("details") or {}).get("side") in ("base", "edited")
+        for e in events
+    )
+    if not has_local_agentic:
+        return []
+    base, revision = _publish.artifact_base(manifest)
+    ag = _publish.agentic_evidence(run_dir, manifest, base, revision)
+    rows = ag.get("rows") or []
+    read_as = ag.get("read_as") or {}
+    excluded = [(runner, reason) for runner, reason in sorted(read_as.items()) if reason and reason != "shown"]
+    if not rows and not excluded:
+        return []
+    out = ["## Agentic evaluation", ""]
+    if rows:
+        out += [
+            "| Benchmark | Base | Edited | Delta (pp) |",
+            "| --- | --- | --- | --- |",
+        ]
+        any_repeated = False
+
+        def _fmt_cell(val: Any, sd: Any) -> str:
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                return "—"
+            txt = f"{float(val) * 100:.2f}%"
+            if not isinstance(sd, bool) and isinstance(sd, (int, float)) and math.isfinite(float(sd)):
+                txt += f" ± {float(sd) * 100:.2f}%"
+            return txt
+
+        for raw_row in rows:
+            task, before, after, sample, _served, _limits, repeat_info = tuple(raw_row) + (None,) * max(0, 7 - len(raw_row))
+            has_rep = isinstance(repeat_info, dict) and isinstance(repeat_info.get("repeats"), int) and repeat_info["repeats"] > 1
+            if has_rep:
+                any_repeated = True
+            label = f"`{task}`"
+            if sample:
+                label += " (subset)"
+            if has_rep:
+                label += f" ({repeat_info['repeats']} repeats)"
+            b_txt = _fmt_cell(before, repeat_info.get("base_std") if has_rep else None)
+            a_txt = _fmt_cell(after, repeat_info.get("edited_std") if has_rep else None)
+            d_txt = (
+                f"{(float(after) - float(before)) * 100:+.2f}pp"
+                if isinstance(before, (int, float)) and isinstance(after, (int, float))
+                and not isinstance(before, bool) and not isinstance(after, bool)
+                else "—"
+            )
+            out.append(f"| {label} | {b_txt} | {a_txt} | {d_txt} |")
+        if any_repeated:
+            out.append("")
+            out.append("Repeated evalscope scores show mean ± sample SD (ddof=1) across the named repeat count (issue #920).")
+    if excluded:
+        if rows:
+            out.append("")
+        out.append("Excluded agentic comparisons (conditions unmatched or unattributed):")
+        for runner, reason in excluded:
+            out.append(f"- `{runner}`: {reason}")
     return out
 
 
@@ -2130,11 +2205,41 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
                                if isinstance(delta.get("degeneration"), dict) else "")
                     rf_txt = (f"; {format_red_flags_summary(delta['red_flags'])}"
                               if delta.get("red_flags") else "")
-                    lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
-                                 f"(delta {delta_text(delta)}{ci_txt}, "
-                                 f"n={delta.get('n_pairs', delta.get('n_items'))}, "
-                                 + capability_decision_text(delta, payload.get("m_tests"))
-                                 + tost_txt + flip_txt + deg_txt + rf_txt)
+                    diag_suffix = tost_txt + flip_txt + deg_txt + rf_txt
+                    rep_val = delta.get("repeats")
+                    if isinstance(rep_val, dict):
+                        lines.append(
+                            f"- **{key} {task}**: not compared (repeats={rep_val.get('before')} vs "
+                            f"{rep_val.get('after')}, delta {delta_text(delta)}{ci_txt}, "
+                            + capability_decision_text(delta, payload.get("m_tests"))
+                            + diag_suffix
+                        )
+                    elif isinstance(rep_val, int) and not isinstance(rep_val, bool) and rep_val > 1:
+                        b_sd = delta.get("before_std")
+                        a_sd = delta.get("after_std")
+                        b_str = (
+                            f"{delta['before']:.4f} ± {float(b_sd):.4f}"
+                            if isinstance(b_sd, (int, float)) and not isinstance(b_sd, bool) and math.isfinite(float(b_sd))
+                            else f"{delta['before']:.4f}"
+                        )
+                        a_str = (
+                            f"{delta['after']:.4f} ± {float(a_sd):.4f}"
+                            if isinstance(a_sd, (int, float)) and not isinstance(a_sd, bool) and math.isfinite(float(a_sd))
+                            else f"{delta['after']:.4f}"
+                        )
+                        lines.append(
+                            f"- **{key} {task}**: {b_str} -> {a_str} "
+                            f"(repeats={rep_val}, delta {delta_text(delta)}{ci_txt}, "
+                            f"n={delta.get('n_pairs', delta.get('n_items'))}, "
+                            + capability_decision_text(delta, payload.get("m_tests"))
+                            + diag_suffix
+                        )
+                    else:
+                        lines.append(f"- **{key} {task}**: {delta['before']:.4f} -> {delta['after']:.4f} "
+                                     f"(delta {delta_text(delta)}{ci_txt}, "
+                                     f"n={delta.get('n_pairs', delta.get('n_items'))}, "
+                                     + capability_decision_text(delta, payload.get("m_tests"))
+                                     + diag_suffix)
                 vllm_det = payload.get("vllm_determinism")
                 if isinstance(vllm_det, dict) and vllm_det.get("read_as"):
                     det_line = f"- **{key} vLLM determinism**: {vllm_det['read_as']}"
@@ -2169,6 +2274,9 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
     effort_section = format_reasoning_effort_section(run_dir)
     if effort_section:
         lines += ["", *effort_section]
+    agentic_section = format_agentic_section(run_dir, manifest)
+    if agentic_section:
+        lines += ["", *agentic_section]
     ref_section = format_reference_section(run_dir, manifest)
     if ref_section:
         lines += ["", *ref_section]

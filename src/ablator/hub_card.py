@@ -14,6 +14,7 @@ repo cannot open a path on the machine that ran the run.
 from __future__ import annotations
 
 import json
+import math
 import re
 import socket
 from collections.abc import Callable
@@ -161,6 +162,8 @@ TEXT = {
         "subset": "（一部）",
         "served_as_mark": "（{served}）",
         "limits_mark": "（制限時間を変更）",
+        "repeats_mark": "（{repeats}回平均）",
+        "bench_repeats": "{task} は {repeats} 回繰り返して測った平均±標本標準偏差（ddof=1）です。",
         "bench_limits": ("{task} は、元モデルとこのモデルの両方を、ベンチマーク既定とは違う制限時間で測りました"
                          "（既定に対する倍率 {limits}。理由: {reason}）。既定の制限時間で測った値ではありません。"),
         "bench_served_as": ("{tasks} は、元モデルとこのモデルの両方を {served} の形式に変換したファイルで測りました（公開"
@@ -233,6 +236,8 @@ TEXT = {
         "subset": " (subset)",
         "served_as_mark": " ({served})",
         "limits_mark": " (changed time limits)",
+        "repeats_mark": " ({repeats} repeats)",
+        "bench_repeats": "{task} shows the mean ± sample SD (ddof=1) across {repeats} repeats.",
         "bench_limits": ("{task} was scored on both sides under time limits other than the benchmark's own "
                          "(multipliers of the default: {limits}; reason: {reason}), not under its default limits."),
         "bench_served_as": ("Scored on files converted to {served} on both sides, not on the published weights "
@@ -452,6 +457,15 @@ def _pct(value: Any) -> str | None:
     return f"{value * 100:.1f}%"
 
 
+def _pct_with_sd(value: Any, sd: Any) -> str | None:
+    base = _pct(value)
+    if base is None:
+        return None
+    if not isinstance(sd, bool) and isinstance(sd, (int, float)) and math.isfinite(float(sd)):
+        return f"{base} ± {float(sd) * 100:.1f}%"
+    return base
+
+
 def settings_rows(manifest: dict, arm: str | None) -> list[tuple[str, str]]:
     """The main settings, as the record names them. A setting the record does not name is left out."""
     edit = manifest.get("edit") or {}
@@ -502,13 +516,21 @@ def bench_rows(capability: dict | None) -> list[tuple[str, str, str, str]]:
     """One row per task: the base's score, this model's score, and the difference in points.
 
     The harness reports a group's subtasks too (`mmlu` carries every subject), so the rows are the tasks the run
-    asked for, in its order; the subtasks stay in the records.
+    asked for, in its order; the subtasks stay in the records. Tasks with mismatched repeat counts between base
+    and edited are omitted rather than placed side-by-side (issue #920).
     """
     rows = []
     deltas = (capability or {}).get("deltas") or {}
     asked = [task for task in (capability or {}).get("tasks") or [] if isinstance(task, str) and task in deltas]
     for task, delta in ((task, deltas[task]) for task in asked) if asked else deltas.items():
-        before, after = _pct(delta.get("before")), _pct(delta.get("after"))
+        if isinstance(delta, dict) and isinstance(delta.get("repeats"), dict):
+            continue
+        rep = delta.get("repeats") if isinstance(delta, dict) else None
+        if isinstance(rep, int) and not isinstance(rep, bool) and rep > 1:
+            before = _pct_with_sd(delta.get("before"), delta.get("before_std"))
+            after = _pct_with_sd(delta.get("after"), delta.get("after_std"))
+        else:
+            before, after = _pct(delta.get("before")), _pct(delta.get("after"))
         change = delta.get("delta_pp")
         rows.append((task, before or "-", after or "-",
                      f"{change:+.1f}" if isinstance(change, (int, float)) else "-"))
@@ -600,20 +622,52 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
     # note, so a score read on a quantized GGUF is not read as one of the published weights.
     # A row read under time limits other than the benchmark's own, longer or shorter, carries them and the reason
     # (issue #988, review round 1).
-    agentic = [tuple(row) + (None,) * (6 - len(row)) for row in agentic]
-    agentic_rows = [(task, _pct(before) or "-", _pct(after) or "-",
-                     f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-")
-                    for task, before, after, *_ in agentic]
+    # A row repeated across multiple evalscope runs carries its repeat count and sample SD (issue #920).
+    agentic = [tuple(row) + (None,) * max(0, 7 - len(row)) for row in agentic]
+    agentic_rows = [
+        (
+            task,
+            (_pct_with_sd(before, (repeat_info or {}).get("base_std")) if repeat_info else _pct(before)) or "-",
+            (_pct_with_sd(after, (repeat_info or {}).get("edited_std")) if repeat_info else _pct(after)) or "-",
+            f"{(after - before) * 100:+.1f}" if before is not None and after is not None else "-",
+        )
+        for task, before, after, _, _, _, repeat_info in agentic
+    ]
     names = {task: benchmark_name(task) + (t["subset"] if sample else "")
              + (t["served_as_mark"].format(served=served_label(served)) if served else "")
              + (t["limits_mark"] if limits else "")
-             for task, _, _, sample, served, limits in agentic}
+             + (t["repeats_mark"].format(repeats=repeat_info["repeats"])
+                if isinstance(repeat_info, dict) and repeat_info.get("repeats") else "")
+             for task, _, _, sample, served, limits, repeat_info in agentic}
+    cap_deltas = (capability or {}).get("deltas") or {}
+    cap_names = {
+        task: benchmark_name(task)
+        + (t["repeats_mark"].format(repeats=cap_deltas[task]["repeats"])
+           if isinstance(cap_deltas.get(task), dict)
+           and isinstance(cap_deltas[task].get("repeats"), int)
+           and not isinstance(cap_deltas[task].get("repeats"), bool)
+           and cap_deltas[task]["repeats"] > 1 else "")
+        for task, *_ in rows
+    }
     sample_notes = [sample_note(t, benchmark_name(task), sample) for task, _, _, sample, *_ in agentic if sample]
     sample_notes += [t["bench_limits"].format(task=benchmark_name(task), limits=limits_label(limits),
                                               reason=limits.get("reason") or t["unrecorded"])
-                     for task, *_, limits in agentic if limits]
-    for label in sorted({served_label(served) for *_, served, _ in agentic if served}):
-        tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(task) for task, *_, served, _ in agentic
+                     for task, _, _, _, _, limits, _ in agentic if limits]
+    sample_notes += [
+        t["bench_repeats"].format(task=benchmark_name(task), repeats=repeat_info["repeats"])
+        for task, _, _, _, _, _, repeat_info in agentic
+        if isinstance(repeat_info, dict) and repeat_info.get("repeats")
+    ]
+    sample_notes += [
+        t["bench_repeats"].format(task=benchmark_name(task), repeats=cap_deltas[task]["repeats"])
+        for task, *_ in rows
+        if isinstance(cap_deltas.get(task), dict)
+        and isinstance(cap_deltas[task].get("repeats"), int)
+        and not isinstance(cap_deltas[task].get("repeats"), bool)
+        and cap_deltas[task]["repeats"] > 1
+    ]
+    for label in sorted({served_label(served) for _, _, _, _, served, _, _ in agentic if served}):
+        tasks = ("、" if lang == "ja" else ", ").join(benchmark_name(task) for task, _, _, _, served, _, _ in agentic
                                                       if served and served_label(served) == label)
         sample_notes.append(t["bench_served_as"].format(tasks=tasks, served=label))
     left_off = ([t["bench_unattributed"]] if "capability" in unattributed and not rows else []) + \
@@ -632,7 +686,7 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         for note in sample_notes:
             out[-1] += sep + note
         out += ["", f"| {t['benchmark']} | {t['base']} | {t['this']} | {t['delta']} |", "|---|---|---|---|"]
-        out += [f"| {benchmark_name(task)} | {before} | {after} | {change} |"
+        out += [f"| {cap_names[task]} | {before} | {after} | {change} |"
                 for task, before, after, change in rows]
         out += [f"| {names[task]} | {before} | {after} | {change} |"
                 for task, before, after, change in agentic_rows]
@@ -662,9 +716,14 @@ def render_parts(lang: str, *, title: str, metadata: str, manifest: dict, arm: s
         ]
         for ref in references:
             label = f"{ref.get('provider', '?')}/{ref.get('model', '?')}"
-            score_txt = _pct(ref.get("score")) or "-"
+            ref_rep = ref.get("repeats")
+            has_rep = isinstance(ref_rep, int) and not isinstance(ref_rep, bool) and ref_rep > 1
+            bench_txt = benchmark_name(str(ref.get("task") or "")) + (
+                t["repeats_mark"].format(repeats=ref_rep) if has_rep else ""
+            )
+            score_txt = (_pct_with_sd(ref.get("score"), ref.get("std")) if has_rep else _pct(ref.get("score"))) or "-"
             notes_txt = "; ".join(str(n) for n in (ref.get("notes") or ())) or "-"
-            out.append(f"| {benchmark_name(str(ref.get('task') or ''))} | `{label}` | {score_txt} | {notes_txt} |")
+            out.append(f"| {bench_txt} | `{label}` | {score_txt} | {notes_txt} |")
         out.append("")
 
     out += [f"## {t['notice']}", "", *(f"- {item}" for item in t["notice_body"]), ""]

@@ -1001,6 +1001,8 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
         b_details, e_details = b_event.get("details") or {}, e_event.get("details") or {}
         records = {side: record_of(side, runner, details)
                    for side, details in (("base", b_details), ("edited", e_details))}
+        b_rep = effective_repeats_of(b_details, records["base"])
+        e_rep = effective_repeats_of(e_details, records["edited"])
         if b_event.get("status") != "ok" or e_event.get("status") != "ok":
             read_as[runner] = "the last call on a side did not finish"
         elif any(not (records[side] or {}).get("record_id")
@@ -1052,6 +1054,11 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # another share, on the other would pass the settings below: the event's `dataset_args` is the one the
             # call was handed, before the shuffle a share adds (issue #836).
             read_as[runner] = "the two sides did not read the same items of the benchmark"
+        elif b_rep is None or e_rep is None or b_rep != e_rep:
+            read_as[runner] = (
+                f"the two sides did not measure with the same repeat count "
+                f"(base={b_rep}, edited={e_rep}; issue #920)"
+            )
         elif any(of_group(b_details.get(key), b_details, group) != of_group(e_details.get(key), e_details, group)
                  for key in AGENTIC_SETTINGS if group is None or key != "tasks") or \
                 server_settings(b_details) != server_settings(e_details) or \
@@ -1102,6 +1109,20 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # records name them, and the count the primary metric was read on otherwise (issue #971).
             other_items = [task for task in order if not same_items_read(before[task], after[task])]
             order = [task for task in order if task not in other_items]
+            # Per-task repeat counts (e.g. from each report block) must also agree (issue #920).
+            task_reps = {
+                task: (
+                    effective_repeats_of(b_details, records["base"], task),
+                    effective_repeats_of(e_details, records["edited"], task),
+                )
+                for task in order
+            }
+            apart_repeats = [
+                task for task in order
+                if task_reps[task][0] is None or task_reps[task][1] is None
+                or task_reps[task][0] != task_reps[task][1]
+            ]
+            order = [task for task in order if task not in apart_repeats]
             # A share is named with its row, so the card does not read a subset's rate as the benchmark's (#836).
             sample = sample_identity(e_details)
             # The engine and the type the servers read, checked above to be one on both sides, go with the row: the
@@ -1112,8 +1133,11 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
             # the benchmark's (issue #988).
             scaled = scaled_limits(records["edited"])
             for task in order:
-                rows.append((task, report_score(before[task]), report_score(after[task]),
-                             sample_of(sample, task), served, scaled))
+                rep_count = task_reps[task][1] or 1
+                rep_info = repeat_info_of(before[task], after[task], rep_count)
+                row = (task, report_score(before[task]), report_score(after[task]),
+                       sample_of(sample, task), served, scaled)
+                rows.append((*row, rep_info) if rep_info is not None else row)
             read_as[runner] = "shown" if order else "the two sides share no benchmark scored on the same metric"
             if apart:
                 read_as[runner] += ("; " if order else " and format; ") + (
@@ -1125,6 +1149,13 @@ def agentic_evidence(run_dir: Path, manifest: dict, base: str | None,
                 read_as[runner] += "; " + (
                     f"{', '.join(other_items)} left out: the two sides could read different items, so the means are "
                     "read on different sets (issue #971)")
+            if apart_repeats and not order and not apart and not other_items:
+                read_as[runner] = (f"{', '.join(apart_repeats)} left out: the two sides measured with different "
+                                   "repeat counts (issue #920)")
+            elif apart_repeats:
+                read_as[runner] += "; " + (
+                    f"{', '.join(apart_repeats)} left out: the two sides measured with different repeat counts "
+                    "(issue #920)")
         return rows, read_as.get(runner, "")
 
     for runner in runners:
@@ -1286,6 +1317,13 @@ def reference_evidence(
                 "reason": "reference agentic record does not match the event record_id",
             })
             continue
+        ref_rep = effective_repeats_of(det, rec)
+        if ref_rep is None:
+            excluded.append({
+                "kind": "agentic", "runner": runner, "provider": provider, "model": model,
+                "reason": "reference agentic repeat count is inconsistent or incomplete (issue #920)",
+            })
+            continue
         local_sides = local_agentic_sides_by_runner.get(runner) or []
         if not local_sides:
             parity = reference_condition_parity(det, None, kind="agentic")
@@ -1300,6 +1338,14 @@ def reference_evidence(
             side_parity = reference_condition_parity(det, side_det, kind="agentic")
             if not side_parity["matched"]:
                 side_mismatches.append(f"{side_name}: {side_parity['read_as']}")
+            side_rec = _read_ref_record(side_det, run_dir / "agentic" / side_name / f"agentic_{runner}.json")
+            if side_rec is not None and (not side_det.get("record_id") or side_rec.get("record_id") == side_det.get("record_id")):
+                loc_rep = effective_repeats_of(side_det, side_rec)
+                if loc_rep is None or loc_rep != ref_rep:
+                    side_mismatches.append(
+                        f"{side_name}: repeats differs between reference ({ref_rep}) and local record ({loc_rep}) "
+                        "(issue #920)"
+                    )
             for note in side_parity["notes"]:
                 if note not in parity_notes:
                     parity_notes.append(note)
@@ -1319,10 +1365,17 @@ def reference_evidence(
                     "reason": f"task {task!r} was not measured in the local {runner} run (issue #914)",
                 })
                 continue
+            task_rep = effective_repeats_of(det, rec, task)
+            if task_rep is None or task_rep != ref_rep:
+                excluded.append({
+                    "kind": "agentic", "runner": runner, "provider": provider, "model": model, "task": task,
+                    "reason": f"task {task!r} repeat count ({task_rep}) disagrees with run repeats ({ref_rep}) (issue #920)",
+                })
+                continue
             rep = scores.get(task)
             val = report_score(rep) if isinstance(rep, dict) else None
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                rows.append({
+                row_entry: dict[str, Any] = {
                     "kind": "agentic",
                     "runner": runner,
                     "provider": provider,
@@ -1330,9 +1383,69 @@ def reference_evidence(
                     "task": task,
                     "score": float(val),
                     "notes": list(parity_notes),
-                })
+                }
+                if task_rep > 1:
+                    row_entry["repeats"] = task_rep
+                    row_entry["std"] = report_std(rep)
+                rows.append(row_entry)
 
     return {"rows": rows, "excluded": excluded}
+
+
+def effective_repeats_of(details: dict | None, record: dict | None, task: str | None = None) -> int | None:
+    """Verified repeat count for one side (1 when unrepeated), or None when inconsistent/incomplete (issue #920)."""
+    candidates: list[int] = []
+    sources: list[tuple[dict | None, str]] = [(details, "event"), (record, "record")]
+    if task is not None and isinstance(record, dict):
+        score_block = (record.get("scores") or {}).get(task)
+        if isinstance(score_block, dict):
+            sources.append((score_block, f"scores.{task}"))
+    for src, _ in sources:
+        if not isinstance(src, dict):
+            continue
+        raw = src.get("repeats")
+        if raw is None:
+            continue
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            return None
+        completed = src.get("completed_repeats")
+        if completed is not None and (isinstance(completed, bool) or not isinstance(completed, int) or completed != raw):
+            return None
+        candidates.append(raw)
+    if not candidates:
+        return 1
+    if len(set(candidates)) > 1:
+        return None
+    return candidates[0]
+
+
+def report_std(report: dict | None) -> float | None:
+    """Sample SD (ddof=1) recorded on a repeated evalscope report, or None if unavailable (issue #920)."""
+    import math
+
+    if not isinstance(report, dict):
+        return None
+    val = report.get("std")
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return float(val)
+    name = score_metric(report)
+    for metric in report.get("metrics") or []:
+        if isinstance(metric, dict) and metric.get("name") == name:
+            mval = metric.get("std")
+            if isinstance(mval, (int, float)) and not isinstance(mval, bool) and math.isfinite(float(mval)):
+                return float(mval)
+    return None
+
+
+def repeat_info_of(before_report: dict | None, after_report: dict | None, repeats: int) -> dict | None:
+    """Repeat metadata for a hub card / report row when measured more than once, else None (issue #920)."""
+    if repeats < 2:
+        return None
+    return {
+        "repeats": int(repeats),
+        "base_std": report_std(before_report),
+        "edited_std": report_std(after_report),
+    }
 
 
 def same_items_read(before: dict, after: dict) -> bool:

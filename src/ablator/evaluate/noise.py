@@ -59,7 +59,9 @@ CONDITION_FIELDS = ("model", "model_backend", "model_loading", "set", "tasks", "
                     # a share of the benchmark and the subset it drew (issue #831)
                     "sample",
                     # the Harbor time limits the trials ran under (issue #912)
-                    "timeouts")
+                    "timeouts",
+                    # the evalscope repeat count (issue #920)
+                    "repeats")
 # Two counts that turn into the same number of percentage points can land on different floats depending on the
 # order the multiply and the divide take (issue #68, PR #80 review round 11). The comparison keeps a tolerance of
 # its own so a movement equal to the repeat's difference is not called a difference by a last-bit drift.
@@ -187,8 +189,11 @@ def task_repeat(task: str, first: dict[str | int, bool | float], second: dict[st
     def flags(values: dict[str | int, bool | float]) -> list[int | float | None]:
         return [None if values[doc_id] is None else float(values[doc_id]) for doc_id in common]
 
+    rep_count = conditions.get("repeats")
+    is_repeated = isinstance(rep_count, int) and not isinstance(rep_count, bool) and rep_count > 1
     return flags_repeat(task, flags(first), flags(second), conditions, checked,
-                        [str(doc_id) for doc_id in common], binary_reading=task not in AGENT_BENCHMARKS)
+                        [str(doc_id) for doc_id in common],
+                        binary_reading=(task not in AGENT_BENCHMARKS) and not is_repeated)
 
 
 def conditions_mismatch(record: dict[str, Any], run: dict[str, Any]) -> list[str]:
