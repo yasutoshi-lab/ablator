@@ -584,6 +584,37 @@ def test_one_sided_no_tasks_non_bootstrap_item_count_and_overlapping_wildcard_ov
     assert resolve_task_category("global_mmlu_ja", cats) == "multilingual"
     assert resolve_task_category("leaderboard_bbh_boolean_expressions", cats) == "all_leaderboard"
 
+    # 4. Evalscope "report metric loss" is excluded as lower-is-better non-percentage
+    comp_rep_loss = capability.compare(
+        {
+            "tasks": ["mmlu", "custom_lm"],
+            "scores": {
+                "mmlu": {"acc,none": 0.70},
+                "custom_lm": {"metrics": [{"name": "loss", "score": 2.5}]},
+            },
+        },
+        {
+            "tasks": ["mmlu", "custom_lm"],
+            "scores": {
+                "mmlu": {"acc,none": 0.70},
+                "custom_lm": {"metrics": [{"name": "loss", "score": 2.1}]},
+            },
+        },
+    )
+    assert comp_rep_loss["gate"]["verdict"] == "pass"
+    assert "custom_lm" in comp_rep_loss["gate"]["excluded_tasks"]
+
+    # 5. Flat measurability mapping excludes missing task instead of making gate incomplete
+    comp_flat_meas = capability.compare(
+        {"tasks": ["mmlu", "ruler_4k"], "scores": {"mmlu": {"acc,none": 0.70}, "ruler_4k": {"acc,none": 0.80}}},
+        {"tasks": ["mmlu", "ruler_4k"], "scores": {"mmlu": {"acc,none": 0.70}}},
+        measurability={"ruler_4k": {"exclude_from_gate": True, "category": "context_length"}},
+    )
+    assert comp_flat_meas["gate"]["verdict"] == "pass"
+    assert "ruler_4k" in comp_flat_meas["gate"]["excluded_tasks"]
+    assert "ruler_4k" not in comp_flat_meas["gate"]["unmeasured_tasks"]
+
+
 
 
 

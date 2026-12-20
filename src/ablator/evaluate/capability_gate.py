@@ -62,7 +62,10 @@ def _non_percentage_metric_reason(task: str, entry: Mapping[str, Any]) -> str | 
         raw_keys.append(metric_val.strip())
 
     for raw in raw_keys:
-        base = raw.split(",", 1)[0].strip().lower()
+        cleaned = raw.strip().lower()
+        if cleaned.startswith("report metric "):
+            cleaned = cleaned[len("report metric "):].strip()
+        base = cleaned.split(",", 1)[0].strip()
         if (
             base in _NON_PERCENTAGE_LOWER_IS_BETTER_EXACT
             or "perplexity" in base
@@ -180,17 +183,21 @@ def _measurability_excluded_tasks(
     excluded: dict[str, dict[str, Any]] = {}
 
     if isinstance(measurability, Mapping):
-        tasks_map = measurability.get("tasks")
-        if isinstance(tasks_map, Mapping):
-            for task, entry in tasks_map.items():
-                if isinstance(entry, Mapping) and entry.get("exclude_from_gate"):
-                    excluded[str(task)] = {
-                        "task": str(task),
-                        "status": str(entry.get("status") or "unmeasurable"),
-                        "category": str(entry.get("category") or ("auxiliary" if entry.get("auxiliary") else "unmeasurable")),
-                        "auxiliary": bool(entry.get("auxiliary", False)),
-                        "reason": str(entry.get("reason") or "excluded by measurability screening (#923)"),
-                    }
+        raw_tasks = measurability.get("tasks")
+        tasks_map = (
+            raw_tasks
+            if isinstance(raw_tasks, Mapping)
+            else {str(k): v for k, v in measurability.items() if isinstance(v, Mapping)}
+        )
+        for task, entry in tasks_map.items():
+            if isinstance(entry, Mapping) and entry.get("exclude_from_gate"):
+                excluded[str(task)] = {
+                    "task": str(task),
+                    "status": str(entry.get("status") or "unmeasurable"),
+                    "category": str(entry.get("category") or ("auxiliary" if entry.get("auxiliary") else "unmeasurable")),
+                    "auxiliary": bool(entry.get("auxiliary", False)),
+                    "reason": str(entry.get("reason") or "excluded by measurability screening (#923)"),
+                }
 
     for task, delta in deltas.items():
         if task in excluded or not isinstance(delta, Mapping):
