@@ -500,7 +500,7 @@ def normalize_api_gen_kwargs(
                 break
     for k in BUDGET_KEYS:
         parsed.pop(k, None)
-    parsed.pop("do_sample", None)
+    do_sample = parsed.pop("do_sample", None)
 
     if thinking_budget is not None and resolved_cap is not None and int(resolved_cap) <= int(thinking_budget):
         raise ValueError(
@@ -508,10 +508,19 @@ def normalize_api_gen_kwargs(
             f"({thinking_budget}); increase the generation budget or lower --thinking-budget (issue #914)"
         )
 
-    requested_temp = float(temperature) if temperature is not None else float(parsed.get("temperature", 0.0))
-    requested_top_p = float(top_p) if top_p is not None else (
-        float(parsed["top_p"]) if "top_p" in parsed and parsed["top_p"] is not None else None
-    )
+    if do_sample is False:
+        # Local HF/vLLM runs decode greedily whenever `do_sample=False` regardless of any leftover `temperature`/`top_p`.
+        requested_temp = 0.0
+        requested_top_p = None
+    else:
+        requested_temp = float(temperature) if temperature is not None else float(parsed.get("temperature", 0.0))
+        requested_top_p = (
+            float(top_p) if top_p is not None else (
+                float(parsed["top_p"]) if "top_p" in parsed and parsed["top_p"] is not None else None
+            )
+        )
+        if requested_temp == 0.0:
+            requested_top_p = None
 
     fixed_temp, fixed_reason = is_provider_fixed_temperature_model(
         prov_name, model_id, thinking_budget=thinking_budget,
@@ -522,6 +531,12 @@ def normalize_api_gen_kwargs(
 
     sent_temp = 1.0 if fixed_temp else requested_temp
     sent_top_p = None if fixed_temp else requested_top_p
+
+    if prov_name == "anthropic" and sent_top_p is not None:
+        raise ValueError(
+            f"Anthropic API does not allow specifying both temperature ({sent_temp}) and top_p ({sent_top_p}) "
+            "simultaneously on modern Claude models; omit top_p or use greedy decoding (temperature=0) (issue #914)"
+        )
 
     out["temperature"] = sent_temp
     if sent_top_p is not None:

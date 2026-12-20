@@ -176,6 +176,26 @@ def test_normalize_api_gen_kwargs_and_provider_fixed_temperature():
             target="lm_eval", thinking_budget=2048,
         )
 
+    # do_sample=False preserves greedy decoding (temperature=0.0, no top_p) even if nonzero temperature is present!
+    greedy_gen, greedy_rec = api_provider.normalize_api_gen_kwargs(
+        "max_new_tokens=1024 do_sample=False temperature=0.7 top_p=0.9",
+        "anthropic",
+        model_id="claude-sonnet-4-20250514",
+        target="lm_eval",
+    )
+    assert greedy_gen["temperature"] == 0.0
+    assert "top_p" not in greedy_gen
+    assert greedy_rec["sent_per_request"]["temperature"] == 0.0
+
+    # Anthropic rejects sending both nonzero temperature and top_p simultaneously
+    with pytest.raises(ValueError, match="both temperature.*and top_p"):
+        api_provider.normalize_api_gen_kwargs(
+            "max_new_tokens=1024 temperature=0.7 top_p=0.9",
+            "anthropic",
+            model_id="claude-sonnet-4-20250514",
+            target="lm_eval",
+        )
+
 
 def test_classify_api_failures_and_response_model_id_verification():
     rl = api_provider.classify_api_failures(stderr="openai.RateLimitError: Error code: 429 - too many requests", returncode=1)
