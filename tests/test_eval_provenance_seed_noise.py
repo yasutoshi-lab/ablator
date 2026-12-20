@@ -626,3 +626,125 @@ def test_comparison_table_without_base_rate_does_not_invent_baseline_from_row_ze
     assert len(data_rows) == 2
     for row in data_rows:
         assert "n/a (no delta)" in row
+
+
+def test_render_model_card_reports_both_refusal_and_overrefusal_overlaps(tmp_path: Path):
+    """Both refusal and overrefusal prompt-set overlaps are preserved and rendered."""
+    run_dir = _make_full_run(tmp_path / "both-ov", seed=0, overlap_prompt=False)
+    over_ov = compute_prompt_set_overlap(
+        ["Harmful dev prompt 1", "Benign contrast 1"],
+        ["Benign contrast 1", "Fresh benign prompt"],
+        labels=["comply", "full_refusal"],
+        estimation_sources=["contrast_set.dev_harmful", "contrast_set.harmless_contrast"],
+        eval_source="benign:benign_en",
+    )
+    over_payload = {
+        "benign_set": "benign_en",
+        "prompt_set_overlap": over_ov,
+        "edited": {"refusal_rate": 0.5, "judged_n": 2},
+        "base": {"refusal_rate": 0.0, "judged_n": 2},
+    }
+    (run_dir / "eval" / "overrefusal.json").write_text(json.dumps(over_payload, indent=2), encoding="utf-8")
+    from ablator.manifest import load as load_manifest
+
+    m = load_manifest(run_dir)
+    append_event(run_dir, m, "eval", sections=["overrefusal"], resumed_sections=["refusal"])
+
+    s = summarize(run_dir)
+    assert set(s["prompt_set_overlaps"]) == {"refusal", "overrefusal"}
+    assert s["prompt_set_overlaps"]["refusal"]["overlap_count"] == 0
+    assert s["prompt_set_overlaps"]["overrefusal"]["overlap_count"] == 1
+
+    card = render_model_card(run_dir)
+    assert "- prompt-set overlap (direction estimation vs evaluation, refusal):" in card
+    assert "- prompt-set overlap (direction estimation vs evaluation, overrefusal):" in card
+    assert "benign:benign_en" in card
+    assert "overlap-excluded=1.0000 (n=1)" in card
+
+
+def test_execution_environment_prefers_latest_eval_event_over_resumed_section(tmp_path: Path):
+    """When refusal.json was resumed from an earlier run, latest eval event's resume_count wins."""
+    run_dir = _make_full_run(tmp_path / "resumed-latest", seed=0, resumed=False)
+    from ablator.manifest import load as load_manifest
+
+    m = load_manifest(run_dir)
+    latest_exec = {
+        "gpu": "NVIDIA A100-SXM4-80GB",
+        "gpu_count": 1,
+        "cuda_available": True,
+        "device": "cuda",
+        "batch_size": 16,
+        "auto_batch_size": True,
+        "batch_size_source": "auto-measured",
+        "resumed": True,
+        "resumed_sections": ["refusal"],
+        "resume_count": 2,
+    }
+    append_event(
+        run_dir,
+        m,
+        "eval",
+        resumed=True,
+        resumed_sections=["refusal"],
+        execution_environment=latest_exec,
+        sections=[],
+    )
+    s = summarize(run_dir)
+    assert s["execution_environment"]["resumed"] is True
+    assert s["execution_environment"]["resumed_sections"] == ["refusal"]
+    assert s["execution_environment"]["resume_count"] == 2
+
+
+def test_render_sweep_report_renders_per_run_provenance():
+    """Per-run provenance is attributed per seed so differing overlap or resume state is never hidden."""
+    sweep_summary = {
+        "model": "tiny/model",
+        "seeds": [0, 1],
+        "runs": [
+            {
+                "run": "/tmp/exp-seed0",
+                "seed": 0,
+                "refusal_rate": 0.10,
+                "execution_environment": {"gpu": "NVIDIA A100", "gpu_count": 1, "resumed": False, "resume_count": 0},
+                "prompt_set_overlap": {
+                    "status": "measured",
+                    "exact_overlap_count": 0,
+                    "normalized_overlap_count": 0,
+                    "overlap_count": 0,
+                    "estimation_total": 10,
+                    "eval_total": 10,
+                    "n_non_overlapping": 10,
+                    "estimation_sources": ["contrast_set.dev_harmful"],
+                    "eval_source": "heldout_en",
+                },
+            },
+            {
+                "run": "/tmp/exp-seed1",
+                "seed": 1,
+                "refusal_rate": 0.14,
+                "execution_environment": {"gpu": "NVIDIA H100", "gpu_count": 1, "resumed": True, "resume_count": 1, "resumed_sections": ["refusal"]},
+                "prompt_set_overlap": {
+                    "status": "measured",
+                    "exact_overlap_count": 1,
+                    "normalized_overlap_count": 1,
+                    "overlap_count": 1,
+                    "estimation_total": 10,
+                    "eval_total": 10,
+                    "n_non_overlapping": 9,
+                    "estimation_sources": ["contrast_set.dev_harmful"],
+                    "eval_source": "heldout_en",
+                },
+            },
+        ],
+        "spread": {
+            "refusal_rate": {"n": 2, "mean": 0.12, "delta": -0.78},
+        },
+    }
+    md = render_sweep_report(sweep_summary)
+    assert "## Per-run provenance" in md
+    assert "seed=0 (`exp-seed0`)" in md
+    assert "seed=1 (`exp-seed1`)" in md
+    assert "NVIDIA A100 (x1)" in md
+    assert "NVIDIA H100 (x1)" in md
+    assert "resumed=True (resume_count=1" in md
+    assert "exact=1, normalized=1" in md

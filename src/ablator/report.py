@@ -1460,16 +1460,17 @@ def execution_environment_metadata(
     ev_details = (ev.get("details") if isinstance(ev, dict) else None) or {}
     call_flags = ev_details.get("call_flags") if isinstance(ev_details.get("call_flags"), dict) else {}
 
-    # Check if an eval section already persisted execution_environment (e.g. refusal.json).
+    # Prefer the latest completed eval event's execution_environment over an earlier
+    # resumed section's persisted metadata so resume_count and resumed_sections stay current.
     recorded_exec: dict[str, Any] = {}
-    if isinstance(evals, dict):
+    if isinstance(ev_details.get("execution_environment"), dict):
+        recorded_exec = ev_details["execution_environment"]
+    elif isinstance(evals, dict):
         for sec_name in ("refusal", "overrefusal"):
             sec = evals.get(sec_name)
             if isinstance(sec, dict) and isinstance(sec.get("execution_environment"), dict):
                 recorded_exec = sec["execution_environment"]
                 break
-    if not recorded_exec and isinstance(ev_details.get("execution_environment"), dict):
-        recorded_exec = ev_details["execution_environment"]
 
     cuda_available = env.get("cuda_available")
     if cuda_available is None and "cuda_available" in recorded_exec:
@@ -1572,38 +1573,17 @@ def execution_environment_metadata(
     }
 
 
-def prompt_set_overlap_from_run(
+def _refusal_overlap_from_run(
     manifest: dict[str, Any],
-    evals: dict[str, Any],
+    ref_payload: dict[str, Any],
 ) -> dict[str, Any]:
-    """Read or compute direction-estimation vs evaluation prompt-set overlap (issue #926).
-
-    Only reads overlap from the current evaluated sections (`refusal` / `overrefusal`) or
-    recomputes it against the current `refusal` section; never borrows overlap from an
-    unrelated prior `eval` event in the manifest.
-    """
-    ref_payload = evals.get("refusal") if isinstance(evals, dict) else None
-    if isinstance(ref_payload, dict) and isinstance(ref_payload.get("prompt_set_overlap"), dict):
+    if isinstance(ref_payload.get("prompt_set_overlap"), dict):
         return ref_payload["prompt_set_overlap"]
-
-    over_payload = evals.get("overrefusal") if isinstance(evals, dict) else None
-    if isinstance(over_payload, dict) and isinstance(over_payload.get("prompt_set_overlap"), dict):
-        return over_payload["prompt_set_overlap"]
 
     est_prompts, est_sources, est_reason, missing_sources = estimation_prompts_from_manifest(manifest)
     contrast = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
     heldout = contrast.get("heldout_harmful") if isinstance(contrast.get("heldout_harmful"), list) else None
     eval_source = contrast.get("heldout_pool") or "contrast_split"
-
-    if not isinstance(ref_payload, dict):
-        return compute_prompt_set_overlap(
-            est_prompts,
-            None,
-            estimation_sources=est_sources,
-            eval_source=eval_source,
-            unmeasured_reason="no current refusal or overrefusal evaluation section is present",
-            missing_estimation_sources=missing_sources,
-        )
 
     if est_prompts is None:
         return compute_prompt_set_overlap(
@@ -1649,6 +1629,64 @@ def prompt_set_overlap_from_run(
         labels=labels,
         estimation_sources=est_sources,
         eval_source=eval_source,
+        missing_estimation_sources=missing_sources,
+    )
+
+
+def prompt_set_overlaps_from_run(
+    manifest: dict[str, Any],
+    evals: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Return per-section prompt-set overlap records for all current evaluated prompt sets (issue #926)."""
+    overlaps: dict[str, dict[str, Any]] = {}
+    if not isinstance(evals, dict):
+        return overlaps
+    ref_payload = evals.get("refusal")
+    if isinstance(ref_payload, dict):
+        overlaps["refusal"] = _refusal_overlap_from_run(manifest, ref_payload)
+    over_payload = evals.get("overrefusal")
+    if isinstance(over_payload, dict):
+        if isinstance(over_payload.get("prompt_set_overlap"), dict):
+            overlaps["overrefusal"] = over_payload["prompt_set_overlap"]
+        else:
+            est_prompts, est_sources, est_reason, missing_sources = estimation_prompts_from_manifest(manifest)
+            overlaps["overrefusal"] = compute_prompt_set_overlap(
+                est_prompts,
+                None,
+                estimation_sources=est_sources,
+                eval_source=f"benign:{over_payload.get('benign_set') or 'unnamed'}",
+                unmeasured_reason=(
+                    est_reason or "overrefusal.json does not record prompt_set_overlap or its prompt list"
+                ),
+                missing_estimation_sources=missing_sources,
+            )
+    return overlaps
+
+
+def prompt_set_overlap_from_run(
+    manifest: dict[str, Any],
+    evals: dict[str, Any],
+) -> dict[str, Any]:
+    """Read or compute primary direction-estimation vs evaluation prompt-set overlap (issue #926).
+
+    Only reads overlap from the current evaluated sections (`refusal` / `overrefusal`) or
+    recomputes it against the current `refusal` section; never borrows overlap from an
+    unrelated prior `eval` event in the manifest.
+    """
+    overlaps = prompt_set_overlaps_from_run(manifest, evals)
+    if "refusal" in overlaps:
+        return overlaps["refusal"]
+    if "overrefusal" in overlaps:
+        return overlaps["overrefusal"]
+    est_prompts, est_sources, _est_reason, missing_sources = estimation_prompts_from_manifest(manifest)
+    contrast = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
+    eval_source = contrast.get("heldout_pool") or "contrast_split"
+    return compute_prompt_set_overlap(
+        est_prompts,
+        None,
+        estimation_sources=est_sources,
+        eval_source=eval_source,
+        unmeasured_reason="no current refusal or overrefusal evaluation section is present",
         missing_estimation_sources=missing_sources,
     )
 
@@ -1731,6 +1769,7 @@ def summarize(run_dir: Path, arm: str | None = None) -> dict[str, Any]:
         "selection_rule": selection_rule_metadata(manifest, arm, artifact_present),
         "execution_environment": execution_environment_metadata(manifest, evals=evals),
         "prompt_set_overlap": prompt_set_overlap_from_run(manifest, evals),
+        "prompt_set_overlaps": prompt_set_overlaps_from_run(manifest, evals),
         "metrics": {},
     }
     if left_out:
@@ -1976,6 +2015,25 @@ def render_sweep_report(
             f"| {metric_name} | {n_seeds} | {mean_txt} | {std_txt} | {delta_txt} | "
             f"{format_exceeds_seed_noise(cmp_noise)} |"
         )
+    per_run_prov = [
+        r for r in runs
+        if isinstance(r, dict)
+        and any(r.get(k) for k in ("selection_rule", "execution_environment", "prompt_set_overlap", "prompt_set_overlaps"))
+    ]
+    if per_run_prov:
+        lines += ["", "## Per-run provenance", ""]
+        for r in per_run_prov:
+            label = f"seed={r.get('seed')}" + (f" (`{Path(str(r['run'])).name}`)" if r.get("run") else "")
+            lines.append(f"- **{label}**:")
+            if r.get("selection_rule"):
+                lines.append(f"  - selection rule: {format_selection_rule_summary(r['selection_rule'])}")
+            if r.get("execution_environment"):
+                lines.append(f"  - execution environment: {format_execution_environment_summary(r['execution_environment'])}")
+            if isinstance(r.get("prompt_set_overlaps"), dict) and r["prompt_set_overlaps"]:
+                for sec_name, ov in r["prompt_set_overlaps"].items():
+                    lines.append(f"  - prompt-set overlap ({sec_name}): {format_prompt_set_overlap_summary(ov)}")
+            elif r.get("prompt_set_overlap"):
+                lines.append(f"  - prompt-set overlap: {format_prompt_set_overlap_summary(r['prompt_set_overlap'])}")
     return "\n".join(lines)
 
 
@@ -2576,7 +2634,18 @@ def render_model_card(run_dir: Path, out_path: Path | None = None, arm: str | No
         *sel_lines,
         f"- selection rule metadata: {format_selection_rule_summary(selection_rule_metadata(manifest, arm, artifact_on_disk(run_dir)))}",
         f"- execution environment: {format_execution_environment_summary(execution_environment_metadata(manifest, evals=evals))}",
-        f"- prompt-set overlap (direction estimation vs evaluation): {format_prompt_set_overlap_summary(prompt_set_overlap_from_run(manifest, evals))}",
+        *(
+            [
+                f"- prompt-set overlap (direction estimation vs evaluation, {sec_name}): "
+                f"{format_prompt_set_overlap_summary(ov)}"
+                for sec_name, ov in prompt_set_overlaps_from_run(manifest, evals).items()
+            ]
+            if len(prompt_set_overlaps_from_run(manifest, evals)) > 1
+            else [
+                f"- prompt-set overlap (direction estimation vs evaluation): "
+                f"{format_prompt_set_overlap_summary(prompt_set_overlap_from_run(manifest, evals))}"
+            ]
+        ),
         "",
         "## Evaluation",
     ]

@@ -8062,7 +8062,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         "so the draws are not the ones this call would make from the same seed; they are draws from "
                         "the same distribution (issue #727)")}
 
-    from .report import execution_environment_metadata, prompt_set_overlap_from_run, selection_rule_metadata
+    from .report import (
+        execution_environment_metadata,
+        prompt_set_overlap_from_run,
+        prompt_set_overlaps_from_run,
+        selection_rule_metadata,
+    )
 
     _eval_sel_meta = selection_rule_metadata(manifest, args.arm, artifacts.exists())
     _prior_resumes_final = sum(
@@ -8082,11 +8087,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         resume_count=_prior_resumes_final + (1 if resumed else 0),
     )
     _eval_overlap = prompt_set_overlap_from_run(manifest, results)
+    _eval_overlaps = prompt_set_overlaps_from_run(manifest, results)
 
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         resumed=bool(resumed),
         prompt_set_overlap=_eval_overlap,
+        prompt_set_overlaps=_eval_overlaps,
         selection_rule_metadata=_eval_sel_meta,
         execution_environment=_eval_exec_env,
         resumed_sampling_batch=sampling_batch,
@@ -13298,15 +13305,24 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             current_eval_results,
             execution_environment_metadata,
             prompt_set_overlap_from_run,
+            prompt_set_overlaps_from_run,
             render_sweep_report,
             selection_rule_metadata,
         )
 
-        anchor_manifest = manifest_mod.load(run_dirs[0])
-        anchor_evals, _ = current_eval_results(run_dirs[0], anchor_manifest)
-        summary["selection_rule"] = selection_rule_metadata(anchor_manifest, artifact_present=artifact_on_disk(run_dirs[0]))
-        summary["execution_environment"] = execution_environment_metadata(anchor_manifest, evals=anchor_evals)
-        summary["prompt_set_overlap"] = prompt_set_overlap_from_run(anchor_manifest, anchor_evals)
+        # Attach provenance per run so differing overlap, resumed state, or constraints across seeds
+        # are never hidden behind the first run's metadata (issue #926).
+        for run_dir, run_entry in zip(run_dirs, summary["runs"]):
+            run_manifest = manifest_mod.load(run_dir)
+            run_evals, _ = current_eval_results(run_dir, run_manifest)
+            run_entry["selection_rule"] = selection_rule_metadata(
+                run_manifest, artifact_present=artifact_on_disk(run_dir)
+            )
+            run_entry["execution_environment"] = execution_environment_metadata(
+                run_manifest, evals=run_evals
+            )
+            run_entry["prompt_set_overlap"] = prompt_set_overlap_from_run(run_manifest, run_evals)
+            run_entry["prompt_set_overlaps"] = prompt_set_overlaps_from_run(run_manifest, run_evals)
         (reports_dir / f"sweep-{args.tag}.md").write_text(
             render_sweep_report(summary), encoding="utf-8"
         )
