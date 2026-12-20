@@ -311,6 +311,50 @@ def test_apply_edit_top_aligned_modulelist_and_gate_up_and_undo():
         assert torch.equal(p, before[name]), f"Mismatch after restore on {name}"
 
 
+def test_apply_edit_top_aligned_auto_discovers_routed_experts_from_default_find_edit_modules():
+    torch.manual_seed(11)
+    hidden, inter, num_experts = 16, 12, 4
+    model = FusedMoEStub(hidden=hidden, inter=inter, num_experts=num_experts, layers=1)
+    r = torch.randn(hidden)
+    r = r / r.norm()
+
+    # Caller uses default find_edit_modules(model) (moe_experts="shared"), which excludes routed experts.
+    default_modules = find_edit_modules(model)
+    assert default_modules["fused"] == []
+
+    before = _snapshot(model)
+    undo = WeightUndo()
+    stats = apply_edit(
+        model,
+        r,
+        attn_alphas={0: 0.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=default_modules["attn"],
+        mlp_modules=default_modules["mlp"],
+        fused_modules=default_modules["fused"],
+        moe_experts="top_aligned",
+        top_aligned_experts=2,
+        edit_support_gate_up=True,
+        undo=undo,
+    )
+    selected = set(stats["expert_support"][0])
+    assert len(selected) == 2
+
+    dp_after = model.get_parameter("model.layers.0.mlp.experts.down_proj")
+    gu_after = model.get_parameter("model.layers.0.mlp.experts.gate_up_proj")
+    for e in range(num_experts):
+        if e in selected:
+            assert not torch.equal(dp_after[e], before["model.layers.0.mlp.experts.down_proj"][e])
+            assert not torch.equal(gu_after[e], before["model.layers.0.mlp.experts.gate_up_proj"][e])
+        else:
+            assert torch.equal(dp_after[e], before["model.layers.0.mlp.experts.down_proj"][e])
+            assert torch.equal(gu_after[e], before["model.layers.0.mlp.experts.gate_up_proj"][e])
+
+    undo.restore()
+    for name, p in model.named_parameters():
+        assert torch.equal(p, before[name])
+
+
 def test_apply_edit_top_aligned_validation_errors():
     model = FusedMoEStub(hidden=16, inter=12, num_experts=4, layers=1)
     modules = find_edit_modules(model, moe_experts="top_aligned")

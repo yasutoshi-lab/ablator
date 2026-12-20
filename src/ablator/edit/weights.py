@@ -2009,6 +2009,19 @@ def apply_edit(
 
     resolved_support: dict[int, list[int]] = {}
     if support_gated:
+        has_routed_candidates = any(classify_expert(n) == "routed" for n in mlp_modules) or bool(fused_modules)
+        if not has_routed_candidates:
+            discovered = find_edit_modules(model, moe_experts="top_aligned", classify_input=False)
+            existing_mlp = set(mlp_modules)
+            routed_mlp = [n for n in discovered["mlp"] if classify_expert(n) == "routed" and n not in existing_mlp]
+            if routed_mlp:
+                mlp_modules = list(mlp_modules) + routed_mlp
+            if discovered["fused"]:
+                existing_fused = {e["parameter"] for e in (fused_modules or [])}
+                extra_fused = [e for e in discovered["fused"] if e["parameter"] not in existing_fused]
+                if extra_fused:
+                    fused_modules = list(fused_modules or []) + extra_fused
+
         if expert_support is not None:
             for layer_key, idxs in expert_support.items():
                 if isinstance(layer_key, bool) or not isinstance(layer_key, int):
@@ -2117,6 +2130,19 @@ def apply_edit(
                         f"expert_support[{layer}] contains out-of-range expert index {e_idx}; "
                         f"discovered routed experts for layer {layer}: {sorted(available)}"
                     )
+
+        fused_layers = {
+            _layer_index(entry["parameter"])
+            for entry in (fused_modules or [])
+            if entry.get("axis") is not None and mlp_alphas.get(_layer_index(entry["parameter"]), 0.0) != 0.0
+        }
+        routed_layers = fused_layers | set(routed_indices_by_layer)
+        for layer, idxs in resolved_support.items():
+            if idxs and mlp_alphas.get(layer, 0.0) != 0.0 and layer not in routed_layers:
+                raise ValueError(
+                    f"expert_support[{layer}] names routed experts {idxs}, but layer {layer} has no "
+                    "routed down_proj modules or fused parameters to edit (issue #1129)"
+                )
 
     stats: dict = {"attn": {}, "mlp": {}, "input": {}, "norm_mode": norm_mode,
                    # The side the projection acted on for each module group (issue #144). An input side is read on
