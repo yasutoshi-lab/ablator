@@ -22,8 +22,9 @@ from .artifacts import expected_artifact, failed_write_after_record, hash_compar
 PIPELINE_STEPS = ("provenance", "extract", "edit", "eval", "export")
 
 # Exit code for `ablator reproduce --strict` when values or artifact hashes differ under an environment that is
-# judged as the same (distinct from 0 ok, 1 stopped/not_run/refused, and 2 CLI usage error; issue #867).
-REPRODUCE_DIFFERS_EXIT_CODE = 3
+# judged as the same (distinct from 0 ok, 1 stopped/not_run/refused, 2 CLI usage, and step-specific codes such as
+# edit's 3/4; issue #867).
+REPRODUCE_DIFFERS_EXIT_CODE = 10
 STRICT_MODES = ("same", "names_only")
 
 # Fields a pair of runs cannot share: the moment a call happened and where it wrote are not conditions.

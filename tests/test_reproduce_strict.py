@@ -106,11 +106,12 @@ def test_reproduce_value_diff_reports_and_fails_only_under_strict(tmp_path, monk
     assert ev_plain["details"]["differences"] == {"steps": {"eval": ["refusal_rate"]}, "artifact": []}
     assert ev_plain["details"]["strict"] == {"mode": None, "failed": False}
 
-    # With --strict (including placed before --run-dir): records status differs, exits with dedicated code 3.
+    # With --strict (including placed before --run-dir): records status differs, exits with dedicated code 10.
     out_strict = tmp_path / "strict"
     rc_strict = main(["reproduce", "--strict", "--run-dir", str(original), "--into", str(out_strict)])
     captured_strict = capsys.readouterr().out
-    assert rc_strict == reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE == 3
+    assert rc_strict == reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE == 10
+    assert rc_strict not in (0, 1, 2, 3, 4)
     assert "[eval] differs: refusal_rate" in captured_strict
     assert "strict reproduction failed" in captured_strict
     ev_strict = manifest_mod.load(out_strict)["events"][-1]
@@ -191,9 +192,8 @@ def test_reproduce_strict_names_only_behavior(tmp_path, monkeypatch):
     assert ev["details"]["strict"] == {"mode": "names_only", "failed": True}
 
 
-def test_reproduce_stopped_step_takes_precedence_over_strict_diff(tmp_path, monkeypatch):
+def test_reproduce_stopped_step_takes_precedence_and_cannot_collide_with_differs_code(tmp_path, monkeypatch):
     original = _make_original(tmp_path, eval_rate=0.10)
-    # Earlier step differs (provenance revision), later step stops with exit code 4.
     monkeypatch.setattr(environment, "collect", lambda: dict(BASE_ENV))
 
     def run_prov(ns):
@@ -203,11 +203,20 @@ def test_reproduce_stopped_step_takes_precedence_over_strict_diff(tmp_path, monk
         return 0
 
     monkeypatch.setattr("ablator.cli.cmd_provenance", run_prov)
-    monkeypatch.setattr("ablator.cli.cmd_extract", lambda _ns: 4)
+    # Step returning edit's --target-miss refuse code (3) stays distinct from REPRODUCE_DIFFERS_EXIT_CODE.
+    monkeypatch.setattr("ablator.cli.cmd_extract", lambda _ns: 3)
+    out_three = tmp_path / "stopped_3"
+    rc_three = main(["reproduce", "--run-dir", str(original), "--into", str(out_three), "--strict"])
+    assert rc_three == 3 and rc_three != reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE
+    ev_three = manifest_mod.load(out_three)["events"][-1]
+    assert ev_three["status"] == "stopped"
+    assert ev_three["details"]["strict"]["failed"] is False
 
-    out = tmp_path / "stopped"
-    rc = main(["reproduce", "--run-dir", str(original), "--into", str(out), "--strict"])
-    assert rc == 4
-    ev = manifest_mod.load(out)["events"][-1]
-    assert ev["status"] == "stopped"
-    assert ev["details"]["strict"]["failed"] is False
+    # Even if a step returns REPRODUCE_DIFFERS_EXIT_CODE itself, reproduce translates it to 1 at the boundary.
+    monkeypatch.setattr("ablator.cli.cmd_extract", lambda _ns: reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE)
+    out_colliding = tmp_path / "stopped_colliding"
+    rc_colliding = main(["reproduce", "--run-dir", str(original), "--into", str(out_colliding), "--strict"])
+    assert rc_colliding == 1 and rc_colliding != reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE
+    ev_colliding = manifest_mod.load(out_colliding)["events"][-1]
+    assert ev_colliding["status"] == "stopped"
+    assert ev_colliding["details"]["steps"][-1]["exit_code"] == reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE

@@ -10496,8 +10496,14 @@ def cmd_reproduce(args: argparse.Namespace) -> int:
               f"differences found under environment {severity['severity']} (mode={strict_mode})")
     # A run that stopped at a step is not a successful reproduction, even though the record it wrote names the
     # steps that ran (issue #150, PR #161 review rounds 2 and 3). Under `--strict`, differences under a matching
-    # environment exit with a dedicated code distinct from 0/1 (issue #867).
-    return code or (1 if unrun else (reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE if strict_failed else 0))
+    # environment exit with a dedicated code (`REPRODUCE_DIFFERS_EXIT_CODE`) reserved apart from stopped-step codes
+    # (issue #867): if a stopped step itself ever returns that same number, translate it to 1 at the reproduce
+    # boundary so callers can always distinguish `stopped` from `differs` by exit code.
+    if code:
+        return 1 if code == reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE else code
+    if unrun:
+        return 1
+    return reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE if strict_failed else 0
 
 
 # -- parser -----------------------------------------------------------------------
@@ -11731,10 +11737,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="read that server's generations even when the names it reports do not name the run's "
                         "model. The record's word is not put back: it vouched for the recorded server (issue #967)")
     p.add_argument("--strict", nargs="?", const="same", default=None, choices=reproduce_mod.STRICT_MODES,
-                   help="exit with code 3 and record status 'differs' when values or artifact hashes differ under "
-                        "a matching environment (`--strict` or `--strict same` checks severity 'same'; "
-                        "`--strict names_only` also treats severity 'names_only' as matching; "
-                        "'changes_the_reading' and 'not_judged' never fail; issue #867)")
+                   help=f"exit with code {reproduce_mod.REPRODUCE_DIFFERS_EXIT_CODE} and record status 'differs' "
+                        "when values or artifact hashes differ under a matching environment (`--strict` or "
+                        "`--strict same` checks severity 'same'; `--strict names_only` also treats severity "
+                        "'names_only' as matching; 'changes_the_reading' and 'not_judged' never fail; issue #867)")
     p.set_defaults(fn=cmd_reproduce, config="reproduce")
 
     p = sub.add_parser("publish", help="upload to the Hugging Face Hub, gated on the record (issue #148)")
