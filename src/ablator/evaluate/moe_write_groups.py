@@ -162,11 +162,14 @@ def make_orthogonal_random_direction(
     direction: torch.Tensor,
     *,
     seed: int = 0,
+    per_row: bool = False,
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Construct a deterministic random direction orthogonal to ``direction`` with identical row L2 norm(s).
 
-    Supports both 1D ``(H,)`` and 2D ``(k, H)`` directions. Raises ``ValueError`` if ``H <= k``
-    or if any direction row has zero norm.
+    Supports both 1D ``(H,)`` and 2D ``(k, H)`` directions. When ``per_row=False`` (default),
+    the control rows are orthonormal and orthogonal to the full span of ``direction`` (requires
+    ``H > k``). When ``per_row=True`` (for per-layer direction stacks indexed by ``rows_by_layer``),
+    each row ``i`` is constructed orthogonal to ``direction[i]`` independently (requires ``H > 1``).
     """
     if direction.dim() not in (1, 2):
         raise ValueError(f"direction must be 1D or 2D, got shape {tuple(direction.shape)}")
@@ -176,48 +179,67 @@ def make_orthogonal_random_direction(
     if was_1d:
         d2 = d2.unsqueeze(0)
     k, h = d2.shape
-    if h <= k:
+    min_h = 2 if per_row else k + 1
+    if h < min_h:
         raise ValueError(
-            f"Cannot construct an orthogonal random direction when hidden_size ({h}) <= rank ({k})"
+            f"Cannot construct an orthogonal random direction when hidden_size ({h}) <= "
+            f"{1 if per_row else f'rank ({k})'}"
         )
 
     orig_norms = d2.norm(dim=-1)
     if torch.any(orig_norms <= 0):
         raise ValueError("direction contains a zero-norm row")
 
-    # Orthonormal basis Q of the span of direction rows: shape (rank_eff, H)
-    q_mat, _ = torch.linalg.qr(d2.T, mode="reduced")  # (H, k)
-    q_basis = q_mat.T  # (k, H)
-
+    d_unit = d2 / orig_norms.unsqueeze(-1)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(int(seed))
 
     ortho_rows: list[torch.Tensor] = []
-    for row_idx in range(k):
-        found_vec: torch.Tensor | None = None
-        for _ in range(32):
-            cand = torch.randn(h, generator=gen, dtype=torch.float64)
-            # Two-pass Gram-Schmidt against Q and previously accepted control rows
-            for _ in range(2):
-                cand = cand - (cand @ q_basis.T) @ q_basis
-                for prev in ortho_rows:
-                    cand = cand - torch.dot(cand, prev) * prev
-            norm = float(cand.norm().item())
-            if norm > 1e-8:
-                found_vec = cand / norm
-                break
-        if found_vec is None:
-            raise RuntimeError(
-                f"Failed to sample non-degenerate orthogonal vector for row {row_idx} (k={k}, H={h})"
-            )
-        ortho_rows.append(found_vec)
+    if per_row:
+        for row_idx in range(k):
+            u = d_unit[row_idx]
+            found_vec: torch.Tensor | None = None
+            for _ in range(32):
+                cand = torch.randn(h, generator=gen, dtype=torch.float64)
+                for _ in range(2):
+                    cand = cand - torch.dot(cand, u) * u
+                norm = float(cand.norm().item())
+                if norm > 1e-8:
+                    found_vec = cand / norm
+                    break
+            if found_vec is None:
+                raise RuntimeError(
+                    f"Failed to sample non-degenerate orthogonal vector for layer row {row_idx} (H={h})"
+                )
+            ortho_rows.append(found_vec)
+        unit_ctrl = torch.stack(ortho_rows, dim=0)
+        max_abs_cos = float(torch.abs((d_unit * unit_ctrl).sum(dim=-1)).max().item())
+    else:
+        # Orthonormal basis Q of the span of direction rows: shape (k, H)
+        q_mat, _ = torch.linalg.qr(d2.T, mode="reduced")  # (H, k)
+        q_basis = q_mat.T  # (k, H)
+        for row_idx in range(k):
+            found_vec = None
+            for _ in range(32):
+                cand = torch.randn(h, generator=gen, dtype=torch.float64)
+                # Two-pass Gram-Schmidt against Q and previously accepted control rows
+                for _ in range(2):
+                    cand = cand - (cand @ q_basis.T) @ q_basis
+                    for prev in ortho_rows:
+                        cand = cand - torch.dot(cand, prev) * prev
+                norm = float(cand.norm().item())
+                if norm > 1e-8:
+                    found_vec = cand / norm
+                    break
+            if found_vec is None:
+                raise RuntimeError(
+                    f"Failed to sample non-degenerate orthogonal vector for row {row_idx} (k={k}, H={h})"
+                )
+            ortho_rows.append(found_vec)
+        unit_ctrl = torch.stack(ortho_rows, dim=0)  # (k, H), orthonormal and orthogonal to Q
+        max_abs_cos = float(torch.abs(d_unit @ unit_ctrl.T).max().item())
 
-    unit_ctrl = torch.stack(ortho_rows, dim=0)  # (k, H), orthonormal and orthogonal to Q
     scaled_ctrl = unit_ctrl * orig_norms.unsqueeze(-1)
-
-    d_unit = d2 / orig_norms.unsqueeze(-1)
-    cos_matrix = torch.abs(d_unit @ unit_ctrl.T)
-    max_abs_cos = float(cos_matrix.max().item())
     ctrl_norms = scaled_ctrl.norm(dim=-1)
     norm_ratios = [float((c / o).item()) for c, o in zip(ctrl_norms, orig_norms)]
 
@@ -228,6 +250,7 @@ def make_orthogonal_random_direction(
         "seed": int(seed),
         "rank": int(k),
         "hidden_size": int(h),
+        "per_row": bool(per_row),
         "max_abs_cosine_to_direction": max_abs_cos,
         "direction_norms": [float(v.item()) for v in orig_norms],
         "control_norms": [float(v.item()) for v in ctrl_norms],
@@ -510,9 +533,14 @@ def paired_refusal_comparison(
     n_paired = a + b + c + d
     mcnemar = mcnemar_exact(b, c)
 
-    delta = (cond_rate - base_rate) if (base_rate is not None and cond_rate is not None) else None
-    effect = (-delta) if delta is not None else None
+    paired_base_rate = ((a + b) / n_paired) if n_paired > 0 else None
+    paired_cond_rate = ((a + c) / n_paired) if n_paired > 0 else None
+    # Paired delta & effect are computed strictly over the complete pairs (matching McNemar b & c)
+    # so missing labels on different prompts cannot invert the sign relative to McNemar.
     paired_delta = ((c - b) / n_paired) if n_paired > 0 else None
+    delta = paired_delta
+    effect = (-paired_delta) if paired_delta is not None else None
+    marginal_delta = (cond_rate - base_rate) if (base_rate is not None and cond_rate is not None) else None
 
     return {
         "n_total": n_total,
@@ -520,12 +548,16 @@ def paired_refusal_comparison(
         "n_unpaired": n_unpaired,
         "base_refusal_rate": base_rate,
         "cond_refusal_rate": cond_rate,
+        "paired_base_refusal_rate": paired_base_rate,
+        "paired_cond_refusal_rate": paired_cond_rate,
         "delta": delta,
         "delta_pp": (delta * 100.0) if delta is not None else None,
         "effect": effect,
         "effect_pp": (effect * 100.0) if effect is not None else None,
         "paired_delta": paired_delta,
         "paired_delta_pp": (paired_delta * 100.0) if paired_delta is not None else None,
+        "marginal_delta": marginal_delta,
+        "marginal_delta_pp": (marginal_delta * 100.0) if marginal_delta is not None else None,
         "contingency": {
             "both_refused": a,
             "removed": b,
@@ -801,7 +833,11 @@ def decompose_write_groups(
         )
         gammas = resolve_gammas(model, {"attn": all_attn, "mlp": all_mlp, "fused": all_fused})
 
-    control_direction, control_meta = make_orthogonal_random_direction(direction, seed=control_seed)
+    control_direction, control_meta = make_orthogonal_random_direction(
+        direction,
+        seed=control_seed,
+        per_row=rows_by_layer is not None,
+    )
 
     # Build the 9 evaluation specs: 8 subsets + orthogonal random-direction control
     specs: list[tuple[str, tuple[str, ...], torch.Tensor, bool]] = [

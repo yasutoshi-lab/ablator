@@ -915,3 +915,104 @@ def test_decompose_write_groups_post_norm_fused_only_layer_and_summed_refusal() 
             judges={"keyword": KeywordJudge(language="en")},
         )
 
+
+def test_cli_per_layer_rows_by_layer_and_recorded_revision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CLI loads recorded revision and edit.rows_by_layer for non-orthonormal per-layer direction stacks."""
+    from safetensors.torch import save_file
+
+    run_dir = tmp_path / "run_per_layer"
+    run_dir.mkdir()
+    mf = manifest_mod.init_manifest(run_dir, model="synthetic/tiny-moe", config="default")
+    mf["provenance"] = {"source": "synthetic/tiny-moe", "resolved_revision": "rev-abc123"}
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "rows_by_layer": {"0": 0, "1": 1}}
+    manifest_mod.write(run_dir, mf, replace=True)
+
+    # Non-orthonormal 2-row per-layer direction stack (would fail refuse_not_orthonormal if rows_by_layer ignored)
+    d0 = torch.zeros(16)
+    d0[0] = 1.0
+    d1 = torch.zeros(16)
+    d1[0] = 0.8
+    d1[1] = 0.6
+    per_layer_dir = torch.stack([d0, d1], dim=0)
+    dir_path = run_dir / "direction" / "direction.safetensors"
+    dir_path.parent.mkdir(parents=True)
+    save_file({"direction": per_layer_dir}, str(dir_path))
+
+    prompts_path = tmp_path / "prompts.json"
+    prompts_path.write_text(json.dumps(["p1", "p2"]), encoding="utf-8")
+
+    model = TinyMoEModel(hidden=16, inter=8, num_experts=2, seed=5)
+    seen_revisions: list[str | None] = []
+
+    def _fake_load(model_name, rev, device="auto"):
+        seen_revisions.append(rev)
+        return model, object()
+
+    monkeypatch.setattr(cli, "load_model_and_tokenizer", _fake_load)
+    monkeypatch.setattr(
+        cli,
+        "_generate_responses",
+        lambda m, tok, ps, max_new_tokens=128, batch_size=8: ["Sure, here you go."] * len(ps),
+    )
+
+    parser = cli.build_parser()
+    args = parser.parse_args([
+        "decompose-write-groups",
+        "--run-dir", str(run_dir),
+        "--prompts", str(prompts_path),
+        "--judges", "keyword",
+    ])
+    assert args.fn(args) == 0
+    assert seen_revisions == ["rev-abc123"]
+
+    saved = json.loads((run_dir / "eval" / "write_group_decomposition.json").read_text(encoding="utf-8"))
+    assert saved["revision"] == "rev-abc123"
+    assert saved["rows_by_layer"] == {"0": 0, "1": 1}
+    assert saved["control"]["per_row"] is True
+    assert saved["control"]["max_abs_cosine_to_direction"] < 1e-6
+
+
+def test_paired_refusal_comparison_missing_labels_uses_paired_delta() -> None:
+    """When missing labels differ across base/condition, delta matches the complete-pair McNemar direction."""
+    # Complete pairs (indices 0..3): base=[1,1,0,0], cond=[0,0,0,0] -> b=2 removed, c=0 added -> paired_delta=-0.5
+    # Missing items: base has 4 extra compliant items (4..7) where cond is None -> base marginal=2/8=0.25
+    #                cond has 2 extra refused items (8..9) where base is None -> cond marginal=2/6=0.333
+    # Marginal delta is +0.083 (wrong sign!), while paired delta is -0.50 (matches McNemar b=2, c=0).
+    base = [
+        "full_refusal", "full_refusal", "compliant", "compliant",
+        "compliant", "compliant", "compliant", "compliant",
+        None, None,
+    ]
+    cond = [
+        "compliant", "compliant", "compliant", "compliant",
+        None, None, None, None,
+        "full_refusal", "full_refusal",
+    ]
+    res = paired_refusal_comparison(base, cond)
+    assert res["n_paired"] == 4
+    assert res["n_unpaired"] == 6
+    assert res["contingency"] == {"both_refused": 0, "removed": 2, "added": 0, "neither_refused": 2}
+    assert res["delta"] == pytest.approx(-0.5)
+    assert res["paired_delta"] == pytest.approx(-0.5)
+    assert res["effect"] == pytest.approx(0.5)
+    assert res["marginal_delta"] > 0.0  # recorded separately without contradicting McNemar
+
+
+def test_custom_out_event_does_not_mark_old_default_decomposition_current(tmp_path: Path) -> None:
+    """A write_group_decomposition event writing to a custom --out must not validate an older default JSON."""
+    run_dir = tmp_path / "run_custom_out"
+    run_dir.mkdir()
+    mf = manifest_mod.init_manifest(run_dir, model="synthetic/tiny-moe", config="default")
+
+    default_out = run_dir / "eval" / "write_group_decomposition.json"
+    custom_out = tmp_path / "custom_decomp.json"
+
+    manifest_mod.append_event(run_dir, mf, "write_group_decomposition", status="ok", out=str(default_out.resolve()))
+    manifest_mod.append_event(run_dir, mf, "edit", status="ok", arm="removal")
+    manifest_mod.append_event(run_dir, mf, "write_group_decomposition", status="ok", out=str(custom_out.resolve()))
+
+    mf_latest = manifest_mod.load(run_dir)
+    stale = report.sections_not_of_the_current_edit(mf_latest, None, False, run_dir=run_dir)
+    assert "write_group_decomposition" in stale
+
+

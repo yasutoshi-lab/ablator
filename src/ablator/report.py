@@ -1438,12 +1438,32 @@ def sections_not_of_the_current_edit(manifest: dict, arm: str | None, artifact_p
 
     wgd_indexed = [(i, e) for i, e in enumerate(all_events) if e.get("event") == "write_group_decomposition"]
     if wgd_indexed:
-        wgd_pos, wgd_ev = wgd_indexed[-1]
-        if current_edit is not None and wgd_pos < edit_pos:
-            out["write_group_decomposition"] = (
-                f"the write_group_decomposition run ({wgd_ev.get('time')}) ran before the current edit "
-                f"({current_edit.get('time')})"
-            )
+        expected_wgd_name = "write_group_decomposition.json"
+        expected_wgd_path = (run_dir / "eval" / expected_wgd_name).resolve() if run_dir is not None else None
+        matching_wgd = []
+        for i, e in wgd_indexed:
+            details = e.get("details") or {}
+            out_val = details.get("out")
+            if out_val is not None:
+                out_p = Path(str(out_val))
+                if expected_wgd_path is not None:
+                    if out_p.is_absolute():
+                        if out_p.resolve() != expected_wgd_path:
+                            continue
+                    elif out_p.resolve() != expected_wgd_path and not out_p.as_posix().endswith(
+                        f"{run_dir.name}/eval/{expected_wgd_name}"
+                    ):
+                        continue
+                elif out_p.name != expected_wgd_name or out_p.parent.name != "eval":
+                    continue
+            matching_wgd.append((i, e))
+        if matching_wgd:
+            wgd_pos, wgd_ev = matching_wgd[-1]
+            if current_edit is not None and wgd_pos < edit_pos:
+                out["write_group_decomposition"] = (
+                    f"the write_group_decomposition run ({wgd_ev.get('time')}) ran before the current edit "
+                    f"({current_edit.get('time')})"
+                )
 
     if not any("sections" in (e.get("details") or {}) for e in evals):
         return out

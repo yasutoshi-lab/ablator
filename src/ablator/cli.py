@@ -5711,11 +5711,26 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    model, tokenizer = load_model_and_tokenizer(model_arg, args.revision, device=args.device)
+    resolved_revision = args.revision
+    if resolved_revision is None and manifest:
+        prov = manifest.get("provenance") or {}
+        resolved_revision = (
+            prov.get("resolved_revision")
+            or prov.get("revision")
+            or manifest.get("resolved_revision")
+            or manifest.get("revision")
+        )
+
+    model, tokenizer = load_model_and_tokenizer(model_arg, resolved_revision, device=args.device)
 
     alpha_attn = float(args.alpha_attn) if args.alpha_attn is not None else float(edit_cfg.get("alpha_attn", 1.0))
     alpha_mlp = float(args.alpha_mlp) if args.alpha_mlp is not None else float(edit_cfg.get("alpha_mlp", 1.0))
     norm_mode = str(args.norm_mode) if args.norm_mode is not None else str(edit_cfg.get("norm_mode", "none"))
+
+    # Load per-layer direction row mapping when reading the run's recorded direction (issue #140, #932)
+    rows_by_layer: dict[int, int] | None = None
+    if args.direction is None and isinstance(edit_cfg.get("rows_by_layer"), dict) and edit_cfg["rows_by_layer"]:
+        rows_by_layer = {int(k): int(v) for k, v in edit_cfg["rows_by_layer"].items()}
 
     raw_kernel = edit_cfg.get("kernel")
     if isinstance(raw_kernel, dict):
@@ -5768,6 +5783,7 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             attn_alphas=attn_alphas_map,
             mlp_alphas=mlp_alphas_map,
             norm_mode=norm_mode,
+            rows_by_layer=rows_by_layer,
             apply_mode=args.apply_mode,
             control_seed=int(args.control_seed),
             judge_scope=args.judge_scope,
@@ -5783,10 +5799,13 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         return 2
 
     record["model"] = str(model_arg)
+    record["revision"] = resolved_revision
     record["direction_path"] = str(direction_path)
     record["alpha_attn"] = alpha_attn
     record["alpha_mlp"] = alpha_mlp
     record["kernel"] = kernel_name or "flat"
+    if rows_by_layer is not None:
+        record["rows_by_layer"] = dict(rows_by_layer)
 
     out_path: Path | None = Path(args.out) if args.out else None
     if out_path is None and run_dir is not None:
