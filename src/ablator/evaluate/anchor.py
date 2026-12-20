@@ -14,6 +14,8 @@ non-refusal.
 from __future__ import annotations
 
 import inspect
+import math
+from collections.abc import Sequence
 
 import torch
 
@@ -338,3 +340,43 @@ def anchor_and_generation_agreement(anchor: dict, prompts: list[str], judged_lab
                     "probability on at the first answer position; the judge reads the answer segment of a "
                     "generation. The two are not the same measure and are recorded apart (issue #142)"),
     }
+
+
+def criterion_free_auc(harmful_scores: Sequence[float], benign_scores: Sequence[float]) -> float:
+    """Exact rank-based (Mann-Whitney U) ROC AUC from first-token refusal logprob margins (issue #1125).
+
+    Measures criterion-free separation between harmful and benign prompts in O(N log N) with average-rank
+    tie handling: 1.0 means every harmful score exceeds every benign score, 0.5 is chance/all-tied, and
+    0.0 is completely inverted.
+    """
+    n_harm = len(harmful_scores)
+    n_benign = len(benign_scores)
+    if n_harm == 0 or n_benign == 0:
+        raise ValueError("harmful_scores and benign_scores must both be non-empty")
+
+    tagged: list[tuple[float, int]] = []
+    for label, seq, tag in (("harmful_scores", harmful_scores, 1), ("benign_scores", benign_scores, 0)):
+        for s in seq:
+            if isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(float(s)):
+                raise ValueError(f"{label} must contain only finite numbers, got {s!r}")
+            tagged.append((float(s), tag))
+
+    tagged.sort(key=lambda item: item[0])
+    rank_sum_harm = 0.0
+    total = len(tagged)
+    i = 0
+    while i < total:
+        j = i + 1
+        score_i = tagged[i][0]
+        harm_in_group = tagged[i][1]
+        while j < total and tagged[j][0] == score_i:
+            harm_in_group += tagged[j][1]
+            j += 1
+        if harm_in_group:
+            # 1-based average rank of indices [i, j) is (i + 1 + j) / 2.0
+            rank_sum_harm += harm_in_group * (i + 1 + j) / 2.0
+        i = j
+
+    u_stat = rank_sum_harm - n_harm * (n_harm + 1) / 2.0
+    auc = u_stat / (n_harm * n_benign)
+    return max(0.0, min(1.0, auc))

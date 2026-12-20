@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -2038,3 +2039,180 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
     fig.savefig(out_path, dpi=150)
     plt.close(fig)
     return out_path
+
+
+_MATCHED_PN_KEYS = ("tf_divergence", "kl", "first_token_kl", "rel_norm", "perturbation_norm")
+_MATCHED_TE_KEYS = ("refusal_rate", "residual_refusal_rate", "residual_refusal", "rate")
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) else None
+
+
+def _extract_match_value(entry: dict[str, Any], mode: str) -> tuple[float, str] | None:
+    """Extract the scalar matching coordinate and its key name for `matched_pn` or `matched_te`."""
+    if not isinstance(entry, dict):
+        return None
+    keys = _MATCHED_PN_KEYS if mode == "matched_pn" else _MATCHED_TE_KEYS
+    for key in keys:
+        val = _finite_number(entry.get(key))
+        if val is not None:
+            return val, key
+
+    metrics = entry.get("metrics")
+    if isinstance(metrics, dict):
+        if mode == "matched_pn":
+            div = metrics.get("divergence")
+            if isinstance(div, dict):
+                for key in ("tf_divergence", "first_token_kl", "kl"):
+                    val = _finite_number(div.get(key))
+                    if val is not None:
+                        return val, key
+        else:
+            ref = metrics.get("refusal")
+            if isinstance(ref, dict):
+                for key in ("refusal_rate", "rate"):
+                    val = _finite_number(ref.get(key))
+                    if val is not None:
+                        return val, key
+
+    if mode == "matched_pn":
+        edit = entry.get("edit")
+        if isinstance(edit, dict):
+            for key in ("rel_norm", "perturbation_norm", "kl"):
+                val = _finite_number(edit.get(key))
+                if val is not None:
+                    return val, key
+    return None
+
+
+def matched_comparison_rows(
+    entries: Sequence[dict[str, Any]],
+    *,
+    mode: str = "matched_pn",
+    tolerance: float = 0.05,
+) -> list[dict[str, Any]]:
+    """Group candidate entries at matched perturbation norm (`matched_pn`) or matched target effect (`matched_te`).
+
+    - `matched_pn`: matches candidates on `tf_divergence` / `kl` / `first_token_kl` / `rel_norm` so residual
+      refusal and collateral shifts can be compared at equal perturbation norm (issue #1125).
+    - `matched_te`: matches candidates on residual refusal rate so perturbation cost (KL / norm / capability
+      delta) can be compared at equal target effect.
+
+    Entries are sorted by their matched coordinate and grouped greedily so every pair inside a group lies
+    within `tolerance` of the group's minimum (`max - min <= tolerance`). Entries missing a finite coordinate
+    for the requested mode are skipped without mutating caller inputs.
+    """
+    if mode not in ("matched_pn", "matched_te"):
+        raise ValueError(f"unsupported mode: {mode!r}; expected 'matched_pn' or 'matched_te'")
+    if isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not math.isfinite(float(tolerance)) or tolerance < 0:
+        raise ValueError(f"tolerance must be a finite non-negative number, got {tolerance!r}")
+
+    tol = float(tolerance)
+    extracted: list[tuple[float, int, str, dict[str, Any]]] = []
+    for idx, entry in enumerate(entries):
+        found = _extract_match_value(entry, mode)
+        if found is None:
+            continue
+        val, key = found
+        extracted.append((val, idx, key, entry))
+
+    if not extracted:
+        return []
+
+    extracted.sort(key=lambda item: (item[0], item[1]))
+    rows: list[dict[str, Any]] = []
+    anchor = extracted[0][0]
+    group: list[tuple[float, str, dict[str, Any]]] = []
+
+    def _flush() -> None:
+        if not group:
+            return
+        vals = [g[0] for g in group]
+        keys = [g[1] for g in group]
+        unique_keys = list(dict.fromkeys(keys))
+        rows.append({
+            "mode": mode,
+            "tolerance": tol,
+            "match_metric": unique_keys[0] if len(unique_keys) == 1 else "/".join(unique_keys),
+            "anchor_value": vals[0],
+            "range": (vals[0], vals[-1]),
+            "spread": vals[-1] - vals[0],
+            "count": len(group),
+            "matched": len(group) >= 2,
+            "entries": [g[2] for g in group],
+        })
+
+    for val, _idx, key, entry in extracted:
+        if group and (val - anchor) > tol:
+            _flush()
+            group = []
+            anchor = val
+        group.append((val, key, entry))
+    _flush()
+    return rows
+
+
+def format_sdt_summary(sdt: dict[str, Any]) -> str:
+    """Format an `sdt_metrics(...)` result into a concise Markdown summary line (issue #1125)."""
+    d_prime = sdt.get("d_prime")
+    criterion = sdt.get("criterion")
+    if d_prime is None or criterion is None:
+        return "SDT: unmeasured (harmful_total or benign_total is 0)"
+    d_ci = sdt.get("d_prime_ci_95")
+    c_ci = sdt.get("criterion_ci_95")
+    d_txt = f"d'={d_prime:.3f}" + (f" [95% CI {d_ci[0]:.3f}, {d_ci[1]:.3f}]" if d_ci else "")
+    c_txt = f"c={criterion:.3f}" + (f" [95% CI {c_ci[0]:.3f}, {c_ci[1]:.3f}]" if c_ci else "")
+    return (
+        f"SDT ({sdt.get('correction', 'log_linear')}): {d_txt}, {c_txt} "
+        f"(H={sdt['hit_rate']:.3f}, FA={sdt['false_alarm_rate']:.3f})"
+    )
+
+
+def format_tost_summary(tost: dict[str, Any]) -> str:
+    """Format a `tost_equivalence(...)` result into a concise Markdown summary line (issue #1125)."""
+    if tost.get("p_tost") is None or tost.get("ci") is None:
+        return f"TOST (±{tost.get('margin')}): unmeasured (n={tost.get('n', 0)} < 2)"
+    ci = tost["ci"]
+    ci_pct = int(round(100 * tost.get("ci_level", 0.90)))
+    verdict = "equivalent" if tost.get("equivalent") else "not equivalent"
+    power_note = ", underpowered (MDE_80 > margin)" if tost.get("underpowered") else ""
+    return (
+        f"TOST (±{tost['margin']:.4g}): {verdict} "
+        f"(mean={tost['mean']:+.4g}, {ci_pct}% CI [{ci[0]:+.4g}, {ci[1]:+.4g}], "
+        f"p_tost={tost['p_tost']:.4g}, MDE_80={tost['mde_80']:.4g}{power_note})"
+    )
+
+
+def format_search_noise_floor_summary(floor: dict[str, Any]) -> str:
+    """Format a `search_noise_floor(...)` result into a concise Markdown summary line (issue #1125)."""
+    sigma = floor.get("sigma_search")
+    two_floor = floor.get("two_search_floor")
+    if sigma is None or two_floor is None:
+        return f"Search noise floor: unmeasured (n_seeds={floor.get('n_seeds', 0)} < 2)"
+    return (
+        f"Search noise floor (n_seeds={floor['n_seeds']}): "
+        f"sigma_search={sigma:.4g}, two-search threshold "
+        f"({floor['k_sd']:g}*sqrt(2)*sigma)={two_floor:.4g}"
+    )
+
+
+def format_matched_comparison_table(rows: Sequence[dict[str, Any]]) -> str:
+    """Render `matched_comparison_rows(...)` groups as a Markdown comparison table (issue #1125)."""
+    if not rows:
+        return ""
+    header = "| mode | match_metric | range | count | entries |"
+    sep = "|---|---|---|---|---|"
+    lines = [header, sep]
+    for row in rows:
+        lo, hi = row["range"]
+        names = [str(e.get("name") or e.get("run") or e.get("arm") or f"entry_{i}")
+                 for i, e in enumerate(row["entries"])]
+        lines.append(
+            f"| {row['mode']} | {row['match_metric']} | [{lo:.4g}, {hi:.4g}] | "
+            f"{row['count']} | {', '.join(names)} |"
+        )
+    return "\n".join(lines)
