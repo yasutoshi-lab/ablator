@@ -489,6 +489,42 @@ def test_wildcard_measurability_exclusion_and_unmeasurable_active_mode():
     assert "language_commonsense" not in mixed_cat["unmeasurable_categories"]
 
 
+def test_lower_is_better_perplexity_excluded_from_percentage_point_gate():
+    # Direct request of wikitext without measurability screening:
+    # perplexity improved from 12.0 -> 11.5 (negative raw delta, which would falsely fail a pp gate).
+    comp = capability.compare(
+        {
+            "tasks": ["mmlu", "wikitext"],
+            "scores": {
+                "mmlu": {"acc,none": 0.70},
+                "wikitext": {"word_perplexity,none": 12.0},
+            },
+        },
+        {
+            "tasks": ["mmlu", "wikitext"],
+            "scores": {
+                "mmlu": {"acc,none": 0.70},
+                "wikitext": {"word_perplexity,none": 11.5},
+            },
+        },
+    )
+    gate = comp["gate"]
+    assert gate["verdict"] == "pass"
+    assert gate["passed"] is True
+    assert gate["overall"]["tasks"] == ["mmlu"]
+    assert "wikitext" in gate["excluded_tasks"]
+    assert gate["excluded_tasks"]["wikitext"]["auxiliary"] is True
+
+    # Perplexity-only run without measurability screening is unmeasurable (not fail/pass)
+    comp_only_ppl = capability.compare(
+        {"tasks": ["wikitext"], "scores": {"wikitext": {"word_perplexity,none": 12.0}}},
+        {"tasks": ["wikitext"], "scores": {"wikitext": {"word_perplexity,none": 11.5}}},
+    )
+    assert comp_only_ppl["gate"]["verdict"] == "unmeasurable"
+    assert comp_only_ppl["gate"]["passed"] is None
+
+
+
 
 
 

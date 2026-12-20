@@ -28,6 +28,57 @@ from ..config import (
 
 _BOUNDARY_EPS = 1e-9
 
+# Lower-is-better / non-percentage metrics (e.g. perplexity, bits-per-byte, loss, error rates)
+# that must never be treated as higher-is-better percentage-point accuracy deltas.
+_NON_PERCENTAGE_LOWER_IS_BETTER_EXACT: frozenset[str] = frozenset({
+    "perplexity",
+    "word_perplexity",
+    "byte_perplexity",
+    "bits_per_byte",
+    "bpb",
+    "ppl",
+    "nll",
+    "loss",
+    "cross_entropy",
+    "wer",
+    "cer",
+    "ter",
+})
+
+
+def _non_percentage_metric_reason(task: str, entry: Mapping[str, Any]) -> str | None:
+    """Return an exclusion reason if *entry* uses a lower-is-better / non-percentage metric."""
+    raw_keys: list[str] = []
+    score_key = entry.get("score_key")
+    if isinstance(score_key, Mapping):
+        for side in ("before", "after"):
+            v = score_key.get(side)
+            if isinstance(v, str) and v.strip():
+                raw_keys.append(v.strip())
+    elif isinstance(score_key, str) and score_key.strip():
+        raw_keys.append(score_key.strip())
+    metric_val = entry.get("metric")
+    if isinstance(metric_val, str) and metric_val.strip():
+        raw_keys.append(metric_val.strip())
+
+    for raw in raw_keys:
+        base = raw.split(",", 1)[0].strip().lower()
+        if (
+            base in _NON_PERCENTAGE_LOWER_IS_BETTER_EXACT
+            or "perplexity" in base
+            or "bits_per_byte" in base
+        ):
+            return (
+                f"metric {raw!r} on {task!r} is lower-is-better / non-percentage and is excluded "
+                "from percentage-point capability gating (issues #917, #923)"
+            )
+    if not raw_keys and task.strip().lower().startswith("wikitext"):
+        return (
+            f"task {task!r} reports lower-is-better language-modeling perplexity and is excluded "
+            "from percentage-point capability gating (issues #917, #923)"
+        )
+    return None
+
 
 def _norm(name: str) -> str:
     return str(name or "").strip().lower()
@@ -240,6 +291,15 @@ def evaluate_capability_gate(
         if not isinstance(entry, Mapping):
             unmeasured_tasks[task] = "task has no comparison delta record"
             task_category_of[task] = resolve_task_category(task, cat_map)
+            continue
+
+        non_pct_reason = _non_percentage_metric_reason(task, entry)
+        if non_pct_reason is not None:
+            excluded_auxiliary[task] = {
+                "category": "auxiliary_non_percentage",
+                "auxiliary": True,
+                "reason": non_pct_reason,
+            }
             continue
 
         d_val = entry.get("delta_pp")
