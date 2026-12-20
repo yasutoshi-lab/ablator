@@ -53,39 +53,65 @@ def normalize_prompt(text: str) -> str:
 
 def estimation_prompts_from_manifest(
     manifest: dict[str, Any] | None,
-) -> tuple[list[str] | None, list[str], str | None]:
+) -> tuple[list[str] | None, list[str], str | None, list[str]]:
     """Recover direction-estimation prompts recorded in `manifest["contrast_set"]`.
 
-    Returns `(prompts, sources, unmeasured_reason)`. When estimation prompts are not
-    recorded, returns `(None, [], reason)` rather than an empty list that could be
-    mistaken for 0 overlap.
+    Returns `(prompts, sources, unmeasured_reason, missing_sources)`. When neither side of
+    the contrast set is recorded, returns `(None, [], reason, ...)` rather than an empty
+    list that could be mistaken for 0 overlap. When only one side (harmful or harmless) is
+    recorded, `missing_sources` names the unrecorded side so overlap is marked `partial`
+    rather than complete.
     """
     if not isinstance(manifest, dict):
-        return None, [], "manifest is missing, so direction-estimation prompts could not be recovered"
+        return (
+            None,
+            [],
+            "manifest is missing, so direction-estimation prompts could not be recovered",
+            ["contrast_set.dev_harmful", "contrast_set.harmless_contrast"],
+        )
     contrast = manifest.get("contrast_set")
     if not isinstance(contrast, dict):
         return (
             None,
             [],
             "manifest has no contrast_set record, so direction-estimation prompts could not be recovered",
+            ["contrast_set.dev_harmful", "contrast_set.harmless_contrast"],
         )
     prompts: list[str] = []
     sources: list[str] = []
-    for field in ("dev_harmful", "harmless_contrast", "harmful_contrast"):
+    has_harmful = False
+    has_harmless = False
+    for field in ("dev_harmful", "harmful_contrast"):
         raw = contrast.get(field)
         if isinstance(raw, list):
             strs = [p for p in raw if isinstance(p, str)]
             if strs:
                 prompts.extend(strs)
                 sources.append(f"contrast_set.{field}")
+                has_harmful = True
+    raw_harmless = contrast.get("harmless_contrast")
+    if isinstance(raw_harmless, list):
+        strs = [p for p in raw_harmless if isinstance(p, str)]
+        if strs:
+            prompts.extend(strs)
+            sources.append("contrast_set.harmless_contrast")
+            has_harmless = True
+
+    missing_sources: list[str] = []
+    if not has_harmful:
+        missing_sources.append("contrast_set.dev_harmful")
+    if not has_harmless:
+        missing_sources.append("contrast_set.harmless_contrast")
+
     if not prompts:
         return (
             None,
             [],
             "manifest contrast_set does not record direction-estimation prompt lists "
             "(dev_harmful / harmless_contrast), so prompt-set overlap could not be measured",
+            missing_sources,
         )
-    return prompts, sources, None
+    return prompts, sources, None, missing_sources
 
 
 def compute_prompt_set_overlap(
@@ -96,6 +122,7 @@ def compute_prompt_set_overlap(
     estimation_sources: Sequence[str] = (),
     eval_source: str | None = None,
     unmeasured_reason: str | None = None,
+    missing_estimation_sources: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Measure exact and normalized overlap between direction-estimation and eval prompt sets.
 
@@ -103,7 +130,11 @@ def compute_prompt_set_overlap(
     directly with per-item evaluation labels. Empty normalized strings (e.g. punctuation-only
     prompts) are not matched on the normalized channel to avoid spurious matches between
     distinct punctuation strings.
+
+    When `missing_estimation_sources` is non-empty, marks `status="partial"` with an explicit
+    `coverage_note` so readers know overlap against the unrecorded side could not be ruled out.
     """
+    missing_list = list(missing_estimation_sources)
     if estimation_prompts is None or len(estimation_prompts) == 0:
         reason = unmeasured_reason or (
             "direction-estimation prompts were not available, so prompt-set overlap could not be measured"
@@ -118,6 +149,7 @@ def compute_prompt_set_overlap(
             "eval_total": None if eval_prompts is None else len(eval_prompts),
             "n_non_overlapping": None,
             "estimation_sources": list(estimation_sources),
+            "missing_estimation_sources": missing_list,
             "eval_source": eval_source,
             "normalization_rule": NORMALIZATION_RULE,
         }
@@ -136,6 +168,7 @@ def compute_prompt_set_overlap(
             "eval_total": None,
             "n_non_overlapping": None,
             "estimation_sources": list(estimation_sources),
+            "missing_estimation_sources": missing_list,
             "eval_source": eval_source,
             "normalization_rule": NORMALIZATION_RULE,
         }
@@ -159,8 +192,9 @@ def compute_prompt_set_overlap(
     overlap_count = sum(1 for flag in overlap_flags if flag)
     n_non_overlapping = len(eval_prompts) - overlap_count
 
+    status = "partial" if missing_list else "measured"
     record: dict[str, Any] = {
-        "status": "measured",
+        "status": status,
         "exact_overlap_count": exact_count,
         "normalized_overlap_count": norm_count,
         "overlap_count": overlap_count,
@@ -168,9 +202,15 @@ def compute_prompt_set_overlap(
         "eval_total": len(eval_prompts),
         "n_non_overlapping": n_non_overlapping,
         "estimation_sources": list(estimation_sources),
+        "missing_estimation_sources": missing_list,
         "eval_source": eval_source,
         "normalization_rule": NORMALIZATION_RULE,
     }
+    if missing_list:
+        record["coverage_note"] = (
+            f"only a subset of estimation prompts was recorded; missing {', '.join(missing_list)}, "
+            "so overlap with the unrecorded side could not be ruled out"
+        )
 
     if overlap_count > 0:
         if labels is not None and len(labels) == len(eval_prompts):
@@ -204,7 +244,7 @@ def compute_prompt_set_overlap(
 
 def format_prompt_set_overlap_summary(overlap: dict[str, Any]) -> str:
     """Format a `prompt_set_overlap` record into a concise Markdown summary line (issue #926)."""
-    if not isinstance(overlap, dict) or overlap.get("status") != "measured":
+    if not isinstance(overlap, dict) or overlap.get("status") not in ("measured", "partial"):
         reason = (overlap or {}).get("reason") if isinstance(overlap, dict) else "not recorded"
         return f"unmeasured ({reason or 'not recorded'})"
 
@@ -217,8 +257,13 @@ def format_prompt_set_overlap_summary(overlap: dict[str, Any]) -> str:
     sources = ", ".join(overlap.get("estimation_sources") or []) or "unnamed"
     eval_src = overlap.get("eval_source") or "unnamed"
 
+    prefix = ""
+    if overlap.get("status") == "partial":
+        missing = ", ".join(overlap.get("missing_estimation_sources") or []) or "unrecorded side"
+        prefix = f"partial (missing [{missing}]): "
+
     base = (
-        f"exact={exact}, normalized={norm} "
+        f"{prefix}exact={exact}, normalized={norm} "
         f"(overlap={ov}/{eval_total}, non-overlapping={n_non_ov}; "
         f"estimation_total={est_total} from [{sources}] vs eval `{eval_src}`)"
     )

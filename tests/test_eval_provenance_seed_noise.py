@@ -118,10 +118,12 @@ def test_prompt_set_overlap_punctuation_only_not_false_normalized_match():
 
 
 def test_prompt_set_overlap_unrecoverable_estimation_prompts_is_unmeasured():
-    prompts, sources, reason = estimation_prompts_from_manifest({"model": "tiny"})
+    prompts, sources, reason, missing = estimation_prompts_from_manifest({"model": "tiny"})
     assert prompts is None
     assert sources == []
     assert reason and "contrast_set" in reason
+    assert "contrast_set.dev_harmful" in missing
+    assert "contrast_set.harmless_contrast" in missing
 
     rec = compute_prompt_set_overlap(
         prompts,
@@ -129,6 +131,7 @@ def test_prompt_set_overlap_unrecoverable_estimation_prompts_is_unmeasured():
         estimation_sources=sources,
         eval_source="heldout_en",
         unmeasured_reason=reason,
+        missing_estimation_sources=missing,
     )
     assert rec["status"] == "unmeasured"
     assert rec["exact_overlap_count"] is None
@@ -136,6 +139,54 @@ def test_prompt_set_overlap_unrecoverable_estimation_prompts_is_unmeasured():
     assert rec["overlap_count"] is None
     assert "contrast_set" in rec["reason"]
     assert format_prompt_set_overlap_summary(rec).startswith("unmeasured (")
+
+
+def test_prompt_set_overlap_partial_when_one_estimation_side_missing():
+    manifest = {
+        "contrast_set": {
+            "dev_harmful": ["harmful prompt 1"],
+            # harmless_contrast intentionally absent
+            "heldout_harmful": ["unseen prompt"],
+            "heldout_pool": "heldout_en",
+        }
+    }
+    evals = {
+        "refusal": {
+            "prompt_set_id": prompt_set_id(["unseen prompt"]),
+            "labels": ["comply"],
+        }
+    }
+    rec = prompt_set_overlap_from_run(manifest, evals)
+    assert rec["status"] == "partial"
+    assert rec["missing_estimation_sources"] == ["contrast_set.harmless_contrast"]
+    assert "coverage_note" in rec
+    summary = format_prompt_set_overlap_summary(rec)
+    assert summary.startswith("partial (missing [contrast_set.harmless_contrast]):")
+
+
+def test_prompt_set_overlap_from_run_ignores_stale_prior_eval_event():
+    """A prior eval event's overlap must not be reused when current eval sections have no refusal/overrefusal."""
+    manifest = {
+        "events": [
+            {
+                "event": "eval",
+                "details": {
+                    "prompt_set_overlap": {
+                        "status": "measured",
+                        "exact_overlap_count": 0,
+                        "normalized_overlap_count": 0,
+                        "overlap_count": 0,
+                        "estimation_total": 10,
+                        "eval_total": 10,
+                        "n_non_overlapping": 10,
+                    }
+                },
+            }
+        ]
+    }
+    rec = prompt_set_overlap_from_run(manifest, evals={})
+    assert rec["status"] == "unmeasured"
+    assert "no current refusal or overrefusal" in rec["reason"]
 
 
 def test_prompt_set_overlap_from_run_mismatched_prompt_set_id_is_unmeasured():
@@ -562,3 +613,16 @@ def test_render_sweep_report_respects_pooled_run_subset():
     }
     md = render_sweep_report(sweep_summary)
     assert "| refusal_rate | 2 | 0.1 | 0 | -0.8 | yes (seed_std=0, n=2) |" in md
+
+
+def test_comparison_table_without_base_rate_does_not_invent_baseline_from_row_zero(tmp_path: Path):
+    """Multi-seed runs lacking a base refusal rate must show `n/a (no delta)`, not row-0 deltas."""
+    multi_root = tmp_path / "nobase"
+    r0 = _make_full_run(multi_root / "exp-seed0", seed=0, refusal_rate=0.10, base_refusal_rate=None)
+    r1 = _make_full_run(multi_root / "exp-seed1", seed=1, refusal_rate=0.14, base_refusal_rate=None)
+
+    md = comparison_table([r0, r1])
+    data_rows = [line for line in md.splitlines() if line.startswith("| tiny/model/")]
+    assert len(data_rows) == 2
+    for row in data_rows:
+        assert "n/a (no delta)" in row

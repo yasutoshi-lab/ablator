@@ -7171,7 +7171,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
         from .report import execution_environment_metadata, selection_rule_metadata
 
-        _est_prompts, _est_sources, _est_reason = estimation_prompts_from_manifest(manifest)
+        _est_prompts, _est_sources, _est_reason, _est_missing = estimation_prompts_from_manifest(manifest)
         _heldout_src = (manifest.get("contrast_set") or {}).get("heldout_pool") or "contrast_split"
         results["refusal"]["prompt_set_overlap"] = compute_prompt_set_overlap(
             _est_prompts,
@@ -7180,6 +7180,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             estimation_sources=_est_sources,
             eval_source=_heldout_src,
             unmeasured_reason=_est_reason,
+            missing_estimation_sources=_est_missing,
         )
         results["refusal"]["selection_rule_metadata"] = selection_rule_metadata(
             manifest, args.arm, artifacts.exists()
@@ -7331,7 +7332,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                   "gated on, so it is not a reading on unseen prompts (issue #581)", file=sys.stderr)
         from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
 
-        _est_prompts_ov, _est_sources_ov, _est_reason_ov = estimation_prompts_from_manifest(manifest)
+        _est_prompts_ov, _est_sources_ov, _est_reason_ov, _est_missing_ov = estimation_prompts_from_manifest(manifest)
         results["overrefusal"] = {
             "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
             "prompt_set_overlap": compute_prompt_set_overlap(
@@ -7341,6 +7342,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 estimation_sources=_est_sources_ov,
                 eval_source=f"benign:{args.benign_set}",
                 unmeasured_reason=_est_reason_ov,
+                missing_estimation_sources=_est_missing_ov,
             ),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},

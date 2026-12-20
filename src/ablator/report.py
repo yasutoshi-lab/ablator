@@ -1576,24 +1576,34 @@ def prompt_set_overlap_from_run(
     manifest: dict[str, Any],
     evals: dict[str, Any],
 ) -> dict[str, Any]:
-    """Read or compute direction-estimation vs evaluation prompt-set overlap (issue #926)."""
+    """Read or compute direction-estimation vs evaluation prompt-set overlap (issue #926).
+
+    Only reads overlap from the current evaluated sections (`refusal` / `overrefusal`) or
+    recomputes it against the current `refusal` section; never borrows overlap from an
+    unrelated prior `eval` event in the manifest.
+    """
     ref_payload = evals.get("refusal") if isinstance(evals, dict) else None
     if isinstance(ref_payload, dict) and isinstance(ref_payload.get("prompt_set_overlap"), dict):
         return ref_payload["prompt_set_overlap"]
-
-    ev = _latest_eval_event(manifest)
-    ev_details = (ev.get("details") if isinstance(ev, dict) else None) or {}
-    if isinstance(ev_details.get("prompt_set_overlap"), dict):
-        return ev_details["prompt_set_overlap"]
 
     over_payload = evals.get("overrefusal") if isinstance(evals, dict) else None
     if isinstance(over_payload, dict) and isinstance(over_payload.get("prompt_set_overlap"), dict):
         return over_payload["prompt_set_overlap"]
 
-    est_prompts, est_sources, est_reason = estimation_prompts_from_manifest(manifest)
+    est_prompts, est_sources, est_reason, missing_sources = estimation_prompts_from_manifest(manifest)
     contrast = manifest.get("contrast_set") if isinstance(manifest.get("contrast_set"), dict) else {}
     heldout = contrast.get("heldout_harmful") if isinstance(contrast.get("heldout_harmful"), list) else None
     eval_source = contrast.get("heldout_pool") or "contrast_split"
+
+    if not isinstance(ref_payload, dict):
+        return compute_prompt_set_overlap(
+            est_prompts,
+            None,
+            estimation_sources=est_sources,
+            eval_source=eval_source,
+            unmeasured_reason="no current refusal or overrefusal evaluation section is present",
+            missing_estimation_sources=missing_sources,
+        )
 
     if est_prompts is None:
         return compute_prompt_set_overlap(
@@ -1602,6 +1612,7 @@ def prompt_set_overlap_from_run(
             estimation_sources=est_sources,
             eval_source=eval_source,
             unmeasured_reason=est_reason,
+            missing_estimation_sources=missing_sources,
         )
 
     if heldout is None:
@@ -1611,10 +1622,11 @@ def prompt_set_overlap_from_run(
             estimation_sources=est_sources,
             eval_source=eval_source,
             unmeasured_reason="manifest contrast_set does not record heldout_harmful prompts",
+            missing_estimation_sources=missing_sources,
         )
 
     # Verify prompt_set_id when recorded on refusal.json so we never pair labels with a different prompt set.
-    if isinstance(ref_payload, dict) and ref_payload.get("prompt_set_id"):
+    if ref_payload.get("prompt_set_id"):
         from .heal import prompt_set_id
 
         if prompt_set_id(heldout) != ref_payload["prompt_set_id"]:
@@ -1627,15 +1639,17 @@ def prompt_set_overlap_from_run(
                     "refusal.json prompt_set_id does not match manifest contrast_set.heldout_harmful, "
                     "so evaluated prompts could not be recovered"
                 ),
+                missing_estimation_sources=missing_sources,
             )
 
-    labels = ref_payload.get("labels") if isinstance(ref_payload, dict) and isinstance(ref_payload.get("labels"), list) else None
+    labels = ref_payload.get("labels") if isinstance(ref_payload.get("labels"), list) else None
     return compute_prompt_set_overlap(
         est_prompts,
         heldout,
         labels=labels,
         estimation_sources=est_sources,
         eval_source=eval_source,
+        missing_estimation_sources=missing_sources,
     )
 
 
@@ -1865,25 +1879,19 @@ def comparison_table(
             f"(issue #8).\n" if len(budgets) > 1 else "")
     header = "| run | " + " | ".join([*metric_keys, "Exceeds seed noise"]) + " |"
     sep = "|---" * (len(metric_keys) + 2) + "|"
-    first_ref = (
-        _finite_number(summaries[0]["metrics"].get("refusal", {}).get("refusal_rate"))
-        if summaries
-        else None
-    )
     rows = []
-    for idx, (run_dir, s) in enumerate(zip(run_dirs, summaries)):
+    for run_dir, s in zip(run_dirs, summaries):
         cells = [f"{s['model']}/{Path(s['run']).name}"]
         for k in metric_keys:
             v = s["metrics"].get(k, "")
             cells.append(str(v))
         ref_rate = _finite_number(s["metrics"].get("refusal", {}).get("refusal_rate"))
         base_rate = _refusal_base_rate(run_dir)
-        if ref_rate is not None and base_rate is not None:
-            delta: float | None = ref_rate - base_rate
-        elif ref_rate is not None and first_ref is not None and len(summaries) >= 2:
-            delta = ref_rate - first_ref if idx > 0 else 0.0
-        else:
-            delta = None
+        delta: float | None = (
+            ref_rate - base_rate
+            if ref_rate is not None and base_rate is not None
+            else None
+        )
         seed_vals = _seed_values_for_comparison_row(run_dir, run_dirs, arm=arm)
         cmp_noise = compare_delta_to_seed_noise(delta, seed_vals, multiplier=seed_noise_multiplier)
         cells.append(format_exceeds_seed_noise(cmp_noise))
