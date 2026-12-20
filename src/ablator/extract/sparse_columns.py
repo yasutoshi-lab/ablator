@@ -60,8 +60,8 @@ def _apply_post_norm_jacobian(
     Supported `post_norm_jacobian` forms:
       - `None`: identity (no extra scaling).
       - Scalar (0D tensor or float): uniform scale on benign writes.
-      - 2D `(out_features, out_features)`: full Jacobian `J` applied as `(R @ J) @ W`.
-      - 1D `(out_features,)`: diagonal Jacobian `diag(g)` applied as `(R * g) @ W`.
+      - 2D `(out_features, out_features)`: full Jacobian `J` applied to the projected edit as `(R @ J @ R.T) @ (R @ W)`.
+      - 1D `(out_features,)`: diagonal Jacobian `diag(g)` applied as `((R * g) @ R.T) @ (R @ W)`.
       - 1D `(n_benign,)` (when distinct from `out_features`): per-benign-prompt scalar scale.
       - 1D `(in_features,)` (when distinct from `out_features` and `n_benign`): per-column scale.
     """
@@ -80,12 +80,12 @@ def _apply_post_norm_jacobian(
             raise ValueError(
                 f"2D post_norm_jacobian must have shape ({out_features}, {out_features}), got {tuple(J.shape)}"
             )
-        R_eff = R_cpu @ J
-        return _project_weight_rows(R_eff, W), None
+        # The sparse edit removes R^T (R W), so its post-norm effect along R is (R J R^T) (R W).
+        return (R_cpu @ J @ R_cpu.T) @ W_proj, None
     if J.dim() == 1:
         if J.shape[0] == out_features:
-            R_eff = R_cpu * J.unsqueeze(0)
-            return _project_weight_rows(R_eff, W), None
+            # Diagonal Jacobian J = diag(g): (R diag(g) R^T) (R W).
+            return ((R_cpu * J.unsqueeze(0)) @ R_cpu.T) @ W_proj, None
         if J.shape[0] == n_benign:
             return W_proj, J
         if J.shape[0] == in_features:

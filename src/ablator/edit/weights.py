@@ -990,7 +990,8 @@ def _sync_model_hot_experts(model, undo=None, *, module: str | None = None) -> N
 
 
 def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tensor, r: torch.Tensor,
-                          alpha: float, gain: torch.Tensor | None, undo=None) -> dict | None:
+                          alpha: float, gain: torch.Tensor | None, undo=None,
+                          skip_experts: set[int] | None = None) -> dict | None:
     """Project each expert's bias a fused parameter carries, and say how it was read (issue #262).
 
     The bias is `(experts, hidden)`: the axis that holds the expert count is the expert axis and the other has to
@@ -998,6 +999,9 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
     """
     b = fused_bias(model, parameter)
     if b is None:
+        return None
+    skip = skip_experts or set()
+    if len(skip) >= experts and all(i in skip for i in range(experts)):
         return None
     name = fused_bias_name(parameter)
     if b.device.type == "meta":
@@ -1019,6 +1023,8 @@ def fused_bias_projection(model, parameter: str, experts: int, rows: torch.Tenso
         with torch.no_grad():
             moved = torch.moveaxis(b, axis, 0)
             for i in range(moved.shape[0]):
+                if i in skip:
+                    continue
                 for j, v in enumerate(bias_energy_by_row(moved[i], rows, alpha, b_gain)):
                     energy[j] += v
                 moved[i].copy_(project_out_vector(moved[i].detach().clone(), r.to(device=b.device), alpha,
@@ -1808,7 +1814,7 @@ def apply_edit(
         energy = [0.0] * len(row_numbers)
         # Added on the device over the experts and read back once after the loop (review round 2).
         between = None
-        any_sparse_fused = False
+        sparse_fused_experts: set[int] = set()
         fro_before = float(moved.detach().norm().item())
         try:
             with torch.no_grad():
@@ -1823,7 +1829,7 @@ def apply_edit(
                                 if (column_masks and f"{name}#{i}" in column_masks)
                                 else (column_masks or {}).get(name))
                     if col_mask is not None:
-                        any_sparse_fused = True
+                        sparse_fused_experts.add(i)
                     col_idx = (_resolve_column_indices(col_mask, W_orig.shape[1], W_orig.device)
                                if col_mask is not None else None)
                     # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
@@ -1868,10 +1874,10 @@ def apply_edit(
             _sync_model_hot_experts(model, undo=undo, module=mod_name)
         # The bias is read against the rows its weight is read against: under a per-layer stack that is the layer's
         # own row, not every row of a stack that is not orthonormal (issue #713). For sparse column edits, leave
-        # the bias untouched so unselected inputs are unaffected (issue #1119).
-        bias_read = (None if any_sparse_fused else
-                     fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
-                                           r if rows_by_layer is None else read_rows, alpha, gain, undo=undo))
+        # only the masked experts' biases untouched while projecting unmasked experts as usual (issue #1119).
+        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
+                                          r if rows_by_layer is None else read_rows, alpha, gain, undo=undo,
+                                          skip_experts=sparse_fused_experts)
         if bias_read is not None and bias_read.get("projected"):
             bias_read["rows"] = list(row_numbers)
         for j, row in enumerate(row_numbers):

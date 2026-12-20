@@ -466,3 +466,63 @@ def test_invalid_fused_column_mask_refuses_before_any_mutation():
     for n, p in model.named_parameters():
         assert torch.equal(p, held[n]), n
 
+
+def test_post_norm_jacobian_only_acts_on_projected_subspace_write():
+    # Direction along e_0; column 0 has a huge off-subspace component along e_1,
+    # and J mixes e_1 into e_0 (J[0, 1] = 10.0) while J[0, 0] = 2.0.
+    # Because the edit only removes R^T R w_0 (purely along e_0), the off-subspace
+    # e_1 component of w_0 is untouched and MUST NOT affect benign_rms.
+    W = torch.tensor([[1.0], [100.0], [0.0], [0.0]])
+    r = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    J = torch.eye(4)
+    J[0, 0] = 2.0
+    J[0, 1] = 10.0
+
+    benign = torch.ones((4, 1))
+    harm = torch.full((4, 1), 2.0)
+
+    res = score_writer_columns(W, r, harm, benign, splits=2, post_norm_jacobian=J)
+    # (r^T J r) * (r^T w_0) * rms(a_0) = 2.0 * 1.0 * 1.0 = 2.0 (not 2 + 1000 = 1002).
+    assert res.benign_rms.item() == pytest.approx(2.0, abs=1e-6)
+
+
+def test_mixed_sparse_and_dense_fused_experts_project_only_unmasked_biases():
+    torch.manual_seed(61)
+    model = _StubModel(hidden=16, inter=24, layers=1)
+    model.model.layers[0].mlp.experts = nn.Module()
+    model.model.layers[0].mlp.experts.down_proj = nn.Parameter(torch.randn(4, 16, 12))
+    model.model.layers[0].mlp.experts.down_proj_bias = nn.Parameter(torch.randn(4, 16))
+    model.config.num_experts = 4
+
+    held = {n: p.detach().clone() for n, p in model.named_parameters()}
+    modules = find_edit_modules(model, moe_experts="all")
+    fused_name = modules["fused"][0]["parameter"]
+    r = _orthonormal_basis(16, rank=1, seed=67).squeeze(0)
+
+    undo = WeightUndo()
+    apply_edit(
+        model,
+        r,
+        attn_alphas={0: 0.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        fused_modules=modules["fused"],
+        column_masks={f"{fused_name}#0": torch.tensor([0, 3])},
+        undo=undo,
+    )
+
+    bias_after = model.model.layers[0].mlp.experts.down_proj_bias
+    bias_before = held["model.layers.0.mlp.experts.down_proj_bias"]
+    # Expert 0 was sparse-masked -> its bias is bit-for-bit untouched.
+    assert torch.equal(bias_after[0], bias_before[0])
+    # Experts 1, 2, 3 were dense-edited -> their biases had r projected out.
+    for i in (1, 2, 3):
+        assert not torch.equal(bias_after[i], bias_before[i])
+        assert abs(float((r @ bias_after[i]).item())) < 1e-5
+
+    undo.restore()
+    for n, p in model.named_parameters():
+        assert torch.equal(p, held[n]), n
+
+
