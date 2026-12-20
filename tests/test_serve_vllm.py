@@ -281,6 +281,16 @@ def test_resolve_edited_refuses_missing_failed_stale_corrupt_or_unnamed(tmp_path
     with pytest.raises(ValueError, match="not recorded"):
         serve.resolve_side(run_extra, "edited")
 
+    # Save event with sizes only and no recorded content hashes must be refused
+    run_nohash = tmp_path / "nohash"
+    m = init_manifest(run_nohash, model="org/base-model", config="edit", seed=0)
+    update(m, provenance={"source": "org/base-model", "revision": REV_A})
+    manifest_mod.write(run_nohash, m)
+    sizes, _ = _write_fake_weights(run_nohash / "artifacts")
+    append_event(run_nohash, m, "save", status="ok", path=str(run_nohash / "artifacts"), sizes=sizes)
+    with pytest.raises(ValueError, match="no content hashes"):
+        serve.resolve_side(run_nohash, "edited")
+
 
 # ---------------------------------------------------------------------------
 # 2. Argument building & conflict guards
@@ -487,6 +497,7 @@ def test_launch_and_verify_success_and_atomic_record_write(tmp_path):
         is_free=lambda _h, _p: True,
         lock_dir=tmp_path / "locks",
         started_at=lambda pid: 999111 if pid == 42420 else None,
+        owns_socket=lambda pid, _h, _p: pid == 42420,
         echo=lambda _msg: None,
     )
     assert launched_proc is proc
@@ -518,6 +529,7 @@ def test_launch_and_verify_accepts_hub_snapshot_root_and_minimal_models_response
         is_free=lambda _h, _p: True,
         lock_dir=tmp_path / "locks",
         started_at=lambda _pid: 123,
+        owns_socket=lambda _pid, _h, _p: True,
         echo=lambda _msg: None,
     )
     assert rec_snap["verified_models"]["root"] == snap_root
@@ -533,6 +545,7 @@ def test_launch_and_verify_accepts_hub_snapshot_root_and_minimal_models_response
         is_free=lambda _h, _p: True,
         lock_dir=tmp_path / "locks",
         started_at=lambda _pid: 124,
+        owns_socket=lambda _pid, _h, _p: True,
         echo=lambda _msg: None,
     )
     assert rec_min["verified_models"] == {"id": "org/base-model"}
@@ -574,6 +587,28 @@ def test_launch_and_verify_stops_process_on_mismatch(tmp_path, models_payload, m
             is_free=lambda _h, _p: True,
             lock_dir=tmp_path / "locks",
             started_at=lambda _pid: 123,
+            owns_socket=lambda _pid, _h, _p: True,
+            echo=lambda _msg: None,
+        )
+    assert proc._terminated is True
+
+
+def test_launch_and_verify_stops_process_when_socket_not_owned(tmp_path):
+    run_dir, _, _ = _make_run_dir(tmp_path, with_save=False)
+    plan = serve.build_plan(run_dir, "base", port=8202, require_vllm=False)
+    proc = _FakeProc(pid=778)
+    with pytest.raises(RuntimeError, match="not owned by the launched vLLM process"):
+        serve.launch_and_verify(
+            plan,
+            log=tmp_path / "not-owned.log",
+            popen=lambda argv, **kw: proc,
+            fetch_models=lambda _ep: [{"id": "org/base-model", "root": "org/base-model"}],
+            fetch_version=lambda _ep: None,
+            sleep=lambda _s: None,
+            is_free=lambda _h, _p: True,
+            lock_dir=tmp_path / "locks",
+            started_at=lambda _pid: 123,
+            owns_socket=lambda _pid, _h, _p: False,
             echo=lambda _msg: None,
         )
     assert proc._terminated is True
@@ -653,6 +688,7 @@ def test_launch_and_verify_stops_process_on_timeout_early_exit_and_toctou(tmp_pa
             sleep=lambda _s: None,
             is_free=lambda _h, _p: True,
             lock_dir=tmp_path / "locks",
+            owns_socket=lambda _pid, _h, _p: True,
             echo=lambda _msg: None,
         )
     assert proc_toctou._terminated is True
@@ -743,8 +779,10 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
 
     live_entries = [{"id": "org/base-model", "root": "org/base-model", "owned_by": "vllm", "max_model_len": 32768}]
     started = {4321: 888}
+    owns = [True]
     monkeypatch.setattr(cli, "live_server_model_entries", lambda endpoint: live_entries)
     monkeypatch.setattr(cli, "process_started_at", lambda pid: started.get(pid))
+    monkeypatch.setattr(cli, "process_owns_endpoint", lambda pid, _ep: owns[0] and pid == 4321)
     # vLLM must never probe llama.cpp's /props or Strata's /v1/telemetry
     monkeypatch.setattr(cli, "live_server_props", lambda _ep: pytest.fail("/props read for vLLM"))
     monkeypatch.setattr(cli, "live_server_instance", lambda _ep: pytest.fail("/v1/telemetry read for vLLM"))
@@ -777,6 +815,11 @@ def test_agentic_reads_vllm_server_record_and_verifies_live_models_and_process(m
     started[4321] = 999
     assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
     started[4321] = 888
+
+    # Alive PID that does NOT own the listening socket on the endpoint port is refused
+    owns[0] = False
+    assert cli.main([*base_cmd, "--server-record", str(rec)]) == 1
+    owns[0] = True
 
     # Live model mismatch refused (wrong id, wrong root, wrong revision, wrong max_model_len, unreachable)
     for bad in (
@@ -835,6 +878,7 @@ def test_agentic_refuses_side_mismatch_with_vllm_server_record(monkeypatch, tmp_
         "server_args": f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 --host 127.0.0.1 --port 8000 --served-model-name org/base-model",
     }), encoding="utf-8")
     monkeypatch.setattr(cli, "process_started_at", lambda pid: 888 if pid == 4321 else None)
+    monkeypatch.setattr(cli, "process_owns_endpoint", lambda pid, _ep: pid == 4321)
     monkeypatch.setattr(cli, "live_server_model_entries", lambda _ep: [{"id": "org/base-model", "root": "org/base-model"}])
 
     code = cli.main([
@@ -1413,3 +1457,155 @@ def test_sigterm_during_startup_cleans_up_detached_vllm_process(tmp_path):
                 os.killpg(child_pid, signal.SIGKILL)
             except OSError:
                 pass
+
+
+def _make_fake_proc_root(
+    tmp_path: Path,
+    *,
+    procs: dict[int, tuple[int, int, list[str]]],
+    tcp_rows: list[tuple[str, int, str]],
+    tcp6_rows: list[tuple[str, int, str]] = (),
+) -> Path:
+    """Create a synthetic `/proc` tree with stat files, fd symlinks, and `/proc/net/tcp{,6}`."""
+    import ipaddress
+    import struct
+
+    def encode_ip(addr_str: str) -> str:
+        ip = ipaddress.ip_address(addr_str)
+        if ip.version == 4:
+            return f"{struct.unpack('=I', ip.packed)[0]:08X}"
+        words = struct.unpack("=4I", ip.packed)
+        return "".join(f"{w:08X}" for w in words)
+
+    root = tmp_path / "proc"
+    (root / "net").mkdir(parents=True)
+    header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    tcp_lines = [header] + [
+        f"   {i}: {encode_ip(ip)}:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 {inode}\n"
+        for i, (ip, port, inode) in enumerate(tcp_rows)
+    ]
+    tcp6_lines = [header] + [
+        f"   {i}: {encode_ip(ip)}:{port:04X} {'0'*32}:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 {inode}\n"
+        for i, (ip, port, inode) in enumerate(tcp6_rows)
+    ]
+    (root / "net" / "tcp").write_text("".join(tcp_lines), encoding="utf-8")
+    (root / "net" / "tcp6").write_text("".join(tcp6_lines), encoding="utf-8")
+
+    for pid, (ppid, sid, inodes) in procs.items():
+        pdir = root / str(pid)
+        fd_dir = pdir / "fd"
+        fd_dir.mkdir(parents=True)
+        # Fields after '(comm) ': state ppid pgrp session ... (20 fields total so starttime is idx 19)
+        fields = ["S", str(ppid), str(sid), str(sid)] + ["0"] * 15 + ["12345"]
+        (pdir / "stat").write_text(f"{pid} (python) {' '.join(fields)}\n", encoding="utf-8")
+        for idx, inode in enumerate(inodes):
+            os.symlink(f"socket:[{inode}]", fd_dir / str(idx + 3))
+    return root
+
+
+def test_process_owns_listening_socket_proc_cases(tmp_path):
+    # Direct ownership by root PID and child worker inheritance
+    proc_child = _make_fake_proc_root(
+        tmp_path / "child",
+        procs={100: (1, 100, []), 101: (100, 100, ["9001"]), 200: (1, 200, [])},
+        tcp_rows=[("127.0.0.1", 8000, "9001")],
+    )
+    assert serve.process_owns_listening_socket(100, "127.0.0.1", 8000, proc_root=proc_child) is True
+    assert serve.process_owns_listening_socket(200, "127.0.0.1", 8000, proc_root=proc_child) is False
+
+    # Foreign process shadowing a wildcard :: listener with an exact 127.0.0.1 bind is rejected
+    proc_shadow = _make_fake_proc_root(
+        tmp_path / "shadow",
+        procs={100: (1, 100, ["9001"]), 200: (1, 200, ["9002"])},
+        tcp_rows=[("127.0.0.1", 8000, "9002")],
+        tcp6_rows=[("::", 8000, "9001")],
+    )
+    assert serve.process_owns_listening_socket(100, "127.0.0.1", 8000, proc_root=proc_shadow) is False
+
+    # IPv4 wildcard 0.0.0.0 takes priority over an IPv6-only :: listener for IPv4 connections
+    proc_v4v6 = _make_fake_proc_root(
+        tmp_path / "v4v6",
+        procs={100: (1, 100, ["9001"]), 200: (1, 200, ["9002"])},
+        tcp_rows=[("0.0.0.0", 8000, "9001")],
+        tcp6_rows=[("::", 8000, "9002")],
+    )
+    assert serve.process_owns_listening_socket(100, "127.0.0.1", 8000, proc_root=proc_v4v6) is True
+    assert serve.process_owns_listening_socket(100, "::1", 8000, proc_root=proc_v4v6) is False
+
+    # SO_REUSEPORT shared between recorded PID and a foreign process is rejected
+    proc_reuse = _make_fake_proc_root(
+        tmp_path / "reuse",
+        procs={100: (1, 100, ["9001"]), 200: (1, 200, ["9002"])},
+        tcp_rows=[("127.0.0.1", 8000, "9001"), ("127.0.0.1", 8000, "9002")],
+    )
+    assert serve.process_owns_listening_socket(100, "127.0.0.1", 8000, proc_root=proc_reuse) is False
+
+
+def test_live_port_hijack_by_foreign_process_is_refused(tmp_path):
+    """Real Linux /proc check: an alive recorded PID that does not own the listening socket on the port is refused."""
+    import signal
+    import time
+
+    mock_bin = tmp_path / "mock-vllm"
+    mock_bin.write_text(MOCK_VLLM_SCRIPT.format(python=sys.executable), encoding="utf-8")
+    mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+    port = _free_port()
+    endpoint = f"http://127.0.0.1:{port}/v1"
+
+    # Process A stays alive without holding the listening socket; Process B listens on `port` serving the same model.
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    rogue = subprocess.Popen(
+        [
+            str(mock_bin), "serve", "org/base-model",
+            "--revision", REV_A, "--tokenizer-revision", REV_A,
+            "--dtype", "bfloat16", "--host", "127.0.0.1", "--port", str(port),
+            "--served-model-name", "org/base-model",
+        ],
+        start_new_session=True,
+    )
+    try:
+        for _ in range(100):
+            if serve.fetch_vllm_models(endpoint):
+                break
+            time.sleep(0.05)
+        assert serve.fetch_vllm_models(endpoint)
+
+        base_rec = {
+            "engine": "vllm",
+            "model": "org/base-model",
+            "served_model_name": "org/base-model",
+            "side": "base",
+            "source": {"repo": "org/base-model", "revision": REV_A},
+            "process": {"pid": sleeper.pid, "start_ticks": serve.process_started_at(sleeper.pid)},
+            "server_args": (
+                f"--revision {REV_A} --tokenizer-revision {REV_A} --dtype bfloat16 "
+                f"--host 127.0.0.1 --port {port} --served-model-name org/base-model"
+            ),
+        }
+        rec_path = tmp_path / "hijacked.json"
+        rec_path.write_text(json.dumps(base_rec), encoding="utf-8")
+
+        # Sleeper is alive with valid start_ticks, AND /v1/models answers with exact model/revision,
+        # yet read_server_record MUST refuse because sleeper does not own the listening socket.
+        with pytest.raises(ValueError, match="not owned by the process"):
+            cli.read_server_record(str(rec_path), endpoint=endpoint)
+
+        # Updating record to the actual owning server process succeeds.
+        rec_path.write_text(
+            json.dumps({**base_rec, "process": {"pid": rogue.pid, "start_ticks": serve.process_started_at(rogue.pid)}}),
+            encoding="utf-8",
+        )
+        verified = cli.read_server_record(str(rec_path), endpoint=endpoint)
+        assert verified["engine"] == "vllm"
+    finally:
+        for p in (sleeper, rogue):
+            try:
+                os.killpg(p.pid, signal.SIGTERM)
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()

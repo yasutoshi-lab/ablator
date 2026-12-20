@@ -8806,6 +8806,13 @@ def live_server_model_entries(endpoint: str, timeout: float = 5) -> list[dict] |
     return serve_mod.fetch_vllm_models(endpoint, timeout=timeout, allow_openai_fallback=True)
 
 
+def process_owns_endpoint(pid: int, endpoint: str) -> bool:
+    """Whether process ``pid`` (or a descendant/session member) owns the listening socket serving ``endpoint``."""
+    from . import serve as serve_mod
+
+    return serve_mod.process_owns_endpoint(pid, endpoint)
+
+
 def live_server_models(endpoint: str, timeout: float = 5) -> list[str] | None:
     """The model ids the server at the endpoint lists on /v1/models, or None when nothing answers there."""
     import urllib.request
@@ -8950,6 +8957,13 @@ def read_server_record(path: str, server_args: str = "", endpoint: str | None = 
             raise ValueError(f"the server at {endpoint} reads {props.get('model_path')} as "
                              f"{props.get('model_alias')}, not the {data.get('gguf')} {path} names")
     elif endpoint and data.get("engine") == "vllm":
+        process = data.get("process") if isinstance(data.get("process"), dict) else {}
+        vllm_pid = process.get("pid")
+        if not vllm_pid or isinstance(vllm_pid, bool) or not process_owns_endpoint(int(vllm_pid), endpoint):
+            raise ValueError(
+                f"the server listening at {endpoint} is not owned by the process {path} names "
+                f"(pid {vllm_pid}), so it cannot be read as the recorded vLLM server"
+            )
         serve_mod.verify_vllm_live(
             vllm_parsed or {},
             path=path,

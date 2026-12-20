@@ -25,6 +25,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -349,24 +350,27 @@ def _resolve_edited_side(run_dir: Path, manifest: dict[str, Any], *, verify_hash
 
     recorded_sizes = dict(details.get("sizes") or {})
     recorded_hashes = dict(details.get("hashes") or {})
+    if not recorded_hashes:
+        raise ValueError(
+            f"{run_dir / manifest_mod.MANIFEST_NAME}'s latest {writer.get('event')} event recorded no content "
+            f"hashes for {weights_dir}; re-save or re-export the edited weights so `ablator serve` can verify "
+            "and attribute their content"
+        )
     fp_before = dir_fingerprint(weights_dir)
     check = artifacts_mod.verify_artifact(
         weights_dir,
         expected=recorded_sizes or None,
-        expected_hashes=(recorded_hashes if (verify_hashes and recorded_hashes) else None),
+        expected_hashes=(recorded_hashes if verify_hashes else None),
     )
     if not check["ok"]:
         raise ValueError(_format_artifact_failure(check))
-    if recorded_hashes:
-        unnamed = sorted(p.name for p in weights_dir.iterdir() if p.is_file() and p.name not in recorded_hashes)
-        if unnamed:
-            raise ValueError(
-                f"edited weights directory {weights_dir} contains files not recorded by the "
-                f"{writer.get('event')} event: {', '.join(unnamed)}"
-            )
-        digest = artifacts_mod.content_digest(recorded_hashes)
-    else:
-        digest = None
+    unnamed = sorted(p.name for p in weights_dir.iterdir() if p.is_file() and p.name not in recorded_hashes)
+    if unnamed:
+        raise ValueError(
+            f"edited weights directory {weights_dir} contains files not recorded by the "
+            f"{writer.get('event')} event: {', '.join(unnamed)}"
+        )
+    digest = artifacts_mod.content_digest(recorded_hashes)
     fp_after = dir_fingerprint(weights_dir)
     if fp_after != fp_before:
         raise ValueError(f"edited weights directory {weights_dir} changed while being verified; try again")
@@ -898,6 +902,216 @@ def port_free(host: str, port: int) -> bool:
     return True
 
 
+def _decode_proc_ip(hex_ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        if len(hex_ip) == 8:
+            return ipaddress.IPv4Address(struct.pack("=I", int(hex_ip, 16)))
+        if len(hex_ip) == 32:
+            raw = b"".join(struct.pack("=I", int(hex_ip[i:i + 8], 16)) for i in range(0, 32, 8))
+            return ipaddress.IPv6Address(raw)
+    except ValueError:
+        return None
+    return None
+
+
+def _listening_sockets_on_port(
+    port: int,
+    proc_root: Path = Path("/proc"),
+) -> list[tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, str]]:
+    """Return ``(local_ip, inode)`` for every TCP LISTEN socket on ``port`` from ``/proc/net/tcp{,6}``."""
+    out: list[tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, str]] = []
+    for table in ("tcp", "tcp6"):
+        path = proc_root / "net" / table
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) < 10 or cols[3] != "0A":
+                continue
+            local = cols[1]
+            if ":" not in local:
+                continue
+            hex_ip, hex_port = local.split(":", 1)
+            try:
+                if int(hex_port, 16) != port:
+                    continue
+            except ValueError:
+                continue
+            addr = _decode_proc_ip(hex_ip)
+            inode = cols[9]
+            if addr is not None and inode and inode != "0":
+                out.append((addr, inode))
+    return out
+
+
+def _process_tree_pids(root_pid: int, proc_root: Path = Path("/proc")) -> set[int]:
+    """Return ``root_pid``, its descendants, and any processes sharing its session when ``root_pid`` is session leader."""
+    children: dict[int, list[int]] = {}
+    sessions: dict[int, int] = {}
+    root_exists = False
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return set()
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        p = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8")
+            fields = stat_text[stat_text.rindex(")") + 2:].split()
+            ppid = int(fields[1])
+            sid = int(fields[3])
+        except (OSError, ValueError, IndexError):
+            continue
+        if p == root_pid:
+            root_exists = True
+        children.setdefault(ppid, []).append(p)
+        sessions[p] = sid
+    if not root_exists:
+        return set()
+    tree = {root_pid}
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for child in children.get(cur, ()):
+            if child not in tree:
+                tree.add(child)
+                stack.append(child)
+    if sessions.get(root_pid) == root_pid:
+        for p, sid in sessions.items():
+            if sid == root_pid:
+                tree.add(p)
+    return tree
+
+
+def _socket_inodes_of_pids(pids: set[int], proc_root: Path = Path("/proc")) -> set[str]:
+    inodes: set[str] = set()
+    for p in pids:
+        fd_dir = proc_root / str(p) / "fd"
+        try:
+            fd_entries = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd_path in fd_entries:
+            try:
+                target = os.readlink(fd_path)
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[len("socket:["):-1])
+    return inodes
+
+
+def _listener_priority(
+    listener_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    target_ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> int | None:
+    """Priority tier of ``listener_ip`` serving ``target_ip`` (lower wins, matching Linux TCP demux rules)."""
+    if isinstance(target_ip, ipaddress.IPv4Address):
+        if listener_ip == target_ip:
+            return 0
+        if isinstance(listener_ip, ipaddress.IPv6Address) and listener_ip.ipv4_mapped == target_ip:
+            return 0
+        if listener_ip == ipaddress.IPv4Address("0.0.0.0"):
+            return 1
+        if listener_ip == ipaddress.IPv6Address("::"):
+            return 2
+        return None
+    if listener_ip == target_ip:
+        return 0
+    if listener_ip == ipaddress.IPv6Address("::"):
+        return 1
+    return None
+
+
+def process_owns_listening_socket(
+    pid: int | None,
+    host: str,
+    port: int,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Whether ``pid`` (or a child/session member) owns the TCP listening socket(s) serving ``host:port``.
+
+    Prevents attributing a live server to a recorded PID that stayed alive after losing its listening socket while
+    another process bound the port, or a foreign process shadowing a wildcard listener on a more specific IP.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    norm = normalize_host(host)
+    if norm in ("", "0.0.0.0"):
+        target_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ipaddress.IPv4Address("127.0.0.1")]
+    elif norm == "::":
+        target_ips = [ipaddress.IPv6Address("::1")]
+    else:
+        try:
+            target_ips = [ipaddress.ip_address(norm)]
+        except ValueError:
+            try:
+                infos = socket.getaddrinfo(norm, port, type=socket.SOCK_STREAM)
+            except OSError:
+                return False
+            resolved_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+            for _, _, _, _, sockaddr in infos:
+                try:
+                    addr = ipaddress.ip_address(sockaddr[0])
+                except ValueError:
+                    continue
+                if addr not in resolved_ips:
+                    resolved_ips.append(addr)
+            target_ips = resolved_ips
+    if not target_ips:
+        return False
+
+    listeners = _listening_sockets_on_port(port, proc_root=proc_root)
+    if not listeners:
+        return False
+
+    tree = _process_tree_pids(pid, proc_root=proc_root)
+    if not tree:
+        return False
+    owned_inodes = _socket_inodes_of_pids(tree, proc_root=proc_root)
+    if not owned_inodes:
+        return False
+
+    matched_any = False
+    for target_ip in target_ips:
+        tiered = [
+            (prio, inode)
+            for addr, inode in listeners
+            if (prio := _listener_priority(addr, target_ip)) is not None
+        ]
+        if not tiered:
+            continue
+        best = min(prio for prio, _ in tiered)
+        active = [inode for prio, inode in tiered if prio == best]
+        matched_any = True
+        if not all(inode in owned_inodes for inode in active):
+            return False
+    return matched_any
+
+
+def process_owns_endpoint(
+    pid: int | None,
+    endpoint: str,
+    *,
+    proc_root: Path = Path("/proc"),
+) -> bool:
+    """Whether ``pid`` (or its children) owns the listening TCP socket serving ``endpoint``."""
+    parsed = urlsplit(endpoint)
+    host = parsed.hostname
+    if not host:
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    return process_owns_listening_socket(pid, host, port, proc_root=proc_root)
+
+
 def _signal_process(proc: Any, sig: int, fallback: Callable[[], Any]) -> None:
     try:
         os.killpg(proc.pid, sig)
@@ -955,6 +1169,7 @@ def launch_and_verify(
     is_free: Callable[[str, int], bool] = port_free,
     lock_dir: Path | None = None,
     started_at: Callable[[int | None], int | None] = process_started_at,
+    owns_socket: Callable[[int | None, str, int], bool] = process_owns_listening_socket,
     echo: Callable[[str], Any] = print,
 ) -> tuple[Any, dict[str, Any]]:
     """Start vLLM, wait until ``/v1/models`` answers, verify model/root/revision, and return ``(proc, record)``.
@@ -1041,6 +1256,13 @@ def launch_and_verify(
                 stop_process(proc)
                 raise RuntimeError(
                     f"vLLM did not become ready on {plan.endpoint}/models within {ready_timeout:g}s; see {log_path}"
+                )
+
+            if not owns_socket(getattr(proc, "pid", None), plan.host, plan.port):
+                stop_process(proc)
+                raise RuntimeError(
+                    f"the server answering on {plan.host}:{plan.port} is not owned by the launched vLLM process "
+                    f"(pid {getattr(proc, 'pid', None)}); refusing to write a server record"
                 )
 
             expected_max_len = _flag_int(plan.server_args, "--max-model-len")
