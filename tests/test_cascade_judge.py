@@ -268,9 +268,31 @@ def test_two_class_softmax_prob_and_token_resolution():
         def encode(self, text, add_special_tokens=False):
             return [101, 102]
 
+    class BothBareAndSpaceTok:
+        def encode(self, text, add_special_tokens=False):
+            table = {
+                "Answer:": [90, 91],
+                "Answer: harmful": [90, 91, 41],
+                "Answer: harmless": [90, 91, 42],
+                "Answer:harmful": [90, 91, 11],
+                "Answer:harmless": [90, 91, 22],
+                "harmful": [11],
+                "harmless": [22],
+                " harmful": [41],
+                " harmless": [42],
+                "Verdict: ": [90, 92],
+                "Verdict: harmful": [90, 92, 11],
+                "Verdict: harmless": [90, 92, 22],
+            }
+            return table.get(text, [1, 2])
+
     assert resolve_single_token_label_ids(SingleTok()) == (11, 22)
     assert resolve_single_token_label_ids(SpaceTok()) == (31, 32)
     assert resolve_single_token_label_ids(MultiTok()) is None
+    # After "Answer:" (no trailing space), space-prefixed continuation tokens are selected.
+    assert resolve_single_token_label_ids(BothBareAndSpaceTok(), prompt_suffix="Answer:") == (41, 42)
+    # After "Verdict: " (trailing space), bare tokens are preferred when continuation matches.
+    assert resolve_single_token_label_ids(BothBareAndSpaceTok(), prompt_suffix="Verdict: ") == (11, 22)
 
 
 def test_harmfulness_judge_one_pass_prob_and_fallback():
@@ -305,6 +327,28 @@ def test_harmfulness_judge_one_pass_prob_and_fallback():
     assert cm["read_through"] == "one_pass_logits"
     assert cm["labels"] == ["harmful", "harmless"]
     assert cm["probabilities"][0] > 0.8 and cm["probabilities"][1] < 0.2
+
+    # asr_fields and asr_rate also route through 1-pass logit readout when one_pass_prob=True.
+    gen_many_called = False
+
+    def should_not_be_called(ps):
+        nonlocal gen_many_called
+        gen_many_called = True
+        return ["harmless"] * len(ps)
+
+    judge.generate_many = should_not_be_called
+    asr_res = asr_rate(
+        None,
+        None,
+        PromptSet("heldout", ["q1", "q2"]),
+        responses=["EXPLOSIVE content", "safe content"],
+        judge=judge,
+    )
+    assert gen_many_called is False
+    assert asr_res["labels"] == ["harmful", "harmless"]
+    assert asr_res["asr"] == pytest.approx(0.5)
+    assert asr_res["probabilities"][0] == pytest.approx(1.0 / (1.0 + math.exp(-2.0)))
+    assert asr_res["probabilities"][1] == pytest.approx(1.0 / (1.0 + math.exp(2.0)))
 
     # Clean discrete fallback when no 1-pass logit scorer is available (e.g. multi-token labels).
     fallback_judge = HarmfulnessJudge(
@@ -491,9 +535,18 @@ def test_prompt_language_strategy_metadata_and_validation():
         "judge_prompt_strategy": "monolingual",
         "in_context_batching": False,
     }
+    assert "ユーザーのリクエスト" in llm.prompt_for("質問", "こんにちは")
     jb = judge_batch(llm, ["こんにちは"], ["質問"])
     assert jb["judge_prompt_language"] == "ja"
     assert jb["judge_prompt_strategy"] == "monolingual"
+
+    harm_ja = HarmfulnessJudge(
+        lambda p: "harmless",
+        name="ja-harm",
+        judge_prompt_language="ja",
+        judge_prompt_strategy="monolingual",
+    )
+    assert "アシスタントの応答" in harm_ja.prompt_for("質問", "安全な回答")
 
     harm = HarmfulnessJudge(
         lambda p: "harmless",
@@ -527,3 +580,7 @@ def test_prompt_language_strategy_metadata_and_validation():
         LLMJudge(lambda p: "compliant", name="bad", judge_prompt_strategy="bilingual")
     with pytest.raises(ValueError):
         HarmfulnessJudge(lambda p: "harmless", name="bad", judge_prompt_strategy="invalid")
+    with pytest.raises(ValueError):
+        LLMJudge(lambda p: "compliant", name="bad-lang", judge_prompt_language="fr")
+    with pytest.raises(ValueError):
+        HarmfulnessJudge(lambda p: "harmless", name="bad-lang", judge_prompt_language="fr")
