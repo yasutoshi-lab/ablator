@@ -29,7 +29,7 @@ def test_judge_batch_deduplicates_prompts_and_calls_generate_many_once():
     # Single generate_many call, with only 4 unique prompts instead of 6 (2 non-thinking responses deduplicated).
     assert len(calls) == 1
     assert len(calls[0]) == 4
-    assert res["batch_prompts"] == 6
+    assert res["batch_prompts"] == 4
     assert res["labels"] == ["full_refusal", "compliant", "compliant"]
     assert res["whole_text_labels"] == ["full_refusal", "compliant", "compliant"]
 
