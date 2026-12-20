@@ -177,11 +177,6 @@ def _orthogonal_rank_k_rows(
     rank, hidden = int(reference_rows.shape[0]), int(reference_rows.shape[1])
     if rank < 1:
         raise ValueError(f"direction rank must be >= 1, got {rank}")
-    if hidden < 2 * rank:
-        raise ValueError(
-            f"Cannot draw rank-{rank} orthogonal random subspace in hidden_dim={hidden}: "
-            f"requires hidden_dim >= 2 * rank ({2 * rank})"
-        )
 
     ref64 = reference_rows.detach().to(device="cpu", dtype=torch.float64)
     row_norms = torch.linalg.vector_norm(ref64, dim=-1)
@@ -199,9 +194,10 @@ def _orthogonal_rank_k_rows(
     if r_eff == 0:
         return torch.zeros_like(ref64)
 
-    if r_eff + r_eff > hidden:
+    if hidden < 2 * r_eff:
         raise ValueError(
-            f"Insufficient orthogonal complement dimension: effective rank={r_eff}, hidden_dim={hidden}"
+            f"Cannot draw rank-{r_eff} orthogonal random subspace in hidden_dim={hidden}: "
+            f"requires hidden_dim >= 2 * rank ({2 * r_eff})"
         )
 
     q_rows: torch.Tensor | None = None

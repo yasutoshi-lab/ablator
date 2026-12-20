@@ -924,9 +924,9 @@ def make_model_null_evaluator(
             ref_res = judge_batch(judge, gen.responses, requests=harmful_list, scope=judge_scope)
             rate = ref_res.get("refusal_rate")
             if rate is None:
-                rate = ref_res.get("whole_text_refusal_rate")
-            if rate is None:
-                raise ValueError("refusal evaluation produced no judged responses")
+                raise ValueError(
+                    f"refusal evaluation produced no judged responses under scope={judge_scope!r}"
+                )
             kl_val: float | None = None
             kl_n: int | None = None
             if benign_set is not None and base_cache is not None:

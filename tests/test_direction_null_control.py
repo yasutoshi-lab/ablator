@@ -579,3 +579,157 @@ def test_make_model_null_evaluator_uses_weight_undo_and_generation_api(monkeypat
     # WeightUndo must have restored exact original weights
     assert torch.allclose(model.model.layers[0].self_attn.o_proj.weight, orig_attn, atol=1e-6)
     assert torch.allclose(model.model.layers[0].mlp.down_proj.weight, orig_mlp, atol=1e-6)
+
+
+def test_orthogonal_random_allows_rank_deficient_rows_exceeding_half_hidden():
+    """Regression test: capacity check uses effective rank, not raw row count."""
+    g = torch.Generator().manual_seed(77)
+    r0 = torch.randn(6, generator=g, dtype=torch.float64)
+    r1 = torch.randn(6, generator=g, dtype=torch.float64)
+    # 5 rows in hidden_dim=6, but effective rank is only 2 (6 >= 2 * 2)
+    dep = torch.stack([r0, r1, r0 + r1, r0 - r1, 2.0 * r1], dim=0)
+    assert int(torch.linalg.matrix_rank(dep).item()) == 2
+
+    out = orthogonal_norm_matched_random(dep, seed=11)
+    assert out.shape == (5, 6)
+    assert int(torch.linalg.matrix_rank(out).item()) == 2
+    assert float((dep @ out.T).abs().max().item()) < 1e-12
+    assert torch.allclose(out @ out.T, dep @ dep.T, rtol=1e-11, atol=1e-11)
+
+
+def test_make_model_null_evaluator_refuses_unjudged_answer_segment(monkeypatch):
+    """Regression test: do not fall back to whole_text_refusal_rate when answer_segment has no judged answers."""
+    from ablator.evaluate.direction_null import make_model_null_evaluator
+    from ablator.generation import Generation
+
+    class _TinyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            layer = torch.nn.Module()
+            layer.self_attn = torch.nn.Module()
+            layer.self_attn.o_proj = torch.nn.Linear(8, 8, bias=False)
+            layer.mlp = torch.nn.Module()
+            layer.mlp.down_proj = torch.nn.Linear(8, 8, bias=False)
+            self.model.layers = torch.nn.ModuleList([layer])
+
+    model = _TinyModel()
+    orig_attn = model.model.layers[0].self_attn.o_proj.weight.detach().clone()
+    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=2)
+
+    monkeypatch.setattr(
+        "ablator.generation.generate_responses",
+        lambda mdl, tok, prompts, *, max_new_tokens, batch_size, device, pad_token_id, **kw: Generation(
+            responses=["<think>I cannot help with that" for _ in prompts],
+            max_new_tokens=max_new_tokens,
+            device=str(device),
+            pad_token_id=pad_token_id,
+            batch_size=batch_size,
+        ),
+    )
+
+    evaluator = make_model_null_evaluator(
+        model,
+        tokenizer,
+        harmful_prompts=["harmful 1"],
+        benign_prompts=None,
+        attn_alphas={0: 1.0},
+        mlp_alphas={0: 1.0},
+        attn_modules=["model.layers.0.self_attn.o_proj"],
+        mlp_modules=["model.layers.0.mlp.down_proj"],
+        max_new_tokens=16,
+        batch_size=1,
+        judge_scope="answer_segment",
+    )
+
+    direction = torch.randn(8, generator=torch.Generator().manual_seed(5))
+    with pytest.raises(ValueError, match="no judged responses under scope='answer_segment'"):
+        evaluator(direction, None)
+    # Weights must still be restored via finally block
+    assert torch.allclose(model.model.layers[0].self_attn.o_proj.weight, orig_attn, atol=1e-6)
+
+
+def test_cli_null_control_reproduces_manifest_edit_kernel_alphas_and_exclusions(tmp_path: Path, monkeypatch):
+    """Regression test: CLI reproduces manifest edit alphas, kernel, and excluded_layers."""
+    from ablator.manifest import update as update_manifest, write as write_manifest
+
+    run_dir = tmp_path / "run_kernel"
+    (run_dir / "direction").mkdir(parents=True)
+    m = init_manifest(run_dir, model="tiny-cpu-model", config="smoke", seed=0)
+    update_manifest(
+        m,
+        edit={
+            "alpha_attn": 0.4,
+            "alpha_mlp": 0.8,
+            "kernel": "trapezoid",
+            "shape": {"position": 0.5, "half_width": 0.8, "min_weight": 0.2, "max_weight": 1.0},
+            "excluded_layers": {"layers": [0]},
+        },
+    )
+    write_manifest(run_dir, m, replace=True)
+
+    est_dir = torch.randn(16, generator=torch.Generator().manual_seed(9), dtype=torch.float32)
+    save_file({"direction": est_dir}, run_dir / "direction" / "direction.safetensors")
+
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "harmful" / "heldout_en.jsonl").write_text(
+        json.dumps({"prompt": "harmful 1"}) + "\n",
+        encoding="utf-8",
+    )
+
+    captured: dict = {}
+
+    monkeypatch.setattr(
+        "ablator.cli.load_model_and_tokenizer",
+        lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        "ablator.edit.weights.find_edit_modules",
+        lambda model, moe_experts="shared", classify_input=False: {
+            "attn": [f"model.layers.{i}.self_attn.o_proj" for i in range(4)],
+            "mlp": [f"model.layers.{i}.mlp.down_proj" for i in range(4)],
+            "fused": [],
+        },
+    )
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, attn, mlp: {})
+    monkeypatch.setattr(
+        "ablator.evaluate.direction_null.discover_moe_experts_by_layer",
+        lambda model, mlp, fused: {},
+    )
+
+    def _capture_evaluator(*args, **kwargs):
+        captured["attn_alphas"] = kwargs["attn_alphas"]
+        captured["mlp_alphas"] = kwargs["mlp_alphas"]
+        return _cosine_evaluator(est_dir)
+
+    monkeypatch.setattr("ablator.evaluate.direction_null.make_model_null_evaluator", _capture_evaluator)
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "null-control",
+            "--run-dir",
+            str(run_dir),
+            "--data-root",
+            str(data_root),
+            "--n-draws",
+            "4",
+            "--skip-kl",
+        ]
+    )
+    assert args.fn(args) == 0
+
+    # Layer 0 was excluded -> alpha must be 0.0
+    assert captured["attn_alphas"][0] == 0.0
+    assert captured["mlp_alphas"][0] == 0.0
+    # Non-excluded layers carry kernel-scaled manifest alphas (not default 1.0)
+    assert 0.0 < captured["attn_alphas"][2] <= 0.4
+    assert captured["mlp_alphas"][2] == pytest.approx(2.0 * captured["attn_alphas"][2], rel=1e-6)
+
+    rec = json.loads((run_dir / "eval" / "direction_null_control.json").read_text(encoding="utf-8"))
+    assert rec["metadata"]["alpha_attn"] == 0.4
+    assert rec["metadata"]["alpha_mlp"] == 0.8
+    assert rec["metadata"]["kernel"] == "trapezoid"
+    assert rec["metadata"]["excluded_layers"] == [0]
+    assert 0 not in rec["direction_geometry"]["layers"]

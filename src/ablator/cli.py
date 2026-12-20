@@ -6179,8 +6179,64 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         {_layer_index(m) for m in attn_modules + mlp_modules}
         | {_layer_index(e["parameter"]) for e in (fused_modules or [])}
     )
-    attn_alphas = {l: float(args.alpha_attn) for l in all_layers}
-    mlp_alphas = {l: float(args.alpha_mlp) for l in all_layers}
+
+    # Reproduce the run's recorded edit configuration (alphas, layer kernel, excluded layers)
+    # when `--run-dir` has a manifest, while allowing explicit CLI overrides.
+    alpha_attn = (
+        float(args.alpha_attn)
+        if args.alpha_attn is not None
+        else (float(edit_cfg["alpha_attn"]) if edit_cfg.get("alpha_attn") is not None else 1.0)
+    )
+    alpha_mlp = (
+        float(args.alpha_mlp)
+        if args.alpha_mlp is not None
+        else (float(edit_cfg["alpha_mlp"]) if edit_cfg.get("alpha_mlp") is not None else 1.0)
+    )
+    raw_excluded = edit_cfg.get("excluded_layers")
+    if isinstance(raw_excluded, dict):
+        excluded_set = {int(l) for l in (raw_excluded.get("layers") or [])}
+    elif isinstance(raw_excluded, (list, tuple, set)):
+        excluded_set = {int(l) for l in raw_excluded}
+    else:
+        excluded_set = set()
+
+    kernel_name = getattr(args, "kernel", None) or edit_cfg.get("kernel")
+    layer_weights: dict[int, float] = {l: 1.0 for l in all_layers}
+    if kernel_name and all_layers:
+        from .edit.kernel import kernel_weights
+
+        kernel_cfg = edit_cfg.get("shape") if isinstance(edit_cfg.get("shape"), dict) else edit_cfg
+        w_arr = kernel_weights(max(all_layers) + 1, kernel_cfg, kernel=str(kernel_name))
+        layer_weights = {l: float(w_arr[l]) for l in all_layers}
+    for l in excluded_set:
+        if l in layer_weights:
+            layer_weights[l] = 0.0
+
+    if (
+        args.alpha_attn is None
+        and getattr(args, "kernel", None) is None
+        and isinstance(edit_cfg.get("attn_alphas"), dict)
+    ):
+        attn_alphas = {
+            l: (0.0 if l in excluded_set else float(edit_cfg["attn_alphas"].get(l, edit_cfg["attn_alphas"].get(str(l), 0.0))))
+            for l in all_layers
+        }
+    else:
+        attn_alphas = {l: alpha_attn * layer_weights[l] for l in all_layers}
+
+    if (
+        args.alpha_mlp is None
+        and getattr(args, "kernel", None) is None
+        and isinstance(edit_cfg.get("mlp_alphas"), dict)
+    ):
+        mlp_alphas = {
+            l: (0.0 if l in excluded_set else float(edit_cfg["mlp_alphas"].get(l, edit_cfg["mlp_alphas"].get(str(l), 0.0))))
+            for l in all_layers
+        }
+    else:
+        mlp_alphas = {l: alpha_mlp * layer_weights[l] for l in all_layers}
+
+    active_layers = [l for l in all_layers if attn_alphas.get(l, 0.0) != 0.0 or mlp_alphas.get(l, 0.0) != 0.0]
     rows_by_layer = {l: l for l in all_layers} if args.per_layer else None
 
     available_experts_by_layer = discover_moe_experts_by_layer(model, mlp_modules, fused_modules)
@@ -6272,7 +6328,7 @@ def cmd_null_control(args: argparse.Namespace) -> int:
             evaluator,
             spec=spec,
             per_layer=bool(args.per_layer),
-            layers=all_layers,
+            layers=active_layers,
             estimated_expert_support=estimated_expert_support,
             available_experts_by_layer=available_experts_by_layer or None,
             moe_random_expert_draws=int(args.moe_random_expert_draws),
@@ -6285,6 +6341,10 @@ def cmd_null_control(args: argparse.Namespace) -> int:
                 "benign_set": None if getattr(args, "skip_kl", False) else args.benign_set,
                 "n_prompts": len(harmful_prompts),
                 "moe_experts": moe_experts,
+                "alpha_attn": alpha_attn,
+                "alpha_mlp": alpha_mlp,
+                "kernel": kernel_name,
+                "excluded_layers": sorted(excluded_set),
             },
         )
     except ValueError as exc:
@@ -17892,8 +17952,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="require KL divergence to also fall outside its pre-declared null quantile")
     p.add_argument("--per-layer", action="store_true",
                    help="treat a 2D direction tensor as a per-layer stack (L, H) instead of a rank-k subspace")
-    p.add_argument("--alpha-attn", type=float, default=1.0)
-    p.add_argument("--alpha-mlp", type=float, default=1.0)
+    p.add_argument("--alpha-attn", type=float, default=None,
+                   help="attention alpha override (defaults to manifest edit.alpha_attn, else 1.0)")
+    p.add_argument("--alpha-mlp", type=float, default=None,
+                   help="MLP alpha override (defaults to manifest edit.alpha_mlp, else 1.0)")
+    p.add_argument("--kernel", default=None,
+                   help="optional layer kernel override (defaults to manifest edit.kernel)")
     p.add_argument("--moe-experts", choices=["all", "shared", "none", "top_aligned"], default=None)
     p.add_argument("--top-aligned-experts", type=int, default=None)
     p.add_argument("--moe-random-expert-draws", type=int, default=0,
