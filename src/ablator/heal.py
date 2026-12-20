@@ -637,18 +637,18 @@ def _unpack_tokenized_batch(batch: Any):
             "tokenized_batches items must be dicts with 'input_ids' or (input_ids, labels, attention_mask) tuples"
         )
 
-    ids_t = torch.as_tensor(input_ids, dtype=torch.long)
+    ids_t = torch.as_tensor(input_ids, dtype=torch.long).to(device="cpu")
     if ids_t.ndim == 1:
         ids_t = ids_t.unsqueeze(0)
     if attention_mask is None:
         mask_t = torch.ones_like(ids_t, dtype=torch.long)
     else:
-        mask_t = torch.as_tensor(attention_mask, dtype=torch.long)
+        mask_t = torch.as_tensor(attention_mask, dtype=torch.long).to(device="cpu")
         if mask_t.ndim == 1:
             mask_t = mask_t.unsqueeze(0)
     labels_t = None
     if labels is not None:
-        labels_t = torch.as_tensor(labels, dtype=torch.long)
+        labels_t = torch.as_tensor(labels, dtype=torch.long).to(device="cpu")
         if labels_t.ndim == 1:
             labels_t = labels_t.unsqueeze(0)
     return ids_t, mask_t, labels_t
