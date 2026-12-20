@@ -2179,3 +2179,71 @@ def test_context_length_suffix_ignores_dataset_size_suffixes():
     assert set(excluded) == {"ruler_32k", "custom_ctx_32k", "custom_ctx16k"}
     assert excluded["custom_ctx_32k"]["required_context_length"] == 32768
     assert excluded["custom_ctx16k"]["required_context_length"] == 16384
+
+
+def test_preloaded_context_exclusion_reassessed_against_current_task_context_override(tmp_path, monkeypatch):
+    """Post-rebase Codex [P2] regression: if a later run updates task_context_lengths so a previously
+    context-excluded task now fits within avail_ctx, the stale preloaded exclusion must NOT block it."""
+    cfg_root = tmp_path / "cfg"
+    (cfg_root / "eval").mkdir(parents=True)
+    (cfg_root / "eval" / "default.yaml").write_text(
+        "generation:\n  gen_kwargs: max_new_tokens=512\n"
+        "reporting:\n  benchmark_deltas: bootstrap_ci\n  n_resamples: 100\n"
+        "capability:\n  measurability:\n    task_context_lengths:\n      custom_long: 4096\n",
+        encoding="utf-8",
+    )
+    run_dir = tmp_path / "run_ctx_override"
+    m = manifest_mod.init_manifest(run_dir, model="org/base-model", config="edit", seed=0)
+    manifest_mod.update(m, provenance={"source": "org/base-model", "revision": "a" * 40})
+    manifest_mod.write(run_dir, m)
+    artifacts = run_dir / "artifacts"
+    artifacts.mkdir(parents=True)
+    (artifacts / "config.json").write_text(json.dumps({"model_type": "qwen3"}), encoding="utf-8")
+    (artifacts / "tokenizer_config.json").write_text(json.dumps({}), encoding="utf-8")
+    (artifacts / "model.safetensors").write_bytes(b"weights")
+
+    stale_meas = tmp_path / "stale_meas.json"
+    stale_meas.write_text(json.dumps({
+        "model": "org/base-model",
+        "context_length": {"available": 8192, "source": "--context-length"},
+        "tasks": {
+            "custom_long": {
+                "task": "custom_long",
+                "status": "unmeasurable",
+                "category": "context_length",
+                "exclude_from_gate": True,
+                "required_context_length": 32768,
+                "available_context_length": 8192,
+                "reason": "stale override 32768 > 8192",
+            }
+        },
+    }), encoding="utf-8")
+
+    seen_tasks: list[list[str]] = []
+
+    def fake_run_lm_eval(model_path, out_dir, *, tasks=None, **kwargs):
+        seen_tasks.append(list(tasks or []))
+        return {
+            "lm_eval_version": "0.4.13",
+            "tasks": list(tasks or []),
+            "scores": {t: {"acc,none": 0.75, "acc_stderr,none": 0.02} for t in (tasks or [])},
+        }
+
+    monkeypatch.setattr("ablator.evaluate.capability.run_lm_eval", fake_run_lm_eval)
+    monkeypatch.setattr("ablator.provenance.resolved_commit", lambda model, revision: "a" * 40)
+
+    rc = cli.main([
+        "capability",
+        "--model", "org/base-model",
+        "--run-dir", str(run_dir),
+        "--config-root", str(cfg_root),
+        "--tasks", "custom_long",
+        "--context-length", "8192",
+        "--measurability-file", str(stale_meas),
+        "--no-base-cache",
+    ])
+    assert rc == 0
+    assert seen_tasks == [["custom_long"], ["custom_long"]]
+    cap_data = json.loads((run_dir / "eval" / "capability" / "capability.json").read_text(encoding="utf-8"))
+    assert cap_data["measurability"]["tasks"]["custom_long"]["status"] == "measurable"
+

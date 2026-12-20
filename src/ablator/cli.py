@@ -11619,9 +11619,13 @@ def cmd_capability(args: argparse.Namespace) -> int:
                     return None
                 if avail_ctx is None:
                     return dict(pre_t)
-                pre_req = pre_t.get("required_context_length")
-                if isinstance(pre_req, int) and not isinstance(pre_req, bool) and pre_req > avail_ctx:
+                cur_req, _ = meas_mod.task_required_context_length(
+                    task_name, task_context_lengths=meas_cfg.get("task_context_lengths"),
+                )
+                eff_req = cur_req if cur_req is not None else pre_t.get("required_context_length")
+                if isinstance(eff_req, int) and not isinstance(eff_req, bool) and eff_req > avail_ctx:
                     rec = dict(pre_t)
+                    rec["required_context_length"] = int(eff_req)
                     rec["available_context_length"] = int(avail_ctx)
                     rec["available_context_source"] = avail_ctx_src
                     return rec
