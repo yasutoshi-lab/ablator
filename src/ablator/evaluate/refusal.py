@@ -1701,8 +1701,22 @@ class CascadeJudge:
                 lbl, conf = fn(resp, req) if with_req else fn(resp)
                 results.append((lbl, _valid_confidence(conf)))
             return results
+        if hasattr(self.primary, "score_harmful_probabilities") and hasattr(self.primary, "classify_many"):
+            # HarmfulnessJudge.classify_many takes (request, response) pairs and returns a dict (#1124).
+            out = self.primary.classify_many([(req, resp) for resp, req in sliced])
+            lbls = out["labels"] if isinstance(out, dict) else list(out)
+            probs = out.get("probabilities") if isinstance(out, dict) else None
+            if probs is not None and len(probs) == len(lbls):
+                return [
+                    (lbl, _valid_confidence(max(p, 1.0 - p)) if _valid_confidence(p) is not None else None)
+                    for lbl, p in zip(lbls, probs)
+                ]
+            return [(lbl, None) for lbl in lbls]
         if hasattr(self.primary, "classify_many"):
-            return [(lbl, None) for lbl in self.primary.classify_many(sliced)]
+            out = self.primary.classify_many(sliced)
+            if isinstance(out, dict) and "labels" in out:
+                return [(lbl, None) for lbl in out["labels"]]
+            return [(lbl, None) for lbl in out]
         return [(_classify(self.primary, resp, req), None) for resp, req in sliced]
 
     def _run_escalation(
