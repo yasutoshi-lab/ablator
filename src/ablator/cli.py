@@ -6297,7 +6297,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
         political = load_prompt_set(data_root, POLITICAL_CATEGORY, args.political_set)
         raw_pin = getattr(args, "political_language_script", None)
         pinned_political_ls = canonical_language_script(raw_pin) if raw_pin else None
-        political_default_language = pinned_political_ls or language_script_of_set(args.political_set, named_language)
+        # Resolve untagged item languages independently of the requested pin so pinning cannot relabel
+        # untagged prompts from another language into the pinned tag (issue #927).
+        political_default_language = language_script_of_set(args.political_set, named_language)
         political_prompts, political_item_tags, political_filter_summary = filter_political_items(
             political.prompts,
             political.items,

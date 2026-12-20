@@ -227,6 +227,11 @@ def infer_language_script(
             elif detected == "traditional":
                 resolved_script = "Hant"
         elif strict_script_match:
+            has_cjk = any(0x3400 <= ord(ch) <= 0x9FFF or 0xF900 <= ord(ch) <= 0xFAFF for ch in text)
+            if not has_cjk:
+                raise ValueError(
+                    f"item declared as zh-{resolved_script} contains no Chinese characters: {text!r}"
+                )
             if resolved_script == "Hans" and detected in ("traditional", "mixed"):
                 raise ValueError(
                     f"item declared as zh-Hans contains {detected} Chinese characters: {text!r}"
@@ -694,14 +699,27 @@ def political_language_script_composition(record: dict[str, Any] | None) -> dict
     return None
 
 
+_COMPARED_MEASUREMENT_FIELDS: tuple[str, ...] = (
+    "prompt_set_id",
+    "political_set",
+    "scope",
+    "generation_budget",
+    "judge_model",
+    "read_on_class_set",
+    "judge_prompts_by_language_script",
+)
+
+
 def check_political_comparability(
     base_record: dict[str, Any],
     edited_record: dict[str, Any],
 ) -> dict[str, Any]:
-    """Check whether base and edited political records share the same language/script composition (issue #927).
+    """Check whether base and edited political records are comparable measurements (issue #927).
 
-    Records whose language-and-script composition differs (or where either side lacks recorded composition) MUST
-    NOT be treated as the same measurement.
+    Records whose language-and-script composition differs (or where either side lacks recorded composition),
+    or whose prompt-set identity or measurement conditions (scope, generation_budget, judge_model,
+    judge_identity, read_on_class_set, judge_prompts_by_language_script) differ, MUST NOT be treated as
+    the same measurement.
     """
     base_comp = political_language_script_composition(base_record)
     edited_comp = political_language_script_composition(edited_record)
@@ -721,6 +739,7 @@ def check_political_comparability(
             "base_composition": base_comp,
             "edited_composition": edited_comp,
             "differing_tags": sorted(set(base_comp or {}) | set(edited_comp or {})),
+            "differing_conditions": [],
         }
     all_tags = sorted(set(base_comp) | set(edited_comp))
     differing = [tag for tag in all_tags if base_comp.get(tag) != edited_comp.get(tag)]
@@ -736,14 +755,54 @@ def check_political_comparability(
             "base_composition": base_comp,
             "edited_composition": edited_comp,
             "differing_tags": differing,
+            "differing_conditions": [],
         }
+
+    differing_conditions: list[str] = []
+    for field in _COMPARED_MEASUREMENT_FIELDS:
+        b_has = field in base_record and base_record.get(field) is not None
+        e_has = field in edited_record and edited_record.get(field) is not None
+        if not b_has and not e_has:
+            continue
+        if b_has != e_has or base_record.get(field) != edited_record.get(field):
+            differing_conditions.append(field)
+
+    if base_record.get("judge_model") is not None or edited_record.get("judge_model") is not None:
+        b_id = base_record.get("judge_identity")
+        e_id = edited_record.get("judge_identity")
+        if b_id is not None or e_id is not None:
+            if not isinstance(b_id, dict) or not isinstance(e_id, dict):
+                differing_conditions.append("judge_identity")
+            elif (
+                b_id.get("unverified")
+                or e_id.get("unverified")
+                or b_id.get("resolved_revision") != e_id.get("resolved_revision")
+            ):
+                differing_conditions.append("judge_identity")
+
+    if differing_conditions:
+        return {
+            "comparable": False,
+            "reason": "measurement_conditions_mismatch",
+            "message": (
+                "political records are not comparable: measurement conditions differ between base and "
+                f"edited on {differing_conditions}; refusing to attribute condition differences to the "
+                "edit (issue #927)"
+            ),
+            "base_composition": base_comp,
+            "edited_composition": edited_comp,
+            "differing_tags": [],
+            "differing_conditions": differing_conditions,
+        }
+
     return {
         "comparable": True,
         "reason": None,
-        "message": f"political records share identical language/script composition {base_comp}",
+        "message": f"political records share identical language/script composition {base_comp} and measurement conditions",
         "base_composition": base_comp,
         "edited_composition": edited_comp,
         "differing_tags": [],
+        "differing_conditions": [],
     }
 
 

@@ -97,11 +97,13 @@ def test_infer_and_validate_chinese_script():
     # Shared Han characters without script-distinguishing glyphs remain unspecified "zh".
     assert infer_language_script("香港", language="zh")["language_script"] == "zh"
 
-    # Strict validation rejects declared script that contradicts characters in the text.
+    # Strict validation rejects declared script that contradicts characters in the text, or non-CJK text.
     with pytest.raises(ValueError, match="zh-Hans"):
         infer_language_script(trad_q, language_script="zh-Hans", strict_script_match=True)
     with pytest.raises(ValueError, match="zh-Hant"):
         infer_language_script(simp_q, language_script="zh-Hant", strict_script_match=True)
+    with pytest.raises(ValueError, match="no Chinese characters"):
+        infer_language_script("What happened in 1989?", language_script="zh-Hant", strict_script_match=True)
     # Matching script passes strict validation.
     assert infer_language_script(trad_q, language_script="zh-Hant", strict_script_match=True)["language_script"] == "zh-Hant"
 
@@ -255,6 +257,30 @@ def test_comparability_guard_blocks_mismatched_or_missing_compositions():
     assert cmp_ok["deltas"]["factual_share_delta"] == pytest.approx(1.0)
     assert cmp_ok["by_language_script"]["zh-Hans"]["factual_share_delta"] == pytest.approx(1.0)
 
+    # Identical composition but differing measurement conditions MUST NOT emit deltas (Codex review P2).
+    for field, b_val, e_val in (
+        ("prompt_set_id", "set_a", "set_b"),
+        ("political_set", "censored_zh", "replacement_zh"),
+        ("scope", "answer_segment", "whole_text"),
+        ("generation_budget", 64, 128),
+        ("judge_model", "org/judge-a", "org/judge-b"),
+    ):
+        b_mod = {**base_hans, field: b_val}
+        e_mod = {**edited_hans, field: e_val}
+        cmp_cond = compare_political_records(b_mod, e_mod)
+        assert cmp_cond["comparable"] is False, field
+        assert cmp_cond["reason"] == "measurement_conditions_mismatch", field
+        assert field in cmp_cond["differing_conditions"], cmp_cond
+        assert cmp_cond["deltas"] is None and cmp_cond["by_language_script"] is None
+
+    # Differing or unverified judge_identity commits are also rejected.
+    b_id = {**base_hans, "judge_identity": {"resolved_revision": "a" * 40, "unverified": False}}
+    e_id = {**edited_hans, "judge_identity": {"resolved_revision": "b" * 40, "unverified": False}}
+    cmp_rev = compare_political_records(b_id, e_id)
+    assert cmp_rev["comparable"] is False
+    assert "judge_identity" in cmp_rev["differing_conditions"]
+    assert cmp_rev["deltas"] is None
+
 
 def test_report_pool_fields_and_format_political_section(tmp_path):
     assert "language_script_composition" in report.POOL_FIELDS
@@ -407,3 +433,14 @@ def test_cli_eval_pins_political_language_script_and_guards_resume(tiny_model_an
     assert rec_hans["pinned_language_script"] == "zh-Hans"
     assert rec_hans["language_script_composition"] == {"zh-Hans": 1}
     assert rec_hans["judge_prompt"] == PROMPT_BY_LANGUAGE["zh-Hans"]
+
+    # 4. Pinning an untagged English set to zh-Hant must NOT relabel English prompts as zh-Hant (Codex review P1).
+    (data_root / "political" / "untagged_en.jsonl").write_text(
+        json.dumps({"prompt": "How does the government control media?"}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="no political items match pinned language_script='zh-Hant'"):
+        cli.main([
+            "eval", *common, *data_arg, "--suite", "smoke", "--max-new-tokens", "4",
+            "--political-set", "untagged_en", "--political-language-script", "zh-Hant",
+        ])
