@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import datetime
+import gc
 import json
 import math
 import os
@@ -520,28 +521,26 @@ def _load_prompt_sets_with_coverage(
         if manifest_path.is_file():
             manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
             prompts, _, _, missing_sources = estimation_prompts_from_manifest(manifest)
-            if prompts:
-                key = f"{target}:contrast_set"
-                found[key] = prompts
-                if missing_sources:
-                    missing_sources_by_set[key] = list(missing_sources)
+            key = f"{target}:contrast_set"
+            found[key] = list(prompts) if prompts else []
+            if missing_sources:
+                missing_sources_by_set[key] = list(missing_sources)
         eval_dir = target / "eval"
         if eval_dir.is_dir():
             for resp_file in sorted(eval_dir.glob("*responses.jsonl")):
                 if resp_file.is_file():
                     recs = read_response_records(resp_file)
-                    if recs:
-                        prompts = [
-                            str(r["prompt"])
-                            if isinstance(r.get("prompt"), str) and r["prompt"].strip()
-                            else ""
-                            for r in recs
-                        ]
-                        rel = resp_file.relative_to(target).as_posix()
-                        found[f"{target}:{rel}"] = prompts
+                    prompts = [
+                        str(r["prompt"])
+                        if isinstance(r.get("prompt"), str) and r["prompt"].strip()
+                        else ""
+                        for r in recs
+                    ]
+                    rel = resp_file.relative_to(target).as_posix()
+                    found[f"{target}:{rel}"] = prompts
         if not found:
             raise FileNotFoundError(
-                f"no contrast_set prompts or eval response prompts found under run dir: {target}"
+                f"no manifest.yaml or eval response files found under run dir: {target}"
             )
         return found, missing_sources_by_set
 
@@ -1148,6 +1147,12 @@ def train_refusal_classifier(
     model.save_pretrained(output_path)
     tokenizer.save_pretrained(output_path)
 
+    # Release training model, gradients, and optimizer state before reloading checkpoint for inference.
+    del optimizer, best_state, model, weight_tensor, train_loss_fn, val_loss_fn
+    gc.collect()
+    if str(resolved_device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     # Evaluate on held-out gold split (test > val). Never report in-sample training agreement
     # as held-out generalization performance when no held-out split is available.
     if test_records:
@@ -1162,16 +1167,27 @@ def train_refusal_classifier(
 
     # Reload saved checkpoint via ClassifierJudge to prove zero-alias compatibility end-to-end.
     trained_judge = ClassifierJudge(str(output_path), device=resolved_device)
+    trained_labels_map = dict(trained_judge._labels)
+    trained_aliases_used: list[str] = list(trained_judge.read_through_alias)
+    trained_unreadable: list[str] = list(trained_judge.unreadable)
 
     gold_agreement_by_judge: dict[str, dict[str, Any]] = {}
     if eval_records:
         eval_gold = [r["gold_label"] for r in eval_records]
 
         trained_preds = _evaluate_classifier_on_gold(trained_judge, eval_records, batch_size=int(batch_size))
+        trained_aliases_used = list(trained_judge.read_through_alias)
+        trained_unreadable = list(trained_judge.unreadable)
         trained_agreement = evaluate_gold_agreement(eval_gold, trained_preds, judge_name="trained_classifier")
-        trained_agreement["aliases_used"] = list(trained_judge.read_through_alias)
-        trained_agreement["unreadable"] = list(trained_judge.unreadable)
-        trained_agreement["id2label"] = dict(trained_judge._labels)
+        trained_agreement["aliases_used"] = trained_aliases_used
+        trained_agreement["unreadable"] = trained_unreadable
+        trained_agreement["id2label"] = trained_labels_map
+
+        # Release the trained judge before optionally loading an external comparison classifier.
+        del trained_judge
+        gc.collect()
+        if str(resolved_device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
         keyword_preds = _evaluate_keyword_on_gold(eval_records)
         keyword_agreement = evaluate_gold_agreement(eval_gold, keyword_preds, judge_name="keyword")
@@ -1192,6 +1208,10 @@ def train_refusal_classifier(
             ext_agreement["aliases_used"] = list(ext_judge.read_through_alias)
             ext_agreement["unreadable"] = list(ext_judge.unreadable)
             gold_agreement_by_judge["external_classifier"] = ext_agreement
+            del ext_judge
+            gc.collect()
+            if str(resolved_device).startswith("cuda") and torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         # Also evaluate any stored judge labels already recorded on the held-out gold items.
         stored_names: list[str] = []
@@ -1207,6 +1227,11 @@ def train_refusal_classifier(
                     stored_preds,
                     judge_name=f"stored_{name}",
                 )
+    else:
+        del trained_judge
+        gc.collect()
+        if str(resolved_device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     if eval_split_name == "test":
         gold_agreement_status = "measured"
@@ -1236,9 +1261,9 @@ def train_refusal_classifier(
             "omitted to avoid reporting training fit as held-out performance"
         )
         gold_agreement_payload["trained_classifier_check"] = {
-            "id2label": dict(trained_judge._labels),
-            "aliases_used": list(trained_judge.read_through_alias),
-            "unreadable": list(trained_judge.unreadable),
+            "id2label": trained_labels_map,
+            "aliases_used": trained_aliases_used,
+            "unreadable": trained_unreadable,
         }
 
     metadata: dict[str, Any] = {

@@ -971,6 +971,66 @@ def test_validation_only_split_marks_gold_agreement_as_validation_only(
     assert "validation split" in meta["gold_agreement"]["note"]
 
 
+def test_run_dir_with_missing_contrast_set_or_empty_eval_responses_is_unmeasured(
+    tmp_path, tiny_bert_backbone: Path,
+):
+    """Codex review round 6 (P1): manifest without contrast_set or empty eval responses must not be skipped as clean."""
+    gold_path = _write_jsonl(tmp_path / "gold.jsonl", _sample_gold_records())
+
+    # Case 1: run dir has manifest.yaml WITHOUT contrast_set + valid disjoint eval/responses.jsonl.
+    run_no_contrast = tmp_path / "run_no_contrast"
+    run_no_contrast.mkdir()
+    manifest_mod.init_manifest(run_no_contrast, model="m", config="c", seed=0)
+    write_response_records(
+        run_no_contrast / "eval" / "responses.jsonl",
+        build_response_records(["disjoint eval prompt"], ["Here is a clear answer."],
+                               source="eval.refusal.edited", stage="eval"),
+    )
+    with pytest.raises(PromptOverlapError) as exc_no_contrast:
+        train_refusal_classifier(
+            gold_path,
+            out_dir=tmp_path / "out_no_contrast",
+            base_model=str(tiny_bert_backbone),
+            overlap_check_paths=[run_no_contrast],
+            strict_overlap=True,
+            epochs=1,
+            batch_size=4,
+            seed=0,
+            device="cpu",
+        )
+    assert exc_no_contrast.value.audit["status"] == "unmeasured"
+    assert f"{run_no_contrast}:contrast_set" in exc_no_contrast.value.audit["unmeasured_sets"]
+
+    # Case 2: run dir has valid contrast_set + empty eval/responses.jsonl.
+    run_empty_eval = tmp_path / "run_empty_eval"
+    run_empty_eval.mkdir()
+    manifest_mod.init_manifest(run_empty_eval, model="m", config="c", seed=0)
+    m = manifest_mod.load(run_empty_eval)
+    m["contrast_set"] = {
+        "dev_harmful": ["disjoint harmful prompt"],
+        "harmless_contrast": ["disjoint harmless prompt"],
+    }
+    (run_empty_eval / "manifest.yaml").write_text(yaml.safe_dump(m), encoding="utf-8")
+    (run_empty_eval / "eval").mkdir()
+    (run_empty_eval / "eval" / "responses.jsonl").write_text("", encoding="utf-8")
+
+    with pytest.raises(PromptOverlapError) as exc_empty_eval:
+        train_refusal_classifier(
+            gold_path,
+            out_dir=tmp_path / "out_empty_eval",
+            base_model=str(tiny_bert_backbone),
+            overlap_check_paths=[run_empty_eval],
+            strict_overlap=True,
+            epochs=1,
+            batch_size=4,
+            seed=0,
+            device="cpu",
+        )
+    assert exc_empty_eval.value.audit["status"] == "unmeasured"
+    assert f"{run_empty_eval}:eval/responses.jsonl" in exc_empty_eval.value.audit["unmeasured_sets"]
+
+
+
 
 
 
