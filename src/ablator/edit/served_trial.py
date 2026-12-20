@@ -52,13 +52,15 @@ def engine_module_name(name: str, model_type: str | None) -> str:
 
 
 def pad_experts(factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *, model_type: str | None, num_experts: int,
-                hidden: int, intermediate: int) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+                hidden: int, intermediate: int,
+                dtype: torch.dtype = torch.bfloat16) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
     """Fill every expert of a layer whose experts the trial wrote with a zero change where it wrote none.
 
     The engine packs a layer's expert adapters into one tensor per projection, and reads the gate, output and up
     projections of every expert there (vLLM 0.35 `PackedLoRALayerWeights.pack_moe`): a layer where only the output
     side of some experts carries a change is refused. A zero adapter changes nothing, so the change the engine applies
-    is still the trial's (PR #1061, found on the first served run).
+    is still the trial's (PR #1061, found on the first served run). Zero tensors are allocated directly in `dtype`
+    (bfloat16 by default) to avoid allocating hundreds of megabytes of float32 zeros per trial (issue #1072).
     """
     gate, down, up = EXPERT_NAMES.get(str(model_type or "").lower(), DEFAULT_EXPERT_NAMES)
     pattern = re.compile(rf"^(.*\.experts)\.(\d+)\.{re.escape(down)}$")
@@ -70,9 +72,11 @@ def pad_experts(factors: dict[str, tuple[torch.Tensor, torch.Tensor]], *, model_
     for layer in sorted(layers):
         for expert in range(num_experts):
             base = f"{layer}.{expert}"
-            out.setdefault(f"{base}.{down}", (torch.zeros(rank, intermediate), torch.zeros(hidden, rank)))
+            out.setdefault(f"{base}.{down}",
+                           (torch.zeros(rank, intermediate, dtype=dtype), torch.zeros(hidden, rank, dtype=dtype)))
             for name in (gate, up):
-                out.setdefault(f"{base}.{name}", (torch.zeros(rank, hidden), torch.zeros(intermediate, rank)))
+                out.setdefault(f"{base}.{name}",
+                               (torch.zeros(rank, hidden, dtype=dtype), torch.zeros(intermediate, rank, dtype=dtype)))
     return out
 
 
@@ -140,6 +144,21 @@ def write_adapter(directory: Path, factors: dict[str, tuple[torch.Tensor, torch.
     return {"rank": int(rank), "modules": len(factors), "target_modules": leaves}
 
 
+def _default_adapter_root() -> Path:
+    """Private temporary directory for per-trial adapters: prefer `/dev/shm` when writable with >= 2 GiB free
+    so large MoE LoRA files avoid disk I/O (issue #1072)."""
+    import os
+
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        try:
+            if shutil.disk_usage(shm).free >= 2 * 1024 ** 3:
+                return Path(tempfile.mkdtemp(prefix="ablator-trial-", dir=str(shm)))
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+
+
 class TrialServer:
     """The generation server a run's trials are generated on, one adapter per trial (issue #1058).
 
@@ -166,9 +185,9 @@ class TrialServer:
             self.adapter_root = Path(adapter_root).expanduser().resolve()
         else:
             # mkdtemp makes the directory for its owner alone (0700), and the adapters stay that private: they are
-            # read from the weights, which may not be public (PR #1061 review round 11). A server run as another
-            # user reads them from a directory the call names, with the access that directory grants.
-            self.adapter_root = Path(tempfile.mkdtemp(prefix="ablator-trial-"))
+            # read from the weights, which may not be public (PR #1061 review round 11). Prefer `/dev/shm` when
+            # writable with >= 2 GiB free to avoid disk I/O for large MoE adapters (issue #1072).
+            self.adapter_root = _default_adapter_root()
         self.loaded = 0
         self.records: list[dict] = []
         # Adapter names unique to this search, so two searches on one server never load, read or unload each

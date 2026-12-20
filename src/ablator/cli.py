@@ -3335,8 +3335,17 @@ def cmd_edit(args: argparse.Namespace) -> int:
     # generation, so the size comes from the generation kind: a size picked for a forward pass would be measured on
     # a workload the trials never run. The search gate is read on the same size as the trials it compares, so the
     # record names the size once for the run.
+    # When --trial-generation-server is set, trial generations run on the server and the local process only runs
+    # forward passes (KL / capability NLL), so automatic batch sizing probes `forward` instead of `generation`
+    # (issue #1072).
+    trial_gen_server = bool(getattr(args, "trial_generation_server", None))
+    if trial_gen_server and torch.cuda.is_available() and real_device(model).type == "cpu":
+        print("WARNING: --trial-generation-server is set, but the local model landed on CPU (likely because the "
+              "server occupies GPU VRAM); per-trial KL measurement will run on CPU. Leave a few GiB of GPU headroom "
+              "on the server so KL prefill stays on GPU (issue #1072).", file=sys.stderr)
     gen_record = _resolve_batch(args, model, tokenizer, list(harmful_dev.prompts) + list(benign.prompts),
-                                "generation", "the run's dev and benign sets, sampled by seed", args.seed,
+                                "forward" if trial_gen_server else "generation",
+                                "the run's dev and benign sets, sampled by seed", args.seed,
                                 f"the flag named {args.seed}", run_dir=run_dir, manifest=manifest, event="edit",
                                 resident_models=(model,) if base_first else (base_model, model))
     print(f"batch size for the search trials: {gen_record['used']} ({gen_record['read_from']})")
