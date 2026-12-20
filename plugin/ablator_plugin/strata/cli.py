@@ -74,11 +74,23 @@ def tokenizer_dir(args, gguf: Path, download: Callable | None = None) -> Path:
         raise RuntimeError(f"{gguf} has no sidecar naming the checkpoint it was converted from; name the "
                            "checkpoint's tokenizer folder with --tokenizer-dir")
     if Path(source["repo"]).is_absolute():
-        # a local checkpoint (`ablator-llama-cpp convert --model <dir>`): the sidecar names its folder and the digest of
-        # its content, so the folder's tokenizer is the GGUF's only while the folder still holds that content
+        # a local checkpoint (`ablator-llama-cpp convert --model <dir>`): when the sidecar records a
+        # `tokenizer_digest`, verify only the tokenizer/config files without re-hashing multi-GB weight shards
+        # (issue #1078). Older sidecars without `tokenizer_digest` fall back to the full directory digest.
         from ablator.artifacts import artifact_hashes, content_digest
+        from ..llama_cpp.convert import tokenizer_content_digest
 
         local = Path(source["repo"])
+        tok_expected = source.get("tokenizer_digest")
+        if tok_expected is not None:
+            try:
+                now = tokenizer_content_digest(local)
+            except OSError:
+                now = None
+            if now != tok_expected:
+                raise RuntimeError(f"{local} no longer holds the checkpoint {gguf} was converted from; name the "
+                                   "checkpoint's tokenizer folder with --tokenizer-dir")
+            return local
         try:
             now = content_digest(artifact_hashes(local))
         except OSError:
