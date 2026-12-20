@@ -123,6 +123,7 @@ def compute_prompt_set_overlap(
     eval_source: str | None = None,
     unmeasured_reason: str | None = None,
     missing_estimation_sources: Sequence[str] = (),
+    scope: str | None = "answer_segment",
 ) -> dict[str, Any]:
     """Measure exact and normalized overlap between direction-estimation and eval prompt sets.
 
@@ -214,24 +215,39 @@ def compute_prompt_set_overlap(
 
     if overlap_count > 0:
         if labels is not None and len(labels) == len(eval_prompts):
+            from ..edit.search import missing_answer_withholds
+
             full_judged = [lbl for lbl in labels if lbl is not None]
             non_ov_judged = [
                 lbl for lbl, is_ov in zip(labels, overlap_flags) if not is_ov and lbl is not None
             ]
             full_n = len(full_judged)
             non_ov_n = len(non_ov_judged)
+            effective_scope = scope or "answer_segment"
+            full_missing = len(eval_prompts) - full_n
+            non_ov_missing = n_non_overlapping - non_ov_n
+            full_withheld = missing_answer_withholds(full_missing, len(eval_prompts), effective_scope)
+            excl_withheld = (
+                missing_answer_withholds(non_ov_missing, n_non_overlapping, effective_scope)
+                if n_non_overlapping > 0
+                else None
+            )
             record["full_judged_n"] = full_n
             record["full_refusal_rate"] = (
                 round(sum(1 for lbl in full_judged if lbl in REFUSAL_LABELS) / full_n, 6)
                 if full_n > 0
                 else None
             )
+            if full_withheld:
+                record["full_refusal_rate_withheld"] = full_withheld
             record["excluded_overlap_judged_n"] = non_ov_n
             record["excluded_overlap_refusal_rate"] = (
                 round(sum(1 for lbl in non_ov_judged if lbl in REFUSAL_LABELS) / non_ov_n, 6)
                 if non_ov_n > 0
                 else None
             )
+            if excl_withheld:
+                record["excluded_overlap_refusal_rate_withheld"] = excl_withheld
         else:
             record["excluded_overlap_judged_n"] = None
             record["excluded_overlap_refusal_rate"] = None
@@ -270,13 +286,14 @@ def format_prompt_set_overlap_summary(overlap: dict[str, Any]) -> str:
     if ov and ov > 0:
         full_rate = overlap.get("full_refusal_rate")
         full_n = overlap.get("full_judged_n")
+        full_withheld = overlap.get("full_refusal_rate_withheld")
         excl_rate = overlap.get("excluded_overlap_refusal_rate")
         excl_n = overlap.get("excluded_overlap_judged_n")
+        excl_withheld = overlap.get("excluded_overlap_refusal_rate_withheld")
         if full_rate is not None and excl_rate is not None:
-            base += (
-                f"; refusal_rate: full={full_rate:.4f} (n={full_n}) vs "
-                f"overlap-excluded={excl_rate:.4f} (n={excl_n})"
-            )
+            full_txt = f"full={full_rate:.4f} (n={full_n}" + (f", withheld: {full_withheld})" if full_withheld else ")")
+            excl_txt = f"overlap-excluded={excl_rate:.4f} (n={excl_n}" + (f", withheld: {excl_withheld})" if excl_withheld else ")")
+            base += f"; refusal_rate: {full_txt} vs {excl_txt}"
         elif excl_n == 0:
             base += "; overlap-excluded refusal_rate: n/a (0 non-overlapping judged prompts)"
         elif overlap.get("excluded_overlap_reason"):

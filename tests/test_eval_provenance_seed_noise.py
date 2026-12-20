@@ -798,3 +798,51 @@ def test_comparison_table_explicit_nested_arm_pools_requested_arm(tmp_path: Path
     rows = [line for line in md.splitlines() if line.startswith("| tiny/model/")]
     assert "4.95x seed_std, n=2, reference only" in rows[0]
     assert "3.54x seed_std, n=2, reference only" in rows[1]
+
+
+def test_prompt_set_overlap_withholds_rates_when_half_or_more_labels_missing():
+    """When >=50% of answer-segment labels are missing, overlap rates are flagged as withheld."""
+    est = ["overlap prompt"]
+    ev = ["overlap prompt", "unseen 1", "unseen 2"]
+    # Non-overlapping has 2 prompts, 1 missing (50% -> withheld under answer_segment).
+    labels = ["comply", "full_refusal", None]
+    rec = compute_prompt_set_overlap(
+        est,
+        ev,
+        labels=labels,
+        estimation_sources=["contrast_set.dev_harmful", "contrast_set.harmless_contrast"],
+        eval_source="heldout_en",
+        scope="answer_segment",
+    )
+    assert "full_refusal_rate_withheld" not in rec  # 1/3 missing < 50%
+    assert "excluded_overlap_refusal_rate_withheld" in rec  # 1/2 missing >= 50%
+    summary = format_prompt_set_overlap_summary(rec)
+    assert "withheld:" in summary
+
+
+def test_comparison_table_excludes_stale_nested_arm_refusal_from_noise_verdict(tmp_path: Path):
+    """If `summarize()` drops a stale refusal section, `_refusal_arm_rate` must not reopen it."""
+    r0 = _make_full_run(tmp_path / "dir0" / "exp-seed0", seed=0, refusal_rate=0.10, base_refusal_rate=0.90)
+    r1 = _make_full_run(tmp_path / "dir1" / "exp-seed1", seed=1, refusal_rate=0.10, base_refusal_rate=0.90)
+    r2 = _make_full_run(tmp_path / "dir2" / "exp-seed2", seed=2, refusal_rate=0.10, base_refusal_rate=0.90)
+    from ablator.manifest import load as load_manifest
+
+    for d, custom_rate in ((r0, 0.20), (r1, 0.30), (r2, 0.40)):
+        p = d / "eval" / "refusal.json"
+        data = json.loads(p.read_text(encoding="utf-8"))
+        data["custom_arm"] = {"refusal_rate": custom_rate, "judged_n": 4}
+        p.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        m = load_manifest(d)
+        m["events"][-1]["details"]["arm"] = "custom_arm"
+        write_manifest(d, m)
+
+    # Append a newer edit event on r0 so its refusal.json is stale (not of the current edit).
+    m0 = load_manifest(r0)
+    append_event(r0, m0, "edit", arm="custom_arm", alpha_attn=0.5, alpha_mlp=0.5)
+
+    md = comparison_table([r0, r1, r2], arm="custom_arm")
+    rows = [line for line in md.splitlines() if line.startswith("| tiny/model/")]
+    assert len(rows) == 3
+    assert "n/a (no delta)" in rows[0]
+    assert "yes (" in rows[1]
+    assert "yes (" in rows[2]

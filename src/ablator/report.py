@@ -1630,6 +1630,7 @@ def _refusal_overlap_from_run(
         estimation_sources=est_sources,
         eval_source=eval_source,
         missing_estimation_sources=missing_sources,
+        scope=ref_payload.get("scope"),
     )
 
 
@@ -1910,6 +1911,8 @@ def _seed_values_for_comparison_row(
 
 
 def _refusal_arm_rate(run_dir: Path, ref_sec: dict[str, Any], arm: str | None) -> float | None:
+    if not ref_sec:
+        return None
     nested_arm = _nested_arm_for(run_dir, "refusal", arm)
     if nested_arm is None:
         return None if ref_sec.get("rate_withheld") else _finite_number(ref_sec.get("refusal_rate"))
@@ -1978,7 +1981,7 @@ def comparison_table(
             cells.append(str(v))
         ref_sec = s["metrics"].get("refusal") or {}
         ref_rate = _refusal_arm_rate(run_dir, ref_sec, arm)
-        base_rate = _refusal_base_rate(run_dir)
+        base_rate = _refusal_base_rate(run_dir) if ref_sec else None
         delta: float | None = (
             ref_rate - base_rate
             if ref_rate is not None and base_rate is not None

@@ -7181,6 +7181,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             eval_source=_heldout_src,
             unmeasured_reason=_est_reason,
             missing_estimation_sources=_est_missing,
+            scope=judged.get("scope"),
         )
         results["refusal"]["selection_rule_metadata"] = selection_rule_metadata(
             manifest, args.arm, artifacts.exists()
@@ -7343,6 +7344,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 eval_source=f"benign:{args.benign_set}",
                 unmeasured_reason=_est_reason_ov,
                 missing_estimation_sources=_est_missing_ov,
+                scope=over.get("scope"),
             ),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
