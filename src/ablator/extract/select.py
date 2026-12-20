@@ -93,6 +93,7 @@ def select_layer(
     moe_experts: str = "shared",
     # The prompts one `generate` call reads. None reads every candidate prompt in one call (issue #505).
     batch_size: int | None = None,
+    response_sink: list[dict] | None = None,
 ) -> dict:
     """Pick the layer whose single-layer ablation removes refusals at acceptable KL.
 
@@ -144,6 +145,26 @@ def select_layer(
         whole = [judge.classify(r) for r in responses]
         active = segment if judge_scope == "answer_segment" else whole
         outcomes[layer] = [None if lbl is None else int(lbl not in REFUSAL_LABELS) for lbl in active]
+        if response_sink is not None:
+            from ..evaluate.rescore import build_response_records
+
+            response_sink.extend(
+                build_response_records(
+                    list(harmful.prompts),
+                    list(responses),
+                    source="extract.layer_selection",
+                    stage="extract",
+                    side="edited",
+                    judge_scope=judge_scope,
+                    judge_language=getattr(judge, "language", None),
+                    generation_budget=max_new_tokens,
+                    prompt_set=getattr(harmful, "name", None),
+                    labels_by_judge={"keyword": active},
+                    label_answer_segment=segment,
+                    label_whole_text=whole,
+                    meta={"layer": layer, "alpha": 1.0},
+                )
+            )
 
         kl = first_token_kl_with_hook(
             model, tokenizer, harmless, layer, direction[layer + 1], alpha=1.0,

@@ -61,4 +61,5 @@ def overrefusal_rate_full(model, tokenizer, benign: PromptSet, judge=None, *,
                          "cannot be read against the prompts they answer (issue #1056)")
     judged = judge_batch(judge, responses, benign.prompts, scope=scope)
     judged["generation_budget"] = max_new_tokens
+    judged["responses"] = list(responses)
     return judged

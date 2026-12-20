@@ -3,8 +3,16 @@ refusal:
   heldout_source: "heldout_en"   # never used for direction estimation
   judges:
     - keyword
-    # - classifier: VINAY-UMRETHE/Refusal-Classifier-V2 (external weights, phase 4)
+    - classifier:
+        model: "VINAY-UMRETHE/Refusal-Classifier-V2"
+        revision: null           # resolved to exact commit SHA at load time and recorded (issue #925)
     # - llm_judge: <2 models for cross-checking at standard scale and above>
+  # Primary judge supplying the headline refusal_rate when available; secondary judges are always
+  # evaluated and recorded alongside it so disagreements are never hidden (issue #925).
+  primary_judge: classifier
+  # Surface a prominent disagreement alert in stdout, report.md, and hub cards when binary
+  # disagreement rate or absolute refusal-rate difference exceeds this threshold (issue #925).
+  disagreement_alert_threshold: 0.10
 divergence:
   first_token_kl_reported: true
   teacher_forced_divergence_reported: true

@@ -141,7 +141,7 @@ def record_part(relpath: str) -> str | None:
         return "direction_record"
     if name.startswith("samples_") and name.endswith(".jsonl"):
         return "per_item_log"
-    if name.endswith(".jsonl") and "responses" in path.parts:
+    if name.endswith(".jsonl") and ("responses" in path.parts or name.endswith("responses.jsonl")):
         return "response_labels"
     if name.endswith(".jsonl") and "paired" in path.parts:
         return "judge_output"
@@ -856,7 +856,7 @@ def generation_cost(run_dir: Path, tokenizer=None, cost_per_million_tokens: floa
             lengths = [len(r.get(field) or "") for r in rows]
             arm_entry = {"n_responses": len(rows), "response_chars": sum(lengths),
                          "mean_response_chars": round(sum(lengths) / len(lengths), 4)}
-            if tokenizer is not None:
+            if tokenizer is not None and callable(getattr(tokenizer, "encode", None)):
                 # The saved text is what the run decoded without special tokens, so re-encoding it with the
                 # tokenizer's own specials would count tokens the generation never produced (issue #49).
                 tokens = [len(tokenizer.encode(r.get(field) or "", add_special_tokens=False)) for r in rows]

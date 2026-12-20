@@ -187,6 +187,8 @@ INPUTS: dict[str, set[str]] = {
             # rebuilt on the formula issue #144 wrote.
             "input_gain", "no_input_path_check"},
     "eval": {"model", "seed", "arm", "suite", "judge_scope", "judge_language", "max_new_tokens",
+            "judges", "primary_judge", "classifier_model", "classifier_revision",
+            "llm_judge_model", "llm_judge_revision", "disagreement_threshold",
             "asr_judge_model", "asr_judge_b",
             # A reproduce call that drops the political set, or the model that answered its classes, reads a
             # different set of items and answers a different class set, so it is not reproducing the recorded run

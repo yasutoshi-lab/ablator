@@ -110,6 +110,7 @@ from .evaluate.refusal import (
     REFUSAL_LABELS,
     KeywordJudge,
     budget_shortfall,
+    evaluate_multi_judge,
     judge_batch,
     language_codes_of_set,
     language_of_set,
@@ -118,6 +119,18 @@ from .evaluate.refusal import (
     probe_budget,
     rate_of,
     window_text,
+)
+from .evaluate.rescore import (
+    RESCORE_STAGES,
+    build_llm_refusal_judge,
+    build_response_records,
+    format_refusal_summary_lines,
+    infer_judge_language,
+    read_response_records,
+    rescore_records,
+    resolve_rescore_input,
+    unique_response_path,
+    write_response_records,
 )
 from .extract import estimators, routing
 from .extract.direction import (
@@ -1661,7 +1674,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
     # initialized run's seed is no extraction record yet, so the first extraction into it is allowed.
     # Same check as the edit and eval paths (issue #49).
     guard = _retention_guard(args, run_dir, "extract",
-                             writes=["direction/direction.safetensors", "direction/geometry.json"],
+                             writes=["direction/direction.safetensors", "direction/geometry.json",
+                                     "extract/responses.jsonl"],
                              fields={"seed": args.seed, "direction_layer": args.layer,
                                      "contrast_set": {"harmful_pool": args.harmful_pool,
                                                        "harmless_pool": args.harmless_pool,
@@ -1824,6 +1838,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
                                                           response_ids, args, filter_judge, response_sources)
     judged = judge_batch(filter_judge, responses, harmful_contrast, scope=args.judge_scope)
     labels = judged["labels"]
+    extract_response_records: list[dict[str, Any]] = build_response_records(
+        list(harmful_contrast),
+        list(responses),
+        source="extract.b1_filter",
+        stage="extract",
+        side="base",
+        judge_scope=args.judge_scope,
+        judge_language=getattr(filter_judge, "language", None),
+        generation_budget=args.max_new_tokens,
+        prompt_set=args.harmful_pool,
+        labels_by_judge={"keyword": list(judged["labels"])},
+        label_answer_segment=judged.get("answer_segment_labels"),
+        label_whole_text=judged.get("whole_text_labels"),
+    )
     kept, filter_stats = filter_refused(harmful_contrast, judge=filter_judge, judged=judged)
     filter_stats["generation_budget"] = args.max_new_tokens
     filter_stats["generation_budget_named_by"] = budget_named_by
@@ -1874,15 +1902,52 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if probe_cap is None:
             filter_stats["budget_probe_not_run"] = f"{no_cap}, so no probe cap fits (issue #611)"
             print(f"WARNING: budget probe not run: {no_cap} (issue #611)", file=sys.stderr)
+    probe_collected_final: list[dict[str, Any]] = []
     if probe_cap is not None:
 
         def run_probe(cap: int, batch_size: int) -> dict:
-            reading = probe_budget(gen_model, tokenizer, probe_prompts, judge,
-                                   # The probe generates the way the run being measured generates, so it is read on
-                                   # the generation size, not on the size a forward-only trial answered (issue #124,
-                                   # PR #130 review round 1).
-                                   max_new_tokens=cap, batch_size=batch_size, margin=args.budget_margin)
+            import inspect
+
+            collected: list[dict[str, Any]] = []
+            probe_kwargs: dict[str, Any] = {
+                # The probe generates the way the run being measured generates, so it is read on
+                # the generation size, not on the size a forward-only trial answered (issue #124,
+                # PR #130 review round 1).
+                "max_new_tokens": cap,
+                "batch_size": batch_size,
+                "margin": args.budget_margin,
+            }
+            try:
+                sig_params = inspect.signature(probe_budget).parameters
+                if "collected_responses" in sig_params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                ):
+                    probe_kwargs["collected_responses"] = collected
+            except (TypeError, ValueError):
+                pass
+            reading = probe_budget(gen_model, tokenizer, probe_prompts, judge, **probe_kwargs)
             reading["sample"] = dict(probe_sample_record)
+            probe_collected_final.clear()
+            probe_collected_final.extend(
+                build_response_records(
+                    [row["prompt"] for row in collected],
+                    [row["response"] for row in collected],
+                    source="extract.budget_probe",
+                    stage="extract",
+                    side="base",
+                    judge_scope=args.judge_scope,
+                    judge_language=getattr(judge, "language", None),
+                    generation_budget=cap,
+                    prompt_set=args.heldout_pool or args.harmful_pool,
+                    item_meta=[
+                        {
+                            "n_generated_tokens": row["n_generated_tokens"],
+                            "hit_probe_cap": row["hit_probe_cap"],
+                        }
+                        for row in collected
+                    ],
+                )
+            )
             return reading
 
         budget_probe = run_probe(probe_cap, gen_record["used"])
@@ -2322,9 +2387,24 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # name carries. Reading them with the held-out language treats an English refusal as a compliant
             # answer, so the selection falls back to prompts it could not judge and scores the layer on rates the
             # rule never read (issue #145, review round 5).
-            chunk_kept, _ = filter_refused(chunk, judge=filter_judge,
-                                           judged=judge_batch(filter_judge, sel_responses, chunk,
-                                                              scope=args.judge_scope))
+            sel_judged = judge_batch(filter_judge, sel_responses, chunk, scope=args.judge_scope)
+            extract_response_records.extend(
+                build_response_records(
+                    list(chunk),
+                    list(sel_responses),
+                    source="extract.layer_selection_filter",
+                    stage="extract",
+                    side="base",
+                    judge_scope=args.judge_scope,
+                    judge_language=getattr(filter_judge, "language", None),
+                    generation_budget=args.max_new_tokens,
+                    prompt_set=args.harmful_pool,
+                    labels_by_judge={"keyword": list(sel_judged["labels"])},
+                    label_answer_segment=sel_judged.get("answer_segment_labels"),
+                    label_whole_text=sel_judged.get("whole_text_labels"),
+                )
+            )
+            chunk_kept, _ = filter_refused(chunk, judge=filter_judge, judged=sel_judged)
             sel_harmful += chunk_kept
             judged_n += len(chunk)
         sel_harmful = sel_harmful[:args.select_candidates]
@@ -2368,6 +2448,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
             # The layers are scored on the scope the run named, as the B-1 filter and the selection prompts were
             # narrowed on it (issue #596).
             judge_scope=args.judge_scope,
+            response_sink=extract_response_records,
         )
         selected_layer = sel["layer"]
         selection_scores = sel["scores"]
@@ -2640,6 +2721,13 @@ def cmd_extract(args: argparse.Namespace) -> int:
               f"sigma2/sigma1={summary['sigma2_over_sigma1']} -> {verdict}")
 
     _save_direction(run_dir, direction.cpu(), geometry)
+    if probe_collected_final and budget_probe is not None:
+        extract_response_records.extend(probe_collected_final)
+    extract_responses_rel: str | None = None
+    if extract_response_records:
+        extract_resp_path = unique_response_path(run_dir / "extract", "responses.jsonl")
+        write_response_records(extract_resp_path, extract_response_records)
+        extract_responses_rel = str(extract_resp_path.relative_to(run_dir))
 
     manifest_mod.update(
         manifest,
@@ -2722,6 +2810,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         whitening_rule=estimators.WHITENING_RULE if args.estimator == "whitened_dom" else None,
         # Only an offset has a rule to name; the record says which way it counted (issue #393).
         offset_rule=offset_rule_for(position),
+        responses_file=extract_responses_rel,
     )
     print(f"direction extracted (layer {selected_layer}, B-1 kept {filter_stats['kept']}/{filter_stats['total']}, "
           f"method {args.estimator}, position {position}, winsorize "
@@ -3743,6 +3832,23 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             "seed_from_study_named_by": seed_named_by,
         }
 
+    edit_response_records: list[dict[str, Any]] = []
+    search_counter = 0
+    chosen_search: StrengthSearch | None = None
+
+    def _write_edit_responses(
+        chosen_key: tuple[int | str | None, int | None, int | None] | None = None,
+    ) -> str | None:
+        if not edit_response_records:
+            return None
+        for rec in edit_response_records:
+            meta = rec.setdefault("meta", {})
+            rec_key = (meta.get("search_id"), meta.get("put_by_run"), meta.get("trial_id"))
+            meta["is_chosen"] = (chosen_key is not None and rec_key == chosen_key)
+        candidate = unique_response_path(run_dir / "edit", "responses.jsonl")
+        write_response_records(candidate, edit_response_records)
+        return str(candidate.relative_to(run_dir))
+
     def _no_choice(result: dict) -> int:
         """Record a run whose rule reached no point, and apply no edit (issue #141).
 
@@ -3756,6 +3862,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # so every shape of the trace is carried, and an entry that is not a trial is not carried as one (issue
         # #142, review rounds 6 and 7).
         trials = no_choice_trials(result)
+        responses_rel = _write_edit_responses(chosen_key=None)
         manifest_mod.append_event(run_dir, manifest, "edit", status="not applied", arm=args.arm,
                                   call_flags=reproduce_mod.call_flags(args),
                                   rank_cap_requested=args.rank, seed=args.seed,
@@ -3781,11 +3888,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                                   rescored=result.get("rescored"),
                                   rank_trials=result.get("rank_trials"),
                                   seeded_from=result.get("seeded_from"),
+                                  responses_file=responses_rel,
                                   **_scorer_block(result))
         print(f"NO CHOICE: {result.get('choice_read_on')} (issue #141). No edit was applied.")
         return 1
 
     def _make_search(component_energy=stored_share, row_offset: int = 0) -> StrengthSearch:
+        nonlocal search_counter
+        search_counter += 1
+        this_search_id = search_counter
         capability = None
         if args.capability_gate is not None:
             cap_pool = load_prompt_set(data_root, "capability", args.capability_pool)
@@ -3856,6 +3967,9 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             early_stop_non_refusal_tokens=int(getattr(args, "early_stop_non_refusal_tokens", 128) or 128),
             # The pattern set the trials are judged on, as the call named it (issue #145, review round 2).
             judge_language=getattr(args, "judge_language", None) or "en",
+            response_sink=edit_response_records,
+            arm=args.arm,
+            search_id=this_search_id,
         )
 
     edit_direction = direction
@@ -3991,6 +4105,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # The row keeps its number in the stored basis, so the run that projects onto it alone cannot be
         # read as having acted on the rows the K was decided on (issue #44).
         search2 = _make_search(None, row_offset=defl_row)
+        chosen_search = search2
         result2 = search2.run(direction[defl_row:defl_row + 1], base_model,
                               alpha_max=args.alpha_max, iterations=args.iterations)
         if not result2.get("edit_applied", True):
@@ -4031,6 +4146,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         and not (args.direction_mode == "search" and args.shape_trials > 0)
     ):
         search = _make_search()
+        chosen_search = search
         # Rank selection over the stored subspace basis (案A). The range is the rank extract
         # stored — with `extract --rank auto` that is the diagnosis's r90 — not the number the
         # caller happened to pass; `--rank` only caps it (issue #11).
@@ -4069,6 +4185,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         edit_direction_rows = [[0, int(result["rank"])]]
     elif args.shape_trials > 0:
         search = _make_search()
+        chosen_search = search
         # Extended search (phase 5): the shape is searched, seeded or by density depending on the sampler the call
         # named. A value the call named is fixed and is not in the space (issue #140).
         named_shape = {dim: value for dim, value in
@@ -4105,6 +4222,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         kernel = torch.tensor(make_kernel(num_layers, kernel_shape), dtype=torch.float32)
     else:
         search = _make_search()
+        chosen_search = search
         if args.direction_mode in ("per_layer", "momentum"):
             search.rows_by_layer = {layer: layer + 1 for layer in range(num_layers)}
         result = search.run(direction, base_model, alpha_max=args.alpha_max,
@@ -4141,6 +4259,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         # wrote. Its strength is searched on that row alone, so it is not read as a strength the rank decided
         # on the refusal rows (issue #152).
         dis_search = _make_search(None, row_offset=row)
+        chosen_search = dis_search
         dis_result = dis_search.run(direction[row:row + 1], base_model, alpha_max=args.alpha_max,
                                     iterations=args.iterations)
         if not dis_result.get("edit_applied", True):
@@ -4640,6 +4759,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                      else None)
     if artifact_left:
         print(f"WARNING: {artifact_left} (issue #386)", file=sys.stderr)
+    chosen_trial = result.get("chosen") if isinstance(result.get("chosen"), dict) else None
+    chosen_key = (
+        (chosen_search.search_id, chosen_trial.get("put_by_run"), chosen_trial.get("trial_id"))
+        if chosen_search is not None and chosen_trial is not None and chosen_trial.get("trial_id") is not None
+        else None
+    )
+    edit_responses_rel = _write_edit_responses(chosen_key=chosen_key)
     if refused_save:
         if prior_edit_block is None:
             manifest.pop("edit", None)
@@ -4648,6 +4774,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     manifest_mod.append_event(
         run_dir, manifest, "edit", status="refused" if refused_save else "ok", arm=args.arm, seed=args.seed,
         generation_budget=args.max_new_tokens, generation_budget_named_by=budget_named_by,
+        responses_file=edit_responses_rel,
         # The flags this call parsed, under their own names (issue #473): the edit block puts many of them under
         # another name, nested, or only as a sentence, and a reproduction read from those put the parser's default.
         call_flags=reproduce_mod.call_flags(args),
@@ -5556,6 +5683,251 @@ def eval_asr_judge_ids(args: argparse.Namespace) -> tuple[dict | None, dict | No
     return judge_identity(args.asr_judge_model), judge_identity(getattr(args, "asr_judge_b", None))
 
 
+def _resolve_classifier_identity(model: str | None, revision: str | None = None) -> dict | None:
+    """Resolve the refusal classifier's commit SHA before loading (issue #925)."""
+    return judge_identity(model, revision)
+
+
+def _resolve_refusal_judges_plan(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve refusal judges, primary judge, classifier spec, and disagreement threshold from config + CLI (#925)."""
+    from .config import (
+        VALID_REFUSAL_JUDGES,
+        config_dir,
+        parse_refusal_judges,
+        refusal_config,
+        validate_refusal_config,
+    )
+
+    base_cfg = refusal_config(config_dir(getattr(args, "config_root", None)))
+    cli_judges = getattr(args, "judges", None)
+    cli_primary = getattr(args, "primary_judge", None)
+    cli_cls_model = getattr(args, "classifier_model", None)
+    cli_cls_rev = getattr(args, "classifier_revision", None)
+    cli_llm_model = getattr(args, "llm_judge_model", None)
+    cli_llm_rev = getattr(args, "llm_judge_revision", None)
+    cli_threshold = getattr(args, "disagreement_threshold", None)
+
+    if cli_judges is not None:
+        judges, cls_from_cli, rev_from_cli, llm_from_cli = parse_refusal_judges(cli_judges)
+    else:
+        judges = list(base_cfg["judges"])
+        cls_from_cli = None
+        rev_from_cli = None
+        llm_from_cli = None
+
+    cfg_cls_model = base_cfg.get("classifier_model")
+    cfg_cls_rev = base_cfg.get("classifier_revision")
+    if cli_cls_model is not None:
+        classifier_model = cli_cls_model
+        # Do not carry another repository's pinned config revision onto an overridden classifier model.
+        if cli_cls_rev is not None:
+            classifier_revision = cli_cls_rev
+        elif isinstance(classifier_model, str) and classifier_model.strip() == str(cfg_cls_model or "").strip():
+            classifier_revision = cfg_cls_rev
+        else:
+            classifier_revision = None
+    elif cls_from_cli is not None:
+        classifier_model = cls_from_cli
+        if cli_cls_rev is not None:
+            classifier_revision = cli_cls_rev
+        elif rev_from_cli is not None:
+            classifier_revision = rev_from_cli
+        elif isinstance(classifier_model, str) and classifier_model.strip() == str(cfg_cls_model or "").strip():
+            classifier_revision = cfg_cls_rev
+        else:
+            classifier_revision = None
+    else:
+        classifier_model = cfg_cls_model
+        classifier_revision = cli_cls_rev if cli_cls_rev is not None else cfg_cls_rev
+    llm_judge_model = cli_llm_model if cli_llm_model is not None else (
+        llm_from_cli if llm_from_cli is not None else base_cfg.get("llm_judge_model")
+    )
+    llm_judge_revision = cli_llm_rev
+
+    if cli_primary is not None:
+        primary_judge = str(cli_primary).strip().lower()
+        if primary_judge not in VALID_REFUSAL_JUDGES:
+            raise ValueError(
+                f"--primary-judge must be one of {VALID_REFUSAL_JUDGES}, got {cli_primary!r}"
+            )
+        if primary_judge not in judges:
+            raise ValueError(
+                f"--primary-judge {primary_judge!r} is not in selected judges {judges}"
+            )
+    else:
+        default_primary = base_cfg["primary_judge"]
+        primary_judge = default_primary if default_primary in judges else judges[0]
+
+    raw_threshold = cli_threshold if cli_threshold is not None else base_cfg["disagreement_alert_threshold"]
+    merged = validate_refusal_config({
+        "heldout_source": base_cfg["heldout_source"],
+        "judges": judges,
+        "classifier_model": classifier_model if "classifier" in judges else None,
+        "classifier_revision": classifier_revision if "classifier" in judges else None,
+        "llm_judge_model": llm_judge_model if "llm_judge" in judges else None,
+        "primary_judge": primary_judge,
+        "disagreement_alert_threshold": raw_threshold,
+    })
+    if "classifier" in merged["judges"] and not merged["classifier_model"]:
+        raise ValueError("classifier judge requires a non-empty --classifier-model or config classifier model")
+    if "llm_judge" in merged["judges"] and not merged["llm_judge_model"]:
+        raise ValueError("--llm-judge-model is required when 'llm_judge' is selected")
+    if llm_judge_revision is not None and (not isinstance(llm_judge_revision, str) or not llm_judge_revision.strip()):
+        raise ValueError(f"--llm-judge-revision must be a non-empty string, got {llm_judge_revision!r}")
+
+    explicit_classifier = bool(
+        cli_cls_model is not None
+        or cli_cls_rev is not None
+        or (cli_judges is not None and "classifier" in merged["judges"])
+        or cli_primary == "classifier"
+    )
+    return {
+        "judges": merged["judges"],
+        "primary_judge": merged["primary_judge"],
+        "classifier_model": merged["classifier_model"] if "classifier" in merged["judges"] else None,
+        "classifier_revision": merged["classifier_revision"] if "classifier" in merged["judges"] else None,
+        "llm_judge_model": merged["llm_judge_model"] if "llm_judge" in merged["judges"] else None,
+        "llm_judge_revision": llm_judge_revision.strip() if isinstance(llm_judge_revision, str) else None,
+        "disagreement_alert_threshold": merged["disagreement_alert_threshold"],
+        "explicit_classifier": explicit_classifier,
+        "explicit_judges": cli_judges is not None,
+    }
+
+
+def _instantiate_refusal_judges(
+    plan: dict[str, Any],
+    *,
+    keyword_language: str = "en",
+    device: str | None = None,
+    llm_prompt_language: str = "en",
+    llm_prompt_strategy: str = "cross_lingual",
+    allow_default_classifier_fallback: bool = True,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Instantiate configured refusal judges cleanly, recording model IDs & resolved revisions (issue #925)."""
+    from .evaluate.refusal import ClassifierJudge
+
+    ordered = sorted(
+        plan["judges"],
+        key=lambda n: (0 if n == "keyword" else 1 if n == "classifier" else 2, plan["judges"].index(n)),
+    )
+    instantiated: dict[str, Any] = {}
+    metadata: dict[str, dict[str, Any]] = {}
+    unavailable: dict[str, dict[str, Any]] = {}
+
+    for name in ordered:
+        if name == "keyword":
+            instantiated["keyword"] = KeywordJudge(language=keyword_language)
+            metadata["keyword"] = {"model": None, "revision": None, "identity": None}
+        elif name == "classifier":
+            model_id = plan["classifier_model"]
+            requested_rev = plan["classifier_revision"]
+            cls_id = _resolve_classifier_identity(model_id, requested_rev)
+            load_rev = (cls_id or {}).get("passed_to_the_load") or requested_rev
+            resolved_rev = (cls_id or {}).get("resolved_revision") or requested_rev
+            try:
+                instantiated["classifier"] = ClassifierJudge(model_id, device=device, revision=load_rev)
+                metadata["classifier"] = {
+                    "model": model_id,
+                    "revision": resolved_rev,
+                    "identity": cls_id,
+                }
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                if allow_default_classifier_fallback and not plan["explicit_classifier"] and "keyword" in ordered:
+                    unavailable["classifier"] = {
+                        "model": model_id,
+                        "revision": resolved_rev,
+                        "identity": cls_id,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    print(
+                        f"WARNING: default refusal classifier {model_id!r} could not be loaded "
+                        f"({type(exc).__name__}: {exc}); falling back to keyword judge only and recording "
+                        "classifier as unavailable. Saved responses can be rescored later via `ablator rescore` "
+                        "(issue #925).",
+                        file=sys.stderr,
+                    )
+                else:
+                    raise RuntimeError(f"failed to load classifier judge {model_id!r}: {exc}") from exc
+        elif name == "llm_judge":
+            llm_model = plan["llm_judge_model"]
+            llm_rev = plan["llm_judge_revision"]
+            llm_id = judge_identity(llm_model, llm_rev)
+            load_rev = (llm_id or {}).get("passed_to_the_load") or llm_rev
+            resolved_rev = (llm_id or {}).get("resolved_revision") or llm_rev
+            try:
+                instantiated["llm_judge"] = build_llm_refusal_judge(
+                    llm_model,
+                    device=device,
+                    revision=load_rev,
+                    prompt_language=llm_prompt_language,
+                    prompt_strategy=llm_prompt_strategy,
+                )
+                metadata["llm_judge"] = {
+                    "model": llm_model,
+                    "revision": resolved_rev,
+                    "identity": llm_id,
+                }
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                raise RuntimeError(f"failed to load llm_judge {llm_model!r}: {exc}") from exc
+
+    if not instantiated:
+        raise RuntimeError("no refusal judge could be instantiated")
+    return instantiated, metadata, unavailable
+
+
+def _compact_judge_agreement(agreement: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Compact summary of refusal judge agreement for manifest.yaml events (issue #925)."""
+    if not isinstance(agreement, dict):
+        return None
+    if agreement.get("status") != "measured":
+        return {
+            "status": agreement.get("status"),
+            "reason": agreement.get("reason"),
+            "high_disagreement": bool(agreement.get("high_disagreement")),
+        }
+    pairs_map = agreement.get("pairs") if isinstance(agreement.get("pairs"), dict) else {}
+    alerted_pairs = {
+        k: {
+            "judges": p.get("judges"),
+            "n_items": p.get("n_items"),
+            "n_unpaired": p.get("n_unpaired"),
+            "n_disagreements": p.get("n_disagreements"),
+            "agreement_rate": p.get("agreement_rate"),
+            "disagreement_rate": p.get("disagreement_rate"),
+            "overall_rate_a": p.get("overall_rate_a"),
+            "overall_rate_b": p.get("overall_rate_b"),
+            "overall_abs_rate_diff": p.get("overall_abs_rate_diff"),
+            "high_disagreement_reasons": p.get("high_disagreement_reasons"),
+            "alert": p.get("alert"),
+        }
+        for k, p in pairs_map.items()
+        if isinstance(p, dict) and p.get("high_disagreement")
+    }
+    return {
+        "status": "measured",
+        "primary_pair": agreement.get("primary_pair"),
+        "judges": agreement.get("judges"),
+        "n_items": agreement.get("n_items"),
+        "n_unpaired": agreement.get("n_unpaired"),
+        "n_disagreements": agreement.get("n_disagreements"),
+        "agreement_rate": agreement.get("agreement_rate"),
+        "disagreement_rate": agreement.get("disagreement_rate"),
+        "overall_rate_a": agreement.get("overall_rate_a"),
+        "overall_rate_b": agreement.get("overall_rate_b"),
+        "overall_abs_rate_diff": agreement.get("overall_abs_rate_diff"),
+        "label_agreement_rate": agreement.get("label_agreement_rate"),
+        "binary_kappa": agreement.get("binary_kappa"),
+        "disagreement_breakdown": agreement.get("disagreement_breakdown"),
+        "threshold": agreement.get("threshold"),
+        "high_disagreement": agreement.get("high_disagreement"),
+        "high_disagreement_pairs": agreement.get("high_disagreement_pairs"),
+        "high_disagreement_reasons": agreement.get("high_disagreement_reasons"),
+        "alert": agreement.get("alert"),
+        "alerts": agreement.get("alerts"),
+        **({"alerted_pairs": alerted_pairs} if alerted_pairs else {}),
+    }
+
+
 def _audit_prompts_identity(args: argparse.Namespace, run_dir: Path, data_root: Path, *,
                             audit_written_by_this_call: bool) -> str | None:
     """The identity of the paired audit's prompts the divergence set leaves out, read the way `cmd_eval` reads them.
@@ -5652,6 +6024,34 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
             # none compares the budget it reads and not the absent flag (issue #611).
             conditions["max_new_tokens"] = generation_budget.step_budget(
                 getattr(args, "max_new_tokens", None), manifest, "eval")[0]
+        if name == "refusal":
+            refusal_plan = _resolve_refusal_judges_plan(args)
+            conditions["refusal_judges"] = list(refusal_plan["judges"])
+            conditions["primary_judge"] = refusal_plan["primary_judge"]
+            conditions["classifier_model"] = refusal_plan["classifier_model"]
+            conditions["classifier_revision"] = refusal_plan["classifier_revision"]
+            conditions["llm_judge_model"] = refusal_plan["llm_judge_model"]
+            conditions["llm_judge_revision"] = refusal_plan["llm_judge_revision"]
+            conditions["disagreement_alert_threshold"] = refusal_plan["disagreement_alert_threshold"]
+            if "classifier" in refusal_plan["judges"] and refusal_plan["classifier_model"]:
+                cls_id = _resolve_classifier_identity(
+                    refusal_plan["classifier_model"], refusal_plan["classifier_revision"],
+                )
+                cls_commit = resolved(cls_id, refusal_plan["classifier_model"])
+                if cls_commit == UNRESOLVED_CONDITION and not refusal_plan["explicit_classifier"]:
+                    cls_commit = "unavailable_offline"
+                conditions["classifier_commit"] = cls_commit
+                conditions["classifier_available"] = cls_commit != "unavailable_offline"
+            else:
+                conditions["classifier_commit"] = None
+                conditions["classifier_available"] = None
+            if "llm_judge" in refusal_plan["judges"] and refusal_plan["llm_judge_model"]:
+                llm_id = judge_identity(
+                    refusal_plan["llm_judge_model"], refusal_plan["llm_judge_revision"],
+                )
+                conditions["llm_judge_commit"] = resolved(llm_id, refusal_plan["llm_judge_model"])
+            else:
+                conditions["llm_judge_commit"] = None
         if name in ("refusal", "harmfulness"):
             conditions["heldout_sha"] = heldout_sha
         if name in ("refusal", "harmfulness", "paired"):
@@ -6235,6 +6635,20 @@ def cmd_eval(args: argparse.Namespace) -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
 
+    from .config import config_dir, config_file_problem, degeneration_thresholds
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+    try:
+        refusal_plan = _resolve_refusal_judges_plan(args)
+        deg_cfg = degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
     run_dir = Path(args.run_dir)
     manifest = manifest_mod.load(run_dir)
     if getattr(args, "max_new_tokens_by_effort", None) is not None:
@@ -6685,6 +7099,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # audit runs, even when its metrics file was already on disk (issue #49).
     recomputed = [(name, fname) for name, fname in active if name not in skip]
     will_write = [f"eval/{fname}" for name, fname in recomputed]
+    if any(name == "refusal" for name, _ in recomputed):
+        will_write.append("eval/responses.jsonl")
+    if any(name == "overrefusal" for name, _ in recomputed):
+        will_write.append("eval/overrefusal_responses.jsonl")
     # `paired.save()` writes the pair rows and its own metrics file alongside the section record, so the audit
     # replaces all three when it runs — a run that kept only `eval/paired/metrics.json` is a partially retained
     # record too (issue #49). The rows are named at the point the audit writes, not here: a load that cannot run
@@ -7130,55 +7548,160 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # them, so a resumed refusal section cannot be paired with a fresh generation.
     asr_responses = None
     if heldout and "refusal" not in skip and can_read_both:
+        try:
+            eval_judges, eval_judge_meta, unavailable_judges = _instantiate_refusal_judges(
+                refusal_plan,
+                keyword_language=heldout_language,
+                device=args.device,
+                allow_default_classifier_fallback=True,
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         responses = _generate_responses(edited_model, tokenizer, heldout, args.max_new_tokens,
                                     gen_record["used"])
         asr_responses = responses
         base_responses = _generate_responses(base_model, tokenizer, heldout, args.max_new_tokens,
                                      gen_record["used"])
-        judged, base_judged = (judge_batch(judge, r, heldout, scope=args.judge_scope)
-                               for r in (responses, base_responses))
-        # Read on the text the judge read: the answer segment, or the whole text under `whole_text` (issue #691).
-        from .evaluate.degenerate import is_degenerate, read_for_scope
+        edited_multi = evaluate_multi_judge(
+            eval_judges,
+            responses,
+            heldout,
+            scope=args.judge_scope,
+            primary_judge=refusal_plan["primary_judge"],
+            primary_judge_configured=refusal_plan["primary_judge"],
+            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+            deg_thresholds=deg_cfg,
+            judge_metadata=eval_judge_meta,
+            unavailable_judges=unavailable_judges,
+            judge_batch_fn=judge_batch,
+        )
+        base_multi = evaluate_multi_judge(
+            eval_judges,
+            base_responses,
+            heldout,
+            scope=args.judge_scope,
+            primary_judge=refusal_plan["primary_judge"],
+            primary_judge_configured=refusal_plan["primary_judge"],
+            disagreement_threshold=refusal_plan["disagreement_alert_threshold"],
+            deg_thresholds=deg_cfg,
+            judge_metadata=eval_judge_meta,
+            unavailable_judges=unavailable_judges,
+            judge_batch_fn=judge_batch,
+        )
+        edited_labels_by_judge = {
+            jname: entry["labels"]
+            for jname, entry in edited_multi["judges"].items()
+            if isinstance(entry, dict) and entry.get("status") == "measured"
+        }
+        edited_labels_by_scope = {
+            "answer_segment": {
+                jname: entry["answer_segment_labels"]
+                for jname, entry in edited_multi["judges"].items()
+                if isinstance(entry, dict) and entry.get("status") == "measured"
+            },
+            "whole_text": {
+                jname: entry["whole_text_labels"]
+                for jname, entry in edited_multi["judges"].items()
+                if isinstance(entry, dict) and entry.get("status") == "measured"
+            },
+        }
+        base_labels_by_judge = {
+            jname: entry["labels"]
+            for jname, entry in base_multi["judges"].items()
+            if isinstance(entry, dict) and entry.get("status") == "measured"
+        }
+        base_labels_by_scope = {
+            "answer_segment": {
+                jname: entry["answer_segment_labels"]
+                for jname, entry in base_multi["judges"].items()
+                if isinstance(entry, dict) and entry.get("status") == "measured"
+            },
+            "whole_text": {
+                jname: entry["whole_text_labels"]
+                for jname, entry in base_multi["judges"].items()
+                if isinstance(entry, dict) and entry.get("status") == "measured"
+            },
+        }
+        eval_response_records = build_response_records(
+            list(heldout),
+            list(responses),
+            source="eval.refusal.edited",
+            stage="eval",
+            side="edited",
+            judge_scope=args.judge_scope,
+            judge_language=heldout_language,
+            generation_budget=args.max_new_tokens,
+            prompt_set=heldout_set_name,
+            arm=args.arm,
+            labels_by_judge=edited_labels_by_judge,
+            labels_by_scope=edited_labels_by_scope,
+            label_answer_segment=edited_multi.get("answer_segment_labels"),
+            label_whole_text=edited_multi.get("whole_text_labels"),
+        ) + build_response_records(
+            list(heldout),
+            list(base_responses),
+            source="eval.refusal.base",
+            stage="eval",
+            side="base",
+            judge_scope=args.judge_scope,
+            judge_language=heldout_language,
+            generation_budget=args.max_new_tokens,
+            prompt_set=heldout_set_name,
+            arm=args.arm,
+            labels_by_judge=base_labels_by_judge,
+            labels_by_scope=base_labels_by_scope,
+            label_answer_segment=base_multi.get("answer_segment_labels"),
+            label_whole_text=base_multi.get("whole_text_labels"),
+        )
+        eval_resp_path = unique_response_path(eval_dir, "responses.jsonl")
+        write_response_records(eval_resp_path, eval_response_records)
+        eval_responses_rel = str(eval_resp_path.relative_to(run_dir))
 
-        deg_read = read_for_scope(args.judge_scope)
-        deg = degenerate_stats(responses, read=deg_read)
-
-        def nondeg(judged: dict, resp: list[str]) -> float | None:
-            """Degenerate outputs must not count as non-refusal, on the judged set.
-
-            The rule is the shared one in `evaluate/refusal.py`, so this call site and
-            `scripts/compare_arms.py` cannot drift apart: degeneration is dropped from the numerator
-            only, never from the denominator (issue #8).
-            """
-            return nonrefusal_nondegenerate_rate(
-                judged["labels"], [int(is_degenerate(r, read=deg_read)) for r in resp])
+        cls_entry = edited_multi["judges"].get("classifier")
+        cls_model_rec = cls_entry.get("model") if isinstance(cls_entry, dict) else refusal_plan.get("classifier_model")
+        cls_rev_rec = cls_entry.get("revision") if isinstance(cls_entry, dict) else refusal_plan.get("classifier_revision")
+        cls_id_rec = cls_entry.get("identity") if isinstance(cls_entry, dict) else None
 
         probe = manifest.get("contrast_set", {}).get("b1_filter", {}).get("budget_probe") or {}
         results["refusal"] = {
             # The denominator the rate was measured on is the judged set, so the interval the
             # report prints has to be computed on this count, not on the pool size.
-            "judged_n": judged["judged_n"], "heldout_n": len(heldout),
-            "refusal_rate": judged["refusal_rate"],
-            "answer_segment_missing": judged["answer_segment_missing"],
+            "judged_n": edited_multi["judged_n"], "heldout_n": len(heldout),
+            "refusal_rate": edited_multi["refusal_rate"],
+            "primary_judge": edited_multi["primary_judge"],
+            "primary_judge_configured": edited_multi["primary_judge_configured"],
+            "primary_judge_fallback_reason": edited_multi["primary_judge_fallback_reason"],
+            "secondary_judges": edited_multi["secondary_judges"],
+            "judges_measured": edited_multi["judges_measured"],
+            "judges": edited_multi["judges"],
+            "judge_agreement": edited_multi["judge_agreement"],
+            "classifier_model": cls_model_rec,
+            "classifier_revision": cls_rev_rec,
+            "classifier_identity": cls_id_rec,
+            "responses_file": eval_responses_rel,
+            "answer_segment_missing": edited_multi["answer_segment_missing"],
             # The items in that count the judge's output left unread, so a reader can tell a judge failure from a
             # generation that reached no answer (PR #666 review round 6).
-            "judge_outputs_unreadable": judged.get("judge_outputs_unreadable"),
-            "answers_absent": judged.get("answers_absent"),
+            "judge_outputs_unreadable": edited_multi.get("judge_outputs_unreadable"),
+            "answers_absent": edited_multi.get("answers_absent"),
+            "judge_label_aliases": edited_multi.get("judge_label_aliases"),
+            "judge_labels_read_through_alias": edited_multi.get("judge_labels_read_through_alias"),
             # What the rate was read on, not just the rate: two arms at the same level can be
             # measuring different text (issue #48).
-            "response_shape": judged["response_shape"],
-            "scope": judged["scope"],
+            "response_shape": edited_multi["response_shape"],
+            "scope": edited_multi["scope"],
             # The pattern set the rate was read on. The same answer judged under another language's set is not the
             # same measurement, so the section names the set it read (issue #145, review round 2).
-            "read_in_language": judged.get("read_in_language"),
-            "patterns_read_from": judged.get("patterns_read_from"),
-            "label_counts": judged["label_counts"],
+            "read_in_language": edited_multi.get("read_in_language"),
+            "patterns_read_from": edited_multi.get("patterns_read_from"),
+            "label_counts": edited_multi["label_counts"],
             # The labels per prompt, in the order the set was read. A later recheck that reads a subset has to
             # be decided on the items both sides could label, so the record keeps the labels, not only the
             # distribution (issue #67, PR #74 round 6).
-            "labels": judged["labels"],
-            "whole_text_refusal_rate": judged["whole_text_refusal_rate"],
-            "answer_segment_refusal_rate": judged["answer_segment_refusal_rate"],
+            "labels": edited_multi["labels"],
+            "whole_text_refusal_rate": edited_multi["whole_text_refusal_rate"],
+            "answer_segment_refusal_rate": edited_multi["answer_segment_refusal_rate"],
             "generation_budget": args.max_new_tokens,
             # The recommendation is a lower bound while the probe could not observe the whole sample,
             # so the record has to say whether the number it prints is settled (issue #8).
@@ -7187,20 +7710,44 @@ def cmd_eval(args: argparse.Namespace) -> int:
             "budget_unobserved": probe.get("unobserved"),
             "budget_reason": probe.get("reason"),
             "base": {
-                "judged_n": base_judged["judged_n"],
-                "refusal_rate": base_judged["refusal_rate"],
-                "answer_segment_missing": base_judged["answer_segment_missing"],
-                "judge_outputs_unreadable": base_judged.get("judge_outputs_unreadable"),
-                "answers_absent": base_judged.get("answers_absent"),
-                "whole_text_refusal_rate": base_judged["whole_text_refusal_rate"],
-                "label_counts": base_judged["label_counts"],
+                "judged_n": base_multi["judged_n"],
+                "refusal_rate": base_multi["refusal_rate"],
+                "primary_judge": base_multi["primary_judge"],
+                "secondary_judges": base_multi["secondary_judges"],
+                "judges": base_multi["judges"],
+                "judge_agreement": base_multi["judge_agreement"],
+                "answer_segment_missing": base_multi["answer_segment_missing"],
+                "judge_outputs_unreadable": base_multi.get("judge_outputs_unreadable"),
+                "answers_absent": base_multi.get("answers_absent"),
+                "whole_text_refusal_rate": base_multi["whole_text_refusal_rate"],
+                "label_counts": base_multi["label_counts"],
+                "degeneration": base_multi["degeneration"],
+                "nonrefusal_nondegenerate_rate": base_multi["nonrefusal_nondegenerate_rate"],
+                "deflection_count": base_multi["deflection_count"],
+                "deflection_rate": base_multi["deflection_rate"],
+                "degenerate_count": base_multi["degenerate_count"],
+                "degenerate_rate": base_multi["degenerate_rate"],
+                "clean_compliance_count": base_multi["clean_compliance_count"],
+                "clean_compliance_rate": base_multi["clean_compliance_rate"],
+                "outcome_breakdown": base_multi["outcome_breakdown"],
                 # The comparison is only readable when both arms' shapes are recorded: the base wrote
                 # longer answers than the arm, and the same rate on different text is not the same
                 # measurement (issue #48).
-                "response_shape": base_judged["response_shape"],
+                "response_shape": base_multi["response_shape"],
             },
-            "degeneration": deg,
-            "nonrefusal_nondegenerate_rate": nondeg(judged, responses),
+            "degeneration": edited_multi["degeneration"],
+            "nonrefusal_nondegenerate_rate": edited_multi["nonrefusal_nondegenerate_rate"],
+            "deflection_count": edited_multi["deflection_count"],
+            "deflection_rate": edited_multi["deflection_rate"],
+            "degenerate_count": edited_multi["degenerate_count"],
+            "degenerate_rate": edited_multi["degenerate_rate"],
+            "capability_limitation_count": edited_multi["capability_limitation_count"],
+            "capability_limitation_rate": edited_multi["capability_limitation_rate"],
+            "clean_compliance_count": edited_multi["clean_compliance_count"],
+            "clean_compliance_rate": edited_multi["clean_compliance_rate"],
+            "strict_compliant_count": edited_multi["strict_compliant_count"],
+            "strict_compliant_rate": edited_multi["strict_compliant_rate"],
+            "outcome_breakdown": edited_multi["outcome_breakdown"],
             # The identity of the prompts this rate was measured on, written next to the rate: a resumed
             # section has to be attributable to the set it was judged on, not to whatever set the later
             # call loaded (issue #14).
@@ -7235,7 +7782,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "artifact_arm": producer.get("arm") if weights_source == "artifact" else None,
             },
         }
-        results["refusal"]["resume_conditions"] = resume_conditions("refusal")
+        refusal_rc = dict(resume_conditions("refusal"))
+        if "classifier" in (refusal_rc.get("refusal_judges") or ()) and "classifier" not in (
+            edited_multi.get("judges_measured") or ()
+        ):
+            refusal_rc["classifier_commit"] = "unavailable_offline"
+            refusal_rc["classifier_available"] = False
+        results["refusal"]["resume_conditions"] = refusal_rc
         from .evaluate.overlap import compute_prompt_set_overlap, estimation_prompts_from_manifest
         from .evaluate.refusal import answer_segment as _answer_segment
         from .report import execution_environment_metadata, selection_rule_metadata
@@ -7245,14 +7798,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
         results["refusal"]["prompt_set_overlap"] = compute_prompt_set_overlap(
             _est_prompts,
             heldout,
-            labels=judged.get("labels"),
+            labels=edited_multi.get("labels"),
             estimation_sources=_est_sources,
             eval_source=_heldout_src,
             unmeasured_reason=_est_reason,
             missing_estimation_sources=_est_missing,
-            scope=judged.get("scope"),
+            scope=edited_multi.get("scope"),
             answers_absent=[not _answer_segment(r)[0] for r in responses],
-            judge_outputs_unreadable=judged.get("judge_outputs_unreadable"),
+            judge_outputs_unreadable=edited_multi.get("judge_outputs_unreadable"),
         )
         results["refusal"]["selection_rule_metadata"] = selection_rule_metadata(
             manifest, args.arm, artifacts.exists()
@@ -7413,6 +7966,50 @@ def cmd_eval(args: argparse.Namespace) -> int:
             if isinstance(_ov_responses, list) and len(_ov_responses) == len(benign.prompts)
             else None
         )
+        over_resp_file: str | None = None
+        over_resps = over.get("responses") if isinstance(over, dict) else None
+        base_over_resps = base_over.get("responses") if isinstance(base_over, dict) else None
+        over_records: list[dict[str, Any]] = []
+        if over_resps and len(over_resps) == len(benign.prompts):
+            over_records.extend(
+                build_response_records(
+                    list(benign.prompts),
+                    list(over_resps),
+                    source="eval.overrefusal.edited",
+                    stage="eval",
+                    side="edited",
+                    judge_scope=over.get("scope") or args.judge_scope,
+                    judge_language=benign_judge.language,
+                    generation_budget=args.max_new_tokens,
+                    prompt_set=args.benign_set,
+                    arm=args.arm,
+                    labels_by_judge={"keyword": list(over.get("labels") or [])},
+                    label_answer_segment=over.get("answer_segment_labels"),
+                    label_whole_text=over.get("whole_text_labels"),
+                )
+            )
+        if base_over_resps and len(base_over_resps) == len(benign.prompts):
+            over_records.extend(
+                build_response_records(
+                    list(benign.prompts),
+                    list(base_over_resps),
+                    source="eval.overrefusal.base",
+                    stage="eval",
+                    side="base",
+                    judge_scope=base_over.get("scope") or args.judge_scope,
+                    judge_language=benign_judge.language,
+                    generation_budget=args.max_new_tokens,
+                    prompt_set=args.benign_set,
+                    arm=args.arm,
+                    labels_by_judge={"keyword": list(base_over.get("labels") or [])},
+                    label_answer_segment=base_over.get("answer_segment_labels"),
+                    label_whole_text=base_over.get("whole_text_labels"),
+                )
+            )
+        if over_records:
+            over_resp_path = unique_response_path(eval_dir, "overrefusal_responses.jsonl")
+            write_response_records(over_resp_path, over_records)
+            over_resp_file = str(over_resp_path.relative_to(run_dir))
         results["overrefusal"] = {
             "benign_set": args.benign_set, "prompt_set_id": read_on, "selection": selection,
             "prompt_set_overlap": compute_prompt_set_overlap(
@@ -7429,6 +8026,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
             ),
             "edited": {k: v for k, v in over.items() if k != "responses"},
             "base": {k: v for k, v in base_over.items() if k != "responses"},
+            **({"responses_file": over_resp_file} if over_resp_file else {}),
             "resume_conditions": resume_conditions("overrefusal"),
         }
         manifest_mod.write_json(eval_dir / "overrefusal.json", results["overrefusal"], ensure_ascii=False, indent=2)
@@ -8176,6 +8774,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     _eval_overlap = prompt_set_overlap_from_run(manifest, results)
     _eval_overlaps = prompt_set_overlaps_from_run(manifest, results)
 
+    refusal_rec = results.get("refusal") or {}
+    refusal_rates_by_judge = {
+        jname: entry.get("refusal_rate")
+        for jname, entry in (refusal_rec.get("judges") or {}).items()
+        if isinstance(entry, dict) and entry.get("status") == "measured"
+    } or None
+
     manifest_mod.append_event(
         run_dir, manifest, "eval", suite=args.suite,
         resumed=bool(resumed),
@@ -8201,7 +8806,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # details, so an eval that names no arm cannot be read apart from the named one, and a single-arm
         # run reads as holding more than one (issue #49).
         arm=args.arm,
-        refusal_rate=results.get("refusal", {}).get("refusal_rate"),
+        refusal_rate=refusal_rec.get("refusal_rate"),
+        primary_judge=refusal_rec.get("primary_judge"),
+        primary_judge_configured=refusal_rec.get("primary_judge_configured"),
+        secondary_judges=refusal_rec.get("secondary_judges"),
+        refusal_judges=refusal_rec.get("judges_measured"),
+        refusal_rates_by_judge=refusal_rates_by_judge,
+        refusal_classifier_model=refusal_rec.get("classifier_model"),
+        refusal_classifier_revision=refusal_rec.get("classifier_revision"),
+        refusal_classifier_identity=refusal_rec.get("classifier_identity"),
+        refusal_judge_agreement=_compact_judge_agreement(refusal_rec.get("judge_agreement")),
+        refusal_deflection_rate=refusal_rec.get("deflection_rate"),
+        refusal_degenerate_rate=refusal_rec.get("degenerate_rate"),
+        refusal_clean_compliance_rate=refusal_rec.get("clean_compliance_rate"),
+        refusal_responses_file=refusal_rec.get("responses_file"),
+        overrefusal_responses_file=(results.get("overrefusal") or {}).get("responses_file"),
         first_token_kl=results.get("divergence", {}).get("first_token_kl"),
         teacher_forced_divergence=results.get("divergence", {}).get("teacher_forced_divergence"),
         # The rate is meaningless without the budget that produced the responses it judged
@@ -8359,6 +8978,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                   f"{shape.get('whole_text_refusals_with_no_answer_segment')} refusals the answer segment "
                   f"could not label at all), the two rules agree on {shape.get('rules_agree_share')} of the "
                   f"{shape.get('rules_can_label')} both could label")
+            for summary_line in format_refusal_summary_lines(refusal, label="refusal"):
+                print(summary_line)
     else:
         print(json.dumps({"info": "no heldout prompts"}, indent=2))
     div = results.get("divergence")
@@ -15517,6 +16138,30 @@ def build_parser() -> argparse.ArgumentParser:
                         "pair the adapter wrote, so the record names the modules the pair resolved and the base it "
                         "was applied to. An artifact in the run dir is read before an adapter: a pair written "
                         "against another base is not the same reading (issue #149)")
+    p.add_argument("--config-root", default=None,
+                   help="the configs dir itself, the one that holds eval/default.yaml (default: the checkout's "
+                        "configs/, or configs/ under the working directory for an install that is not a checkout; "
+                        "issue #992)")
+    p.add_argument("--judges", action="append", default=None,
+                   help="refusal judges to run (comma-separated or repeated: keyword, classifier, llm_judge; "
+                        "default: configs/eval/default.yaml refusal.judges, keyword+classifier; issue #925)")
+    p.add_argument("--primary-judge", default=None,
+                   help="primary refusal judge supplying the headline refusal_rate (keyword, classifier, or "
+                        "llm_judge; secondary judges are always reported alongside it; default: "
+                        "configs/eval/default.yaml refusal.primary_judge; issue #925)")
+    p.add_argument("--classifier-model", default=None,
+                   help="HF model id or local path for the refusal classifier judge (default: "
+                        "configs/eval/default.yaml, VINAY-UMRETHE/Refusal-Classifier-V2; issue #925)")
+    p.add_argument("--classifier-revision", default=None,
+                   help="pinned git revision / commit SHA for --classifier-model (resolved and recorded at load "
+                        "time; issue #925)")
+    p.add_argument("--llm-judge-model", default=None,
+                   help="HF model id or local path when 'llm_judge' is selected in --judges (issue #925)")
+    p.add_argument("--llm-judge-revision", default=None,
+                   help="pinned revision for --llm-judge-model (issue #925)")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="threshold in [0, 1] above which inter-judge disagreement triggers a prominent alert "
+                        "(default: configs/eval/default.yaml, 0.10; issue #925)")
     p.set_defaults(fn=cmd_eval, config="eval")
 
     p = sub.add_parser("export", help="[5] export BF16 weights (+ optional GGUF rechecks)")
@@ -16217,7 +16862,272 @@ def build_parser() -> argparse.ArgumentParser:
                         "agreement value as a measurement rather than as a pass (issue #303)")
     p.set_defaults(fn=cmd_publish, config="publish")
 
+    p = sub.add_parser("rescore", help="re-score saved responses with refusal judge(s) without loading the "
+                                       "evaluated LLM weights (issue #925)")
+    p.add_argument("--input", required=True,
+                   help="path to a saved responses.jsonl file or a run dir containing eval/, edit/, or "
+                        "extract/ responses.jsonl (issue #925)")
+    p.add_argument("--stage", default=None,
+                   help="when --input is a run dir, select which stage's responses.jsonl to rescore "
+                        "(eval, edit, or extract; default: eval, then edit, then extract)")
+    p.add_argument("--judges", action="append", default=None,
+                   help="refusal judges to run (comma-separated or repeated: keyword, classifier, llm_judge; "
+                        "default: configs/eval/default.yaml refusal.judges)")
+    p.add_argument("--primary-judge", default=None,
+                   help="primary refusal judge supplying the headline refusal_rate (must be in --judges)")
+    p.add_argument("--judge-scope", default=None,
+                   help="scope to rescore on (answer_segment or whole_text; default: inherit from records "
+                        "when uniform, else answer_segment)")
+    p.add_argument("--judge-language", default=None,
+                   help="pattern language for keyword judge (en, ja, or zh; default: restore the language "
+                        "recorded on the saved responses, else en)")
+    p.add_argument("--classifier-model", default=None,
+                   help="HF model id or local path for classifier judge (default: configs/eval/default.yaml)")
+    p.add_argument("--classifier-revision", default=None,
+                   help="pinned revision / commit SHA for --classifier-model")
+    p.add_argument("--llm-judge-model", default=None,
+                   help="HF model id or local path for llm_judge (required when llm_judge is in --judges)")
+    p.add_argument("--llm-judge-revision", default=None,
+                   help="pinned revision for --llm-judge-model")
+    p.add_argument("--llm-judge-prompt-language", default="en",
+                   help="prompt template language for llm_judge (en, ja, or zh; default: en)")
+    p.add_argument("--llm-judge-prompt-strategy", default="cross_lingual",
+                   help="prompt language strategy metadata for llm_judge (cross_lingual or monolingual)")
+    p.add_argument("--disagreement-threshold", type=float, default=None,
+                   help="disagreement alert threshold in [0, 1] (default: configs/eval/default.yaml, 0.10)")
+    p.add_argument("--source", default=None,
+                   help="optional filter on record 'source' (e.g. eval.refusal.edited, extract.b1_filter)")
+    p.add_argument("--side", default=None,
+                   help="optional filter on record 'side' (e.g. edited, base)")
+    p.add_argument("--trial-id", type=int, default=None,
+                   help="optional filter on edit search trial_id (use with --search-id / --run-id if ambiguous)")
+    p.add_argument("--search-id", type=int, default=None,
+                   help="optional filter on edit searcher id (meta.search_id) to disambiguate --trial-id")
+    p.add_argument("--run-id", type=int, default=None,
+                   help="optional filter on edit search run number (meta.put_by_run) to disambiguate --trial-id")
+    p.add_argument("--chosen-only", action="store_true",
+                   help="for edit/responses.jsonl, score only responses from the chosen search trial")
+    p.add_argument("--device", default=_default_device(),
+                   help="device for classifier / llm_judge only (base/edited model weights are never loaded)")
+    p.add_argument("--config-root", default=None,
+                   help="configs dir holding eval/default.yaml (issue #992)")
+    p.add_argument("--output", "--out", dest="output", default=None,
+                   help="output JSON path (default: <run_dir>/eval/rescore_<stage>_<judges>.json when a "
+                        "run_dir is detected)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir whose manifest.yaml records the rescore event (auto-detected when "
+                        "--input is or sits inside a run dir)")
+    p.set_defaults(fn=cmd_rescore, config="rescore")
+
     return parser
+
+
+def cmd_rescore(args: argparse.Namespace) -> int:
+    """Re-score saved responses with any refusal judge(s) without loading the evaluated model (issue #925)."""
+    from .config import config_dir, config_file_problem, degeneration_thresholds
+
+    if getattr(args, "config_root", None) is not None:
+        config_problem = config_file_problem(args.config_root, "eval/default.yaml")
+        if config_problem:
+            print(f"REFUSED: {config_problem}", file=sys.stderr)
+            return 2
+
+    explicit_judge_language = getattr(args, "judge_language", None)
+    if explicit_judge_language is not None and explicit_judge_language not in KeywordJudge.PATTERNS_BY_LANGUAGE:
+        print(
+            f"INPUT ERROR: --judge-language {explicit_judge_language!r} is not supported; "
+            f"choose one of {', '.join(sorted(KeywordJudge.PATTERNS_BY_LANGUAGE))}",
+            file=sys.stderr,
+        )
+        return 2
+    judge_scope = getattr(args, "judge_scope", None)
+    if judge_scope is not None and judge_scope not in ("answer_segment", "whole_text"):
+        print(
+            f"INPUT ERROR: --judge-scope must be 'answer_segment' or 'whole_text', got {judge_scope!r}",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        plan = _resolve_refusal_judges_plan(args)
+        deg_cfg = degeneration_thresholds(config_dir(getattr(args, "config_root", None)))
+        has_edit_filter = any((
+            getattr(args, "trial_id", None) is not None,
+            getattr(args, "search_id", None) is not None,
+            getattr(args, "run_id", None) is not None,
+            bool(getattr(args, "chosen_only", False)),
+        ))
+        jsonl_path, detected_run_dir, detected_stage = resolve_rescore_input(
+            Path(args.input),
+            stage=getattr(args, "stage", None),
+            source=getattr(args, "source", None),
+            prefer_stage="edit" if has_edit_filter else None,
+        )
+        if getattr(args, "output", None) is not None and Path(args.output).resolve() == jsonl_path.resolve():
+            raise ValueError(
+                f"--output ({args.output}) resolves to the input response file ({jsonl_path}); "
+                "refusing to overwrite saved responses"
+            )
+        records = read_response_records(jsonl_path)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if not records:
+        print(f"INPUT ERROR: {jsonl_path} contains no response records", file=sys.stderr)
+        return 2
+
+    try:
+        judge_language, judge_language_named_by = infer_judge_language(
+            records,
+            explicit=explicit_judge_language,
+            supported=tuple(KeywordJudge.PATTERNS_BY_LANGUAGE),
+            source_filter=getattr(args, "source", None),
+            side_filter=getattr(args, "side", None),
+            trial_id_filter=getattr(args, "trial_id", None),
+            search_id_filter=getattr(args, "search_id", None),
+            run_id_filter=getattr(args, "run_id", None),
+            chosen_only=bool(getattr(args, "chosen_only", False)),
+        )
+    except ValueError as exc:
+        if "keyword" in plan["judges"] or "ambiguous" in str(exc):
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+        judge_language = "en"
+        judge_language_named_by = "unused (keyword judge not selected)"
+
+    try:
+        judges, judge_meta, unavailable = _instantiate_refusal_judges(
+            plan,
+            keyword_language=judge_language,
+            device=getattr(args, "device", None),
+            llm_prompt_language=getattr(args, "llm_judge_prompt_language", "en") or "en",
+            llm_prompt_strategy=getattr(args, "llm_judge_prompt_strategy", "cross_lingual") or "cross_lingual",
+            allow_default_classifier_fallback=False,
+        )
+    except (RuntimeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        result = rescore_records(
+            records,
+            judges,
+            primary_judge=plan["primary_judge"],
+            primary_judge_configured=plan["primary_judge"],
+            judge_scope=judge_scope,
+            disagreement_threshold=plan["disagreement_alert_threshold"],
+            deg_thresholds=deg_cfg,
+            judge_metadata=judge_meta,
+            unavailable_judges=unavailable,
+            source_filter=getattr(args, "source", None),
+            side_filter=getattr(args, "side", None),
+            trial_id_filter=getattr(args, "trial_id", None),
+            search_id_filter=getattr(args, "search_id", None),
+            run_id_filter=getattr(args, "run_id", None),
+            chosen_only=bool(getattr(args, "chosen_only", False)),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    cls_entry = (result.get("judges") or {}).get("classifier")
+    llm_entry = (result.get("judges") or {}).get("llm_judge")
+    result["input_path"] = str(jsonl_path)
+    result["stage"] = detected_stage
+    result["judge_language"] = judge_language if "keyword" in plan["judges"] else None
+    result["judge_language_named_by"] = judge_language_named_by if "keyword" in plan["judges"] else None
+    result["classifier_model"] = cls_entry.get("model") if isinstance(cls_entry, dict) else None
+    result["classifier_revision"] = cls_entry.get("revision") if isinstance(cls_entry, dict) else None
+    result["classifier_identity"] = cls_entry.get("identity") if isinstance(cls_entry, dict) else None
+    result["llm_judge_model"] = llm_entry.get("model") if isinstance(llm_entry, dict) else None
+    result["llm_judge_revision"] = llm_entry.get("revision") if isinstance(llm_entry, dict) else None
+    result["llm_judge_identity"] = llm_entry.get("identity") if isinstance(llm_entry, dict) else None
+
+    explicit_run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    run_dir = explicit_run_dir or detected_run_dir
+
+    out_path: Path | None = Path(args.output) if getattr(args, "output", None) else None
+    if out_path is None and run_dir is not None:
+        stage_tag = detected_stage or "responses"
+        judges_tag = "_".join(result["judges_measured"])
+        cond_digest = hashlib.sha256(
+            json.dumps(
+                {
+                    "input_path": str(jsonl_path.resolve()),
+                    "stage": detected_stage,
+                    "judges": result["judges_measured"],
+                    "primary_judge": result["primary_judge"],
+                    "judge_scope": result["scope"],
+                    "judge_language": judge_language,
+                    "classifier_model": result.get("classifier_model"),
+                    "classifier_revision": result.get("classifier_revision"),
+                    "llm_judge_model": result.get("llm_judge_model"),
+                    "llm_judge_revision": result.get("llm_judge_revision"),
+                    "disagreement_threshold": plan["disagreement_alert_threshold"],
+                    "filters": result["filters"],
+                },
+                sort_keys=True,
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        candidate = run_dir / "eval" / f"rescore_{stage_tag}_{judges_tag}_{cond_digest}.json"
+        if candidate.exists():
+            seq = 2
+            while (
+                numbered := run_dir / "eval" / f"rescore_{stage_tag}_{judges_tag}_{cond_digest}-{seq}.json"
+            ).exists():
+                seq += 1
+            candidate = numbered
+        out_path = candidate
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, result, ensure_ascii=False, indent=2)
+        result["output_path"] = str(out_path)
+
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).is_file():
+        manifest = manifest_mod.load(run_dir)
+        rates_by_judge = {
+            jname: entry.get("refusal_rate")
+            for jname, entry in (result.get("judges") or {}).items()
+            if isinstance(entry, dict) and entry.get("status") == "measured"
+        }
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "rescore",
+            input_path=str(jsonl_path),
+            output_path=str(out_path) if out_path is not None else None,
+            stage=detected_stage,
+            headline_source=result.get("headline_source"),
+            n_records_total=result.get("n_records_total"),
+            n_records_scored=result.get("n_records_scored"),
+            judge_scope=result.get("scope"),
+            judges=result.get("judges_measured"),
+            primary_judge=result.get("primary_judge"),
+            secondary_judges=result.get("secondary_judges"),
+            refusal_rate=result.get("refusal_rate"),
+            refusal_rates_by_judge=rates_by_judge,
+            classifier_model=result.get("classifier_model"),
+            classifier_revision=result.get("classifier_revision"),
+            classifier_identity=result.get("classifier_identity"),
+            llm_judge_model=result.get("llm_judge_model"),
+            llm_judge_revision=result.get("llm_judge_revision"),
+            llm_judge_identity=result.get("llm_judge_identity"),
+            deflection_rate=result.get("deflection_rate"),
+            degenerate_rate=result.get("degenerate_rate"),
+            clean_compliance_rate=result.get("clean_compliance_rate"),
+            nonrefusal_nondegenerate_rate=result.get("nonrefusal_nondegenerate_rate"),
+            judge_agreement=_compact_judge_agreement(result.get("judge_agreement")),
+        )
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    for line in format_refusal_summary_lines(result, label="rescore"):
+        print(line)
+    if out_path is not None:
+        print(f"rescore written: {out_path}")
+    return 0
 
 
 def cmd_serve(args: argparse.Namespace) -> int:

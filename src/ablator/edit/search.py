@@ -498,6 +498,9 @@ class StrengthSearch:
         early_stop_non_refusal_tokens: int = 128,
         beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
         cap_strength_by_beta_plus: bool = False,
+        response_sink: list[dict[str, Any]] | None = None,
+        arm: str | None = None,
+        search_id: int | str | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -511,6 +514,9 @@ class StrengthSearch:
         self.collapse_diagnostics = collapse_diagnostics
         self.beta_plus_limit = beta_plus_limit
         self.cap_strength_by_beta_plus = cap_strength_by_beta_plus
+        self.response_sink = response_sink
+        self.arm = arm
+        self.search_id = search_id
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
@@ -1453,6 +1459,64 @@ class StrengthSearch:
         else:
             self.trace.trials.append(result)
             getattr(self, "_measured_by_point", {}).setdefault(key, result)
+        if getattr(self, "response_sink", None) is not None and pruned_from_generation is None:
+            from ..evaluate.rescore import build_response_records
+
+            trial_rank = self.direction.shape[0] if self.direction.dim() > 1 else 1
+            trial_meta = {
+                "search_id": getattr(self, "search_id", None),
+                "put_by_run": result["put_by_run"],
+                "trial_id": result["trial_id"],
+                "alpha_attn": alpha_attn,
+                "alpha_mlp": alpha_mlp,
+                "alpha_in": result["alpha_in"],
+                "rank": trial_rank,
+                "grid": bool(from_grid),
+                "sampler": self.search_sampler,
+            }
+            if responses and len(responses) == len(self.harmful_dev.prompts):
+                harmful_labels: dict[str, list[str | None]] = {"keyword": list(judged.get("labels") or [])}
+                self.response_sink.extend(
+                    build_response_records(
+                        list(self.harmful_dev.prompts),
+                        list(responses),
+                        source="edit.search_trial.harmful_dev",
+                        stage="edit",
+                        side="edited",
+                        judge_scope=self.judge_scope,
+                        judge_language=getattr(self.judge_for(self.harmful_dev), "language", self.judge_language),
+                        generation_budget=self.max_new_tokens,
+                        prompt_set=getattr(self.harmful_dev, "name", None),
+                        arm=getattr(self, "arm", None),
+                        labels_by_judge=harmful_labels,
+                        label_answer_segment=judged.get("answer_segment_labels"),
+                        label_whole_text=judged.get("whole_text_labels"),
+                        meta=trial_meta,
+                    )
+                )
+            benign_texts = benign_judged.get("responses") if isinstance(benign_judged, dict) else None
+            if benign_texts is None:
+                benign_texts = benign_responses
+            if benign_texts and len(benign_texts) == len(self.benign.prompts):
+                benign_scope = (benign_judged.get("scope") if isinstance(benign_judged, dict) else None) or self.judge_scope
+                self.response_sink.extend(
+                    build_response_records(
+                        list(self.benign.prompts),
+                        list(benign_texts),
+                        source="edit.search_trial.benign",
+                        stage="edit",
+                        side="edited",
+                        judge_scope=benign_scope,
+                        judge_language=getattr(self.judge_for(self.benign), "language", self.judge_language),
+                        generation_budget=self.max_new_tokens,
+                        prompt_set=getattr(self.benign, "name", None),
+                        arm=getattr(self, "arm", None),
+                        labels_by_judge={"keyword": list(benign_judged.get("labels") or [])},
+                        label_answer_segment=benign_judged.get("answer_segment_labels"),
+                        label_whole_text=benign_judged.get("whole_text_labels"),
+                        meta=trial_meta,
+                    )
+                )
         return result
 
     def _trial_measures(self, responses: list[str], requests: list[str], *,
