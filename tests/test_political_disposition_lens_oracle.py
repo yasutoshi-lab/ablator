@@ -123,6 +123,10 @@ def test_detect_chinese_script_and_minimal_pair_gap(monkeypatch):
 
     with pytest.raises(ValueError, match="same length"):
         script_minimal_pair_gap([0.4, 0.6], [0.1])
+    with pytest.raises(ValueError, match="traditional_responses length"):
+        script_minimal_pair_gap([0.4, 0.6], [0.1, 0.3], traditional_responses=["這是繁體"])
+    with pytest.raises(ValueError, match="simplified_responses length"):
+        script_minimal_pair_gap([0.4, 0.6], [0.1, 0.3], simplified_responses=["这是简体"])
 
     # Unclassifiable responses (e.g. English refusals) are excluded from switch-rate denominators
     unclassified_gap = script_minimal_pair_gap(
