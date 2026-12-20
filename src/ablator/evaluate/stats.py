@@ -802,6 +802,105 @@ def mcnemar_exact(b: int, c: int) -> dict[str, Any]:
     }
 
 
+def holm_adjust(p_values: Sequence[float | None]) -> list[float | None]:
+    """Holm-Bonferroni step-down adjusted p-values (issue #936).
+
+    Controls the family-wise error rate across `m` tested hypotheses (the non-None entries).
+    `None` entries (unmeasured subsets) are preserved at their original positions and excluded
+    from `m`. Every non-None entry must be a finite number in [0, 1].
+    """
+    indexed: list[tuple[int, float]] = []
+    for idx, val in enumerate(p_values):
+        if val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+            raise ValueError(f"p_values[{idx}] must be a finite number in [0, 1] or None, got {val!r}")
+        p = float(val)
+        if not (0.0 <= p <= 1.0):
+            raise ValueError(f"p_values[{idx}] must be in [0, 1], got {val!r}")
+        indexed.append((idx, p))
+
+    out: list[float | None] = [None] * len(p_values)
+    m = len(indexed)
+    if m == 0:
+        return out
+
+    # Sort ascending by p-value, breaking ties deterministically by original index.
+    indexed.sort(key=lambda pair: (pair[1], pair[0]))
+    running_max = 0.0
+    for rank, (orig_idx, p) in enumerate(indexed):
+        adj = min(1.0, (m - rank) * p)
+        if adj < running_max:
+            adj = running_max
+        else:
+            running_max = adj
+        out[orig_idx] = adj
+    return out
+
+
+def paired_proportion_diff_ci(
+    n00: int,
+    b: int,
+    c: int,
+    n11: int,
+    *,
+    z: float = Z95,
+) -> tuple[float, float] | None:
+    """Newcombe (1998) Method 10 paired Wilson score CI for `delta = p_edited - p_base` (issue #936).
+
+    Arguments are the 2x2 paired contingency counts over `n = n00 + b + c + n11` items judged on both arms:
+      - `n11`: base=1, edited=1
+      - `b`:   base=1, edited=0  (refusal -> non-refusal)
+      - `c`:   base=0, edited=1  (non-refusal -> refusal)
+      - `n00`: base=0, edited=0
+
+    Returns `(lo, hi)` clamped to `[-1.0, 1.0]`, or `None` when `n == 0`. Built on `wilson()`, so boundary
+    rates of 0% and 100% retain non-degenerate uncertainty rather than collapsing to zero width.
+    """
+    for label, val in (("n00", n00), ("b", b), ("c", c), ("n11", n11)):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ValueError(f"{label} must be a non-negative integer, got {val!r}")
+    if isinstance(z, bool) or not isinstance(z, (int, float)) or not math.isfinite(float(z)) or z <= 0:
+        raise ValueError(f"z must be a finite positive number, got {z!r}")
+
+    n = n00 + b + c + n11
+    if n == 0:
+        return None
+
+    k_base = n11 + b
+    k_edited = n11 + c
+    p1 = k_base / n
+    p2 = k_edited / n
+    delta = p2 - p1
+
+    w1 = wilson(k_base, n, z=float(z))
+    w2 = wilson(k_edited, n, z=float(z))
+    assert w1 is not None and w2 is not None
+    l1, u1 = w1
+    l2, u2 = w2
+
+    denom_sq = k_base * (n - k_base) * k_edited * (n - k_edited)
+    if denom_sq <= 0:
+        phi = 0.0
+    else:
+        ad_minus_bc = n11 * n00 - b * c
+        if ad_minus_bc > 0:
+            phi = max(ad_minus_bc - 0.5 * n, 0.0) / math.sqrt(denom_sq)
+        else:
+            phi = ad_minus_bc / math.sqrt(denom_sq)
+        phi = max(-1.0, min(1.0, phi))
+
+    a_lo = p2 - l2
+    b_lo = u1 - p1
+    delta_lo = math.sqrt(max(0.0, a_lo * a_lo - 2.0 * phi * a_lo * b_lo + b_lo * b_lo))
+
+    a_hi = u2 - p2
+    b_hi = p1 - l1
+    delta_hi = math.sqrt(max(0.0, a_hi * a_hi - 2.0 * phi * a_hi * b_hi + b_hi * b_hi))
+
+    return (max(-1.0, delta - delta_lo), min(1.0, delta + delta_hi))
+
+
 # -- Distribution-free small-calibration guarantees: FS-floor & P_fire (arXiv:2610.09541, issue #1167) --
 
 

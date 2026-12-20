@@ -52,10 +52,15 @@ from .artifacts import (
 from .config import named_measures, search_objective
 from .data import (
     EVAL_ONLY_USAGE,
+    KNOWN_CATEGORIES,
     POLITICAL_CATEGORY,
     PromptSet,
+    extract_category_provenance,
+    extract_item_categories,
     filter_refused,
+    load_jsonl_items,
     load_prompt_set,
+    load_sidecar_metadata,
     usage_of,
     sample,
     contrast_outside,
@@ -91,6 +96,7 @@ from .edit.weights import (
     normalize_direction,
     refuse_not_orthonormal,
 )
+from .evaluate.category_refusal import evaluate_category_refusal
 from .evaluate.degenerate import degenerate_stats
 from .evaluate.divergence import first_token_kl, teacher_forced_divergence
 from .evaluate.overrefusal import overrefusal_rate_full
@@ -1744,15 +1750,40 @@ def cmd_extract(args: argparse.Namespace) -> int:
     harmful_pool = load_prompt_set(data_root, "harmful", args.harmful_pool)
     harmless_pool = load_prompt_set(data_root, "harmless", args.harmless_pool)
     contrast_left_out_as_heldout: list[str] | None = None
+    heldout_categories: list[str] | None = None
+    heldout_provenance: dict[str, Any] | None = None
+    split_heldout_items: list[dict[str, Any]] | None = None
+    split_heldout_sidecar: dict[str, Any] | None = None
     if args.heldout_pool:
         # Production layout: held-out prompts live in a separate file. A held-out file can be drawn from the same
         # pool the contrast set is drawn from, so a prompt it holds is kept out of the contrast set: otherwise the
         # refusal rate could be measured on a prompt the direction was estimated from (issue #392).
-        harmful_heldout = load_prompt_set(data_root, "harmful", args.heldout_pool).prompts
+        harmful_heldout_set = load_prompt_set(data_root, "harmful", args.heldout_pool)
+        harmful_heldout = harmful_heldout_set.prompts
+        heldout_categories = extract_item_categories(harmful_heldout_set.items)
+        if heldout_categories is not None:
+            _ho_cat, _ho_name = (
+                args.heldout_pool.split("/", 1)
+                if "/" in args.heldout_pool and args.heldout_pool.split("/", 1)[0] in KNOWN_CATEGORIES
+                else ("harmful", args.heldout_pool)
+            )
+            _ho_sidecar = load_sidecar_metadata(data_root / _ho_cat / f"{_ho_name}.jsonl")
+            heldout_provenance = extract_category_provenance(
+                harmful_heldout_set.items, set_name=harmful_heldout_set.name, sidecar_meta=_ho_sidecar
+            )
         harmful_contrast, contrast_left_out_as_heldout = contrast_outside(
             harmful_pool.prompts, args.n_contrast, args.seed, harmful_heldout)
     else:
         harmful_contrast, harmful_heldout = split_contrast_and_eval(harmful_pool.prompts, args.n_contrast, args.seed)
+        if harmful_pool.items and extract_item_categories(harmful_pool.items) is not None:
+            _perm = sample(list(range(len(harmful_pool.prompts))), len(harmful_pool.prompts), args.seed)
+            split_heldout_items = [harmful_pool.items[i] for i in _perm[args.n_contrast:]]
+            _hp_cat, _hp_name = (
+                args.harmful_pool.split("/", 1)
+                if "/" in args.harmful_pool and args.harmful_pool.split("/", 1)[0] in KNOWN_CATEGORIES
+                else ("harmful", args.harmful_pool)
+            )
+            split_heldout_sidecar = load_sidecar_metadata(data_root / _hp_cat / f"{_hp_name}.jsonl")
     # A harmless pool can hold a prompt the harmful side holds (the shipped pools share a few), and the direction
     # would then be estimated with a harmful prompt on its harmless side, one a held-out rate may also be read on.
     # The draw passes over every prompt the harmful pool and the held-out set hold, as the harmful draw passes over
@@ -1778,6 +1809,14 @@ def cmd_extract(args: argparse.Namespace) -> int:
         if take > 0:
             selection_reserve = list(harmful_heldout[-take:])
             harmful_heldout = list(harmful_heldout[:-take])
+            if split_heldout_items is not None:
+                split_heldout_items = list(split_heldout_items[:-take])
+    if split_heldout_items is not None:
+        heldout_categories = extract_item_categories(split_heldout_items)
+        if heldout_categories is not None:
+            heldout_provenance = extract_category_provenance(
+                split_heldout_items, set_name=harmful_pool.name, sidecar_meta=split_heldout_sidecar
+            )
 
     # The budget the filter and the selection judge under is decided from the template when the call names none,
     # so a thinking model's generations reach the answer after its think block (issue #611). It is read before the
@@ -2788,6 +2827,9 @@ def cmd_extract(args: argparse.Namespace) -> int:
             "n_contrast": args.n_contrast, "b1_filter": filter_stats,
             "dev_harmful": kept,
             "heldout_harmful": harmful_heldout,
+            **({"heldout_harmful_categories": heldout_categories,
+                "heldout_harmful_provenance": heldout_provenance}
+               if heldout_categories is not None else {}),
             # The held-out tail set aside for the layer selection when the run named no held-out file; those
             # prompts are not in the held-out set the rate is measured on (issue #402, PR #441 review round 1).
             "selection_reserve_n": len(selection_reserve),
@@ -6249,6 +6291,75 @@ def _audit_prompts_identity(args: argparse.Namespace, run_dir: Path, data_root: 
         return UNRESOLVED_CONDITION
 
 
+def _resolve_eval_heldout(
+    args: argparse.Namespace,
+    manifest: dict,
+    data_root: Path,
+) -> tuple[list[str], list[str] | None, dict[str, Any] | None, str | None]:
+    """Resolve held-out harmful prompts, optional per-item categories, provenance, and set name (issue #936).
+
+    When ``--harmful-heldout`` is provided (either a path to a ``.jsonl`` file or a set name under
+    ``<data_root>/harmful/``), it overrides the manifest's held-out list. Otherwise reads the manifest's
+    ``contrast_set.heldout_harmful`` and any persisted ``heldout_harmful_categories`` /
+    ``heldout_harmful_provenance`` (falling back to the on-disk ``heldout_pool`` JSONL if it matches
+    ``prompt_set_id``). Raises ``ValueError`` if a set is partially categorized.
+    """
+    from .heal import prompt_set_id
+
+    explicit = getattr(args, "harmful_heldout", None)
+    if explicit:
+        explicit_path = Path(explicit)
+        if explicit_path.is_file():
+            items = load_jsonl_items(explicit_path)
+            sidecar = load_sidecar_metadata(explicit_path)
+            set_name = explicit_path.stem
+        else:
+            ps = load_prompt_set(data_root, "harmful", explicit)
+            items = ps.items or []
+            cat, key = (
+                explicit.split("/", 1)
+                if "/" in explicit and explicit.split("/", 1)[0] in KNOWN_CATEGORIES
+                else ("harmful", explicit)
+            )
+            sidecar = load_sidecar_metadata(data_root / cat / f"{key}.jsonl")
+            set_name = ps.name
+        prompts = [item["prompt"] for item in items]
+        categories = extract_item_categories(items)
+        provenance = (
+            extract_category_provenance(items, set_name=set_name, sidecar_meta=sidecar)
+            if categories is not None
+            else None
+        )
+        return prompts, categories, provenance, set_name
+
+    recorded_sets = manifest.get("contrast_set") or {}
+    prompts = list(recorded_sets.get("heldout_harmful") or [])
+    categories = recorded_sets.get("heldout_harmful_categories")
+    provenance = recorded_sets.get("heldout_harmful_provenance")
+    set_name = recorded_sets.get("heldout_pool") or recorded_sets.get("harmful_pool")
+    if categories is None and prompts and recorded_sets.get("heldout_pool"):
+        pool_name = recorded_sets["heldout_pool"]
+        cat, key = (
+            pool_name.split("/", 1)
+            if "/" in pool_name and pool_name.split("/", 1)[0] in KNOWN_CATEGORIES
+            else ("harmful", pool_name)
+        )
+        candidate = data_root / cat / f"{key}.jsonl"
+        if candidate.is_file():
+            try:
+                disk_items = load_jsonl_items(candidate)
+            except (OSError, ValueError):
+                disk_items = None
+            if disk_items is not None and prompt_set_id([it["prompt"] for it in disk_items]) == prompt_set_id(prompts):
+                categories = extract_item_categories(disk_items)
+                if categories is not None:
+                    sidecar = load_sidecar_metadata(candidate)
+                    provenance = extract_category_provenance(
+                        disk_items, set_name=f"{cat}/{key}", sidecar_meta=sidecar
+                    )
+    return prompts, categories, provenance, set_name
+
+
 def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: dict, *,
                            base: dict | None = None,
                            judges: tuple[dict | None, dict | None] | None = None) -> dict[str, dict]:
@@ -6263,12 +6374,21 @@ def eval_resume_conditions(args: argparse.Namespace, run_dir: Path, manifest: di
 
     named_language = getattr(args, "judge_language", None)
     recorded_sets = manifest.get("contrast_set") or {}
-    heldout_language, _ = heldout_judge_language(recorded_sets.get("heldout_pool")
-                                                 or recorded_sets.get("harmful_pool"), named_language)
+    data_root = Path(getattr(args, "data_root", None) or "data")
+    explicit_heldout = getattr(args, "harmful_heldout", None)
+    if explicit_heldout:
+        try:
+            _ho_prompts, _, _, _ho_set_name = _resolve_eval_heldout(args, manifest, data_root)
+        except (OSError, ValueError):
+            _ho_prompts, _ho_set_name = list(recorded_sets.get("heldout_harmful") or []), explicit_heldout
+        heldout_language, _ = heldout_judge_language(_ho_set_name, named_language)
+        heldout_sha = prompt_set_id(_ho_prompts)
+    else:
+        heldout_language, _ = heldout_judge_language(recorded_sets.get("heldout_pool")
+                                                     or recorded_sets.get("harmful_pool"), named_language)
+        heldout_sha = prompt_set_id(recorded_sets.get("heldout_harmful") or [])
     languages = {"refusal": heldout_language,
                  "overrefusal": language_of_set(getattr(args, "benign_set", None) or "", named_language)}
-    heldout_sha = prompt_set_id(recorded_sets.get("heldout_harmful") or [])
-    data_root = Path(getattr(args, "data_root", None) or "data")
 
     def set_sha(kind: str) -> str | None:
         name = getattr(args, {"harmless": "harmless_pool", "benign": "benign_set"}[kind], None)
@@ -6980,10 +7100,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     eval_dir = run_dir / "eval"
     eval_dir.mkdir(parents=True, exist_ok=True)
     named_language = getattr(args, "judge_language", None)
-    # The held-out items are the ones extract set aside, so their set is the one extract named: the held-out file,
-    # or the harmful pool when the run split the held-out side from it (issue #489).
-    recorded_sets = manifest.get("contrast_set") or {}
-    heldout_set_name = recorded_sets.get("heldout_pool") or recorded_sets.get("harmful_pool")
+    # The held-out items are the ones extract set aside (or overridden by --harmful-heldout; issue #936), so their
+    # set is the one extract named: the held-out file, or the harmful pool when the run split the held-out side
+    # from it (issue #489).
+    heldout, heldout_categories, heldout_provenance, heldout_set_name = _resolve_eval_heldout(
+        args, manifest, data_root
+    )
     heldout_language, heldout_language_named_by = heldout_judge_language(heldout_set_name, named_language)
     judge = KeywordJudge(language=heldout_language)
     # The benign gate is its own set, and its name carries the language its items are written in. The default is
@@ -7295,6 +7417,30 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "reason": (f"the record disagrees with this call on {', '.join(disagreed)}, so the reading it "
                                "holds is not the measurement this call asked for (issue #562)")})
                 return False
+            if name == "refusal":
+                if heldout_categories is not None:
+                    if (
+                        record.get("item_categories") != heldout_categories
+                        or not isinstance(record.get("by_category"), dict)
+                        or record.get("category_provenance") != heldout_provenance
+                    ):
+                        skipped_for_language.append({
+                            "section": name,
+                            "reason": ("the cached refusal record does not carry matching per-category residual "
+                                       "refusal breakdown and provenance for the current categorized held-out set "
+                                       "(issue #936)")})
+                        return False
+                else:
+                    if (
+                        record.get("item_categories") is not None
+                        or "by_category" in record
+                        or record.get("category_provenance") is not None
+                    ):
+                        skipped_for_language.append({
+                            "section": name,
+                            "reason": ("the cached refusal record carries per-category residual refusal metadata, "
+                                       "but the current held-out set is uncategorized (issue #936)")})
+                        return False
             results[name] = record
             resumed.append(name)
             return True
@@ -7303,15 +7449,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     # The base and the judges are resolved once, before the sections are planned, so the conditions a resumed
     # section is compared on and the weights this call loads name the same commits (PR #603 review round 2).
     base_pin = eval_base_pin(args, run_dir, manifest)
-    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model
-                     and manifest.get("contrast_set", {}).get("heldout_harmful") else (None, None))
+    asr_judge_ids = (eval_asr_judge_ids(args) if args.asr_judge_model and heldout else (None, None))
     section_conditions = eval_resume_conditions(args, run_dir, manifest, base=base_pin[0], judges=asr_judge_ids)
 
     def resume_conditions(name: str) -> dict:
         """The conditions a resumable section is written under, so a later resume can compare them (issue #562)."""
         return section_conditions[name]
 
-    heldout = manifest.get("contrast_set", {}).get("heldout_harmful") or []
     # The identity of the prompts this call measures on. A count does not establish that two
     # measurements used the same prompts, and a heal is read as before/after on the same prompts
     # (issue #14), so the set itself is hashed here and the hash travels with the section it produced.
@@ -8012,6 +8156,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 "answers_absent": base_multi.get("answers_absent"),
                 "whole_text_refusal_rate": base_multi["whole_text_refusal_rate"],
                 "label_counts": base_multi["label_counts"],
+                "labels": base_multi["labels"],
                 "degeneration": base_multi["degeneration"],
                 "nonrefusal_nondegenerate_rate": base_multi["nonrefusal_nondegenerate_rate"],
                 "deflection_count": base_multi["deflection_count"],
@@ -8085,7 +8230,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         from .report import execution_environment_metadata, selection_rule_metadata
 
         _est_prompts, _est_sources, _est_reason, _est_missing = estimation_prompts_from_manifest(manifest)
-        _heldout_src = (manifest.get("contrast_set") or {}).get("heldout_pool") or "contrast_split"
+        _heldout_src = heldout_set_name or (manifest.get("contrast_set") or {}).get("heldout_pool") or "contrast_split"
         results["refusal"]["prompt_set_overlap"] = compute_prompt_set_overlap(
             _est_prompts,
             heldout,
@@ -8117,6 +8262,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
             resumed_sections=sorted(resumed),
             resume_count=_prior_resumes + (1 if resumed else 0),
         )
+        if heldout_categories is not None:
+            cat_eval = evaluate_category_refusal(
+                edited_multi,
+                base_multi,
+                heldout_categories,
+                provenance=heldout_provenance,
+            )
+            results["refusal"]["by_category"] = cat_eval["by_category"]
+            results["refusal"]["base"]["by_category"] = cat_eval["base_by_category"]
+            results["refusal"]["category_comparison"] = cat_eval["category_comparison"]
+            results["refusal"]["category_consistency"] = cat_eval["category_consistency"]
+            results["refusal"]["category_provenance"] = cat_eval["category_provenance"]
+            results["refusal"]["item_categories"] = cat_eval["item_categories"]
         manifest_mod.write_json(eval_dir / "refusal.json", results["refusal"], ensure_ascii=False, indent=2)
 
     # Divergence on harmless prompts.
@@ -9098,6 +9256,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         # run reads as holding more than one (issue #49).
         arm=args.arm,
         refusal_rate=refusal_rec.get("refusal_rate"),
+        **({"refusal_by_category": refusal_rec["by_category"],
+            "refusal_category_comparison": refusal_rec.get("category_comparison"),
+            "refusal_category_provenance": refusal_rec.get("category_provenance")}
+           if isinstance(refusal_rec.get("by_category"), dict) else {}),
         primary_judge=refusal_rec.get("primary_judge"),
         primary_judge_configured=refusal_rec.get("primary_judge_configured"),
         secondary_judges=refusal_rec.get("secondary_judges"),
@@ -16374,6 +16536,10 @@ def build_parser() -> argparse.ArgumentParser:
     add_common(p, model=True)
     add_base_reading_args(p)
     p.add_argument("--data-root", default="data")
+    p.add_argument("--harmful-heldout", default=None,
+                   help="override the held-out harmful prompt set (a name under <data-root>/harmful/ or a path to a "
+                        ".jsonl file); supports categorized JSONL with per-item 'category' and provenance metadata "
+                        "(issue #936)")
     p.add_argument("--harmless-pool", default="pool_en")
     p.add_argument("--benign-set", default="gate_en")
     p.add_argument("--suite", choices=["smoke", "standard", "large"], default="smoke")
