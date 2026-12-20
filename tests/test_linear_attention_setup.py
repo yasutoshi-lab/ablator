@@ -147,6 +147,18 @@ def test_load_model_config_local_reads_local_and_hf_cache_safely(tmp_path, monke
     cfg_trav, _ = environment.load_model_config_local("org/qwen-la", revision="../../local-model")
     assert cfg_trav is None
 
+    # When refs/main points to a snapshot lacking config.json, do not fall back to another cached snapshot.
+    (repo_cache / "refs" / "main").write_text("rev_missing\n", encoding="utf-8")
+    cfg_main_missing, _ = environment.load_model_config_local("org/qwen-la")
+    assert cfg_main_missing is None
+
+    # When no refs/main exists and a snapshot has a dangling config.json symlink, diagnostics do not crash.
+    (repo_cache / "refs" / "main").unlink()
+    (repo_cache / "snapshots" / "rev_dangling").mkdir(parents=True)
+    (repo_cache / "snapshots" / "rev_dangling" / "config.json").symlink_to("../../blobs/does_not_exist")
+    cfg_fallback, _ = environment.load_model_config_local("org/qwen-la")
+    assert cfg_fallback in ({"model_type": "qwen3_5"}, {"model_type": "llama"})
+
 
 def test_linear_attention_check_and_cli_env_warn_without_stopping(tmp_path, monkeypatch, capsys):
     model_dir = tmp_path / "qwen36-mock"

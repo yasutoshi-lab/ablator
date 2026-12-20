@@ -410,19 +410,29 @@ def load_model_config_local(model: str | Path, revision: str | None = None) -> t
                     except OSError:
                         pass
             if rev and snaps_root is not None:
-                snap_dir = (snapshots / rev).resolve()
-                if snap_dir.is_relative_to(snaps_root) and snap_dir != snaps_root and snap_dir.is_dir():
-                    snap_cfg_link = snap_dir / "config.json"
-                    snap_cfg = snap_cfg_link.resolve()
-                    # Standard HF hub snapshots symlink config.json into the repo's own `blobs/` directory,
-                    # so allow targets anywhere inside `repo_root` while still rejecting external traversal.
-                    if snap_cfg.is_relative_to(repo_root) and snap_cfg.is_file():
-                        cfg_path = snap_cfg
-            if cfg_path is None and revision is None and snapshots.is_dir():
-                found = sorted(snapshots.glob("*/config.json"),
-                               key=lambda p: p.stat().st_mtime, reverse=True)
-                if found:
-                    cfg_path = found[0]
+                try:
+                    snap_dir = (snapshots / rev).resolve()
+                    if snap_dir.is_relative_to(snaps_root) and snap_dir != snaps_root and snap_dir.is_dir():
+                        snap_cfg = (snap_dir / "config.json").resolve()
+                        # Standard HF hub snapshots symlink config.json into the repo's own `blobs/` directory,
+                        # so allow targets anywhere inside `repo_root` while still rejecting external traversal.
+                        if snap_cfg.is_relative_to(repo_root) and snap_cfg.is_file():
+                            cfg_path = snap_cfg
+                except OSError:
+                    cfg_path = None
+            elif cfg_path is None and revision is None and not rev and snapshots.is_dir():
+                candidates: list[tuple[float, Path]] = []
+                for cand in snapshots.glob("*/config.json"):
+                    try:
+                        resolved = cand.resolve()
+                        if not resolved.is_relative_to(repo_root) or not resolved.is_file():
+                            continue
+                        candidates.append((resolved.stat().st_mtime, resolved))
+                    except OSError:
+                        continue
+                if candidates:
+                    candidates.sort(key=lambda pair: pair[0], reverse=True)
+                    cfg_path = candidates[0][1]
         if cfg_path is None:
             return None, "config.json not found locally or in HF cache"
     if not cfg_path.is_file():
