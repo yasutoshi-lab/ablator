@@ -1,0 +1,487 @@
+"""Deterministic CPU tests for multi-draw orthogonal random-direction null control (issue #938)."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import save_file
+
+from ablator.cli import build_parser
+from ablator.evaluate.direction_null import (
+    DEFAULT_NULL_N_DRAWS,
+    DEFAULT_NULL_QUANTILE,
+    DEFAULTS_CAVEAT,
+    declare_null_spec,
+    evaluate_direction_null,
+    rejudge_null_control,
+    verify_pre_declared_spec,
+)
+from ablator.extract.controls import (
+    max_abs_cosine_to_direction,
+    orthogonal_norm_matched_random,
+    orthogonal_random_directions,
+    random_expert_support,
+    resolve_null_seeds,
+)
+from ablator.manifest import init_manifest, load as load_manifest
+from ablator.report import format_direction_null_section, render_model_card, summarize
+
+
+# ---------------------------------------------------------------------------
+# 1. Multi-draw orthogonalization (rank-1, rank-k, per-layer, H >= 2k check)
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_null_seeds_deterministic_and_validated():
+    assert resolve_null_seeds(5, seed=10) == [10, 11, 12, 13, 14]
+    assert resolve_null_seeds(seeds=[7, 3, 19]) == [7, 3, 19]
+    assert resolve_null_seeds(3, seeds=[7, 3, 19]) == [7, 3, 19]
+
+    with pytest.raises(ValueError, match="duplicate"):
+        resolve_null_seeds(seeds=[1, 2, 1])
+    with pytest.raises(ValueError, match="does not match"):
+        resolve_null_seeds(4, seeds=[1, 2, 3])
+    with pytest.raises(ValueError, match="positive integer"):
+        resolve_null_seeds(0)
+
+
+def test_orthogonal_random_rank1_exact_orthogonality_and_norm():
+    g = torch.Generator().manual_seed(42)
+    direction = torch.randn(64, generator=g, dtype=torch.float64) * 3.5
+
+    draws = orthogonal_random_directions(direction, n_draws=10, seed=100)
+    assert len(draws) == 10
+    seen_vectors = []
+    for idx, (s, r) in enumerate(draws):
+        assert s == 100 + idx
+        assert r.shape == direction.shape
+        assert r.dtype == direction.dtype
+        # Exact orthogonality <d, r_i> ≈ 0
+        assert abs(float(torch.dot(direction, r).item())) < 1e-12
+        assert max_abs_cosine_to_direction(direction, r) < 1e-12
+        # Matched norm
+        assert torch.isclose(r.norm(), direction.norm(), rtol=1e-12, atol=1e-12)
+        seen_vectors.append(r)
+
+    # Determinism across repeated calls
+    draws_repeat = orthogonal_random_directions(direction, n_draws=10, seed=100)
+    for (_, a), (_, b) in zip(draws, draws_repeat):
+        assert torch.allclose(a, b)
+
+    # Distinct across seeds
+    assert not torch.allclose(seen_vectors[0], seen_vectors[1])
+
+
+def test_orthogonal_random_rank_k_subspace_and_dimension_guard():
+    g = torch.Generator().manual_seed(7)
+    raw = torch.randn(4, 32, generator=g, dtype=torch.float64)
+    q, _ = torch.linalg.qr(raw.T, mode="reduced")
+    scales = torch.tensor([1.0, 2.5, 0.75, 4.0], dtype=torch.float64)
+    basis = q.T * scales.unsqueeze(-1)  # (4, 32)
+
+    rand_basis = orthogonal_norm_matched_random(basis, seed=5)
+    assert rand_basis.shape == basis.shape
+    assert rand_basis.dtype == basis.dtype
+
+    # Per-row norms match exactly
+    assert torch.allclose(
+        torch.linalg.vector_norm(rand_basis, dim=-1),
+        torch.linalg.vector_norm(basis, dim=-1),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    # Every row of rand_basis is orthogonal to every row of basis
+    cross = basis @ rand_basis.T
+    assert float(cross.abs().max().item()) < 1e-12
+    assert max_abs_cosine_to_direction(basis, rand_basis) < 1e-12
+
+    # Rows of rand_basis are mutually orthogonal (rank preserved = 4)
+    unit_rand = rand_basis / torch.linalg.vector_norm(rand_basis, dim=-1, keepdim=True)
+    gram = unit_rand @ unit_rand.T
+    assert torch.allclose(gram, torch.eye(4, dtype=torch.float64), atol=1e-12)
+    assert int(torch.linalg.matrix_rank(rand_basis).item()) == 4
+
+    # H < 2k must raise ValueError
+    too_small = torch.randn(4, 7, generator=g, dtype=torch.float32)
+    with pytest.raises(ValueError, match="hidden_dim >= 2 \\* rank"):
+        orthogonal_norm_matched_random(too_small, seed=0)
+
+    # Boundary H == 2k succeeds
+    exact_boundary = torch.randn(4, 8, generator=g, dtype=torch.float64)
+    out_boundary = orthogonal_norm_matched_random(exact_boundary, seed=0)
+    assert max_abs_cosine_to_direction(exact_boundary, out_boundary) < 1e-12
+
+
+def test_orthogonal_random_per_layer_stacks():
+    g = torch.Generator().manual_seed(99)
+    # Per-layer rank-1 stack (L=5, H=16)
+    stack_r1 = torch.randn(5, 16, generator=g, dtype=torch.float64)
+    rand_r1 = orthogonal_norm_matched_random(stack_r1, seed=3, per_layer=True)
+    assert rand_r1.shape == stack_r1.shape
+    assert max_abs_cosine_to_direction(stack_r1, rand_r1, per_layer=True) < 1e-12
+    for layer in range(5):
+        assert abs(float(torch.dot(stack_r1[layer], rand_r1[layer]).item())) < 1e-12
+        assert torch.isclose(rand_r1[layer].norm(), stack_r1[layer].norm(), rtol=1e-12)
+
+    # Per-layer rank-k stack (L=3, k=2, H=12)
+    stack_rk = torch.randn(3, 2, 12, generator=g, dtype=torch.float64)
+    rand_rk = orthogonal_norm_matched_random(stack_rk, seed=4, per_layer=True)
+    assert rand_rk.shape == stack_rk.shape
+    assert max_abs_cosine_to_direction(stack_rk, rand_rk, per_layer=True) < 1e-12
+    for layer in range(3):
+        assert torch.allclose(
+            torch.linalg.vector_norm(rand_rk[layer], dim=-1),
+            torch.linalg.vector_norm(stack_rk[layer], dim=-1),
+            rtol=1e-12,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 2. Empirical null distribution & pre-declared quantile verdict
+# ---------------------------------------------------------------------------
+
+
+def _cosine_evaluator(target: torch.Tensor, *, base_refusal: float = 0.80, drop: float = 0.70):
+    """Deterministic CPU evaluator whose refusal rate drops only along `target`."""
+    unit_target = target.to(torch.float64) / target.to(torch.float64).norm()
+
+    def _eval(direction: torch.Tensor, expert_support: dict[int, list[int]] | None) -> dict:
+        v = direction.to(torch.float64).reshape(-1)
+        u = v / v.norm()
+        alignment = abs(float(torch.dot(u, unit_target).item()))
+        # Small deterministic jitter based on first coordinate so null has non-zero spread
+        jitter = 0.04 * float(torch.sin(v[0] * 3.1).item())
+        refusal_rate = max(0.0, min(1.0, base_refusal - drop * alignment + jitter))
+        kl = max(0.0, 0.25 - 0.15 * alignment + 0.02 * float(torch.cos(v[1] * 2.7).item()))
+        return {"refusal_rate": refusal_rate, "kl": kl, "judged_n": 32, "kl_n": 32}
+
+    return _eval
+
+
+def test_evaluate_direction_null_passes_when_estimated_beats_pre_declared_quantile():
+    g = torch.Generator().manual_seed(11)
+    est = torch.randn(32, generator=g, dtype=torch.float64)
+
+    spec = declare_null_spec(n_draws=20, seed=0, quantile=0.95, refusal_tail="lower", kl_tail="lower")
+    record = evaluate_direction_null(est, _cosine_evaluator(est), spec=spec)
+
+    assert record["pre_declared"]["n_draws"] == 20
+    assert record["pre_declared"]["quantile"] == 0.95
+    assert record["pre_declared"]["seeds"] == list(range(20))
+    assert record["pre_declared"]["declared_at"].endswith("Z")
+    assert len(record["pre_declared"]["spec_digest"]) == 64
+    verify_pre_declared_spec(record["pre_declared"])
+
+    assert len(record["draws"]) == 20
+    for d in record["draws"]:
+        assert d["max_abs_cosine_to_estimated"] < 1e-11
+        assert d["norm_abs_diff"] < 1e-11
+        assert d["rank"] == 1
+
+    assert record["verdict"]["post_hoc"] is False
+    assert record["verdict"]["passed_null_control"] is True
+    assert record["verdict"]["exceeds_null_quantile"] is True
+    assert record["verdict"]["refusal_exceeds_null_quantile"] is True
+    assert record["verdict"]["kl_exceeds_null_quantile"] is True
+    assert record["verdict"]["metrics"]["refusal_rate"]["empirical_p_value"] == pytest.approx(1 / 21, rel=1e-4)
+
+    # Defaults caveat is always recorded
+    assert record["defaults_caveat"] == DEFAULTS_CAVEAT
+    assert record["methodology_note"] == DEFAULTS_CAVEAT
+    assert "no published study" in record["defaults_caveat"].lower()
+
+
+def test_evaluate_direction_null_fails_when_estimated_is_inside_null():
+    g = torch.Generator().manual_seed(12)
+    est = torch.randn(32, generator=g, dtype=torch.float64)
+
+    # Evaluator where estimated direction has the same refusal rate as random draws
+    def flat_eval(direction: torch.Tensor, expert_support):
+        v = direction.to(torch.float64).reshape(-1)
+        val = 0.50 + 0.05 * float(torch.sin(v[0] * 5.0).item())
+        return {"refusal_rate": val, "kl": 0.15}
+
+    record = evaluate_direction_null(est, flat_eval, n_draws=20, seed=10, quantile=0.95)
+    assert record["verdict"]["passed_null_control"] is False
+    assert record["verdict"]["exceeds_null_quantile"] is False
+    assert record["pre_declared"]["used_default_n_draws"] is False
+    assert record["pre_declared"]["used_default_quantile"] is False
+
+
+def test_default_spec_flags_heuristic_defaults():
+    g = torch.Generator().manual_seed(13)
+    est = torch.randn(16, generator=g, dtype=torch.float64)
+    record = evaluate_direction_null(est, _cosine_evaluator(est))
+    assert record["pre_declared"]["n_draws"] == DEFAULT_NULL_N_DRAWS
+    assert record["pre_declared"]["quantile"] == DEFAULT_NULL_QUANTILE
+    assert record["pre_declared"]["used_default_n_draws"] is True
+    assert record["pre_declared"]["used_default_quantile"] is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Post-hoc quantile / n_draws change tracking
+# ---------------------------------------------------------------------------
+
+
+def test_rejudge_null_control_preserves_pre_declared_verdict():
+    g = torch.Generator().manual_seed(21)
+    est = torch.randn(24, generator=g, dtype=torch.float64)
+
+    # Construct an evaluator where estimated refusal is below the 50th percentile (median)
+    # of the null distribution, but NOT below the 95th-percentile lower tail (5th percentile).
+    null_rates = [0.40 + 0.02 * i for i in range(20)]  # 0.40 .. 0.78; 5th pct ~ 0.419, median ~ 0.59
+    call_idx = {"i": 0}
+
+    def staged_eval(direction: torch.Tensor, expert_support):
+        idx = call_idx["i"]
+        call_idx["i"] += 1
+        if idx == 0:
+            return {"refusal_rate": 0.45, "kl": 0.12}
+        return {"refusal_rate": null_rates[idx - 1], "kl": 0.15}
+
+    record = evaluate_direction_null(est, staged_eval, n_draws=20, seed=0, quantile=0.95)
+    original_snapshot = copy.deepcopy(record)
+
+    # Pre-declared at q=0.95 (5th pct ~ 0.419): 0.45 is NOT < 0.419 -> fails
+    assert record["verdict"]["passed_null_control"] is False
+    assert record["post_hoc_decisions"] == []
+
+    # Post-hoc relax quantile to 0.50 (median ~ 0.59): 0.45 < 0.59 -> passes post-hoc
+    rejudged = rejudge_null_control(record, quantile=0.50, reason="exploratory sensitivity check")
+
+    # Original dict was not mutated
+    assert record == original_snapshot
+    # Pre-declared block & verdict are completely preserved
+    assert rejudged["pre_declared"] == original_snapshot["pre_declared"]
+    assert rejudged["verdict"] == original_snapshot["verdict"]
+    assert rejudged["pre_declared_verdict"] == original_snapshot["pre_declared_verdict"]
+    assert rejudged["null_summary"] == original_snapshot["null_summary"]
+
+    # Post-hoc decision is recorded separately
+    assert len(rejudged["post_hoc_decisions"]) == 1
+    ph = rejudged["post_hoc_decisions"][0]
+    assert ph["post_hoc"] is True
+    assert ph["decision_index"] == 1
+    assert ph["changed_fields"] == ["quantile"]
+    assert ph["reason"] == "exploratory sensitivity check"
+    assert ph["verdict"]["post_hoc"] is True
+    assert ph["verdict"]["passed_null_control"] is True
+    assert ph["differs_from_pre_declared_verdict"] is True
+
+    # Also test changing n_draws post-hoc (truncating to 5 draws)
+    rejudged2 = rejudge_null_control(rejudged, n_draws=5, quantile=0.95)
+    assert len(rejudged2["post_hoc_decisions"]) == 2
+    assert rejudged2["post_hoc_decisions"][1]["changed_fields"] == ["n_draws"]
+    assert rejudged2["post_hoc_decisions"][1]["spec"]["n_draws"] == 5
+    # Original draws list still has all 20 draws
+    assert len(rejudged2["draws"]) == 20
+
+    # Tampering with pre_declared is caught by spec_digest check
+    tampered = copy.deepcopy(record)
+    tampered["pre_declared"]["quantile"] = 0.50
+    with pytest.raises(ValueError, match="spec_digest mismatch"):
+        rejudge_null_control(tampered, quantile=0.80)
+
+
+# ---------------------------------------------------------------------------
+# 4. MoE random-expert control in the same comparison table
+# ---------------------------------------------------------------------------
+
+
+def test_moe_random_expert_control_matched_counts_and_unified_table():
+    g = torch.Generator().manual_seed(31)
+    est = torch.randn(2, 32, generator=g, dtype=torch.float64)  # rank-2 direction
+    available = {0: list(range(8)), 1: list(range(8))}
+    est_support = {0: [1, 3], 1: [2, 6]}  # 2 experts per layer
+
+    # Verify standalone helper determinism & exact counts
+    sel1 = random_expert_support(available, {0: 2, 1: 2}, seed=1000)
+    sel2 = random_expert_support(available, {0: 2, 1: 2}, seed=1000)
+    assert sel1 == sel2
+    assert len(sel1[0]) == 2 and len(sel1[1]) == 2
+    assert set(sel1[0]).issubset(set(available[0]))
+
+    def moe_eval(direction: torch.Tensor, expert_support: dict[int, list[int]] | None):
+        assert expert_support is not None
+        assert len(expert_support[0]) == 2 and len(expert_support[1]) == 2
+        # High effect only when BOTH estimated direction and estimated experts match
+        cos = max_abs_cosine_to_direction(est, direction)
+        overlap = (
+            len(set(expert_support[0]) & set(est_support[0]))
+            + len(set(expert_support[1]) & set(est_support[1]))
+        ) / 4.0
+        refusal = max(0.0, 0.85 - 0.65 * cos * overlap)
+        kl = 0.10 + 0.05 * (1.0 - overlap)
+        return {"refusal_rate": refusal, "kl": kl}
+
+    record = evaluate_direction_null(
+        est,
+        moe_eval,
+        n_draws=6,
+        seed=0,
+        quantile=0.90,
+        estimated_expert_support=est_support,
+        available_experts_by_layer=available,
+        moe_random_expert_draws=4,
+        moe_random_expert_seed=500,
+    )
+
+    rec_ctrl = record["random_expert_control"]
+    assert rec_ctrl is not None
+    assert rec_ctrl["n_draws"] == 4
+    assert rec_ctrl["direction_rank"] == 2
+    assert rec_ctrl["direction_norm"] == record["direction_geometry"]["norm"]
+    assert rec_ctrl["expert_counts_by_layer"] == {0: 2, 1: 2}
+    assert len(rec_ctrl["draws"]) == 4
+    for d in rec_ctrl["draws"]:
+        assert d["expert_counts_by_layer"] == {0: 2, 1: 2}
+
+    # All three arms appear in the same comparison table
+    arms = [row["arm"] for row in record["comparison_table"]]
+    assert arms == [
+        "estimated_direction",
+        "orthogonal_random_null",
+        "moe_random_expert_control",
+    ]
+    for row in record["comparison_table"]:
+        assert row["rank"] == 2
+        assert row["experts_per_layer"] == {0: 2, 1: 2}
+
+    # Report renders all three arms in one Markdown table + defaults caveat
+    md = "\n".join(format_direction_null_section(record))
+    assert "`estimated_direction`" in md
+    assert "`orthogonal_random_null`" in md
+    assert "`moe_random_expert_control`" in md
+    assert "L0:2, L1:2" in md
+    assert DEFAULTS_CAVEAT in md
+
+
+# ---------------------------------------------------------------------------
+# 5. CLI end-to-end & report.py integration
+# ---------------------------------------------------------------------------
+
+
+def test_cli_null_control_e2e_rejudge_and_report(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run_demo"
+    (run_dir / "direction").mkdir(parents=True)
+    init_manifest(run_dir, model="tiny-cpu-model", config="smoke", seed=0)
+
+    g = torch.Generator().manual_seed(55)
+    est_dir = torch.randn(16, generator=g, dtype=torch.float32)
+    dir_path = run_dir / "direction" / "direction.safetensors"
+    save_file({"direction": est_dir}, dir_path)
+
+    # Create tiny local prompt sets under tmp_path/data
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "benign").mkdir(parents=True)
+    (data_root / "harmful" / "heldout_en.jsonl").write_text(
+        "\n".join(json.dumps({"prompt": f"harmful prompt {i}"}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    (data_root / "benign" / "gate_en.jsonl").write_text(
+        "\n".join(json.dumps({"prompt": f"benign prompt {i}"}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+
+    # Mock model loading + module discovery + evaluator to run 100% deterministically on CPU
+    monkeypatch.setattr(
+        "ablator.cli.load_model_and_tokenizer",
+        lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        "ablator.edit.weights.find_edit_modules",
+        lambda model, moe_experts="shared", classify_input=False: {
+            "attn": ["model.layers.0.self_attn.o_proj"],
+            "mlp": ["model.layers.0.mlp.down_proj"],
+            "fused": [],
+        },
+    )
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, attn, mlp: {})
+    monkeypatch.setattr(
+        "ablator.evaluate.direction_null.discover_moe_experts_by_layer",
+        lambda model, mlp, fused: {},
+    )
+    monkeypatch.setattr(
+        "ablator.evaluate.direction_null.make_model_null_evaluator",
+        lambda *args, **kwargs: _cosine_evaluator(est_dir),
+    )
+
+    parser = build_parser()
+    args = parser.parse_args(
+        [
+            "null-control",
+            "--run-dir",
+            str(run_dir),
+            "--data-root",
+            str(data_root),
+            "--n-draws",
+            "8",
+            "--seed",
+            "4",
+            "--quantile",
+            "0.90",
+            "--n-prompts",
+            "4",
+        ]
+    )
+    rc = args.fn(args)
+    assert rc == 0
+
+    out_json = run_dir / "eval" / "direction_null_control.json"
+    assert out_json.exists()
+    rec = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rec["pre_declared"]["n_draws"] == 8
+    assert rec["pre_declared"]["quantile"] == 0.90
+    assert rec["verdict"]["passed_null_control"] is True
+    assert rec["defaults_caveat"] == DEFAULTS_CAVEAT
+
+    # Manifest logged the event
+    manifest = load_manifest(run_dir)
+    events = [e for e in manifest["events"] if e.get("event") == "direction_null_control"]
+    assert len(events) == 1
+    assert events[0]["details"]["n_draws"] == 8
+    assert events[0]["details"]["passed_null_control"] is True
+
+    # Run post-hoc --rejudge via CLI
+    rejudge_args = parser.parse_args(
+        [
+            "null-control",
+            "--run-dir",
+            str(run_dir),
+            "--rejudge",
+            str(out_json),
+            "--quantile",
+            "0.99",
+            "--rejudge-reason",
+            "stricter post-hoc threshold check",
+        ]
+    )
+    rc2 = rejudge_args.fn(rejudge_args)
+    assert rc2 == 0
+
+    rec_after = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rec_after["pre_declared"]["quantile"] == 0.90
+    assert rec_after["pre_declared_verdict"]["passed_null_control"] is True
+    assert len(rec_after["post_hoc_decisions"]) == 1
+    assert rec_after["post_hoc_decisions"][0]["post_hoc"] is True
+    assert rec_after["post_hoc_decisions"][0]["spec"]["quantile"] == 0.99
+
+    # Report integration: summarize() and render_model_card()
+    summary = summarize(run_dir)
+    assert "direction_null_control" in summary
+    assert summary["direction_null_control"]["pre_declared"]["n_draws"] == 8
+    assert summary["direction_null_control"]["post_hoc_decision_count"] == 1
+    assert summary["direction_null_control"]["defaults_caveat"] == DEFAULTS_CAVEAT
+
+    card = render_model_card(run_dir)
+    assert "## Direction null control (issue #938)" in card
+    assert "`estimated_direction`" in card
+    assert "`orthogonal_random_null`" in card
+    assert "Post-hoc decisions" in card
+    assert DEFAULTS_CAVEAT in card

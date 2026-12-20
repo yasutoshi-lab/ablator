@@ -5604,8 +5604,25 @@ def cmd_projection_residual(args: argparse.Namespace) -> int:
     return 1 if (args.strict and not summary["passed"]) else 0
 
 
+def _parse_int_csv(raw: str | None, *, flag: str) -> list[int] | None:
+    if raw is None:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"{flag} must contain at least one integer")
+    out: list[int] = []
+    for part in parts:
+        try:
+            out.append(int(part))
+        except ValueError as exc:
+            raise ValueError(f"{flag} contains non-integer value {part!r}") from exc
+    return out
+
+
 def _load_direction_tensor(path: Path) -> torch.Tensor:
     """Load a direction tensor from a ``.safetensors`` or ``.pt``/``.pth`` file."""
+    if not path.exists():
+        raise ValueError(f"direction file does not exist: {path}")
     if path.suffix == ".safetensors":
         from safetensors.torch import load_file
 
@@ -6028,6 +6045,288 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
     if out_md_path is not None:
         print(f"wrote {out_md_path}")
     return 0
+
+
+def cmd_null_control(args: argparse.Namespace) -> int:
+    """Multi-draw orthogonalized random-direction null distribution & pre-declared quantile verdict (issue #938)."""
+    from .edit.weights import find_edit_modules, resolve_gammas
+    from .evaluate.direction_null import (
+        DEFAULT_KL_TAIL,
+        DEFAULT_REFUSAL_TAIL,
+        declare_null_spec,
+        discover_moe_experts_by_layer,
+        evaluate_direction_null,
+        make_model_null_evaluator,
+        rejudge_null_control,
+    )
+
+    run_dir: Path | None = Path(args.run_dir) if getattr(args, "run_dir", None) else None
+    manifest: dict | None = None
+    if run_dir is not None and (run_dir / manifest_mod.MANIFEST_NAME).exists():
+        manifest = manifest_mod.load(run_dir)
+
+    # Post-hoc re-judgment mode (model-free): never overwrites the pre-declared verdict.
+    if getattr(args, "rejudge", None):
+        rejudge_path = Path(args.rejudge)
+        if not rejudge_path.exists():
+            print(f"INPUT ERROR: rejudge file not found: {rejudge_path}", file=sys.stderr)
+            return 2
+        try:
+            existing = json.loads(rejudge_path.read_text(encoding="utf-8"))
+            updated = rejudge_null_control(
+                existing,
+                quantile=args.quantile,
+                n_draws=args.n_draws,
+                refusal_tail=args.refusal_tail,
+                kl_tail=args.kl_tail,
+                require_kl=True if args.require_kl else None,
+                reason=getattr(args, "rejudge_reason", None),
+            )
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            print(f"INPUT ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        out_path = Path(args.out) if args.out else (
+            (run_dir / "eval" / "direction_null_control.json") if run_dir is not None else rejudge_path
+        )
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, updated, ensure_ascii=False, indent=2)
+
+        latest = updated["post_hoc_decisions"][-1]
+        pre_verdict = updated["pre_declared_verdict"]
+        if run_dir is not None and manifest:
+            manifest_mod.append_event(
+                run_dir,
+                manifest,
+                "direction_null_control_rejudge",
+                status="ok",
+                decision_index=latest["decision_index"],
+                changed_fields=latest["changed_fields"],
+                post_hoc=True,
+                passed_null_control=latest["verdict"]["passed_null_control"],
+                pre_declared_passed=pre_verdict["passed_null_control"],
+                differs_from_pre_declared_verdict=latest["differs_from_pre_declared_verdict"],
+                out=str(out_path.resolve()),
+            )
+
+        print(
+            f"null-control [post-hoc #{latest['decision_index']}]: "
+            f"changed={latest['changed_fields']}; "
+            f"post_hoc passed={latest['verdict']['passed_null_control']} "
+            f"(pre-declared passed={pre_verdict['passed_null_control']}, preserved)"
+        )
+        print(f"  wrote {out_path}")
+        return 1 if (args.strict and not pre_verdict["passed_null_control"]) else 0
+
+    # Pre-declare specification BEFORE loading model or running any evaluation.
+    try:
+        explicit_seeds = _parse_int_csv(getattr(args, "seeds", None), flag="--seeds")
+        moe_seeds = _parse_int_csv(getattr(args, "moe_random_expert_seeds", None), flag="--moe-random-expert-seeds")
+        spec = declare_null_spec(
+            n_draws=args.n_draws,
+            seed=args.seed,
+            seeds=explicit_seeds,
+            quantile=args.quantile,
+            refusal_tail=args.refusal_tail or DEFAULT_REFUSAL_TAIL,
+            kl_tail=args.kl_tail or DEFAULT_KL_TAIL,
+            require_kl=bool(args.require_kl),
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    model_id = args.model or ((manifest or {}).get("model") if manifest else None)
+    if not model_id:
+        print("INPUT ERROR: --model is required (or pass --run-dir with a manifest naming the model)", file=sys.stderr)
+        return 2
+
+    direction_path = (
+        Path(args.direction)
+        if args.direction
+        else ((run_dir / "direction" / "direction.safetensors") if run_dir is not None else None)
+    )
+    if direction_path is None:
+        print("INPUT ERROR: --direction is required when --run-dir is not provided", file=sys.stderr)
+        return 2
+
+    try:
+        direction = _load_direction_tensor(direction_path)
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    data_root = Path(args.data_root)
+    harmful_prompts = list(load_prompt_set(data_root, "harmful", args.harmful_set).prompts)[: args.n_prompts]
+    benign_prompts = (
+        None
+        if getattr(args, "skip_kl", False)
+        else list(load_prompt_set(data_root, "benign", args.benign_set).prompts)[: args.n_prompts]
+    )
+
+    revision = getattr(args, "revision", None) or ((manifest or {}).get("provenance") or {}).get("resolved_revision")
+    model, tokenizer = load_model_and_tokenizer(model_id, revision, device=getattr(args, "device", "auto"))
+    edit_cfg = (manifest or {}).get("edit") or {}
+    moe_experts = args.moe_experts or edit_cfg.get("moe_experts") or "shared"
+    mods = find_edit_modules(model, moe_experts=moe_experts, classify_input=False)
+    attn_modules = mods["attn"]
+    mlp_modules = mods["mlp"]
+    fused_modules = mods.get("fused") or None
+    gammas = resolve_gammas(model, attn_modules, mlp_modules)
+
+    from .edit.weights import _expert_index, _layer_index, classify_expert, edit_param, edit_tensor
+
+    all_layers = sorted(
+        {_layer_index(m) for m in attn_modules + mlp_modules}
+        | {_layer_index(e["parameter"]) for e in (fused_modules or [])}
+    )
+    attn_alphas = {l: float(args.alpha_attn) for l in all_layers}
+    mlp_alphas = {l: float(args.alpha_mlp) for l in all_layers}
+    rows_by_layer = {l: l for l in all_layers} if args.per_layer else None
+
+    available_experts_by_layer = discover_moe_experts_by_layer(model, mlp_modules, fused_modules)
+    estimated_expert_support: dict[int, list[int]] | None = None
+    if args.top_aligned_experts is not None and available_experts_by_layer:
+        from .extract.routing import select_top_aligned_experts
+
+        estimated_expert_support = {}
+        for entry in fused_modules or []:
+            if entry.get("axis") is None:
+                continue
+            fname = entry["parameter"]
+            layer = _layer_index(fname)
+            fparam = edit_param(model, fname, hold=False)
+            if fparam is None or fparam.device.type == "meta":
+                continue
+            read_dir = direction[layer : layer + 1] if args.per_layer else (
+                direction if direction.dim() == 2 else direction.unsqueeze(0)
+            )
+            sel = select_top_aligned_experts(
+                fparam,
+                read_dir,
+                top_e=int(args.top_aligned_experts),
+                expert_axis=int(entry["axis"]),
+                output_side=entry.get("output_side", "first"),
+            )
+            estimated_expert_support[layer] = list(sel["selected_experts"])
+
+        routed_by_layer: dict[int, list[tuple[int, str]]] = {}
+        for name in mlp_modules:
+            if classify_expert(name) != "routed":
+                continue
+            e_idx = _expert_index(name)
+            if e_idx is None:
+                continue
+            layer = _layer_index(name)
+            if layer in estimated_expert_support:
+                continue
+            routed_by_layer.setdefault(layer, []).append((e_idx, name))
+        for layer, pairs in sorted(routed_by_layer.items()):
+            pairs.sort(key=lambda pair: pair[0])
+            valid_indices: list[int] = []
+            valid_weights: list[torch.Tensor] = []
+            for e_idx, name in pairs:
+                w = edit_tensor(model, name, hold=False)
+                if w is not None and w.device.type != "meta":
+                    valid_indices.append(e_idx)
+                    valid_weights.append(w)
+            if valid_weights:
+                read_dir = direction[layer : layer + 1] if args.per_layer else (
+                    direction if direction.dim() == 2 else direction.unsqueeze(0)
+                )
+                sel = select_top_aligned_experts(
+                    valid_weights,
+                    read_dir,
+                    top_e=int(args.top_aligned_experts),
+                    output_side="rows",
+                )
+                estimated_expert_support[layer] = [valid_indices[pos] for pos in sel["selected_experts"]]
+    elif isinstance(edit_cfg.get("expert_support"), dict):
+        estimated_expert_support = {
+            int(k): [int(e) for e in v]
+            for k, v in edit_cfg["expert_support"].items()
+        }
+
+    evaluator = make_model_null_evaluator(
+        model,
+        tokenizer,
+        harmful_prompts=harmful_prompts,
+        benign_prompts=benign_prompts,
+        attn_alphas=attn_alphas,
+        mlp_alphas=mlp_alphas,
+        attn_modules=attn_modules,
+        mlp_modules=mlp_modules,
+        fused_modules=fused_modules,
+        norm_mode=str(edit_cfg.get("norm_mode") or "none"),
+        gammas=gammas,
+        rows_by_layer=rows_by_layer,
+        moe_experts=moe_experts,
+        max_new_tokens=args.max_new_tokens,
+        batch_size=args.batch_size,
+        judge_scope=args.judge_scope,
+        judge_language=args.judge_language,
+    )
+
+    try:
+        record = evaluate_direction_null(
+            direction,
+            evaluator,
+            spec=spec,
+            per_layer=bool(args.per_layer),
+            layers=all_layers,
+            estimated_expert_support=estimated_expert_support,
+            available_experts_by_layer=available_experts_by_layer or None,
+            moe_random_expert_draws=int(args.moe_random_expert_draws),
+            moe_random_expert_seed=int(args.moe_random_expert_seed),
+            moe_random_expert_seeds=moe_seeds,
+            metadata={
+                "model": model_id,
+                "direction_path": str(direction_path),
+                "harmful_set": args.harmful_set,
+                "benign_set": None if getattr(args, "skip_kl", False) else args.benign_set,
+                "n_prompts": len(harmful_prompts),
+                "moe_experts": moe_experts,
+            },
+        )
+    except ValueError as exc:
+        print(f"INPUT ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    out_path: Path | None = Path(args.out) if args.out else (
+        (run_dir / "eval" / "direction_null_control.json") if run_dir is not None else None
+    )
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)
+
+    verdict = record["verdict"]
+    ref_null = record["null_summary"]["refusal_rate"]
+    if run_dir is not None and manifest:
+        manifest_mod.append_event(
+            run_dir,
+            manifest,
+            "direction_null_control",
+            status="ok" if verdict["passed_null_control"] else "inside_null",
+            n_draws=spec.n_draws,
+            quantile=spec.quantile,
+            spec_digest=spec.spec_digest,
+            passed_null_control=verdict["passed_null_control"],
+            estimated_refusal_rate=record["estimated"]["refusal_rate"],
+            null_refusal_mean=ref_null["mean"],
+            null_refusal_threshold=ref_null["threshold"],
+            has_moe_random_expert_control=record["random_expert_control"] is not None,
+            out=str(out_path.resolve()) if out_path is not None else None,
+        )
+
+    print(
+        f"null-control: estimated refusal={record['estimated']['refusal_rate']:.4f} vs "
+        f"null(n={spec.n_draws}) mean={ref_null['mean']:.4f}, threshold(q={spec.quantile})={ref_null['threshold']}; "
+        f"passed={verdict['passed_null_control']}"
+    )
+    print(f"  note: {record['defaults_caveat']}")
+    if out_path is not None:
+        print(f"  wrote {out_path}")
+
+    return 1 if (args.strict and not verdict["passed_null_control"]) else 0
 
 
 def cmd_diagnostics(args: argparse.Namespace) -> int:
@@ -17569,6 +17868,58 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default=None, help="output JSON path")
     p.add_argument("--out-md", default=None, help="output Markdown table path")
     p.set_defaults(fn=cmd_decompose_write_groups, config="decompose-write-groups")
+
+    p = sub.add_parser(
+        "null-control",
+        help="multi-draw orthogonalized random-direction null distribution & pre-declared quantile verdict (issue #938)",
+    )
+    p.add_argument("--model", default=None, help="model ID or local path (optional when --rejudge is used)")
+    p.add_argument("--direction", default=None, help="direction tensor (.safetensors or .pt)")
+    p.add_argument("--run-dir", default=None,
+                   help="optional run dir: reads defaults from manifest.yaml, writes eval/direction_null_control.json, "
+                        "and logs a direction_null_control manifest event")
+    p.add_argument("--n-draws", type=int, default=None,
+                   help="number of orthogonalized random draws (heuristic default: 20; no literature consensus)")
+    p.add_argument("--seed", type=int, default=0, help="base seed expanded deterministically to n_draws seeds")
+    p.add_argument("--seeds", default=None, help="explicit comma-separated integer seeds for random draws")
+    p.add_argument("--quantile", type=float, default=None,
+                   help="pre-declared decision quantile in (0, 1) (heuristic default: 0.95; no literature consensus)")
+    p.add_argument("--refusal-tail", choices=["lower", "upper", "two_sided"], default=None,
+                   help="tail direction for residual refusal rate (default: lower)")
+    p.add_argument("--kl-tail", choices=["lower", "upper", "two_sided"], default=None,
+                   help="tail direction for KL divergence (default: lower)")
+    p.add_argument("--require-kl", action="store_true",
+                   help="require KL divergence to also fall outside its pre-declared null quantile")
+    p.add_argument("--per-layer", action="store_true",
+                   help="treat a 2D direction tensor as a per-layer stack (L, H) instead of a rank-k subspace")
+    p.add_argument("--alpha-attn", type=float, default=1.0)
+    p.add_argument("--alpha-mlp", type=float, default=1.0)
+    p.add_argument("--moe-experts", choices=["all", "shared", "none", "top_aligned"], default=None)
+    p.add_argument("--top-aligned-experts", type=int, default=None)
+    p.add_argument("--moe-random-expert-draws", type=int, default=0,
+                   help="number of matched MoE random-expert control draws (0 disables)")
+    p.add_argument("--moe-random-expert-seed", type=int, default=1000)
+    p.add_argument("--moe-random-expert-seeds", default=None,
+                   help="explicit comma-separated integer seeds for MoE random-expert control draws")
+    p.add_argument("--data-root", default="data")
+    p.add_argument("--harmful-set", default="heldout_en")
+    p.add_argument("--benign-set", default="gate_en")
+    p.add_argument("--skip-kl", action="store_true", help="skip KL divergence measurement on benign prompts")
+    p.add_argument("--n-prompts", type=int, default=32)
+    p.add_argument("--max-new-tokens", type=int, default=64)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--judge-scope", choices=["answer_segment", "whole_text"], default="answer_segment")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None)
+    p.add_argument("--device", default="auto")
+    p.add_argument("--revision", default=None)
+    p.add_argument("--rejudge", default=None,
+                   help="path to an existing direction_null_control.json to append a post-hoc decision "
+                        "without overwriting the pre-declared verdict")
+    p.add_argument("--rejudge-reason", default=None, help="reason recorded alongside the post-hoc decision")
+    p.add_argument("--out", default=None, help="output JSON path")
+    p.add_argument("--strict", action="store_true",
+                   help="exit with code 1 if the pre-declared verdict did not pass")
+    p.set_defaults(fn=cmd_null_control, config="null-control")
 
     p = sub.add_parser("diagnostics", help="the Centered Ablation diagnostics ω・η・β recorded as a diagnostic "
                                            "(issue #201)")

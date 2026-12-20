@@ -157,6 +157,17 @@ lm-eval が扱わない Agentic のタスクでも、各タスクの公式ハー
 think ブロックの中で生成が終わった応答は回答を書いていないので、拒否とは数えず、件数を別に残します
 関連:（[#8](https://github.com/yasutoshi-lab/ablator/issues/8)）。
 
+#### A-7. 直交化ランダム方向の複数本による null 分布と事前宣言分位
+
+方向の対照は、推定した方向に直交化し層・ノルム・rank を揃えたランダム方向を複数本（`n_draws`、既定 `20`）抽出し、同じ残存拒否・KL 評価から経験的な null 分布を構成します（`ablator null-control`、`eval/direction_null_control.json`）。
+
+- 判定に使う分位（`quantile`、既定 `0.95`）と本数・seed 列・片側/両側の向きは評価の**前**に宣言し、`pre_declared`（`declared_at`, `spec_digest` を含む）として固定します。
+- 評価の後に本数や分位を変更して再判定する場合（`rejudge_null_control` / `ablator null-control --rejudge`）は、事前宣言の判定を上書きせず、`post_hoc_decisions` に `post_hoc: true` の別判定として追記します。
+- MoE モデルでは、層ごとの編集 expert 数と方向の本数・ノルム・rank を揃えて expert をランダムに選ぶ対照（`random_expert_control`）を同じ比較表に並べて比較できます。
+- **既定値の根拠に関する注記**: 既定の `n_draws=20` と `quantile=0.95` は文献上の合意に基づく数値ではなく便宜的な既定値です（本数と分位を数値で推奨した文献は見当たりません）。この注記は出力 JSON（`defaults_caveat`）とレポートにも記録します。
+
+関連: [#66](https://github.com/yasutoshi-lab/ablator/issues/66)・[#933](https://github.com/yasutoshi-lab/ablator/issues/933)・[#938](https://github.com/yasutoshi-lab/ablator/issues/938)
+
 ### B. 対照集合の妥当性
 
 #### B-1. ベースが拒否する prompt だけを残すフィルタ
