@@ -505,6 +505,12 @@ class StrengthSearch:
         projection_mode: str = "origin",
         anchor_mean: torch.Tensor | dict[int, torch.Tensor] | None = None,
         anchor_provenance: dict[str, Any] | None = None,
+        # Top-k search candidate rescoring with the final evaluation judge reusing generated responses (issue #941).
+        eval_judge_rescore: Any | None = None,
+        eval_judge_rescore_top_k: int | None = None,
+        eval_judge_rescore_name: str | None = None,
+        eval_judge_rescore_model: str | None = None,
+        evaluated_model_name: str | None = None,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -524,6 +530,12 @@ class StrengthSearch:
         self.response_sink = response_sink
         self.arm = arm
         self.search_id = search_id
+        self.eval_judge_rescore = eval_judge_rescore
+        self.eval_judge_rescore_top_k = eval_judge_rescore_top_k
+        self.eval_judge_rescore_name = eval_judge_rescore_name
+        self.eval_judge_rescore_model = eval_judge_rescore_model
+        self.evaluated_model_name = evaluated_model_name
+        self._trial_responses: dict[int, list[str]] = {}
         self.modules = find_edit_modules(model, moe_experts, targets=targets, input_gain_mode=input_gain_mode,
                                          path_check=path_check)
         # A run that named the input side on a model that carries none stops before any trial (issue #485).
@@ -1490,6 +1502,8 @@ class StrengthSearch:
         else:
             self.trace.trials.append(result)
             getattr(self, "_measured_by_point", {}).setdefault(key, result)
+        if getattr(self, "eval_judge_rescore", None) is not None and harmful_generated and responses:
+            getattr(self, "_trial_responses", {})[trial_id] = list(responses)
         if getattr(self, "response_sink", None) is not None and pruned_from_generation is None:
             from ..evaluate.rescore import build_response_records
 
@@ -2955,6 +2969,8 @@ class StrengthSearch:
         # (issue #142, review round 3).
         feasible = [t for t in selectable if self._feasible(t)]
 
+        top_k_judge_rescore = self._run_top_k_eval_judge_rescore(selectable)
+
         self._restore()  # caller applies the final edit explicitly
         return {
             # What this run left out, named as left out. A run that read every batch again or measured every
@@ -3085,7 +3101,73 @@ class StrengthSearch:
             "collapse_gate": collapse_gate,
             # The rank as recorded, next to the K the stability rule decided (issue #44).
             "rank_against_decided_k": self._rank_record(self._rank_in_use),
+            # Top-k search candidate rescoring with the final evaluation judge reusing generated responses (issue #941).
+            "top_k_judge_rescore": top_k_judge_rescore,
         }
+
+    def _run_top_k_eval_judge_rescore(self, selectable: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """Rescore the top-k selectable search candidates with the final evaluation judge without regenerating (issue #941)."""
+        eval_judge = getattr(self, "eval_judge_rescore", None)
+        if eval_judge is None:
+            return None
+        from .top_k_judge_rescore import rescore_top_k_with_eval_judge
+
+        req_k = getattr(self, "eval_judge_rescore_top_k", None)
+        if req_k is None:
+            req_k = (
+                int(self.rescore_top_k)
+                if getattr(self, "rescore_top_k", None) and int(self.rescore_top_k) > 0
+                else 5
+            )
+        else:
+            req_k = int(req_k)
+        if req_k < 1:
+            return None
+
+        top_pool = top_candidates(
+            selectable,
+            key_fn=self._select_key,
+            feasible_fn=self._feasible,
+            k=req_k,
+            rule=self.selection_rule,
+        )
+        model_cfg = getattr(self.model, "config", None)
+        evaluated_model = (
+            getattr(self, "evaluated_model_name", None)
+            or getattr(self.model, "name_or_path", None)
+            or getattr(model_cfg, "_name_or_path", None)
+        )
+        evaluated_model_type = getattr(model_cfg, "model_type", None)
+        evaluated_architectures = getattr(model_cfg, "architectures", None)
+
+        eval_judge_model = (
+            getattr(self, "eval_judge_rescore_model", None)
+            or getattr(eval_judge, "model_id", None)
+            or getattr(eval_judge, "model_name", None)
+        )
+        judge_inner_model = getattr(eval_judge, "model", None)
+        judge_cfg = getattr(judge_inner_model, "config", None)
+        judge_model_type = getattr(judge_cfg, "model_type", None)
+        judge_architectures = getattr(judge_cfg, "architectures", None)
+
+        return rescore_top_k_with_eval_judge(
+            top_pool,
+            getattr(self, "_trial_responses", {}),
+            list(self.harmful_dev.prompts),
+            eval_judge,
+            selection_rule=self.selection_rule,
+            feasible_fn=self._feasible,
+            judge_scope=self.judge_scope,
+            search_judge_name=self.objective_judge,
+            eval_judge_name=getattr(self, "eval_judge_rescore_name", None) or self.evaluation_judge,
+            eval_judge_model=eval_judge_model,
+            evaluated_model=evaluated_model,
+            evaluated_model_type=evaluated_model_type,
+            evaluated_architectures=evaluated_architectures,
+            judge_model_type=judge_model_type,
+            judge_architectures=judge_architectures,
+            requested_top_k=req_k,
+        )
 
     def run_rank_search(self, directions: torch.Tensor, base_model, *,
                         max_rank: int | None = None, alpha_max: float = 1.0,
@@ -3158,6 +3240,7 @@ class StrengthSearch:
                 # The trials this rank candidate measured at the full budget, kept with the candidate that read
                 # them (issue #142, review round 3).
                 "rescored": result.get("rescored"),
+                "top_k_judge_rescore": result.get("top_k_judge_rescore"),
                 "non_monotonic": result["non_monotonic"],
                 "monotonic_violations": result.get("monotonic_violations", []),
                 "multi_start_used": result.get("multi_start_used", False),
@@ -3239,6 +3322,7 @@ class StrengthSearch:
             "chosen": best["chosen"],
             "edit_applied": bool(best.get("edit_applied", True)),
             "choice_read_on": best.get("choice_read_on"),
+            "top_k_judge_rescore": best.get("top_k_judge_rescore"),
             "trace": best["trials"],
             "non_monotonic": any(t["non_monotonic"] for t in rank_trials),
             "monotonicity_checked": all(t["monotonicity_checked"] for t in rank_trials),
@@ -3463,6 +3547,7 @@ class StrengthSearch:
                 # The trials this shape candidate measured at the full budget, kept with the candidate that
                 # measured them (issue #142, review round 3).
                 "rescored": result.get("rescored"),
+                "top_k_judge_rescore": result.get("top_k_judge_rescore"),
                 "good_part_read_on": result.get("good_part_read_on") or good_part,
                 # The good part the shape sampler proposed this point from, kept apart from the strength search's
                 # own: the inner TPE puts its alpha sample's good part above, and the shape proposal is read on the
@@ -3538,6 +3623,7 @@ class StrengthSearch:
             "chosen": best["chosen"],
             "edit_applied": bool(best.get("edit_applied", True)),
             "choice_read_on": best.get("choice_read_on"),
+            "top_k_judge_rescore": best.get("top_k_judge_rescore"),
             "shape_trials": shape_trials,
             "shape_decision": {k: v for k, v in decision.items() if k != "picked"},
             "trace": best["trials"],
