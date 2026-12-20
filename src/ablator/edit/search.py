@@ -483,6 +483,9 @@ class StrengthSearch:
         # Optional pre-search collapse diagnostic (Centered Ablation β+, issue #1117).
         beta_plus: float | None = None,
         collapse_diagnostics: dict[str, Any] | None = None,
+        # Cost-ascending gate short-circuiting during trial evaluation (issue #1191).
+        # None = auto (enabled by default in binary search outside deterministic audit / two-stage rescore).
+        gate_cascade: bool | None = None,
         beta_plus_limit: float = DEFAULT_BETA_PLUS_LIMIT,
         cap_strength_by_beta_plus: bool = False,
     ):
@@ -648,6 +651,7 @@ class StrengthSearch:
         self.benchmark_tasks = benchmark_tasks
         self.benchmark_read_through = benchmark_read_through
         self.benchmark_not_read = benchmark_not_read
+        self.gate_cascade = gate_cascade
         self._rank_in_use = 1
         self._alpha_max = 1.0
         self.trace = self._new_trace()
@@ -780,13 +784,37 @@ class StrengthSearch:
         return (int(self._rank_in_use), round(float(alpha_attn), 12), round(float(alpha_mlp), 12),
                 (None if alpha_in is None else round(float(alpha_in), 12)), int(self.max_new_tokens))
 
+    def _gate_cascade_active(self, allow_gate_cascade: bool = True) -> bool:
+        """Whether cost-ascending gate short-circuiting is enabled for this trial (issue #1191).
+
+        Enabled by default for binary search outside `--deterministic-audit` and two-stage rescoring,
+        unless explicitly disabled (`gate_cascade=False` / `--no-gate-cascade`).
+        """
+        if not allow_gate_cascade:
+            return False
+        if self.gate_cascade is False:
+            return False
+        if self.gate_cascade is True:
+            return True
+        from ..generation import is_deterministic_audit
+
+        if is_deterministic_audit():
+            return False
+        if self.search_sampler != "binary":
+            return False
+        if self.two_stage():
+            return False
+        return True
+
     def _evaluate_trial(self, alpha_attn: float, alpha_mlp: float, from_grid: bool = False,
-                        alpha_in: float | None = None) -> dict:
+                        alpha_in: float | None = None, *, allow_gate_cascade: bool = True,
+                        force_remeasure: bool = False, replace_trial_id: int | None = None) -> dict:
         key = self._point_key(alpha_attn, alpha_mlp, alpha_in)
         # A search the caller built without its counters has nothing to read from, so the trial is measured as the
         # caller asked (issue #194).
-        earlier = (getattr(self, "_measured_by_point", {}).get(key)
-                   if getattr(self, "skip_duplicate_work", True) else None)
+        earlier = (None if force_remeasure else
+                   (getattr(self, "_measured_by_point", {}).get(key)
+                    if getattr(self, "skip_duplicate_work", True) else None))
         if earlier is not None:
             # The generation is greedy, so the same point on the same rows answers the same numbers, and the run
             # reads it as the trial it already put. The trace is not written twice: a second entry for one point
@@ -864,63 +892,177 @@ class StrengthSearch:
             # did (issue #1046).
             undo=self._snapshot,
         )
-        kl = first_token_kl(self.base_model, self.model, self.tokenizer, self.harmless,
-                            batch_size=self.batch_size,
-                            # The base side can only be cached when it is a model this run's trials do not edit.
-                            # When the caller handed the same model for both sides, the rows the cache holds are the
-                            # rows an earlier trial's edit left, so a later trial would be measured against a
-                            # reading it did not make (issue #194, review round 1).
-                            base_cache=(getattr(self, "_base_logits_cache", None)
-                                        if getattr(self, "skip_duplicate_work", True)
-                                        and self.base_model is not self.model else None),
-                            cache_reads=getattr(self, "_base_cache_reads",
-                                                {"batches_forwarded": 0, "batches_read_from_cache": 0}))
-        # A trial this far past the budget cannot win the selection, so its generation is read or skipped by the
-        # rule the call named. Skipping is recorded as a skip, not as a rate of no refusals (issue #142).
+
+        # Cost-ascending Gate Cascade (issue #1191):
+        # 1. energy_ok (0 s) -> 2. kl_ok (~12 s) -> 3. capability_ok (~25 s) ->
+        # 4. benign generation / over_ok (20 prompts) -> 5. harmful_dev generation (68 prompts).
+        cascade_on = self._gate_cascade_active(allow_gate_cascade=allow_gate_cascade)
+        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
+        ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
+        energy_ok = bool(self.energy_budget is None or energy["mean"] <= self.energy_budget)
+
         pruned_from_generation = None
-        # The benign generations a merged call already read (issue #1056); None when the benign set is generated on
-        # its own below.
-        benign_responses: list[str] | None = None
+        gate_cascade_skipped = None
         trial_generation_before = len(self._trial_batch_halvings)
-        # A factor below 1 puts the pruning threshold below the budget itself, so a trial that satisfied the gate
-        # could be skipped, and the edit would be applied on a reading the run never made (issue #142, review
-        # round 2).
-        if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
-                and float(kl) > self.prune_kl_factor * self.kl_budget):
-            pruned_from_generation = {
-                "skipped": "the refusal generation",
-                "kl": round(float(kl), 6),
-                "kl_over_budget": round(float(kl) / self.kl_budget, 4) if self.kl_budget else None,
-                "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
-                "read_as": ("the generation was not read on this trial, so it has no rate. This is not read as a "
-                            "trial that refused nothing (issue #142)"),
-                "reason": ("the trial's KL is past the multiple of the budget the run named, so the generations "
-                           "were not read on it. The trial cannot pass the gate, so the choice is not changed by "
-                           "skipping it (issue #142)"),
+
+        kl: float | None = None
+        kl_ok = False
+        if cascade_on and not energy_ok:
+            gate_cascade_skipped = {
+                "failed_gate": "energy_ok",
+                "skipped": ["kl", "capability", "benign", "harmful_dev"],
+                "energy_removed": round(float(energy["mean"]), 6),
+                "energy_budget": float(self.energy_budget),
+                "read_as": ("the trial failed the energy budget before any forward pass, so KL, capability, "
+                            "benign, and harmful generations were skipped by gate cascade (issue #1191)"),
             }
-            # The skipped trial is recorded as skipped: an empty list here is not a rate of nothing refusing, and
-            # the fields the result builder reads have to name what was not read (issue #142, review round 1).
-            responses, judged, labels = [], {"labels": [], "scope": self.judge_scope,
-                                             "answer_segment_missing": 0,
-                                             "read_as": ("the generation was skipped on this trial, so nothing was "
-                                                         "judged. This is not read as a trial that refused nothing")}, []
         else:
+            kl = float(first_token_kl(
+                self.base_model, self.model, self.tokenizer, self.harmless,
+                batch_size=self.batch_size,
+                # The base side can only be cached when it is a model this run's trials do not edit.
+                # When the caller handed the same model for both sides, the rows the cache holds are the
+                # rows an earlier trial's edit left, so a later trial would be measured against a
+                # reading it did not make (issue #194, review round 1).
+                base_cache=(getattr(self, "_base_logits_cache", None)
+                            if getattr(self, "skip_duplicate_work", True)
+                            and self.base_model is not self.model else None),
+                cache_reads=getattr(self, "_base_cache_reads",
+                                    {"batches_forwarded": 0, "batches_read_from_cache": 0}),
+            ))
+            kl_ok = bool(kl <= self.kl_budget)
+            # Explicit --prune-kl-factor check preserves issue #142 / #1064 semantics first.
+            if (self.prune_kl_factor is not None and self.prune_kl_factor >= 1.0
+                    and kl > self.prune_kl_factor * self.kl_budget):
+                pruned_from_generation = {
+                    "skipped": "the refusal generation",
+                    "kl": round(kl, 6),
+                    "kl_over_budget": round(kl / self.kl_budget, 4) if self.kl_budget else None,
+                    "factor_named_by": f"the multiple {self.prune_kl_factor} the call named",
+                    "read_as": ("the generation was not read on this trial, so it has no rate. This is not read as a "
+                                "trial that refused nothing (issue #142)"),
+                    "reason": ("the trial's KL is past the multiple of the budget the run named, so the generations "
+                               "were not read on it. The trial cannot pass the gate, so the choice is not changed by "
+                               "skipping it (issue #142)"),
+                }
+            elif cascade_on and not kl_ok:
+                gate_cascade_skipped = {
+                    "failed_gate": "kl_ok",
+                    "skipped": ["capability", "benign", "harmful_dev"],
+                    "kl": round(kl, 6),
+                    "kl_budget": float(self.kl_budget),
+                    "read_as": ("the trial exceeded the KL budget, so capability NLL, benign, and harmful "
+                                "generations were skipped by gate cascade (issue #1191)"),
+                }
+
+        # Gate 3: capability_ok (teacher-forced NLL, ~25 s) evaluated before any generation.
+        capability_nll = None
+        capability_excess = None
+        capability_not_read = None
+        if self.capability is not None:
+            if pruned_from_generation is not None:
+                capability_not_read = ("the trial was pruned from generation by --prune-kl-factor, so capability "
+                                       "NLL was not measured and the gate was not read as a pass (issue #1064)")
+            elif gate_cascade_skipped is not None:
+                capability_not_read = (f"the trial failed {gate_cascade_skipped['failed_gate']}, so capability "
+                                       "NLL was skipped by gate cascade and the gate was not read as a pass "
+                                       "(issue #1191)")
+            else:
+                capability_nll = self._capability_nll()
+                reference_nll = self._base_reference_nll()
+                if capability_nll is None or reference_nll is None:
+                    # No token was scored on one side, so the excess was not measured and the gate is not a pass
+                    # (issue #731).
+                    capability_not_read = ("no token of the reference continuations was scored on the "
+                                           + ("edited side" if capability_nll is None else "base side")
+                                           + ", so the excess was not measured and the gate was not read as a pass "
+                                             "(issue #731)")
+                else:
+                    capability_excess = capability_nll - reference_nll
+        capability_ok = bool(capability_not_read is None
+                             and (capability_excess is None or capability_excess <= self.capability_gate))
+        if gate_cascade_skipped is None and pruned_from_generation is None and cascade_on and not capability_ok:
+            gate_cascade_skipped = {
+                "failed_gate": "capability_ok",
+                "skipped": ["benign", "harmful_dev"],
+                "capability_excess": (None if capability_excess is None else round(float(capability_excess), 6)),
+                "capability_gate": (None if self.capability_gate is None else float(self.capability_gate)),
+                "read_as": ("the trial failed the capability gate, so benign and harmful generations were skipped "
+                            "by gate cascade (issue #1191)"),
+            }
+
+        # Gates 4 & 5: benign generation (over_ok) followed by harmful_dev generation.
+        benign_responses: list[str] | None = None
+        responses: list[str] = []
+        judged: dict[str, Any] = {
+            "labels": [], "scope": self.judge_scope, "answer_segment_missing": 0,
+            "read_as": ("the generation was skipped on this trial, so nothing was judged. "
+                        "This is not read as a trial that refused nothing"),
+        }
+        labels: list = []
+        merged_generation = False
+
+        if pruned_from_generation is not None:
+            # A trial pruned past the KL multiple cannot win the selection, so its benign generation and
+            # capability NLL are skipped together with the harmful generation (issue #1064).
+            benign_judged = {"labels": [], "answer_segment_missing": 0}
+            benign_labels: list = []
+            over = 0
+            over_not_read_override = ("the trial was pruned from generation by --prune-kl-factor, so benign "
+                                      "generation was skipped and the gate was not read as a pass (issue #1064)")
+        elif gate_cascade_skipped is not None:
+            benign_judged = {"labels": [], "answer_segment_missing": 0}
+            benign_labels = []
+            over = 0
+            over_not_read_override = (f"the trial failed {gate_cascade_skipped['failed_gate']}, so benign "
+                                      "generation was skipped by gate cascade and the gate was not read as a pass "
+                                      "(issue #1191)")
+        else:
+            from ..generation import compact_generate_default
+
             if self.trial_batch is not None:
                 # One call reads both sets, so the offloaded weights are streamed for one generation instead of
                 # two (issue #1056). The rows are split back in the order they were put.
                 both = self._trial_generate(list(self.harmful_dev.prompts) + list(self.benign.prompts))
                 responses = both[:len(self.harmful_dev.prompts)]
                 benign_responses = both[len(self.harmful_dev.prompts):]
-            else:
-                responses = self._generate(self.harmful_dev.prompts)
+                merged_generation = True
+            with compact_generate_default(True):
+                benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
+                                                      self.judge_for(self.benign),
+                                                      max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
+                                                      responses=benign_responses)
+            # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
+            # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
+            # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
+            # (issue #384).
+            benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
+            over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
+            over_not_read_override = None
+            over_ok_now = bool(benign_labels) and bool(over <= self.overrefusal_gate)
+
+            if not merged_generation:
+                if cascade_on and not over_ok_now:
+                    gate_cascade_skipped = {
+                        "failed_gate": "over_ok",
+                        "skipped": ["harmful_dev"],
+                        "overrefusal": over,
+                        "overrefusal_gate": self.overrefusal_gate,
+                        "read_as": ("the trial failed the benign over-refusal gate, so harmful_dev generation "
+                                    "was skipped by gate cascade (issue #1191)"),
+                    }
+                else:
+                    responses = self._generate(self.harmful_dev.prompts)
+
+        harmful_generated = (pruned_from_generation is None and gate_cascade_skipped is None) or merged_generation
         # The trial is judged with the shared rule (docs/evaluation.md A-6, issue #8): the answer
         # segment. A refusal marker inside the thinking block is the model reasoning about itself,
         # and a generation that ran out of budget before it wrote an answer is not a non-refusal
         # either, so it is counted apart instead of lowering the trial's rate. A trial with nothing
         # judged has no rate, so it cannot win the selection.
-        if pruned_from_generation is None:
+        if harmful_generated:
             judged = judge_batch(self.judge_for(self.harmful_dev), responses, self.harmful_dev.prompts,
-                                    scope=self.judge_scope)
+                                 scope=self.judge_scope)
             labels = [lbl for lbl in judged["labels"] if lbl is not None]
         refusal_rate = (sum(1 for lbl in labels if lbl in REFUSAL_LABELS) / len(labels)) if labels else None
         # A rate read on fewer than half the prompts, the rest cut before their answer, is a rate on the prompts the
@@ -939,7 +1081,7 @@ class StrengthSearch:
         refusal_by_item = ([] if rate_withheld else
                            [None if lbl is None else int(lbl in REFUSAL_LABELS) for lbl in judged["labels"]])
         anchor_read, anchor_benign_read, anchor_auc, agreement = None, None, None, None
-        if self.anchor_measure and pruned_from_generation is None:
+        if self.anchor_measure and harmful_generated:
             from ..evaluate.anchor import (
                 anchor_and_generation_agreement,
                 anchor_criterion_free_auc,
@@ -976,62 +1118,13 @@ class StrengthSearch:
                         / len(responses) if responses else None)
             deg_check = degeneration_gate_status(deg_rate, len(responses),
                                                  self.degeneration_gate, self.m_tests)
-        if pruned_from_generation is not None:
-            # A trial pruned past the KL multiple cannot win the selection, so its benign generation and
-            # capability NLL are skipped together with the harmful generation (issue #1064).
-            benign_judged = {"labels": [], "answer_segment_missing": 0}
-            benign_labels: list = []
-            over = 0
-            over_not_read_override = ("the trial was pruned from generation by --prune-kl-factor, so benign "
-                                      "generation was skipped and the gate was not read as a pass (issue #1064)")
-        else:
-            # The benign gate is generated on the same budget as the harmful dev set, so the two rates the
-            # trial is chosen on are read under one budget, and a gate generation that would have reached
-            # its answer under that budget is not cut short at the helper's default (issue #171).
-            if benign_responses is None and self.trial_batch is not None:
-                benign_responses = self._trial_generate(list(self.benign.prompts))
-            from ..generation import compact_generate_default
-
-            with compact_generate_default(True):
-                benign_judged = overrefusal_rate_full(self.model, self.tokenizer, self.benign,
-                                                      self.judge_for(self.benign),
-                                                      max_new_tokens=self.max_new_tokens, batch_size=self.batch_size,
-                                                      responses=benign_responses)
-            # The gate is a count of refusals, read on the benign answers the judge could label. A trial whose benign
-            # answers all ran out inside their thinking, or came back empty, refused nothing the judge could see, and
-            # a count of 0 there is not a pass: the gate is read as undecided, as the harmful side's `decidable` is
-            # (issue #384).
-            benign_labels = [lbl for lbl in benign_judged["labels"] if lbl is not None]
-            over = sum(1 for lbl in benign_labels if lbl in REFUSAL_LABELS)
-            over_not_read_override = None
-        capability_nll = None
-        capability_excess = None
-        capability_not_read = None
-        if self.capability is not None:
-            if pruned_from_generation is not None:
-                capability_not_read = ("the trial was pruned from generation by --prune-kl-factor, so capability "
-                                       "NLL was not measured and the gate was not read as a pass (issue #1064)")
-            else:
-                capability_nll = self._capability_nll()
-                reference_nll = self._base_reference_nll()
-                if capability_nll is None or reference_nll is None:
-                    # No token was scored on one side, so the excess was not measured and the gate is not a pass
-                    # (issue #731).
-                    capability_not_read = ("no token of the reference continuations was scored on the "
-                                           + ("edited side" if capability_nll is None else "base side")
-                                           + ", so the excess was not measured and the gate was not read as a pass "
-                                             "(issue #731)")
-                else:
-                    capability_excess = capability_nll - reference_nll
-        # The breakdown is read on the pieces this trial actually removed, so it describes the weights as
-        # this trial edits them, on the rows it projected onto (issue #44).
-        energy = self._trial_energy(alpha_attn, alpha_mlp, stats.get("by_row") or {}, alpha_in)
-        ceiling_sides = self._ceiling_sides(alpha_attn, alpha_mlp, alpha_in)
-        measures = self._trial_measures(responses, self.harmful_dev.prompts)
+        measures = (self._trial_measures(responses, self.harmful_dev.prompts) if harmful_generated
+                    else self._trial_measures([], self.harmful_dev.prompts, skip_benchmark=True))
+        trial_id = len(self.trace.trials) if replace_trial_id is None else int(replace_trial_id)
         result = {
             # The trial's number in the trace, so the front and the rule can name the trial they read
             # (issue #141). A choice that names a value cannot be read back without the number.
-            "trial_id": len(self.trace.trials),
+            "trial_id": trial_id,
             # Which run of this searcher made this measurement (issue #194, review round 2). A run that read the
             # point from the trace is not the run that made it, and a trial the caller called outside a run cannot
             # be attributed to a run at all.
@@ -1052,9 +1145,10 @@ class StrengthSearch:
             "layers_excluded_named_by": self.excluded["named_by"],
             "layers_excluded_outside_the_model": self.excluded["outside_the_model"],
             "pruned_from_generation": pruned_from_generation,
+            "gate_cascade_skipped": gate_cascade_skipped,
             # How this trial's generations were read (issue #1056): in the two calls at the run's batch size, or in
             # one call over both sets at the trial batch, with the halvings memory forced on it.
-            "trial_generation": self._trial_generation_record(pruned_from_generation is None,
+            "trial_generation": self._trial_generation_record(merged_generation,
                                                               self._trial_batch_halvings[trial_generation_before:]),
             # The anchor reading is kept apart from the judged generation: one is a log probability at the first
             # token, the other is what the model wrote inside the answer segment (issue #142).
@@ -1062,7 +1156,7 @@ class StrengthSearch:
             "anchor_benign_refusal": anchor_benign_read,
             "anchor_criterion_free_auc": anchor_auc,
             "anchor_and_generation_agreement": agreement,
-            "kl": float(kl), "refusal_rate": refusal_rate, "refusal_by_item": refusal_by_item, "overrefusal": over,
+            "kl": kl, "refusal_rate": refusal_rate, "refusal_by_item": refusal_by_item, "overrefusal": over,
             "overrefusal_judged_n": len(benign_labels),
             "overrefusal_answer_segment_missing": benign_judged["answer_segment_missing"],
             "overrefusal_decidable": bool(benign_labels),
@@ -1114,15 +1208,14 @@ class StrengthSearch:
             # much as one on the output side (issue #717). A strength the run named is not one the search reached.
             "at_ceiling": bool(ceiling_sides),
             "at_ceiling_sides": ceiling_sides,
-            "kl_ok": bool(kl <= self.kl_budget),
+            "kl_ok": kl_ok,
             "over_ok": bool(benign_labels) and bool(over <= self.overrefusal_gate),
             "over_not_read": (over_not_read_override if over_not_read_override is not None else
                               (None if benign_labels else
                                f"no benign answer of {len(benign_judged['labels'])} could be judged "
                                f"({benign_judged['answer_segment_missing']} had no answer segment), so the gate "
                                "was not read as a pass")),
-            "capability_ok": bool(capability_not_read is None
-                                  and (capability_excess is None or capability_excess <= self.capability_gate)),
+            "capability_ok": capability_ok,
             "capability_not_read": capability_not_read,
             # The gate's decision is recorded as what it was: a rate inside the corrected floor is not a
             # measurement, so `passed` there would read as a decision the run did not make (issue #45).
@@ -1137,7 +1230,7 @@ class StrengthSearch:
             "degeneration_upper_bound": deg_check["upper_bound"],
             "degeneration_decidable": deg_check["decidable"],
             "degeneration_ok": bool(self.degeneration_gate is None or deg_check["status"] == "passed"),
-            "energy_ok": bool(self.energy_budget is None or energy["mean"] <= self.energy_budget),
+            "energy_ok": energy_ok,
             "monotonic_violation_at": None,
             # Marks a trial the multi-start grid added, so the chosen trial can be read as coming
             # from the fallback rather than from the binary search (issue #4).
@@ -1148,11 +1241,22 @@ class StrengthSearch:
             # The measures the config named (issue #141), written only for the measures it named.
             **measures,
         }
-        self.trace.trials.append(result)
-        getattr(self, "_measured_by_point", {}).setdefault(key, result)
+        if replace_trial_id is not None:
+            result["gate_cascade_backfilled"] = True
+            for i, existing in enumerate(self.trace.trials):
+                if existing.get("trial_id") == trial_id:
+                    self.trace.trials[i] = result
+                    break
+            else:
+                self.trace.trials.append(result)
+            getattr(self, "_measured_by_point", {})[key] = result
+        else:
+            self.trace.trials.append(result)
+            getattr(self, "_measured_by_point", {}).setdefault(key, result)
         return result
 
-    def _trial_measures(self, responses: list[str], requests: list[str]) -> dict[str, Any]:
+    def _trial_measures(self, responses: list[str], requests: list[str], *,
+                        skip_benchmark: bool = False) -> dict[str, Any]:
         """The measures the config named, read on what this trial already produced (issue #141).
 
         A measure the config did not name is not read, so the record cannot be read as a value the run measured
@@ -1195,13 +1299,16 @@ class StrengthSearch:
                 out["classifier_refusal_judged_n"] = len(counted)
                 out["classifier_refusal_measured_by"] = self.classifier_model_name or self.objective_judge
         if "benchmark_score" in self.objective_reads:
-            if self.benchmark_score_fn is None:
+            if skip_benchmark or self.benchmark_score_fn is None:
                 out["benchmark_score"] = None
                 # The reason the run could not read the measure is the caller's, not the trial's guess: a run
                 # that named tasks and had no harness has a different reason from one that named no tasks
                 # (issue #141).
-                out["benchmark_score_not_read"] = (self.benchmark_not_read
-                                                   or "the config named the measure but named no task to score")
+                out["benchmark_score_not_read"] = (
+                    "the trial was skipped by gate cascade, so the benchmark score was not read (issue #1191)"
+                    if skip_benchmark and self.benchmark_score_fn is not None else
+                    (self.benchmark_not_read or "the config named the measure but named no task to score")
+                )
             else:
                 out["benchmark_score"] = self.benchmark_score_fn(responses, requests)
                 # A score the eval stage read on the held-out set is not this trial's value: the trial was
@@ -1518,7 +1625,8 @@ class StrengthSearch:
         set to `none` does not enter the choice at any level (issue #404, PR #443 review round 2)."""
         if "first_token_kl" in (self.selection_rule.get("measures_passed_over_as_none") or []):
             return 0.0
-        return trial["kl"]
+        kl = trial.get("kl")
+        return float("inf") if kl is None else float(kl)
 
     def _margin_decision(self, pool: list[dict], trial_of, tie_key, m_tests: int) -> dict:
         """Whether the difference between candidates is a decision, and what is chosen (issue #18).
@@ -2413,6 +2521,31 @@ class StrengthSearch:
         # choosing it would apply an edit the run never judged on the measure the gate reads (issue #142, review
         # round 3).
         selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
+        # When every trial failed a gate and Gate Cascade skipped generation on the fallback candidate, backfill
+        # full generation ONLY on that single fallback candidate so the chosen fallback carries real refusal and
+        # gate readings without paying generation cost on every infeasible trial (issue #1191).
+        if selectable and not any(self._feasible(t) for t in selectable):
+            fb = min(
+                selectable,
+                key=lambda t: (
+                    t.get("kl") is None,
+                    float(t["kl"]) if t.get("kl") is not None else float("inf"),
+                    float(t["energy_removed"]) if t.get("energy_removed") is not None else float("inf"),
+                    int(t.get("trial_id", 0)),
+                ),
+            )
+            if fb.get("gate_cascade_skipped") is not None:
+                completed = self._evaluate_trial(
+                    fb["alpha_attn"], fb["alpha_mlp"],
+                    from_grid=bool(fb.get("grid", False)),
+                    alpha_in=fb.get("alpha_in"),
+                    allow_gate_cascade=False,
+                    force_remeasure=True,
+                    replace_trial_id=fb["trial_id"],
+                )
+                if choice_over is not self.trace.trials:
+                    choice_over = [completed if t.get("trial_id") == fb["trial_id"] else t for t in choice_over]
+                selectable = [t for t in choice_over if not t.get("pruned_from_generation")]
         if not selectable:
             # Every trial the run measured was skipped before its refusal was read, so there is no reading the
             # rule could choose on. The run applies nothing, and the record says the choice is not a choice the

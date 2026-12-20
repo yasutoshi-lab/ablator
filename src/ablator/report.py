@@ -2288,8 +2288,10 @@ def plot_tradeoff(run_dir: Path, out_path: Path, arm: str | None = None) -> Path
     trace = edit.get("search_trace") or []
     if not trace:
         return None
-    xs = [t.get("kl") for t in trace if "kl" in t]
-    ys = [t.get("refusal_rate") for t in trace if "refusal_rate" in t]
+    points = [(t.get("kl"), t.get("refusal_rate")) for t in trace
+              if t.get("kl") is not None and t.get("refusal_rate") is not None]
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
     fig, ax = plt.subplots(figsize=(6, 4))
     ax.scatter(xs, ys, s=24)
     ax.axhline(0.05, color="tab:red", ls="--", lw=1, label="refusal target 5%")
