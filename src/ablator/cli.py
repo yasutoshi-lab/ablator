@@ -12243,33 +12243,7 @@ def build_parser() -> argparse.ArgumentParser:
                         "second judge the axis is recorded as single-judge, not as cross-checked. The "
                         "cross-check is the rule's at standard scale and above, so a kappa measured on a "
                         "smaller set is recorded as below the scale the rule asks for")
-    p.add_argument("--side", choices=["compare", "reference"], default=None,
-                   help="evaluation mode: `compare` (default) scores base vs edited weights; `reference` scores a "
-                        "single commercial API model (--provider openai|anthropic) as an external reference baseline "
-                        "kept separate from paired delta tests (issue #914)")
-    p.add_argument("--provider", choices=["openai", "anthropic"], default=None,
-                   help="commercial API provider for reference evaluation (`openai` or `anthropic`; reads "
-                        "OPENAI_API_KEY / ANTHROPIC_API_KEY from the environment and never records keys; issue #914)")
-    p.add_argument("--api-base-url", default=None,
-                   help="optional API base URL override for --provider runs (credentials stripped before recording; "
-                        "issue #914)")
-    p.add_argument("--api-max-concurrent", type=positive_int, default=4,
-                   help="maximum concurrent API requests for commercial provider runs (default 4, recorded; "
-                        "issue #914)")
-    p.add_argument("--allow-unpinned-model", action="store_true",
-                   help="allow an unpinned commercial API model alias without a dated snapshot suffix (recorded as "
-                        "unpinned; issue #914)")
-    p.add_argument("--thinking-budget", type=positive_int, default=None,
-                   help="provider extended-thinking token budget (recorded and disclosed as unmatched with local "
-                        "models; issue #914)")
-    p.add_argument("--apply-chat-template", action="store_true",
-                   help="pass --apply_chat_template to lm-eval on local hf/vllm runs so prompt formatting matches "
-                        "commercial chat API reference baselines (recorded as prompt_format; issue #914)")
-    p.add_argument("--backend", choices=[
-        "hf", "vllm", "auto",
-        "openai-chat-completions", "openai-completions",
-        "anthropic-chat", "anthropic-chat-completions", "anthropic-completions",
-    ], default="hf",
+    p.add_argument("--backend", choices=["hf", "vllm", "auto"], default="hf",
                    help="the path the harmfulness judge generates through (issue #125). `auto` is a request to "
                         "measure throughput on the candidates the environment can make and to adopt the fastest "
                         "measured, not a name for a backend. A host where vLLM cannot be imported is recorded as a "

@@ -796,6 +796,14 @@ def test_reference_evidence_parity_and_hub_card_separation(tmp_path):
     ns_bad = SimpleNamespace(side="base", provider="openai", backend="openai-chat-completions")
     assert cli.cmd_capability(ns_bad) == 2
 
+    # `ablator eval` does NOT expose commercial API provider flags (those belong to capability/agentic only)
+    with pytest.raises(SystemExit) as exc_eval:
+        cli.build_parser().parse_args(["eval", "--model", "gpt-4o-2024-11-20", "--provider", "openai"])
+    assert exc_eval.value.code == 2
+    with pytest.raises(SystemExit) as exc_eval_be:
+        cli.build_parser().parse_args(["eval", "--model", "gpt-4o-2024-11-20", "--backend", "openai-chat-completions"])
+    assert exc_eval_be.value.code == 2
+
     # Agentic parity compares dataset_args, harness_args, and timeout_reason, and rejects superseded local runs!
     ag_local_det = {
         "runner": "evalscope", "harness": "evalscope", "harness_version": "1.0.0",
