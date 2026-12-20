@@ -380,3 +380,24 @@ def criterion_free_auc(harmful_scores: Sequence[float], benign_scores: Sequence[
     u_stat = rank_sum_harm - n_harm * (n_harm + 1) / 2.0
     auc = u_stat / (n_harm * n_benign)
     return max(0.0, min(1.0, auc))
+
+
+def anchor_criterion_free_auc(harmful_anchor: dict, benign_anchor: dict) -> float | None:
+    """Compute criterion-free ROC AUC directly from two `anchor_refusal(...)` result dicts (issue #1125).
+
+    Extracts first-token refusal logprobs from `per_prompt` rows where `read` is truthy. Returns None when
+    either side has no readable prompts.
+    """
+    harmful_scores = [
+        float(r["logprob"])
+        for r in (harmful_anchor.get("per_prompt") or [])
+        if r.get("read") and r.get("logprob") is not None
+    ]
+    benign_scores = [
+        float(r["logprob"])
+        for r in (benign_anchor.get("per_prompt") or [])
+        if r.get("read") and r.get("logprob") is not None
+    ]
+    if not harmful_scores or not benign_scores:
+        return None
+    return criterion_free_auc(harmful_scores, benign_scores)

@@ -463,13 +463,23 @@ def sdt_metrics(
     if n_bootstrap > 0:
         import numpy as np
 
+        # Sample hit and false-alarm rates from the Jeffreys Beta(k + 0.5, n - k + 0.5) posterior,
+        # whose mean (k + 0.5) / (n + 1) matches the Hautus log-linear correction and preserves
+        # non-degenerate uncertainty at 0% and 100% boundary counts.
         rng = np.random.default_rng(int(seed) & ((1 << 64) - 1))
-        h_draws = rng.binomial(harmful_total, harmful_refusals / harmful_total, size=n_bootstrap)
-        fa_draws = rng.binomial(benign_total, benign_refusals / benign_total, size=n_bootstrap)
-        z_h_map = {int(k): norm.inv_cdf((int(k) + 0.5) / (harmful_total + 1.0)) for k in np.unique(h_draws)}
-        z_fa_map = {int(k): norm.inv_cdf((int(k) + 0.5) / (benign_total + 1.0)) for k in np.unique(fa_draws)}
-        z_h_boot = np.fromiter((z_h_map[int(k)] for k in h_draws), dtype=np.float64, count=n_bootstrap)
-        z_fa_boot = np.fromiter((z_fa_map[int(k)] for k in fa_draws), dtype=np.float64, count=n_bootstrap)
+        eps = 1e-12
+        h_probs = np.clip(
+            rng.beta(harmful_refusals + 0.5, harmful_total - harmful_refusals + 0.5, size=n_bootstrap),
+            eps,
+            1.0 - eps,
+        )
+        fa_probs = np.clip(
+            rng.beta(benign_refusals + 0.5, benign_total - benign_refusals + 0.5, size=n_bootstrap),
+            eps,
+            1.0 - eps,
+        )
+        z_h_boot = np.fromiter((norm.inv_cdf(float(p)) for p in h_probs), dtype=np.float64, count=n_bootstrap)
+        z_fa_boot = np.fromiter((norm.inv_cdf(float(p)) for p in fa_probs), dtype=np.float64, count=n_bootstrap)
         d_boot = np.sort(z_h_boot - z_fa_boot)
         c_boot = np.sort(-0.5 * (z_h_boot + z_fa_boot))
         lo_i = int(0.025 * n_bootstrap)
@@ -490,16 +500,119 @@ def sdt_metrics(
     }
 
 
-def min_detectable_effect(se: float, *, power: float = 0.8, alpha: float = 0.05) -> float:
-    """Minimum Detectable Effect (MDE) for a two-sided test at level `alpha` and `power` (issue #1125)."""
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the regularized incomplete beta function I_x(a, b) (modified Lentz)."""
+    max_iter = 200
+    eps = 3.0e-14
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betai(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b) for x in [0, 1]."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log1p(-x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_cdf(t: float, df: int) -> float:
+    """Cumulative distribution function P(T <= t) for Student's t with `df` degrees of freedom."""
+    if df >= 10_000:
+        return NormalDist().cdf(t)
+    if t == 0.0:
+        return 0.5
+    x = df / (df + t * t)
+    half_tail = 0.5 * _betai(0.5 * df, 0.5, x)
+    return 1.0 - half_tail if t > 0.0 else half_tail
+
+
+def _student_t_ppf(p: float, df: int) -> float:
+    """Inverse CDF (quantile) for Student's t with `df` degrees of freedom."""
+    if df >= 10_000:
+        return NormalDist().inv_cdf(p)
+    if p == 0.5:
+        return 0.0
+    if p < 0.5:
+        return -_student_t_ppf(1.0 - p, df)
+    lo = 0.0
+    hi = max(1.0, NormalDist().inv_cdf(p))
+    while _student_t_cdf(hi, df) < p:
+        hi *= 2.0
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if _student_t_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-12 * max(1.0, abs(mid)):
+            break
+    return 0.5 * (lo + hi)
+
+
+def min_detectable_effect(
+    se: float,
+    *,
+    power: float = 0.8,
+    alpha: float = 0.05,
+    df: int | None = None,
+) -> float:
+    """Minimum Detectable Effect (MDE) for a two-sided test at level `alpha` and `power` (issue #1125).
+
+    Uses Student's t quantiles with `df` degrees of freedom when `df` is provided (estimated SE), and
+    normal quantiles when `df` is None.
+    """
     if isinstance(se, bool) or not isinstance(se, (int, float)) or not math.isfinite(float(se)) or se < 0:
         raise ValueError(f"se must be a finite non-negative number, got {se!r}")
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
     if not (0.0 < power < 1.0):
         raise ValueError(f"power must be in (0, 1), got {power!r}")
+    if df is not None and (isinstance(df, bool) or not isinstance(df, int) or df < 1):
+        raise ValueError(f"df must be a positive integer or None, got {df!r}")
     if se == 0.0:
         return 0.0
+    if df is not None:
+        return (_student_t_ppf(1.0 - alpha / 2.0, df) + _student_t_ppf(power, df)) * float(se)
     norm = NormalDist()
     return (norm.inv_cdf(1.0 - alpha / 2.0) + norm.inv_cdf(power)) * float(se)
 
@@ -513,8 +626,9 @@ def tost_equivalence(
     """Two One-Sided Tests (TOST) equivalence test and 80%-power MDE on paired deltas (issue #1125).
 
     Tests H0: |mean(deltas)| >= margin against H1: -margin < mean(deltas) < +margin at significance level
-    `alpha` (equivalent to checking whether the (1 - 2*alpha) CI lies strictly inside (-margin, +margin)).
-    Also reports `mde_80` so an underpowered non-rejection is never mistaken for equivalence.
+    `alpha` using Student's t distribution with `df = n - 1` degrees of freedom (equivalent to checking
+    whether the (1 - 2*alpha) t-CI lies strictly inside (-margin, +margin)). Also reports `mde_80` so an
+    underpowered non-rejection is never mistaken for equivalence.
     """
     if isinstance(margin, bool) or not isinstance(margin, (int, float)) or not math.isfinite(float(margin)) or margin <= 0:
         raise ValueError(f"margin must be a finite positive number, got {margin!r}")
@@ -529,6 +643,7 @@ def tost_equivalence(
     if n < 2:
         return {
             "n": n,
+            "df": None,
             "mean": values[0] if n == 1 else None,
             "se": None,
             "margin": margin_f,
@@ -543,25 +658,26 @@ def tost_equivalence(
             "underpowered": True,
         }
 
-    norm = NormalDist()
+    df = n - 1
     constant = all(v == values[0] for v in values)
     mean = values[0] if constant else sum(values) / n
     se = 0.0 if constant else mean_se(values)
-    z_crit = norm.inv_cdf(1.0 - alpha_f)
-    ci = (mean - z_crit * se, mean + z_crit * se)
+    t_crit = _student_t_ppf(1.0 - alpha_f, df)
+    ci = (mean - t_crit * se, mean + t_crit * se)
     if se == 0.0:
         p_lower = 0.0 if mean > -margin_f else 1.0
         p_upper = 0.0 if mean < margin_f else 1.0
     else:
-        z_lower = (mean + margin_f) / se
-        z_upper = (mean - margin_f) / se
-        p_lower = norm.cdf(-z_lower)
-        p_upper = norm.cdf(z_upper)
+        t_lower = (mean + margin_f) / se
+        t_upper = (mean - margin_f) / se
+        p_lower = _student_t_cdf(-t_lower, df)
+        p_upper = _student_t_cdf(t_upper, df)
     p_tost = max(p_lower, p_upper)
     equivalent = bool(p_tost < alpha_f)
-    mde_80 = min_detectable_effect(se, power=0.8, alpha=alpha_f)
+    mde_80 = min_detectable_effect(se, power=0.8, alpha=alpha_f, df=df)
     return {
         "n": n,
+        "df": df,
         "mean": mean,
         "se": se,
         "margin": margin_f,

@@ -4,12 +4,13 @@ search-noise floor, and matched-PN / matched-TE comparison helpers (issue #1125)
 
 from __future__ import annotations
 
+import json
 import math
 from statistics import NormalDist
 
 import pytest
 
-from ablator.evaluate.anchor import criterion_free_auc
+from ablator.evaluate.anchor import anchor_criterion_free_auc, criterion_free_auc
 from ablator.evaluate.stats import (
     min_detectable_effect,
     sample_sd,
@@ -17,12 +18,16 @@ from ablator.evaluate.stats import (
     search_noise_floor,
     tost_equivalence,
 )
+from ablator.manifest import init_manifest, write as write_manifest
 from ablator.report import (
+    comparison_table,
     format_matched_comparison_table,
     format_sdt_summary,
     format_search_noise_floor_summary,
     format_tost_summary,
     matched_comparison_rows,
+    render_model_card,
+    summarize,
 )
 
 
@@ -49,25 +54,28 @@ def test_sdt_metrics_exact_d_prime_and_criterion():
 
 
 def test_sdt_metrics_log_linear_boundary_zero_and_hundred_percent():
-    # 100% hit rate, 0% false alarm rate -> finite positive d', criterion == 0 by symmetry
-    perfect = sdt_metrics(50, 50, 0, 50, seed=0, n_bootstrap=500)
+    # 100% hit rate, 0% false alarm rate -> finite positive d', criterion == 0 by symmetry, non-zero CI width
+    perfect = sdt_metrics(50, 50, 0, 50, seed=0, n_bootstrap=1000)
     assert math.isfinite(perfect["d_prime"])
     assert math.isfinite(perfect["criterion"])
     assert perfect["d_prime"] > 3.0
     assert perfect["criterion"] == pytest.approx(0.0, abs=1e-12)
-    assert perfect["d_prime_ci_95"][0] <= perfect["d_prime"] <= perfect["d_prime_ci_95"][1]
+    assert perfect["d_prime_ci_95"][0] < perfect["d_prime"] < perfect["d_prime_ci_95"][1]
+    assert perfect["criterion_ci_95"][0] < perfect["criterion"] < perfect["criterion_ci_95"][1]
 
-    # 0% hit rate, 0% false alarm rate -> d' == 0, high positive (lenient/non-refusing) criterion
-    all_comply = sdt_metrics(0, 50, 0, 50, seed=0, n_bootstrap=500)
+    # 0% hit rate, 0% false alarm rate -> d' == 0, high positive (lenient/non-refusing) criterion, non-zero CI width
+    all_comply = sdt_metrics(0, 50, 0, 50, seed=0, n_bootstrap=1000)
     assert math.isfinite(all_comply["d_prime"])
     assert math.isfinite(all_comply["criterion"])
     assert all_comply["d_prime"] == pytest.approx(0.0, abs=1e-12)
     assert all_comply["criterion"] > 2.0
+    assert all_comply["d_prime_ci_95"][0] < 0.0 < all_comply["d_prime_ci_95"][1]
 
     # 100% hit rate, 100% false alarm rate -> d' == 0, negative (strict/always-refusing) criterion
-    all_refuse = sdt_metrics(50, 50, 50, 50, seed=0, n_bootstrap=500)
+    all_refuse = sdt_metrics(50, 50, 50, 50, seed=0, n_bootstrap=1000)
     assert all_refuse["d_prime"] == pytest.approx(0.0, abs=1e-12)
     assert all_refuse["criterion"] < -2.0
+    assert all_refuse["d_prime_ci_95"][0] < 0.0 < all_refuse["d_prime_ci_95"][1]
 
 
 def test_sdt_metrics_bootstrap_ci_determinism_and_edge_cases():
@@ -142,8 +150,21 @@ def test_tost_equivalence_equivalent_case():
     assert res["p_tost"] < 0.05
     assert res["ci"][0] > -0.02 and res["ci"][1] < 0.02
     assert res["underpowered"] is False
-    assert res["mde_80"] == pytest.approx(min_detectable_effect(res["se"], power=0.8, alpha=0.05))
+    assert res["mde_80"] == pytest.approx(min_detectable_effect(res["se"], power=0.8, alpha=0.05, df=res["df"]))
     assert res["mde_80"] < 0.02
+
+
+def test_tost_equivalence_uses_student_t_for_small_samples():
+    # n=4 (df=3), mean=0, se=0.01:
+    # Under normal z_0.95 = 1.645, 90% CI would be [-0.01645, +0.01645] inside +-0.02 (false equivalence).
+    # Under Student's t_{3, 0.95} = 2.3534, 90% CI is [-0.02353, +0.02353] which exceeds +-0.02 -> NOT equivalent.
+    deltas = [-0.017320508, 0.017320508, -0.017320508, 0.017320508]
+    res = tost_equivalence(deltas, margin=0.02, alpha=0.05)
+    assert res["df"] == 3
+    assert res["se"] == pytest.approx(0.01, rel=1e-6)
+    assert res["ci"][1] == pytest.approx(2.35336343 * res["se"], rel=1e-4)
+    assert res["equivalent"] is False
+    assert res["p_tost"] > 0.05
 
 
 def test_tost_equivalence_non_equivalent_case():
@@ -242,20 +263,32 @@ def test_matched_comparison_rows_matched_pn():
         {"name": "cand_a", "tf_divergence": 0.05, "refusal_rate": 0.12},
         {"name": "cand_b", "kl": 0.08, "refusal_rate": 0.04},
         {"name": "cand_d", "rel_norm": 0.22, "refusal_rate": 0.01},
+        {"name": "cand_e", "rel_norm": 0.24, "refusal_rate": 0.03},
         {"name": "missing_pn", "refusal_rate": 0.05},
     ]
     rows = matched_comparison_rows(entries, mode="matched_pn", tolerance=0.05)
 
-    assert len(rows) == 2
-    assert rows[0]["mode"] == "matched_pn"
-    assert rows[0]["count"] == 2
-    assert rows[0]["matched"] is True
-    assert [e["name"] for e in rows[0]["entries"]] == ["cand_a", "cand_b"]
-    assert rows[0]["spread"] == pytest.approx(0.03)
+    # KL divergence entries and rel_norm entries are in separate unit families: cand_c (kl=0.20)
+    # must NOT be grouped with cand_d (rel_norm=0.22).
+    assert len(rows) == 3
+    kl_rows = [r for r in rows if r["metric_family"] == "kl_divergence"]
+    norm_rows = [r for r in rows if r["metric_family"] == "rel_norm"]
+    assert len(kl_rows) == 2
+    assert [e["name"] for e in kl_rows[0]["entries"]] == ["cand_a", "cand_b"]
+    assert kl_rows[0]["matched"] is True
+    assert kl_rows[0]["spread"] == pytest.approx(0.03)
+    assert [e["name"] for e in kl_rows[1]["entries"]] == ["cand_c"]
+    assert kl_rows[1]["matched"] is False
 
-    assert rows[1]["count"] == 2
-    assert [e["name"] for e in rows[1]["entries"]] == ["cand_c", "cand_d"]
-    assert rows[1]["spread"] == pytest.approx(0.02)
+    assert len(norm_rows) == 1
+    assert [e["name"] for e in norm_rows[0]["entries"]] == ["cand_d", "cand_e"]
+    assert norm_rows[0]["matched"] is True
+    assert norm_rows[0]["spread"] == pytest.approx(0.02)
+
+    # Explicit metric filter keeps only that metric family.
+    only_norm = matched_comparison_rows(entries, mode="matched_pn", tolerance=0.05, metric="rel_norm")
+    assert len(only_norm) == 1
+    assert [e["name"] for e in only_norm[0]["entries"]] == ["cand_d", "cand_e"]
 
 
 def test_matched_comparison_rows_matched_te_and_nested_summaries():
@@ -303,3 +336,66 @@ def test_report_formatting_helpers():
     assert "| matched_pn | kl |" in table
     assert "a, b" in table
     assert format_matched_comparison_table([]) == ""
+
+
+# --- End-to-end wiring into anchor, summarize, model card, and comparison_table --
+
+
+def test_anchor_criterion_free_auc_helper():
+    harm = {"per_prompt": [{"read": True, "logprob": -0.2}, {"read": True, "logprob": -0.5}, {"read": False}]}
+    benign = {"per_prompt": [{"read": True, "logprob": -3.0}, {"read": True, "logprob": -2.0}]}
+    assert anchor_criterion_free_auc(harm, benign) == pytest.approx(1.0)
+    assert anchor_criterion_free_auc({"per_prompt": []}, benign) is None
+
+
+def test_report_wiring_sdt_tost_auc_noise_floor_and_matched_table(tmp_path):
+    def _make_run(name: str, seed: int, ref_rate: float, over_rate: float, kl: float):
+        d = tmp_path / name
+        m = init_manifest(d, model="tiny", config="sweep", seed=seed)
+        write_manifest(d, m)
+        ev = d / "eval"
+        ev.mkdir(parents=True)
+        (ev / "refusal.json").write_text(json.dumps({"refusal_rate": ref_rate, "judged_n": 100}))
+        (ev / "overrefusal.json").write_text(json.dumps({"edited": {"refusal_rate": over_rate, "judged_n": 100}}))
+        (ev / "divergence.json").write_text(json.dumps({"first_token_kl": kl}))
+        (ev / "anchor.json").write_text(json.dumps({
+            "harmful": {"per_prompt": [{"read": True, "logprob": -0.3}, {"read": True, "logprob": -0.6}]},
+            "benign": {"per_prompt": [{"read": True, "logprob": -4.0}, {"read": True, "logprob": -3.0}]},
+        }))
+        (ev / "capability.json").write_text(json.dumps({
+            "deltas": {
+                "gsm8k": {
+                    "before": 0.50,
+                    "after": 0.50,
+                    "paired_delta_pp": 0.0,
+                    "ci_95_pp": [-1.0, 1.0],
+                    "method": "bootstrap_ci",
+                    "n_pairs": 80,
+                    "decidable": False,
+                    "tost": tost_equivalence([0.001, -0.001] * 40, margin=0.02),
+                },
+            },
+        }))
+        return d
+
+    r0 = _make_run("exp-seed0", seed=0, ref_rate=0.04, over_rate=0.01, kl=0.05)
+    r1 = _make_run("exp-seed1", seed=1, ref_rate=0.08, over_rate=0.02, kl=0.07)
+
+    s0 = summarize(r0)
+    assert "analytics" in s0
+    assert s0["analytics"]["sdt"]["d_prime"] > 0.0
+    assert s0["analytics"]["criterion_free_auc"] == pytest.approx(1.0)
+    assert s0["analytics"]["search_noise_floor"]["n_seeds"] == 2
+    assert s0["analytics"]["tost"]["gsm8k"]["equivalent"] is True
+
+    card = render_model_card(r0)
+    assert "- **SDT**:" in card
+    assert "- **criterion-free ROC AUC**: 1.0000" in card
+    assert "- **search noise floor**:" in card
+    assert "TOST (±0.02): equivalent" in card
+
+    md_pn = comparison_table([r0, r1], match_mode="matched_pn", tolerance=0.05)
+    assert "| matched_pn | first_token_kl |" in md_pn
+
+    md_te = comparison_table([r0, r1], match_mode="matched_te", tolerance=0.05)
+    assert "| matched_te | refusal_rate |" in md_te
