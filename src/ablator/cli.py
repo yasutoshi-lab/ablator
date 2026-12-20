@@ -5722,7 +5722,11 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
             )
             return 2
         rec_acq = edit_cfg.get("direction_acquisition")
-        acq_name = rec_acq.get("acquisition") if isinstance(rec_acq, dict) else rec_acq
+        acq_name = (
+            (rec_acq.get("mode") or rec_acq.get("acquisition"))
+            if isinstance(rec_acq, dict)
+            else rec_acq
+        )
         if acq_name is not None and str(acq_name) not in ("stored", "none", "per_layer"):
             print(
                 f"INPUT ERROR: recorded edit used direction_acquisition={acq_name!r}, which transforms the "
@@ -5876,12 +5880,7 @@ def cmd_decompose_write_groups(args: argparse.Namespace) -> int:
         if args.revision is not None and manifest_revision and str(args.revision) != str(manifest_revision):
             overridden_fields.append("revision")
         if args.direction is not None:
-            default_dirs = {
-                (run_dir / "direction" / "direction.safetensors").resolve(),
-                (run_dir / "artifacts" / "direction.pt").resolve(),
-            } if run_dir is not None else set()
-            if direction_path.resolve() not in default_dirs:
-                overridden_fields.append("direction")
+            overridden_fields.append("direction")
         if args.alpha_attn is not None and edit_cfg.get("alpha_attn") is not None:
             if abs(float(args.alpha_attn) - float(edit_cfg["alpha_attn"])) > 1e-9:
                 overridden_fields.append("alpha_attn")

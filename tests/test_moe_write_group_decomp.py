@@ -1234,16 +1234,30 @@ def test_cli_refuses_taxonomy_stages_and_direction_acquisition_and_flags_overrid
     manifest_mod.write(run_dir, mf, replace=True)
     assert base_args.fn(base_args) == 2
 
-    # 2. direction_acquisition="interpolated" refused
+    # 2. direction_acquisition={"mode": "interpolated"} refused
     mf = manifest_mod.load(run_dir)
-    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "direction_acquisition": {"acquisition": "interpolated"}}
+    mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "direction_acquisition": {"mode": "interpolated"}}
     manifest_mod.write(run_dir, mf, replace=True)
     assert base_args.fn(base_args) == 2
 
-    # 3. Valid edit + overridden --alpha-attn runs but is flagged as NOT matching current edit in report!
+    # 3. Valid edit + explicit --direction (even pointing to default path) is flagged as an override in report
     mf = manifest_mod.load(run_dir)
     mf["edit"] = {"alpha_attn": 1.0, "alpha_mlp": 1.0, "targets": "out", "moe_experts": "all"}
     manifest_mod.write(run_dir, mf, replace=True)
+    explicit_dir_args = parser.parse_args([
+        "decompose-write-groups",
+        "--run-dir", str(run_dir),
+        "--direction", str(dir_path),
+        "--prompts", str(prompts_path),
+        "--judges", "keyword",
+    ])
+    assert explicit_dir_args.fn(explicit_dir_args) == 0
+    mf_dir = manifest_mod.load(run_dir)
+    stale_dir = report.sections_not_of_the_current_edit(mf_dir, None, False, run_dir=run_dir)
+    assert "write_group_decomposition" in stale_dir
+    assert "direction" in stale_dir["write_group_decomposition"]
+
+    # 4. Valid edit + overridden --alpha-attn runs but is flagged as NOT matching current edit in report!
     override_args = parser.parse_args([
         "decompose-write-groups",
         "--run-dir", str(run_dir),
