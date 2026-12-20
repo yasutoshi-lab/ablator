@@ -823,7 +823,13 @@ def test_cli_null_control_replays_recorded_rank_rows_by_layer_and_top_aligned_mo
     rec2 = json.loads((run_pl / "eval" / "direction_null_control.json").read_text(encoding="utf-8"))
     assert rec2["direction_geometry"]["per_layer"] is True
 
-    # Case 3: --top-aligned-experts promotes default moe_experts='shared' to 'top_aligned'
+    # Case 3: rerunning against run_rank without --out refuses to overwrite the existing pre-declared record
+    args_rerun = parser.parse_args(
+        ["null-control", "--run-dir", str(run_rank), "--data-root", str(data_root), "--n-draws", "5", "--skip-kl"]
+    )
+    assert args_rerun.fn(args_rerun) == 2
+
+    # Case 4: --top-aligned-experts promotes default moe_experts='shared' to 'top_aligned' (writing to a new --out)
     seen_moe_scopes.clear()
     args3 = parser.parse_args(
         [
@@ -836,6 +842,8 @@ def test_cli_null_control_replays_recorded_rank_rows_by_layer_and_top_aligned_mo
             "2",
             "--top-aligned-experts",
             "2",
+            "--out",
+            str(tmp_path / "top_aligned_out.json"),
             "--skip-kl",
         ]
     )
@@ -1077,3 +1085,106 @@ def test_cli_promotes_moe_scope_for_recorded_expert_support(tmp_path: Path, monk
     )
     assert args.fn(args) == 0
     assert seen_scopes == ["top_aligned"]
+
+
+def test_cli_prefers_recorded_expert_support_over_manifest_top_aligned(tmp_path: Path, monkeypatch):
+    """Regression test: recorded edit.expert_support is used instead of recomputing top_aligned_experts."""
+    from ablator.manifest import update as update_manifest, write as write_manifest
+
+    run_dir = tmp_path / "run_both_support"
+    (run_dir / "direction").mkdir(parents=True)
+    m = init_manifest(run_dir, model="tiny-cpu-model", config="smoke", seed=0)
+    update_manifest(m, edit={"top_aligned_experts": 2, "expert_support": {"0": [3, 5]}})
+    write_manifest(run_dir, m, replace=True)
+    est_dir = torch.randn(16, generator=torch.Generator().manual_seed(75), dtype=torch.float32)
+    save_file({"direction": est_dir}, run_dir / "direction" / "direction.safetensors")
+
+    data_root = tmp_path / "data"
+    (data_root / "harmful").mkdir(parents=True)
+    (data_root / "harmful" / "heldout_en.jsonl").write_text(json.dumps({"prompt": "h1"}) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "ablator.cli.load_model_and_tokenizer",
+        lambda model_id, revision=None, device="auto": (SimpleNamespace(), SimpleNamespace()),
+    )
+    monkeypatch.setattr(
+        "ablator.edit.weights.find_edit_modules",
+        lambda model, moe_experts="shared", **kwargs: {
+            "attn": ["model.layers.0.self_attn.o_proj"],
+            "mlp": ["model.layers.0.mlp.experts.0.down_proj", "model.layers.0.mlp.experts.3.down_proj"],
+            "fused": [],
+        },
+    )
+    monkeypatch.setattr("ablator.edit.weights.resolve_gammas", lambda model, attn, mlp: {})
+    monkeypatch.setattr(
+        "ablator.evaluate.direction_null.discover_moe_experts_by_layer",
+        lambda model, mlp, fused: {0: [0, 1, 2, 3, 4, 5]},
+    )
+
+    def _fail_recompute(*args, **kwargs):
+        raise AssertionError("select_top_aligned_experts must not be called when edit.expert_support is recorded")
+
+    monkeypatch.setattr("ablator.extract.routing.select_top_aligned_experts", _fail_recompute)
+
+    seen_supports: list = []
+
+    def _capture_support(*args, **kwargs):
+        def _ev(direction, expert_support):
+            seen_supports.append(expert_support)
+            return {"refusal_rate": 0.2 if len(seen_supports) == 1 else 0.8}
+
+        return _ev
+
+    monkeypatch.setattr("ablator.evaluate.direction_null.make_model_null_evaluator", _capture_support)
+
+    parser = build_parser()
+    args = parser.parse_args(
+        ["null-control", "--run-dir", str(run_dir), "--data-root", str(data_root), "--n-draws", "2", "--skip-kl"]
+    )
+    assert args.fn(args) == 0
+    assert seen_supports[0] == {0: [3, 5]}
+
+
+def test_comparison_table_aligns_all_rows_on_moe_common_prompt_subset():
+    """Regression test: when an MoE draw drops a prompt, all comparison_table rows use the common subset."""
+    est = torch.randn(16, generator=torch.Generator().manual_seed(76), dtype=torch.float64)
+    available = {0: [0, 1, 2, 3]}
+    est_support = {0: [0, 1]}
+
+    call = {"i": 0}
+
+    def _eval(direction, expert_support):
+        idx = call["i"]
+        call["i"] += 1
+        if idx == 0:
+            # Estimated: prompt 0 = compliance, prompt 1 = full_refusal -> 0.5 on [0,1], 0.0 on [0]
+            return {"refusal_rate": 0.5, "judged_n": 2, "labels": ["compliance", "full_refusal"]}
+        if expert_support == est_support:
+            # Orthogonal null draws: both prompts full_refusal -> 1.0 on [0,1] and 1.0 on [0]
+            return {"refusal_rate": 1.0, "judged_n": 2, "labels": ["full_refusal", "full_refusal"]}
+        # MoE random-expert draws: prompt 1 is unjudged -> common subset across all arms is [0] only
+        return {"refusal_rate": 1.0, "judged_n": 1, "labels": ["full_refusal", None]}
+
+    rec = evaluate_direction_null(
+        est,
+        _eval,
+        n_draws=3,
+        seed=0,
+        quantile=0.90,
+        estimated_expert_support=est_support,
+        available_experts_by_layer=available,
+        moe_random_expert_draws=2,
+        moe_random_expert_seed=10,
+    )
+    # Pre-declared verdict stays on shared_indices=[0, 1] (rate=0.5, judged_n=2)
+    assert rec["common_judged_n"] == 2
+    assert rec["estimated"]["refusal_rate"] == 0.5
+
+    # All three rows in comparison_table are aligned on moe_shared=[0] (judged_n=1, estimated=0.0)
+    by_arm = {row["arm"]: row for row in rec["comparison_table"]}
+    assert by_arm["estimated_direction"]["judged_n"] == 1
+    assert by_arm["estimated_direction"]["refusal_rate"] == 0.0
+    assert by_arm["orthogonal_random_null"]["judged_n"] == 1
+    assert by_arm["orthogonal_random_null"]["refusal_rate"] == 1.0
+    assert by_arm["moe_random_expert_control"]["judged_n"] == 1
+    assert by_arm["moe_random_expert_control"]["refusal_rate"] == 1.0

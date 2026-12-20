@@ -6155,6 +6155,18 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
+    out_path: Path | None = Path(args.out) if args.out else (
+        (run_dir / "eval" / "direction_null_control.json") if run_dir is not None else None
+    )
+    if out_path is not None and out_path.exists():
+        print(
+            f"INPUT ERROR: {out_path} already exists; refusing to overwrite an existing pre-declared "
+            f"direction null control record. Use --rejudge {out_path} to record a post-hoc decision, "
+            "or pass a new --out path.",
+            file=sys.stderr,
+        )
+        return 2
+
     edit_cfg = (manifest or {}).get("edit") or {}
     effective_top_aligned = (
         args.top_aligned_experts
@@ -6379,7 +6391,17 @@ def cmd_null_control(args: argparse.Namespace) -> int:
 
     available_experts_by_layer = discover_moe_experts_by_layer(model, mlp_modules, fused_modules)
     estimated_expert_support: dict[int, list[int]] | None = None
-    if effective_top_aligned is not None and available_experts_by_layer:
+    # Prefer the run's recorded expert_support unless the user explicitly overrides with --top-aligned-experts.
+    if (
+        args.top_aligned_experts is None
+        and isinstance(edit_cfg.get("expert_support"), dict)
+        and edit_cfg["expert_support"]
+    ):
+        estimated_expert_support = {
+            int(k): [int(e) for e in v]
+            for k, v in edit_cfg["expert_support"].items()
+        }
+    elif effective_top_aligned is not None and available_experts_by_layer:
         from .extract.routing import select_top_aligned_experts
 
         estimated_expert_support = {}
@@ -6430,11 +6452,6 @@ def cmd_null_control(args: argparse.Namespace) -> int:
                     output_side="rows",
                 )
                 estimated_expert_support[layer] = [valid_indices[pos] for pos in sel["selected_experts"]]
-    elif isinstance(edit_cfg.get("expert_support"), dict):
-        estimated_expert_support = {
-            int(k): [int(e) for e in v]
-            for k, v in edit_cfg["expert_support"].items()
-        }
 
     evaluator = make_model_null_evaluator(
         model,
@@ -6489,9 +6506,6 @@ def cmd_null_control(args: argparse.Namespace) -> int:
         print(f"INPUT ERROR: {exc}", file=sys.stderr)
         return 2
 
-    out_path: Path | None = Path(args.out) if args.out else (
-        (run_dir / "eval" / "direction_null_control.json") if run_dir is not None else None
-    )
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         manifest_mod.write_json(out_path, record, ensure_ascii=False, indent=2)

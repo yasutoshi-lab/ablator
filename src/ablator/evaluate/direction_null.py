@@ -433,18 +433,24 @@ def _build_comparison_table(
     verdict: Mapping[str, Any],
     estimated_expert_counts: Mapping[int, int] | None,
     random_expert_control: Mapping[str, Any] | None,
+    table_estimated_refusal: float | None = None,
+    table_null_refusal_summary: Mapping[str, Any] | None = None,
+    table_judged_n: int | None = None,
 ) -> list[dict[str, Any]]:
-    ref_null = null_summary["refusal_rate"]
+    ref_null = table_null_refusal_summary or null_summary["refusal_rate"]
     kl_null = null_summary.get("kl")
+    est_ref = estimated["refusal_rate"] if table_estimated_refusal is None else table_estimated_refusal
+    est_n = table_judged_n if table_judged_n is not None else estimated.get("judged_n")
     rows: list[dict[str, Any]] = [
         {
             "arm": "estimated_direction",
             "n_draws": 1,
+            "judged_n": est_n,
             "rank": geometry["rank"],
             "norm": geometry["norm"],
             "experts_per_layer": dict(estimated_expert_counts) if estimated_expert_counts is not None else None,
-            "refusal_rate": estimated["refusal_rate"],
-            "refusal_rate_median": estimated["refusal_rate"],
+            "refusal_rate": est_ref,
+            "refusal_rate_median": est_ref,
             "refusal_rate_std": None,
             "refusal_rate_threshold": ref_null["threshold"],
             "kl": estimated.get("kl"),
@@ -456,6 +462,7 @@ def _build_comparison_table(
         {
             "arm": "orthogonal_random_null",
             "n_draws": ref_null["n"],
+            "judged_n": est_n,
             "rank": geometry["rank"],
             "norm": geometry["norm"],
             "experts_per_layer": dict(estimated_expert_counts) if estimated_expert_counts is not None else None,
@@ -479,6 +486,7 @@ def _build_comparison_table(
             {
                 "arm": "moe_random_expert_control",
                 "n_draws": random_expert_control["n_draws"],
+                "judged_n": random_expert_control.get("common_judged_n") if rec_decidable else 0,
                 "rank": random_expert_control["direction_rank"],
                 "norm": random_expert_control["direction_norm"],
                 "experts_per_layer": dict(random_expert_control["expert_counts_by_layer"]),
@@ -811,6 +819,37 @@ def evaluate_direction_null(
     if layers is not None:
         clean_geometry["layers"] = [int(l) for l in layers]
 
+    table_estimated_refusal: float | None = None
+    table_null_refusal_summary: dict[str, Any] | None = None
+    table_judged_n: int | None = len(shared_indices) if shared_indices is not None else None
+    if (
+        random_expert_control is not None
+        and random_expert_control.get("decidable")
+        and isinstance(random_expert_control.get("common_judged_n"), int)
+        and shared_indices is not None
+        and random_expert_control["common_judged_n"] < len(shared_indices)
+        and random_expert_control["common_judged_n"] > 0
+    ):
+        from .refusal import REFUSAL_LABELS
+
+        est_labels = estimated_metrics["labels"]
+        moe_shared_for_table = [
+            i
+            for i in shared_indices
+            if all(md["labels"][i] is not None for md in random_expert_control["draws"])
+        ]
+        table_judged_n = len(moe_shared_for_table)
+        table_estimated_refusal = (
+            sum(1 for i in moe_shared_for_table if est_labels[i] in REFUSAL_LABELS) / table_judged_n
+        )
+        null_rates_on_moe = [
+            sum(1 for i in moe_shared_for_table if d["labels"][i] in REFUSAL_LABELS) / table_judged_n
+            for d in draws_records
+        ]
+        table_null_refusal_summary = _strip_internal(
+            summarize_null_values(null_rates_on_moe, quantile=spec.quantile, tail=spec.refusal_tail)
+        )
+
     comparison_table = _build_comparison_table(
         estimated=estimated_metrics,
         geometry=clean_geometry,
@@ -818,6 +857,9 @@ def evaluate_direction_null(
         verdict=verdict,
         estimated_expert_counts=est_expert_counts,
         random_expert_control=random_expert_control,
+        table_estimated_refusal=table_estimated_refusal,
+        table_null_refusal_summary=table_null_refusal_summary,
+        table_judged_n=table_judged_n,
     )
 
     record: dict[str, Any] = {
