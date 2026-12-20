@@ -19,7 +19,7 @@ routed experts are left untouched unless the run names a scope that reaches them
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -103,7 +103,9 @@ GAIN_FLOOR = 1e-12
 GAIN_BLOCK = 4096
 
 
-EXPERT_SCOPES = ("none", "shared", "all")
+EXPERT_SCOPES = ("none", "shared", "all", "top_aligned")
+# Input-side projections of routed experts edited when `edit_support_gate_up=True` (LoMC, issue #1129).
+EXPERT_GATE_UP_SUFFIXES = ("gate_up_proj", "gate_proj", "up_proj")
 
 
 def is_mlp_output(module_name: str) -> bool:
@@ -172,8 +174,10 @@ def reaches(kind: str, scope: str) -> bool:
     `none` reaches no expert: a dense MLP is not an expert, so a run that names none still edits the dense
     down_proj the arm names. `shared` reaches the shared expert and the dense modules, which is what the path
     did before the scope existed. `all` reaches every expert, the EGA-style set the issue asks for.
+    `top_aligned` reaches routed experts as candidates so `apply_edit` can gate them to the LoMC top-E
+    weight-aligned support per layer (issue #1129).
     """
-    if scope == "all":
+    if scope in ("all", "top_aligned"):
         return True
     if scope == "shared":
         return kind in ("dense", "shared")
@@ -775,6 +779,15 @@ def _layer_index(module_name: str) -> int:
         if part == "layers" and i + 1 < len(parts):
             return int(parts[i + 1])
     raise ValueError(f"Cannot parse layer index from module name: {module_name}")
+
+
+def _expert_index(module_name: str) -> int | None:
+    """Extract the routed expert index from a name like 'model.layers.0.mlp.experts.3.down_proj' (issue #1129)."""
+    parts = module_name.split(".")
+    for i, part in enumerate(parts[:-1]):
+        if (part == "experts" or part.startswith("routed_expert")) and parts[i + 1].isdigit():
+            return int(parts[i + 1])
+    return None
 
 
 def _row_norms(W: torch.Tensor, chunk_rows: int = 256) -> torch.Tensor:
@@ -1671,6 +1684,214 @@ def refuse_not_orthonormal(rows: torch.Tensor, where: str) -> None:
                          "(issue #396)")
 
 
+def _apply_support_gate_up_edits(
+    model,
+    *,
+    resolved_support: dict[int, list[int]],
+    mlp_alphas: dict[int, float],
+    rows_for,
+    hidden_dim: int,
+    norm_mode: str,
+    fused_modules: list[dict] | None = None,
+    undo=None,
+) -> dict[str, Any]:
+    """Apply input-side projection on `gate_up_proj`/`gate_proj`/`up_proj` for the selected routed expert support.
+
+    Implements LoMC support-shared input-side editing (arXiv:2606.13709, issue #1129): only the exact same
+    routed expert subset selected for `down_proj` is edited; all other routed experts remain bit-for-bit untouched.
+    """
+    decoder_path, _ = text_decoder_layers(model)
+    decoder_prefix = f"{decoder_path}." if decoder_path else ""
+    config = getattr(model, "config", None)
+    count, count_named_by = expert_count_from(config)
+    named_by = (
+        f"the shape the parameter carries against the expert count {count_named_by}"
+        if count is not None
+        else "the shape the parameter carries against the layer's down_proj expert count"
+    )
+    side, side_named_by = fused_output_side(model_types_of(config))
+
+    layer_fused_info: dict[int, tuple[int, int]] = {}
+    for entry in fused_modules or []:
+        if entry.get("axis") is None:
+            continue
+        fname = entry["parameter"]
+        try:
+            fparam = model.get_parameter(fname)
+        except AttributeError:
+            continue
+        if fparam is None or fparam.dim() != 3:
+            continue
+        faxis = int(entry["axis"])
+        layer_fused_info[_layer_index(fname)] = (faxis, int(fparam.shape[faxis]))
+
+    gate_up_stats: dict[str, Any] = {"modules": {}, "fused": {}}
+
+    for name, module in model.named_modules():
+        if not isinstance(module, torch.nn.Linear):
+            continue
+        if decoder_prefix and not name.startswith(decoder_prefix):
+            continue
+        leaf = name.split(".")[-1]
+        if leaf not in EXPERT_GATE_UP_SUFFIXES:
+            continue
+        if is_gate(name) or classify_expert(name) != "routed":
+            continue
+        layer = _decoder_layer_number(name)
+        if layer is None:
+            continue
+        alpha = float(mlp_alphas.get(layer, 0.0))
+        if alpha == 0.0:
+            continue
+        selected_set = set(resolved_support.get(layer, []))
+        e_idx = _expert_index(name)
+        if e_idx is None or e_idx not in selected_set:
+            continue
+        W = edit_tensor(model, name)
+        if W is None or W.device.type == "meta":
+            continue
+        if W.dtype not in EDITABLE_WEIGHT_DTYPES:
+            raise ValueError(
+                f"{name} holds its weight as {W.dtype}, a quantized layer ({type(module).__name__}). "
+                "Ablator edits the BF16 weights; pass the unquantized checkpoint (issue #965)"
+            )
+        if int(W.shape[1]) != int(hidden_dim):
+            continue
+        read_rows, row_numbers = rows_for(layer)
+        compute = projection_compute_dtype(W, None)
+        r_read = read_rows.to(device=W.device, dtype=compute)
+        W_orig = W.detach()
+        fro_before = float(W_orig.norm().item())
+        W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
+        written = W_new.to(W.dtype)
+        if undo is not None:
+            rows2d = r_read.reshape(-1, r_read.shape[-1])
+            written = undo.record(W, written, right=rows2d, name=name)
+        with torch.no_grad():
+            W.copy_(written)
+        gate_up_stats["modules"][name] = {
+            "layer": layer,
+            "expert": e_idx,
+            "alpha": alpha,
+            "side": "in",
+            "rows": list(row_numbers),
+            "fro_before": round(fro_before, 6),
+            "fro_after": round(float(W.detach().norm().item()), 6),
+        }
+
+    scan = getattr(model, "named_parameters", None)
+    if scan is not None:
+        for name, declared in scan():
+            leaf = name.split(".")[-1]
+            if leaf not in EXPERT_GATE_UP_SUFFIXES or declared.dim() != 3:
+                continue
+            if decoder_prefix and not name.startswith(decoder_prefix):
+                continue
+            if is_gate(name) or classify_expert(name) != "routed":
+                continue
+            layer = _decoder_layer_number(name)
+            if layer is None:
+                continue
+            alpha = float(mlp_alphas.get(layer, 0.0))
+            if alpha == 0.0:
+                continue
+            selected_sorted = sorted(set(resolved_support.get(layer, [])))
+            if not selected_sorted:
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "selected_experts": [],
+                    "reason": "no routed expert selected for this layer under support-gated editing",
+                }
+                continue
+            if declared.dtype not in EDITABLE_WEIGHT_DTYPES:
+                raise ValueError(
+                    f"{name} holds its weight as {declared.dtype}, a quantized parameter. "
+                    "Ablator edits the BF16 weights; pass the unquantized checkpoint (issue #965)"
+                )
+            fallback_axis, fallback_count = layer_fused_info.get(layer, (None, None))
+            layer_count = count if count is not None else fallback_count
+            axis, note = expert_axis(declared, layer_count, named_by)
+            if axis is None and fallback_axis is not None and fallback_count is not None:
+                if int(declared.shape[fallback_axis]) == int(fallback_count):
+                    axis = int(fallback_axis)
+            if axis is None:
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "shape": [int(s) for s in declared.shape],
+                    "reason": note["read_as"],
+                }
+                continue
+            param = edit_param(model, name)
+            if param is None or param.device.type == "meta":
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "axis": axis,
+                    "reason": "the parameter is meta, so the tensor the forward reads was not read",
+                }
+                continue
+            num_experts = int(param.shape[axis])
+            for e_idx in selected_sorted:
+                if e_idx < 0 or e_idx >= num_experts:
+                    raise ValueError(
+                        f"expert_support[{layer}] contains out-of-range expert index {e_idx} "
+                        f"for {name} with {num_experts} experts"
+                    )
+            slice_shape = [s for k, s in enumerate(param.shape) if k != axis]
+            in_dim = int(slice_shape[0] if side == "last" else slice_shape[-1])
+            if in_dim != int(hidden_dim):
+                gate_up_stats["fused"][name] = {
+                    "applied": False,
+                    "axis": axis,
+                    "experts": num_experts,
+                    "reason": (
+                        f"the slice input dim {in_dim} (output_side={side!r}) does not match "
+                        f"hidden size {int(hidden_dim)}, so the parameter was not edited"
+                    ),
+                }
+                continue
+            read_rows, row_numbers = rows_for(layer)
+            compute = projection_compute_dtype(param, None)
+            r_read = read_rows.to(device=param.device, dtype=compute)
+            rows2d = r_read.reshape(-1, r_read.shape[-1])
+            moved = torch.moveaxis(param, axis, 0)
+            fro_before = float(moved.detach().norm().item())
+            try:
+                with torch.no_grad():
+                    for i in selected_sorted:
+                        W_orig = moved[i].detach()
+                        if side == "last":
+                            W_orig = W_orig.T.contiguous()
+                        W_new, _, _, _ = edit_one_tensor(W_orig, r_read, alpha, None, norm_mode, side="in")
+                        written = (W_new.T if side == "last" else W_new).to(param.dtype)
+                        if undo is not None:
+                            written = undo.record(
+                                moved[i],
+                                written,
+                                **({"left": rows2d.T} if side == "last" else {"right": rows2d}),
+                                name=f"{name}#{i}",
+                                layout=("in_out" if side == "last" else "out_in"),
+                            )
+                        moved[i].copy_(written)
+            finally:
+                mod_name = name.rsplit(".", 1)[0] if "." in name else None
+                _sync_model_hot_experts(model, undo=undo, module=mod_name)
+            gate_up_stats["fused"][name] = {
+                "applied": True,
+                "layer": layer,
+                "axis": axis,
+                "experts": num_experts,
+                "selected_experts": selected_sorted,
+                "output_side": side,
+                "output_side_named_by": side_named_by,
+                "alpha": alpha,
+                "rows": list(row_numbers),
+                "fro_before": round(fro_before, 6),
+                "fro_after": round(float(param.detach().norm().item()), 6),
+            }
+
+    return gate_up_stats
+
+
 def apply_edit(
     model,
     direction: torch.Tensor,
@@ -1704,6 +1925,11 @@ def apply_edit(
     column_masks: Mapping[str, torch.Tensor] | None = None,
     # Optional per-module approximate left null-space bases for STEEREDIT benign-key-preserving editing (issue #1120).
     nullspace_bases: Mapping[str, torch.Tensor | NullSpaceBasis] | None = None,
+    # Optional LoMC support-gated MoE editing controls (arXiv:2606.13709, issue #1129).
+    moe_experts: str | None = None,
+    expert_support: Mapping[int, Sequence[int]] | None = None,
+    top_aligned_experts: int | None = None,
+    edit_support_gate_up: bool = False,
 ) -> dict:
     """Apply the weight edit in place. direction is the (hidden,) residual-space
     direction; the alpha dicts map decoder-layer index -> scale (0 = untouched).
@@ -1742,12 +1968,181 @@ def apply_edit(
     if rows_by_layer is None:
         refuse_not_orthonormal(rows, "apply_edit")
 
+    if moe_experts is not None and moe_experts not in EXPERT_SCOPES:
+        raise ValueError(f"moe_experts must be one of {EXPERT_SCOPES}, got {moe_experts!r}")
+    if top_aligned_experts is not None and (
+        isinstance(top_aligned_experts, bool)
+        or not isinstance(top_aligned_experts, int)
+        or top_aligned_experts < 1
+    ):
+        raise ValueError(f"top_aligned_experts must be a positive integer, got {top_aligned_experts!r}")
+    if expert_support is not None and top_aligned_experts is not None:
+        raise ValueError("apply_edit cannot accept both expert_support and top_aligned_experts (issue #1129)")
+    support_gated = (
+        moe_experts == "top_aligned"
+        or expert_support is not None
+        or top_aligned_experts is not None
+    )
+    if moe_experts is not None and moe_experts != "top_aligned" and (
+        expert_support is not None or top_aligned_experts is not None
+    ):
+        raise ValueError(
+            f"expert_support / top_aligned_experts require moe_experts='top_aligned' (or None), "
+            f"got moe_experts={moe_experts!r} (issue #1129)"
+        )
+    if moe_experts == "top_aligned" and expert_support is None and top_aligned_experts is None:
+        raise ValueError(
+            "moe_experts='top_aligned' requires either expert_support or top_aligned_experts (issue #1129)"
+        )
+    if edit_support_gate_up and not support_gated:
+        raise ValueError(
+            "edit_support_gate_up=True requires moe_experts='top_aligned' (or expert_support / "
+            "top_aligned_experts) (issue #1129)"
+        )
+
     def rows_for(layer):
         """The rows one layer is projected against, and the numbers they carry in the record (issue #140)."""
         if rows_by_layer is None:
             return rows, list(range(rows.shape[0]))
         row = int(rows_by_layer[layer])
         return rows[row: row + 1], [row]
+
+    resolved_support: dict[int, list[int]] = {}
+    if support_gated:
+        has_routed_candidates = any(classify_expert(n) == "routed" for n in mlp_modules) or bool(fused_modules)
+        if not has_routed_candidates:
+            discovered = find_edit_modules(model, moe_experts="top_aligned", classify_input=False)
+            existing_mlp = set(mlp_modules)
+            routed_mlp = [n for n in discovered["mlp"] if classify_expert(n) == "routed" and n not in existing_mlp]
+            if routed_mlp:
+                mlp_modules = list(mlp_modules) + routed_mlp
+            if discovered["fused"]:
+                existing_fused = {e["parameter"] for e in (fused_modules or [])}
+                extra_fused = [e for e in discovered["fused"] if e["parameter"] not in existing_fused]
+                if extra_fused:
+                    fused_modules = list(fused_modules or []) + extra_fused
+
+        if expert_support is not None:
+            for layer_key, idxs in expert_support.items():
+                if isinstance(layer_key, bool) or not isinstance(layer_key, int):
+                    raise ValueError(f"expert_support layer key must be int, got {layer_key!r}")
+                clean_idxs: list[int] = []
+                for idx in idxs:
+                    if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                        raise ValueError(
+                            f"expert_support[{layer_key}] contains invalid expert index {idx!r}"
+                        )
+                    if idx not in clean_idxs:
+                        clean_idxs.append(int(idx))
+                resolved_support[int(layer_key)] = sorted(clean_idxs)
+        else:
+            assert top_aligned_experts is not None
+            from ..extract.routing import select_top_aligned_experts
+
+            for entry in fused_modules or []:
+                if entry.get("axis") is None:
+                    continue
+                fname = entry["parameter"]
+                layer = _layer_index(fname)
+                if mlp_alphas.get(layer, 0.0) == 0.0:
+                    continue
+                fparam = edit_param(model, fname, hold=False)
+                if fparam is None or fparam.device.type == "meta":
+                    continue
+                faxis = int(entry["axis"])
+                fside = entry.get("output_side", "first")
+                fslice = [s for k, s in enumerate(fparam.shape) if k != faxis]
+                if fused_slice_output_mismatch(fslice, rows.shape[-1], fside) is not None:
+                    continue
+                read_rows, _ = rows_for(layer)
+                sel = select_top_aligned_experts(
+                    fparam,
+                    read_rows,
+                    top_e=top_aligned_experts,
+                    expert_axis=faxis,
+                    output_side=fside,
+                )
+                resolved_support[layer] = list(sel["selected_experts"])
+
+            routed_by_layer: dict[int, list[tuple[int, str]]] = {}
+            for name in mlp_modules:
+                if classify_expert(name) != "routed":
+                    continue
+                e_idx = _expert_index(name)
+                if e_idx is None:
+                    continue
+                layer = _layer_index(name)
+                if layer in resolved_support or mlp_alphas.get(layer, 0.0) == 0.0:
+                    continue
+                routed_by_layer.setdefault(layer, []).append((e_idx, name))
+            for layer, pairs in sorted(routed_by_layer.items()):
+                pairs.sort(key=lambda pair: pair[0])
+                valid_indices: list[int] = []
+                valid_weights: list[torch.Tensor] = []
+                for e_idx, name in pairs:
+                    w = edit_tensor(model, name, hold=False)
+                    if w is not None and w.device.type != "meta":
+                        valid_indices.append(e_idx)
+                        valid_weights.append(w)
+                if valid_weights:
+                    read_rows, _ = rows_for(layer)
+                    sel = select_top_aligned_experts(
+                        valid_weights,
+                        read_rows,
+                        top_e=top_aligned_experts,
+                        output_side="rows",
+                    )
+                    resolved_support[layer] = [valid_indices[pos] for pos in sel["selected_experts"]]
+
+        for entry in fused_modules or []:
+            if entry.get("axis") is None:
+                continue
+            fname = entry["parameter"]
+            layer = _layer_index(fname)
+            if mlp_alphas.get(layer, 0.0) == 0.0:
+                continue
+            fparam = model.get_parameter(fname)
+            if fparam is None:
+                continue
+            num_experts = int(fparam.shape[int(entry["axis"])])
+            for e_idx in resolved_support.get(layer, []):
+                if e_idx < 0 or e_idx >= num_experts:
+                    raise ValueError(
+                        f"expert_support[{layer}] contains out-of-range expert index {e_idx} "
+                        f"for {fname} with {num_experts} experts"
+                    )
+
+        routed_indices_by_layer: dict[int, set[int]] = {}
+        for name in mlp_modules:
+            if classify_expert(name) != "routed":
+                continue
+            e_idx = _expert_index(name)
+            if e_idx is None:
+                continue
+            layer = _layer_index(name)
+            if mlp_alphas.get(layer, 0.0) == 0.0:
+                continue
+            routed_indices_by_layer.setdefault(layer, set()).add(e_idx)
+        for layer, available in routed_indices_by_layer.items():
+            for e_idx in resolved_support.get(layer, []):
+                if e_idx not in available:
+                    raise ValueError(
+                        f"expert_support[{layer}] contains out-of-range expert index {e_idx}; "
+                        f"discovered routed experts for layer {layer}: {sorted(available)}"
+                    )
+
+        fused_layers = {
+            _layer_index(entry["parameter"])
+            for entry in (fused_modules or [])
+            if entry.get("axis") is not None and mlp_alphas.get(_layer_index(entry["parameter"]), 0.0) != 0.0
+        }
+        routed_layers = fused_layers | set(routed_indices_by_layer)
+        for layer, idxs in resolved_support.items():
+            if idxs and mlp_alphas.get(layer, 0.0) != 0.0 and layer not in routed_layers:
+                raise ValueError(
+                    f"expert_support[{layer}] names routed experts {idxs}, but layer {layer} has no "
+                    "routed down_proj modules or fused parameters to edit (issue #1129)"
+                )
 
     stats: dict = {"attn": {}, "mlp": {}, "input": {}, "norm_mode": norm_mode,
                    # The side the projection acted on for each module group (issue #144). An input side is read on
@@ -1966,6 +2361,18 @@ def apply_edit(
             fused_read[name] = {"applied": False, "axis": axis, "experts": int(param.shape[axis]),
                                 "output_side": side, "reason": mismatch}
             continue
+        selected_experts_set: set[int] | None = None
+        if support_gated:
+            selected_experts_set = set(resolved_support.get(layer, []))
+            if not selected_experts_set:
+                fused_read[name] = {
+                    "applied": False,
+                    "axis": axis,
+                    "experts": int(param.shape[axis]),
+                    "selected_experts": [],
+                    "reason": "no routed expert selected for this layer under support-gated editing",
+                }
+                continue
         gain = (gammas.get("mlp", {}) or {}).get(layer)
         # The edit reads the gain at its own precision; the measured projection below reads it in the weight's
         # dtype, as before (PR #304 review round 1).
@@ -1985,6 +2392,9 @@ def apply_edit(
         try:
             with torch.no_grad():
                 for i in range(moved.shape[0]):
+                    if selected_experts_set is not None and i not in selected_experts_set:
+                        skip_bias_experts.add(i)
+                        continue
                     # A slice stored output-last is read transposed, so the rows are its output side (issue #261).
                     # `edit_one_tensor` does not mutate `W_orig`, so no clone is needed before `moved[i].copy_`
                     # (issue #1068).
@@ -2062,6 +2472,7 @@ def apply_edit(
             stats["by_row"]["mlp"][row] += energy[j]
         fused_read[name] = {
             "applied": True, "axis": axis, "experts": int(moved.shape[0]),
+            **({"selected_experts": sorted(selected_experts_set)} if selected_experts_set is not None else {}),
             "output_side": side, "output_side_named_by": entry.get("output_side_named_by"),
             "alpha": float(alpha), "gamma_corrected": gain is not None,
             "fro_before": round(fro_before, 6), "fro_after": round(float(param.norm().item()), 6),
@@ -2091,6 +2502,10 @@ def apply_edit(
             alpha = alphas.get(layer, 0.0)
             if alpha == 0.0:
                 continue
+            if support_gated and kind == "mlp" and classify_expert(name) == "routed":
+                e_idx = _expert_index(name)
+                if e_idx is None or e_idx not in resolved_support.get(layer, []):
+                    continue
             W = edit_tensor(model, name)
             if W is None or W.device.type == "meta":
                 continue
@@ -2275,6 +2690,19 @@ def apply_edit(
                 stats[kind][name]["bias_projected"] = True
                 stats[kind][name]["bias_removed_energy_by_row"] = [round(v, 6) for v in taken_b]
                 stats[kind][name]["bias_rows"] = list(row_numbers)
+    if support_gated:
+        stats["expert_support"] = {layer: list(idxs) for layer, idxs in sorted(resolved_support.items())}
+        if edit_support_gate_up:
+            stats["support_gate_up"] = _apply_support_gate_up_edits(
+                model,
+                resolved_support=resolved_support,
+                mlp_alphas=mlp_alphas,
+                rows_for=rows_for,
+                hidden_dim=int(rows.shape[-1]),
+                norm_mode=norm_mode,
+                fused_modules=fused_modules,
+                undo=undo,
+            )
     # `by_row` stays unrounded here: the caller normalizes the rows into shares, and a total below the
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.

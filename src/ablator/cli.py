@@ -10915,7 +10915,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="norms read per input column, so the projected direction stays out of the weight: `full` "
                         "rescales each column back to its base norm after the projection; `pre` normalizes each "
                         "column and restores its norm, which writes the plain projection (issue #258)")
-    p.add_argument("--moe-experts", choices=list(EXPERT_SCOPES), default="shared",
+    # `top_aligned` requires per-layer `expert_support` or `top_aligned_experts` in `apply_edit` (issue #1129),
+    # which is currently a library API; keep CLI choices limited to scopes wired end-to-end.
+    p.add_argument("--moe-experts", choices=[s for s in EXPERT_SCOPES if s != "top_aligned"], default="shared",
                    help="which experts the edit reaches. `none` reaches no expert, so the dense MLP the arm names "
                         "is still edited and nothing on the expert side is. `shared` reaches the shared expert, "
                         "which is what the path did before the scope existed. `all` reaches every routed expert, "

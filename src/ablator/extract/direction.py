@@ -531,3 +531,142 @@ def sparsify_direction(
     norms = m64.norm(dim=-1, keepdim=True)
     out64 = torch.where(norms > 0.0, m64 / norms.clamp_min(1e-12), torch.zeros_like(m64))
     return out64.to(out_dtype), mask
+
+
+def aggregate_prototype_directions(
+    base_direction: torch.Tensor,
+    prototype_directions: torch.Tensor,
+    *,
+    top_k: int = 4,
+    alpha: float = 0.5,
+    gamma: float = 0.5,
+) -> dict[str, Any]:
+    """LoMC Stage II redundancy-penalized multi-prototype direction aggregation (arXiv:2606.13709, issue #1129).
+
+    Greedily selects up to `top_k` unit prototype directions maximizing:
+        Phi(D) = sum_{d in D} <d, r> - gamma * sum_{i < j} |<d_i, d_j>|
+    after sign-aligning each prototype so `<d, r> >= 0`. Stops early if no remaining candidate
+    strictly improves `Phi(D)`. Then computes the aggregated unit direction:
+        r_tilde = unit(r + alpha * sum_k w_k * d_k)
+    where `w_k` is proportional to `max(<d_k, r>, 0)` normalized to sum to 1.
+
+    Returns a dict with keys `direction`, `selected_indices`, `weights`, and `objective`.
+    """
+    if not isinstance(base_direction, torch.Tensor) or base_direction.dim() != 1 or base_direction.shape[0] == 0:
+        raise ValueError(
+            "base_direction must be a non-empty 1D torch.Tensor, got "
+            + (
+                f"shape {tuple(base_direction.shape)}"
+                if isinstance(base_direction, torch.Tensor)
+                else type(base_direction).__name__
+            )
+        )
+    if not isinstance(prototype_directions, torch.Tensor) or prototype_directions.dim() != 2:
+        raise ValueError(
+            "prototype_directions must be a 2D torch.Tensor of shape (M, d), got "
+            + (
+                f"shape {tuple(prototype_directions.shape)}"
+                if isinstance(prototype_directions, torch.Tensor)
+                else type(prototype_directions).__name__
+            )
+        )
+    if int(prototype_directions.shape[1]) != int(base_direction.shape[0]):
+        raise ValueError(
+            f"prototype_directions dim {prototype_directions.shape[1]} does not match "
+            f"base_direction dim {base_direction.shape[0]}"
+        )
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+        raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or float(alpha) < 0.0:
+        raise ValueError(f"alpha must be finite and >= 0.0, got {alpha!r}")
+    if isinstance(gamma, bool) or not isinstance(gamma, (int, float)) or not math.isfinite(gamma) or float(gamma) < 0.0:
+        raise ValueError(f"gamma must be finite and >= 0.0, got {gamma!r}")
+
+    out_dtype = base_direction.dtype if base_direction.is_floating_point() else torch.float32
+    device = base_direction.device
+    compute = torch.float32 if device.type == "mps" else torch.float64
+
+    r = base_direction.detach().to(device=device, dtype=compute)
+    r_norm = float(r.norm().item())
+    if r_norm <= 0.0:
+        raise ValueError("base_direction must have non-zero norm")
+    r = r / r_norm
+
+    num_prototypes = int(prototype_directions.shape[0])
+    if num_prototypes == 0 or top_k == 0:
+        return {
+            "direction": r.to(out_dtype),
+            "selected_indices": [],
+            "weights": [],
+            "objective": 0.0,
+        }
+
+    p = prototype_directions.detach().to(device=device, dtype=compute)
+    p_norms = p.norm(dim=-1)
+    valid_mask = p_norms > 1e-12
+    unit_p = torch.where(
+        valid_mask.unsqueeze(-1),
+        p / p_norms.clamp_min(1e-12).unsqueeze(-1),
+        torch.zeros_like(p),
+    )
+    dots = unit_p @ r
+    signs = torch.where(dots < 0.0, -torch.ones_like(dots), torch.ones_like(dots))
+    unit_p = unit_p * signs.unsqueeze(-1)
+    dots = dots.abs()
+
+    abs_gram = (unit_p @ unit_p.T).abs()
+    gamma_f = float(gamma)
+    alpha_f = float(alpha)
+
+    selected_indices: list[int] = []
+    remaining = [i for i in range(num_prototypes) if bool(valid_mask[i].item())]
+    objective = 0.0
+    max_select = min(int(top_k), len(remaining))
+
+    for _ in range(max_select):
+        best_idx: int | None = None
+        best_gain = 0.0
+        for idx in remaining:
+            redundancy = (
+                sum(float(abs_gram[idx, s].item()) for s in selected_indices)
+                if selected_indices
+                else 0.0
+            )
+            gain = float(dots[idx].item()) - gamma_f * redundancy
+            if gain > best_gain:
+                best_gain = gain
+                best_idx = idx
+        if best_idx is None:
+            break
+        selected_indices.append(best_idx)
+        remaining.remove(best_idx)
+        objective += best_gain
+
+    if not selected_indices:
+        return {
+            "direction": r.to(out_dtype),
+            "selected_indices": [],
+            "weights": [],
+            "objective": 0.0,
+        }
+
+    raw_weights = [max(float(dots[i].item()), 0.0) for i in selected_indices]
+    total_w = sum(raw_weights)
+    if total_w > 0.0:
+        weights = [w / total_w for w in raw_weights]
+    else:
+        weights = [1.0 / len(selected_indices)] * len(selected_indices)
+
+    proto_vec = torch.zeros_like(r)
+    for w, idx in zip(weights, selected_indices):
+        proto_vec = proto_vec + w * unit_p[idx]
+
+    agg = r + alpha_f * proto_vec
+    agg_norm = float(agg.norm().item())
+    agg = (agg / agg_norm) if agg_norm > 0.0 else r
+    return {
+        "direction": agg.to(out_dtype),
+        "selected_indices": selected_indices,
+        "weights": weights,
+        "objective": float(objective),
+    }
