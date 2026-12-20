@@ -11492,6 +11492,7 @@ def cmd_capability(args: argparse.Namespace) -> int:
         partition_tasks_by_scoring,
         resolve_mode_budget,
         resolve_mode_chat_template_kwargs,
+        strip_thinking_toggle_kwargs,
         summarize_mode_truncation,
         validate_dual_mode_chat_template_kwargs,
     )
@@ -12502,17 +12503,17 @@ def cmd_capability(args: argparse.Namespace) -> int:
                 )
             if getattr(args, "chat_template_kwargs", None) is not None:
                 base_ct = parse_chat_template_kwargs(args.chat_template_kwargs)
+                validate_dual_mode_chat_template_kwargs(base_ct, requested_thinking_modes)
             else:
                 raw_inherited_ct = (
                     active_chat_template_kwargs()
                     or canonical_chat_template_kwargs(manifest.get("chat_template_kwargs"))
                 )
-                base_ct = (
-                    strip_effort_template_kwargs(raw_inherited_ct, inherited_effort)
-                    if both_modes
-                    else raw_inherited_ct
-                )
-            validate_dual_mode_chat_template_kwargs(base_ct, requested_thinking_modes)
+                if both_modes:
+                    raw_inherited_ct = strip_effort_template_kwargs(raw_inherited_ct, inherited_effort)
+                # Strip inherited fixed thinking toggles so dual-mode runs can override them per mode
+                # without failing on an earlier single-mode manifest setting (issue #916).
+                base_ct = strip_thinking_toggle_kwargs(raw_inherited_ct)
         except ValueError as exc:
             print(f"INPUT ERROR: {exc}", file=sys.stderr)
             return 2

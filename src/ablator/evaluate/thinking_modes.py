@@ -17,10 +17,11 @@ This module provides deterministic, zero-GPU helpers for:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import fnmatch
 from fractions import Fraction
 from typing import Any
 
-from ..vllm_determinism import classify_lm_eval_task
+from ..vllm_determinism import _GENERATION_EXACT, classify_lm_eval_task
 
 VALID_THINKING_MODES: tuple[str, ...] = ("off", "on")
 
@@ -73,13 +74,19 @@ def parse_thinking_modes(
     return out
 
 
+def _pattern_may_match_generation(pattern: str) -> bool:
+    low = pattern.lower()
+    return any(fnmatch.fnmatchcase(gen_name, low) for gen_name in _GENERATION_EXACT)
+
+
 def partition_tasks_by_scoring(tasks: Sequence[str]) -> tuple[list[str], list[str]]:
     """Split lm-eval tasks into ``(generation_tasks, loglikelihood_tasks)`` (issue #916).
 
     Known loglikelihood/multiple-choice/perplexity tasks (per ``vllm_determinism.classify_lm_eval_task``)
     do not generate text and are separated into ``loglikelihood_tasks`` so they run once without
-    duplicating across thinking on/off. Generation tasks (and unrecognized custom tasks) stay in
-    ``generation_tasks`` so thinking on/off applies to them.
+    duplicating across thinking on/off. Generation tasks, unrecognized custom tasks, and wildcard
+    patterns that can match known generation tasks (e.g. ``mmlu_*`` matching ``mmlu_pro``) stay in
+    ``generation_tasks`` so thinking on/off is never bypassed.
     """
     gen_tasks: list[str] = []
     ll_tasks: list[str] = []
@@ -87,13 +94,24 @@ def partition_tasks_by_scoring(tasks: Sequence[str]) -> tuple[list[str], list[st
         task = str(raw_task).strip()
         if not task:
             continue
-        if classify_lm_eval_task(task) == "loglikelihood":
+        is_pattern = any(ch in task for ch in "*?[")
+        if classify_lm_eval_task(task) == "loglikelihood" and not (
+            is_pattern and _pattern_may_match_generation(task)
+        ):
             if task not in ll_tasks:
                 ll_tasks.append(task)
         else:
             if task not in gen_tasks:
                 gen_tasks.append(task)
     return gen_tasks, ll_tasks
+
+
+def strip_thinking_toggle_kwargs(ct_kwargs: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Remove inherited boolean thinking-toggle keys while preserving unrelated chat_template_kwargs (issue #916)."""
+    if not isinstance(ct_kwargs, Mapping):
+        return None
+    stripped = {k: v for k, v in ct_kwargs.items() if k not in _THINKING_BOOL_KEYS}
+    return stripped or None
 
 
 _THINKING_BOOL_KEYS: tuple[str, ...] = ("enable_thinking", "thinking")

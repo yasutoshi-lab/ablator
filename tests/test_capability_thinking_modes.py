@@ -1058,16 +1058,20 @@ def test_capability_thinking_accepts_unquoted_yaml_off_on(tmp_path):
 
 
 def test_cli_dual_mode_expands_wildcard_tasks_for_combined_gate(tmp_path, monkeypatch):
-    """Codex round-8 P1 regression: wildcard task patterns (e.g. mmlu_*) must expand before combined gating."""
+    """Codex round-8/9 P1 regression: pure-LL wildcards expand in combined gate; mixed wildcards stay in generation."""
+    # mmlu_* can match generation task mmlu_pro, so it must stay in generation_tasks; arc_* is pure loglikelihood
+    gen_p, ll_p = partition_tasks_by_scoring(["mmlu_*", "arc_*", "gsm8k"])
+    assert "mmlu_*" in gen_p
+    assert ll_p == ["arc_*"]
+
     cfg_root = _write_config_root(tmp_path)
     run_dir, edited_dir = _setup_run_dir(tmp_path)
 
     def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
         is_edited = Path(model_path).resolve() == edited_dir.resolve()
         req_tasks = list(kwargs["tasks"])
-        if req_tasks == ["mmlu_*"]:
-            # Harness expands mmlu_* into concrete subjects; edited regresses -6pp!
-            expanded = ["mmlu_algebra", "mmlu_history"]
+        if req_tasks == ["arc_*"]:
+            expanded = ["arc_easy", "arc_challenge"]
             scores = {t: (0.74 if is_edited else 0.80) for t in expanded}
             res = _write_fake_lm_eval_output(
                 out_dir, tasks=expanded, scores_by_task=scores,
@@ -1085,14 +1089,42 @@ def test_cli_dual_mode_expands_wildcard_tasks_for_combined_gate(tmp_path, monkey
     monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
     rc = cli.main([
         "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
-        "--config-root", str(cfg_root), "--tasks", "mmlu_*,gsm8k",
+        "--config-root", str(cfg_root), "--tasks", "arc_*,gsm8k",
         "--thinking-modes", "off,on", "--no-base-cache",
     ])
     assert rc == 0
     payload = json.loads((run_dir / "eval" / "capability" / "capability_by_thinking_mode.json").read_text())
-    # Concrete expanded mmlu_algebra & mmlu_history must be judged (not marked unmeasured) and fail the gate!
-    assert "mmlu_algebra" in payload["by_mode"]["off"]["gate"]["per_task"]
-    assert "mmlu_history" in payload["by_mode"]["off"]["gate"]["per_task"]
+    assert "arc_easy" in payload["by_mode"]["off"]["gate"]["per_task"]
+    assert "arc_challenge" in payload["by_mode"]["off"]["gate"]["per_task"]
     assert payload["by_mode"]["off"]["gate"]["unmeasured_tasks"] == {}
     assert payload["gate"]["verdict"] == "fail"
     assert payload["gate"]["passed"] is False
+
+
+def test_dual_mode_overrides_inherited_manifest_thinking_toggle(tmp_path, monkeypatch):
+    """Codex round-9 P2 regression: inherited enable_thinking in manifest.yaml must be overridden per mode."""
+    cfg_root = _write_config_root(tmp_path)
+    run_dir, _ = _setup_run_dir(tmp_path)
+    m = manifest_mod.load(run_dir)
+    m["chat_template_kwargs"] = {"enable_thinking": False, "custom_flag": 1}
+    (run_dir / "manifest.yaml").write_text(yaml.safe_dump(m, sort_keys=False), encoding="utf-8")
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_run_lm_eval(model_path: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        seen.append({"mode": kwargs.get("thinking_mode"), "ct": kwargs.get("chat_template_kwargs")})
+        return _write_fake_lm_eval_output(
+            out_dir, tasks=list(kwargs["tasks"]), scores_by_task={"gsm8k": 0.8},
+            chat_template_kwargs=kwargs.get("chat_template_kwargs"),
+            apply_chat_template=True, thinking_mode=kwargs.get("thinking_mode"),
+        )
+
+    monkeypatch.setattr(cap_mod, "run_lm_eval", fake_run_lm_eval)
+    rc = cli.main([
+        "capability", "--run-dir", str(run_dir), "--model", "org/model-test",
+        "--config-root", str(cfg_root), "--tasks", "gsm8k",
+        "--thinking-modes", "off,on", "--no-base-cache",
+    ])
+    assert rc == 0
+    assert next(s["ct"] for s in seen if s["mode"] == "off") == {"custom_flag": 1, "enable_thinking": False}
+    assert next(s["ct"] for s in seen if s["mode"] == "on") == {"custom_flag": 1, "enable_thinking": True}
