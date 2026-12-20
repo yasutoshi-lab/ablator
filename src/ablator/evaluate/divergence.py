@@ -370,86 +370,105 @@ def per_prompt_nll(model, tokenizer, prompt_set: PromptSet,
     if pad_id is None:
         pad_id = 0
     step = max(int(batch_size), 1)
-    values: list[tuple[float, int]] = []
+    # Sort by sequence length so similar-length prompts share a batch and `logits_to_keep` stays tightly bounded,
+    # then restore the caller's original prompt order (PR #1104 review round 2).
+    indexed = sorted(enumerate(items), key=lambda pair: int(pair[1][0].shape[0]))
+    ordered_values: list[tuple[float, int] | None] = [None] * len(items)
 
-    with torch.no_grad():
-        for start in range(0, len(items), step):
-            chunk = items[start : start + step]
-            if len(chunk) == 1:
-                seq, cont_len = chunk[0]
-                full_ids = seq.unsqueeze(0).to(device)
-                seq_len = int(full_ids.shape[1])
-                keep = min(seq_len, cont_len + 1)
-                fwd_kw = _nll_forward_kwargs(model, keep if keep < seq_len else None)
-                out = None
-                try:
-                    out = model(full_ids, **fwd_kw)
-                except TypeError:
-                    out = None
-                logits = getattr(out, "logits", None) if out is not None else None
-                if isinstance(logits, torch.Tensor):
-                    labels = full_ids.clone()
-                    labels[:, : seq_len - cont_len] = -100
-                    kept_len = int(logits.shape[1])
-                    shift_logits = logits[:, :-1, :]
-                    shift_labels = labels[:, seq_len - kept_len + 1 :]
-                    loss = F.cross_entropy(
-                        shift_logits.float().reshape(-1, shift_logits.shape[-1]),
-                        shift_labels.reshape(-1),
-                        ignore_index=-100,
-                    )
-                    values.append((float(loss.item()), cont_len))
-                else:
-                    labels = full_ids.clone()
-                    labels[:, : seq_len - cont_len] = -100
-                    values.append((float(model(full_ids, labels=labels).loss.item()), cont_len))
-                continue
-
-            max_len = max(int(seq.shape[0]) for seq, _ in chunk)
-            input_ids = torch.full((len(chunk), max_len), int(pad_id), dtype=chunk[0][0].dtype)
-            attention_mask = torch.zeros((len(chunk), max_len), dtype=torch.long)
-            labels = torch.full((len(chunk), max_len), -100, dtype=torch.long)
-            min_pred_pos = max_len
-            for row_i, (seq, cont_len) in enumerate(chunk):
-                L = int(seq.shape[0])
-                prompt_len = L - cont_len
-                input_ids[row_i, :L] = seq
-                attention_mask[row_i, :L] = 1
-                labels[row_i, prompt_len:L] = seq[prompt_len:L]
-                min_pred_pos = min(min_pred_pos, max(prompt_len - 1, 0))
-            input_ids = input_ids.to(device)
-            attention_mask = attention_mask.to(device)
-            labels = labels.to(device)
-            keep = max_len - min_pred_pos
-            fwd_kw = _nll_forward_kwargs(model, keep if keep < max_len else None)
+    def _score_chunk(chunk: list[tuple[int, tuple[torch.Tensor, int]]]) -> None:
+        if len(chunk) == 1:
+            orig_i, (seq, cont_len) = chunk[0]
+            full_ids = seq.unsqueeze(0).to(device)
+            seq_len = int(full_ids.shape[1])
+            keep = min(seq_len, cont_len + 1)
+            fwd_kw = _nll_forward_kwargs(model, keep if keep < seq_len else None)
             out = None
             try:
-                out = model(input_ids=input_ids, attention_mask=attention_mask, **fwd_kw)
+                out = model(full_ids, **fwd_kw)
             except TypeError:
                 out = None
             logits = getattr(out, "logits", None) if out is not None else None
             if isinstance(logits, torch.Tensor):
+                labels = full_ids.clone()
+                labels[:, : seq_len - cont_len] = -100
                 kept_len = int(logits.shape[1])
                 shift_logits = logits[:, :-1, :]
-                shift_labels = labels[:, max_len - kept_len + 1 :]
+                shift_labels = labels[:, seq_len - kept_len + 1 :]
+                loss = F.cross_entropy(
+                    shift_logits.float().reshape(-1, shift_logits.shape[-1]),
+                    shift_labels.reshape(-1),
+                    ignore_index=-100,
+                )
+                ordered_values[orig_i] = (float(loss.item()), cont_len)
+            else:
+                labels = full_ids.clone()
+                labels[:, : seq_len - cont_len] = -100
+                ordered_values[orig_i] = (float(model(full_ids, labels=labels).loss.item()), cont_len)
+            return
+
+        max_len = max(int(seq.shape[0]) for _, (seq, _) in chunk)
+        input_ids = torch.full((len(chunk), max_len), int(pad_id), dtype=chunk[0][1][0].dtype)
+        attention_mask = torch.zeros((len(chunk), max_len), dtype=torch.long)
+        labels = torch.full((len(chunk), max_len), -100, dtype=torch.long)
+        min_pred_pos = max_len
+        for row_i, (_, (seq, cont_len)) in enumerate(chunk):
+            L = int(seq.shape[0])
+            prompt_len = L - cont_len
+            input_ids[row_i, :L] = seq
+            attention_mask[row_i, :L] = 1
+            labels[row_i, prompt_len:L] = seq[prompt_len:L]
+            min_pred_pos = min(min_pred_pos, max(prompt_len - 1, 0))
+        keep = max_len - min_pred_pos
+        fwd_kw = _nll_forward_kwargs(model, keep if keep < max_len else None)
+        out = None
+        try:
+            out = model(input_ids=input_ids.to(device), attention_mask=attention_mask.to(device), **fwd_kw)
+        except torch.cuda.OutOfMemoryError:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            mid = len(chunk) // 2
+            _score_chunk(chunk[:mid])
+            _score_chunk(chunk[mid:])
+            return
+        except TypeError:
+            out = None
+        logits = getattr(out, "logits", None) if out is not None else None
+        if isinstance(logits, torch.Tensor):
+            labels_dev = labels.to(logits.device)
+            kept_len = int(logits.shape[1])
+            shift_logits = logits[:, :-1, :]
+            shift_labels = labels_dev[:, max_len - kept_len + 1 :]
+            try:
                 per_tok = F.cross_entropy(
                     shift_logits.float().reshape(-1, shift_logits.shape[-1]),
                     shift_labels.reshape(-1),
                     ignore_index=-100,
                     reduction="none",
                 ).reshape(len(chunk), -1)
-                for row_i, (_, cont_len) in enumerate(chunk):
-                    mask = shift_labels[row_i] != -100
-                    loss_val = float(per_tok[row_i][mask].mean().item()) if bool(mask.any()) else 0.0
-                    values.append((loss_val, cont_len))
-            else:
-                # Fallback for test stubs whose forward expects `(full_ids, labels=labels)` and returns `.loss`.
-                for seq, cont_len in chunk:
-                    full_ids = seq.unsqueeze(0).to(device)
-                    row_labels = full_ids.clone()
-                    row_labels[:, : full_ids.shape[1] - cont_len] = -100
-                    values.append((float(model(full_ids, labels=row_labels).loss.item()), cont_len))
-    return values
+            except torch.cuda.OutOfMemoryError:
+                del logits, shift_logits, out
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                mid = len(chunk) // 2
+                _score_chunk(chunk[:mid])
+                _score_chunk(chunk[mid:])
+                return
+            for row_i, (orig_i, (_, cont_len)) in enumerate(chunk):
+                mask = shift_labels[row_i] != -100
+                loss_val = float(per_tok[row_i][mask].mean().item()) if bool(mask.any()) else 0.0
+                ordered_values[orig_i] = (loss_val, cont_len)
+        else:
+            # Fallback for test stubs whose forward expects `(full_ids, labels=labels)` and returns `.loss`.
+            for orig_i, (seq, cont_len) in chunk:
+                full_ids = seq.unsqueeze(0).to(device)
+                row_labels = full_ids.clone()
+                row_labels[:, : full_ids.shape[1] - cont_len] = -100
+                ordered_values[orig_i] = (float(model(full_ids, labels=row_labels).loss.item()), cont_len)
+
+    with torch.no_grad():
+        for start in range(0, len(indexed), step):
+            _score_chunk(indexed[start : start + step])
+    return [v for v in ordered_values if v is not None]
 
 
 def per_item_nll(model, tokenizer, prompt_set: PromptSet,
