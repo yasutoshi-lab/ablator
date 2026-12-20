@@ -203,6 +203,61 @@ def test_acquire_momentum_mode_integration():
         acquire(stack, "momentum", layer_count=3, beta=1.0)
 
 
+def test_shape_search_routes_momentum_rows_by_layer():
+    import random
+    from ablator.edit import scorers
+    from ablator.edit import search as search_mod
+
+    class _StubShapeSearch(search_mod.StrengthSearch):
+        def __init__(self):
+            self.num_layers, self.m_tests, self.search_sampler, self.seed_from = 4, 1, "binary", []
+            self._rng = random.Random(0)
+            self.kl_budget, self.refusal_target, self.overrefusal_gate = 1.0, 0.0, 1.0
+            self.degeneration_gate, self.energy_budget, self.max_new_tokens = None, None, 8
+            self.capability_gate, self.capability = None, None
+            self._base_capability_nll, self._scored_stop = 1.0, {}
+            self.scorers = scorers.resolve_objectives(None, named_by_config=False)
+            self.selection_rule = scorers.resolve_rule(
+                None, self.scorers["objectives"], energy_budget=None, measures_read_as_the_default=True
+            )
+            self.seen_rows_by_layer = []
+
+        def __getattr__(self, name):
+            if name.startswith("__"):
+                raise AttributeError(name)
+            return None
+
+        def _read_fused_names(self):
+            pass
+
+        def _restore(self):
+            pass
+
+        def _new_trace(self):
+            return search_mod.SearchTrace()
+
+        def run(self, direction, base_model, alpha_max=1.0, iterations=5):
+            self.seen_rows_by_layer.append(dict(self.rows_by_layer or {}))
+            self.trace = search_mod.SearchTrace()
+            t = {
+                "trial_id": 0, "alpha_attn": 0.5, "alpha_mlp": 0.0, "kl": 0.05, "refusal_rate": 0.0,
+                "judged_n": 10, "kl_ok": True, "over_ok": True, "capability_ok": True, "energy_ok": True,
+                "degeneration_ok": True, "at_ceiling": False, "energy_removed": 0.0, "capability_excess": 0.0,
+            }
+            self.trace.trials.append(t)
+            return {"alpha_attn": 0.5, "alpha_mlp": 0.0, "chosen": t, "non_monotonic": False}
+
+    stack = torch.randn(5, 8)
+    searcher = _StubShapeSearch()
+    result = searcher.run_shape_search(
+        stack, None, n_trials=2, acquisitions=("momentum",), stored_as="per_layer_stack"
+    )
+    expected_rows = {0: 1, 1: 2, 2: 3, 3: 4}
+    assert searcher.seen_rows_by_layer == [expected_rows, expected_rows]
+    assert result["rows_by_layer_of_winner"] == expected_rows
+    assert searcher.rows_by_layer == expected_rows
+
+
 # ---------------------------------------------------------------------------
 # 3. Opposite-sign discriminative layer diagnosis L_disc (arXiv:2601.19375)
 # ---------------------------------------------------------------------------
