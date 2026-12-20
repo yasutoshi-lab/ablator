@@ -5338,7 +5338,8 @@ RESUME_CONDITION_FLAGS = {
     "divergence": ("harmless_pool", "n_harmless", "paired_n", "benign_set", "max_new_tokens"),
     "overrefusal": ("benign_set", "max_new_tokens", "judge_scope"),
     "harmfulness": ("asr_judge_model", "asr_judge_b", "max_new_tokens", "judge_scope", "suite", "backend",
-                    "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed"),
+                    "tune_trials", "tune_n", "tune_warmup", "tune_timeout", "tune_seed",
+                    "speculative_decoding", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"),
     "paired": ("paired_n", "benign_set", "harmless_pool", "n_harmless", "max_new_tokens", "suite"),
 }
 # The sections that check their own flags in a reader of their own (`_resumed_sampling_usable`,

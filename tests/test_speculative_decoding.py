@@ -196,6 +196,10 @@ def test_ablator_cli_exposes_vllm_speculative_decoding_flags():
     eval_default = parser.parse_args(["eval", "--model", "org/m", "--run-dir", "out"])
     assert eval_default.speculative_decoding is None
 
+    # Resume identity for harmfulness includes all speculative decoding options
+    for key in ("speculative_decoding", "num_speculative_tokens", "prompt_lookup_max", "prompt_lookup_min"):
+        assert key in cli.RESUME_CONDITION_FLAGS["harmfulness"]
+
     # cmd_eval explicitly rejects --speculative-decoding when no vLLM judge path is active (never silently ignored)
     assert cli.cmd_eval(parser.parse_args([
         "eval", "--model", "org/m", "--run-dir", "out",
