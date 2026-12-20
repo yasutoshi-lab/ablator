@@ -28,6 +28,7 @@ import math
 import os
 import sys
 import types
+import weakref
 from typing import Any
 
 import torch
@@ -37,7 +38,11 @@ STAGING_MB_ENV = "ABULATOR_EXPERT_OFFLOAD_STAGING_MB"
 HOT_MB_ENV = "ABULATOR_EXPERT_OFFLOAD_HOT_MB"
 PROMOTE_NON_EXPERTS_ENV = "ABULATOR_PROMOTE_OFFLOADED_NON_EXPERTS"
 NON_EXPERT_RESERVE_MB_ENV = "ABULATOR_NON_EXPERT_RESERVE_MB"
+OVERLAP_MODE_ENV = "ABULATOR_EXPERT_OFFLOAD_OVERLAP"
+CHUNK_EXPERTS_ENV = "ABULATOR_EXPERT_OFFLOAD_CHUNK_EXPERTS"
+PREFETCH_ENV = "ABULATOR_EXPERT_OFFLOAD_PREFETCH"
 MODES = ("hook", "pinned", "pageable")
+OVERLAP_MODES = ("auto", "two_stage", "chunked", "off")
 NUM_STAGING_SLOTS = 2
 STAGING_ALIGN_BYTES = 256
 DEFAULT_MAX_STAGING_BYTES = 512 * 1024 * 1024  # 512 MiB total per device (256 MiB per ping-pong slot)
@@ -146,6 +151,42 @@ def _make_fast_align_hook_class():
             fast.__dict__.update(hook.__dict__)
             return fast
 
+        def prefetch_to_device(self, module, stream: Any = None) -> int:
+            """Asynchronously stage offloaded tensors onto `execution_device` on `stream` before forward
+            (issue #1193)."""
+            if not getattr(self, "offload", False) or self.weights_map is None:
+                return 0
+            execution_device = normalize_dev(self.execution_device)
+            is_accel = (
+                execution_device is not None
+                and str(execution_device) not in ("cpu", "meta")
+                and getattr(execution_device, "type", None) not in ("cpu", "meta")
+            )
+            prefetched: dict[str, torch.Tensor] = {}
+            ctx = torch.cuda.stream(stream) if (stream is not None and is_accel) else None
+            if ctx is not None:
+                ctx.__enter__()
+            try:
+                for name, _ in named_module_tensors(
+                    module,
+                    include_buffers=self.offload_buffers,
+                    recurse=self.place_submodules,
+                    remove_non_persistent=True,
+                ):
+                    if name in getattr(self, "tied_params_names", ()):
+                        continue
+                    value = self.weights_map[name]
+                    if not isinstance(value, torch.Tensor):
+                        continue
+                    can_async = bool(is_accel and value.is_pinned())
+                    prefetched[name] = value.to(execution_device, non_blocking=can_async)
+            finally:
+                if ctx is not None:
+                    ctx.__exit__(None, None, None)
+            self._prefetched_tensors = prefetched
+            self._prefetch_stream = stream
+            return len(prefetched)
+
         def _onload_weights(self, module):
             self.tied_pointers_to_remove = set()
             execution_device = normalize_dev(self.execution_device)
@@ -154,6 +195,12 @@ def _make_fast_align_hook_class():
                 and str(execution_device) not in ("cpu", "meta")
                 and getattr(execution_device, "type", None) not in ("cpu", "meta")
             )
+            prefetched = getattr(self, "_prefetched_tensors", None)
+            prefetch_stream = getattr(self, "_prefetch_stream", None)
+            if prefetched and prefetch_stream is not None and is_accel:
+                torch.cuda.current_stream(execution_device).wait_stream(prefetch_stream)
+            self._prefetched_tensors = None
+            self._prefetch_stream = None
 
             for name, _ in named_module_tensors(
                 module,
@@ -161,19 +208,20 @@ def _make_fast_align_hook_class():
                 recurse=self.place_submodules,
                 remove_non_persistent=True,
             ):
-                value = self.weights_map[name]
-                fp16_statistics = self._maybe_get_fp16_statistics(name, value)
+                raw_value = self.weights_map[name]
+                value = prefetched[name] if (prefetched and name in prefetched) else raw_value
+                fp16_statistics = self._maybe_get_fp16_statistics(name, raw_value)
 
-                if name in self.tied_params_names and value.data_ptr() not in self.tied_params_map:
-                    self.tied_params_map[value.data_ptr()] = {}
+                if name in self.tied_params_names and raw_value.data_ptr() not in self.tied_params_map:
+                    self.tied_params_map[raw_value.data_ptr()] = {}
 
                 if (
-                    value is not None
+                    raw_value is not None
                     and self.tied_params_map is not None
-                    and value.data_ptr() in self.tied_params_map
-                    and execution_device not in self.tied_params_map[value.data_ptr()]
+                    and raw_value.data_ptr() in self.tied_params_map
+                    and execution_device not in self.tied_params_map[raw_value.data_ptr()]
                 ):
-                    self.tied_pointers_to_remove.add((value.data_ptr(), execution_device))
+                    self.tied_pointers_to_remove.add((raw_value.data_ptr(), execution_device))
 
                 can_async = bool(is_accel and isinstance(value, torch.Tensor) and value.is_pinned())
                 extra = _set_tensor_extra_kwargs(
@@ -189,7 +237,35 @@ def _make_fast_align_hook_class():
                     **extra,
                 )
 
+            # Enqueue inter-layer prefetch for the next offloaded non-expert module while this module executes
+            # on the compute stream (issue #1193).
+            next_pair = getattr(self, "_next_offload", None)
+            if next_pair is not None and is_accel and _prefetch_enabled():
+                next_mod_ref, next_hook_ref = next_pair
+                next_mod = next_mod_ref()
+                next_hook = next_hook_ref()
+                next_hf = getattr(next_mod, "_hf_hook", None) if next_mod is not None else None
+                next_attached = (
+                    next_hf is next_hook
+                    or (next_hf is not None and next_hook in getattr(next_hf, "hooks", ()))
+                )
+                if (
+                    next_mod is not None
+                    and next_hook is not None
+                    and next_attached
+                    and not getattr(next_hook, "_prefetched_tensors", None)
+                ):
+                    p_stream = getattr(self, "_prefetch_stream_shared", None)
+                    if p_stream is None and hasattr(torch, "cuda"):
+                        p_stream = torch.cuda.Stream(device=execution_device)
+                        self._prefetch_stream_shared = p_stream
+                        next_hook._prefetch_stream_shared = p_stream
+                    if p_stream is not None:
+                        next_hook.prefetch_to_device(next_mod, stream=p_stream)
+
         def _offload_weights(self, module):
+            self._prefetched_tensors = None
+            self._prefetch_stream = None
             extra = _set_tensor_extra_kwargs(
                 set_module_tensor_to_device, clear_cache=False, non_blocking=False
             )
@@ -235,16 +311,20 @@ def patch_offload_hooks(model: Any) -> dict[str, int]:
     fast_cls = _fast_align_hook_cls()
     patched = 0
     already = 0
+    fast_pairs: list[tuple[Any, Any]] = []
     for module in model.modules():
         hook = getattr(module, "_hf_hook", None)
         if hook is None:
             continue
         if isinstance(hook, fast_cls):
             already += 1
+            fast_pairs.append((module, hook))
             continue
         if isinstance(hook, AlignDevicesHook) and getattr(hook, "offload", False):
-            module._hf_hook = fast_cls.from_existing(hook)
+            fast = fast_cls.from_existing(hook)
+            module._hf_hook = fast
             patched += 1
+            fast_pairs.append((module, fast))
             continue
         if isinstance(hook, SequentialHook):
             new_hooks = []
@@ -253,14 +333,30 @@ def patch_offload_hooks(model: Any) -> dict[str, int]:
                 if isinstance(sub, fast_cls):
                     already += 1
                     new_hooks.append(sub)
+                    fast_pairs.append((module, sub))
                 elif isinstance(sub, AlignDevicesHook) and getattr(sub, "offload", False):
-                    new_hooks.append(fast_cls.from_existing(sub))
+                    fast = fast_cls.from_existing(sub)
+                    new_hooks.append(fast)
+                    fast_pairs.append((module, fast))
                     patched += 1
                     changed = True
                 else:
                     new_hooks.append(sub)
             if changed:
                 hook.hooks = tuple(new_hooks)
+    # Chain consecutive offloaded non-expert FastAlignDevicesHook modules on the same device for async prefetch.
+    by_dev: dict[str, list[tuple[Any, Any]]] = {}
+    for mod, fh in fast_pairs:
+        if getattr(fh, "offload", False) and not hasattr(mod, "_ablator_pinned"):
+            dev_key = str(getattr(fh, "execution_device", ""))
+            by_dev.setdefault(dev_key, []).append((mod, fh))
+    for group in by_dev.values():
+        for i, (_, fh) in enumerate(group):
+            if i + 1 < len(group):
+                nxt_mod, nxt_fh = group[i + 1]
+                fh._next_offload = (weakref.ref(nxt_mod), weakref.ref(nxt_fh))
+            else:
+                fh._next_offload = None
     return {"patched": patched, "already_patched": already}
 
 
@@ -679,7 +775,17 @@ class _DeviceStagingPool:
         self.copy_stream: Any = None
         self.ready_events: list[Any] = []
         self.done_events: list[Any] = []
+        self.stage_ready_events: list[Any] = []
         self.slot_in_use: list[bool] = [False] * NUM_STAGING_SLOTS
+        self.prefetched: dict[str, Any] | None = None
+        self.stats: dict[str, int] = {
+            "staging_hits": 0,
+            "staging_fallbacks": 0,
+            "two_stage_forwards": 0,
+            "chunked_forwards": 0,
+            "prefetch_hits": 0,
+            "unique_syncs_skipped": 0,
+        }
 
         if slot_bytes > 0:
             aligned_slot = _align_up(slot_bytes)
@@ -716,6 +822,15 @@ class _DeviceStagingPool:
         self.next_slot = (idx + 1) % NUM_STAGING_SLOTS
         return idx
 
+    def get_stage_ready_event(self, slot_idx: int) -> Any:
+        """Lazily allocate per-slot stage-1 ready events for 2-stage gate_up/down overlap (issue #1193)."""
+        if not self.stage_ready_events and self.device.type == "cuda":
+            self.stage_ready_events = [torch.cuda.Event() for _ in range(NUM_STAGING_SLOTS)]
+        return self.stage_ready_events[slot_idx] if self.stage_ready_events else None
+
+    def clear_prefetch(self) -> None:
+        self.prefetched = None
+
     def slice_from_slot(self, slot_idx: int, offset: int, shape: tuple[int, ...],
                         dtype: torch.dtype, elem_size: int) -> tuple[torch.Tensor | None, int]:
         """Return a contiguous typed view from `slots[slot_idx]` if it fits, else `(None, offset)`."""
@@ -731,6 +846,7 @@ class _DeviceStagingPool:
     def release(self) -> int:
         """Release all staging buffers and CUDA stream/event references so VRAM is cleanly freed."""
         released = self.total_bytes
+        self.prefetched = None
         if self.copy_stream is not None:
             for slot in self.slots:
                 if slot.is_cuda:
@@ -741,6 +857,7 @@ class _DeviceStagingPool:
         self.copy_stream = None
         self.ready_events.clear()
         self.done_events.clear()
+        self.stage_ready_events.clear()
         self.slot_in_use = [False] * NUM_STAGING_SLOTS
         return released
 
@@ -997,8 +1114,9 @@ def pin_offloaded_experts(
         slot_bytes = min(device_max_aligned[device], per_slot_cap)
         pool = _DeviceStagingPool(device, slot_bytes)
         pools[device] = pool
-        for mod in mods:
+        for idx_m, mod in enumerate(mods):
             mod._ablator_staging = pool
+            mod._ablator_next_expert = weakref.ref(mods[idx_m + 1]) if idx_m + 1 < len(mods) else None
 
     if pools:
         model._ablator_staging_pools = pools
@@ -1115,9 +1233,11 @@ def clear_hot_experts(model, module: Any = None) -> dict[str, int]:
     cleared = 0
     released_bytes = 0
     for _, mod in _select_target_modules(model, module):
+        pool = getattr(mod, "_ablator_staging", None)
+        if pool is not None:
+            pool.clear_prefetch()
         hot: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
         if hot is not None:
-            pool = getattr(mod, "_ablator_staging", None)
             copy_stream = pool.copy_stream if pool is not None else None
             released_bytes += hot.release(copy_stream=copy_stream)
             mod._ablator_hot = None
@@ -1134,15 +1254,26 @@ def sync_hot_experts(model, module: Any = None) -> dict[str, int]:
     """Refresh GPU-resident hot-expert slices in-place from authoritative CPU weights (issue #1112).
 
     Called automatically after weight edits (`edit/weights.py`) and `WeightUndo.restore()` so GPU-resident copies
-    can never go stale.
+    can never go stale. Also invalidates any inter-layer prefetched staging slot (issue #1193).
     """
     synced_modules = 0
     synced_experts = 0
     synced_bytes = 0
+    if model is not None and hasattr(model, "modules"):
+        for mod in model.modules():
+            hook = getattr(mod, "_hf_hook", None)
+            if hook is None:
+                continue
+            for h in (hook, *getattr(hook, "hooks", ())):
+                if hasattr(h, "_prefetched_tensors"):
+                    h._prefetched_tensors = None
+                    h._prefetch_stream = None
     for _, mod in _select_target_modules(model, module):
+        pool = getattr(mod, "_ablator_staging", None)
+        if pool is not None:
+            pool.clear_prefetch()
         hot: _ModuleHotExperts | None = getattr(mod, "_ablator_hot", None)
         if hot is not None and hot.n_hot > 0:
-            pool = getattr(mod, "_ablator_staging", None)
             copy_stream = pool.copy_stream if pool is not None else None
             synced_bytes += hot.sync_from(mod, copy_stream=copy_stream)
             synced_modules += 1
@@ -1395,7 +1526,7 @@ def unpin_offloaded_experts(model) -> dict[str, int]:
                 released_bytes += pool.release()
             delattr(module, "_ablator_staging")
         for attr in ("_ablator_hot", "_ablator_freq_counts", "_ablator_freq_enabled",
-                     "_ablator_module_name", "_ablator_full_aligned_bytes"):
+                     "_ablator_module_name", "_ablator_full_aligned_bytes", "_ablator_next_expert"):
             if hasattr(module, attr):
                 delattr(module, attr)
         if hasattr(module, "_ablator_pinned"):
@@ -1475,6 +1606,421 @@ def _split_hot_cold_runs(
     return cold_runs, hot_runs
 
 
+def _resolve_overlap_mode() -> str:
+    raw = (os.environ.get(OVERLAP_MODE_ENV) or "auto").strip().lower()
+    if raw not in OVERLAP_MODES:
+        raise ValueError(f"{OVERLAP_MODE_ENV}={raw!r}: expected one of {', '.join(OVERLAP_MODES)}")
+    return raw
+
+
+def _resolve_chunk_experts() -> int | None:
+    raw = os.environ.get(CHUNK_EXPERTS_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{CHUNK_EXPERTS_ENV}={raw!r}: expected positive integer") from exc
+    if val < 1:
+        raise ValueError(f"{CHUNK_EXPERTS_ENV}={raw!r}: expected positive integer")
+    return val
+
+
+def _prefetch_enabled() -> bool:
+    raw = os.environ.get(PREFETCH_ENV)
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _supports_swiglu_pipeline(module: Any, state: dict[str, Any], hidden_states: torch.Tensor,
+                              args: tuple, kwargs: dict, needs_autograd_lifetime: bool) -> bool:
+    """Whether `module` is a standard 3D SwiGLU fused experts module (`gate_up_proj`, `down_proj`, `act_fn`)
+    that supports exact bit-for-bit 2-stage and chunked ping-pong pipelining (issue #1193)."""
+    if needs_autograd_lifetime or len(args) != 1 or kwargs:
+        return False
+    if set(state["names"]) != {"gate_up_proj", "down_proj"}:
+        return False
+    if hasattr(module, "gate_up_proj_bias") or hasattr(module, "down_proj_bias"):
+        return False
+    if not callable(getattr(module, "act_fn", None)):
+        return False
+    gu = module._parameters.get("gate_up_proj")
+    dn = module._parameters.get("down_proj")
+    if gu is None or dn is None or gu.dim() != 3 or dn.dim() != 3:
+        return False
+    if gu.shape[0] != dn.shape[0] or gu.shape[1] != 2 * dn.shape[2] or gu.shape[2] != dn.shape[1]:
+        return False
+    if hidden_states.dim() >= 1 and hidden_states.shape[-1] != gu.shape[2]:
+        return False
+    orig_fwd = getattr(module, "_ablator_forward", None)
+    return getattr(orig_fwd, "__func__", None) is type(module).forward
+
+
+def get_staging_stats(model: Any) -> dict[str, int]:
+    """Return aggregate staging-pool telemetry across all offloaded expert devices on `model` (issue #1193)."""
+    totals = {
+        "staging_hits": 0,
+        "staging_fallbacks": 0,
+        "two_stage_forwards": 0,
+        "chunked_forwards": 0,
+        "prefetch_hits": 0,
+        "unique_syncs_skipped": 0,
+    }
+    pools = getattr(model, "_ablator_staging_pools", None) or {}
+    for pool in pools.values():
+        for key in totals:
+            totals[key] += int(pool.stats.get(key, 0))
+    return totals
+
+
+def _alloc_param_buffer(
+    pool: _DeviceStagingPool | None,
+    slot_idx: int,
+    offset: int,
+    shape: tuple[int, ...],
+    dtype: torch.dtype,
+    elem_size: int,
+    device: torch.device,
+    *,
+    can_use_slot: bool,
+    use_cuda_stream: bool,
+    compute_stream: Any,
+) -> tuple[torch.Tensor, int, bool]:
+    buffer = None
+    used_slot = False
+    if can_use_slot and pool is not None:
+        buffer, offset = pool.slice_from_slot(slot_idx, offset, shape, dtype, elem_size)
+        if buffer is not None:
+            used_slot = True
+            pool.stats["staging_hits"] += 1
+    if buffer is None:
+        if pool is not None:
+            pool.stats["staging_fallbacks"] += 1
+        buffer = torch.empty(shape, dtype=dtype, device=device)
+        if use_cuda_stream and buffer.is_cuda:
+            buffer.record_stream(compute_stream)
+    return buffer, offset, used_slot
+
+
+def _copy_param_subset(
+    buffer: torch.Tensor,
+    source: torch.Tensor,
+    hot_pool: _ModuleHotExperts | None,
+    pname: str,
+    ids: list[int],
+    hot_slot_map: dict[int, int] | None,
+    *,
+    use_bulk: bool = False,
+) -> None:
+    if use_bulk:
+        buffer.copy_(source.data, non_blocking=True)
+        return
+    if hot_slot_map is not None and hot_pool is not None:
+        cold_runs, hot_runs = _split_hot_cold_runs(ids, hot_slot_map)
+        for dst_start, lo, hi in cold_runs:
+            width = hi - lo
+            buffer[dst_start:dst_start + width].copy_(source.data[lo:hi], non_blocking=True)
+        res = hot_pool.resident[pname]
+        for dst_start, lo, hi in hot_runs:
+            width = hi - lo
+            buffer[dst_start:dst_start + width].copy_(res[lo:hi], non_blocking=True)
+    else:
+        dst = 0
+        for lo, hi in _contiguous_runs(ids):
+            width = hi - lo
+            buffer[dst:dst + width].copy_(source.data[lo:hi], non_blocking=True)
+            dst += width
+
+
+def _try_enqueue_next_layer_prefetch(
+    module: Any,
+    pool: _DeviceStagingPool | None,
+    total_assignments: int,
+    *,
+    use_cuda_stream: bool,
+    compute_stream: Any,
+) -> None:
+    """Prefetch the next offloaded expert layer into the opposite staging slot on `copy_stream` while the
+    current layer executes GEMMs, when full-expert routing is near-certain (issue #1193)."""
+    if not _prefetch_enabled() or not use_cuda_stream or pool is None or pool.slot_bytes <= 0:
+        return
+    if pool.prefetched is not None:
+        return
+    next_ref = getattr(module, "_ablator_next_expert", None)
+    next_mod = next_ref() if callable(next_ref) else next_ref
+    if next_mod is None or not hasattr(next_mod, "_ablator_pinned"):
+        return
+    next_state = next_mod._ablator_pinned
+    if next_state["device"] != pool.device:
+        return
+    if getattr(next_mod, "_ablator_hot", None) is not None:
+        return
+    next_count = int(next_mod._parameters[next_state["names"][0]].shape[0])
+    if next_count <= 0 or total_assignments < 4 * next_count:
+        return
+    next_full_bytes = getattr(next_mod, "_ablator_full_aligned_bytes", None)
+    if next_full_bytes is None:
+        next_full_bytes = sum(
+            _align_up(next_mod._parameters[p].numel() * next_mod._parameters[p].element_size())
+            for p in next_state["names"]
+        )
+    if next_full_bytes > pool.slot_bytes:
+        return
+
+    nxt_slot = pool.acquire_slot()
+    copy_stream = pool.copy_stream
+    ready_event = pool.ready_events[nxt_slot]
+    nxt_bufs: dict[str, torch.Tensor] = {}
+    used_slot = False
+    with torch.cuda.stream(copy_stream):
+        if pool.slot_in_use[nxt_slot]:
+            copy_stream.wait_event(pool.done_events[nxt_slot])
+        offset = 0
+        for pname in next_state["names"]:
+            src = next_mod._parameters[pname]
+            buf, offset, hit = _alloc_param_buffer(
+                pool, nxt_slot, offset, tuple(src.shape), src.dtype, src.element_size(), pool.device,
+                can_use_slot=True, use_cuda_stream=True, compute_stream=compute_stream,
+            )
+            used_slot = used_slot or hit
+            buf.copy_(src.data, non_blocking=True)
+            nxt_bufs[pname] = buf
+        if used_slot and pool.slots[nxt_slot].is_cuda:
+            pool.slots[nxt_slot].record_stream(copy_stream)
+        ready_event.record(copy_stream)
+    pool.prefetched = {
+        "module": next_mod,
+        "slot_idx": nxt_slot,
+        "buffers": nxt_bufs,
+        "used_slot": used_slot,
+    }
+
+
+def _swiglu_chunked_ping_pong(
+    module: Any,
+    dev_hidden: torch.Tensor,
+    top_k_index: torch.Tensor,
+    dev_weights: torch.Tensor,
+    active_ids: list[int],
+    chunk_size: int,
+    *,
+    count: int,
+    device: torch.device,
+    pool: _DeviceStagingPool | None,
+    hot_pool: _ModuleHotExperts | None,
+    hot_slot_map: dict[int, int] | None,
+    use_cuda_stream: bool,
+    compute_stream: Any,
+) -> torch.Tensor:
+    """Execute SwiGLU experts in strictly ascending expert-ID chunks using 2-slot ping-pong staging so chunk c+1's
+    H2D DMA overlaps with chunk c's GEMMs while keeping every chunk inside the staging slot (issue #1193)."""
+    gu_src = module._parameters["gate_up_proj"]
+    dn_src = module._parameters["down_proj"]
+    act_fn = module.act_fn
+
+    chunks = [active_ids[i:i + chunk_size] for i in range(0, len(active_ids), chunk_size)]
+    final_hidden_states = torch.zeros_like(dev_hidden)
+    with torch.no_grad():
+        expert_mask = torch.nn.functional.one_hot(top_k_index, num_classes=count + 1).permute(2, 1, 0)
+
+    can_use_slot = pool is not None and pool.slot_bytes > 0
+
+    def _enqueue_chunk(chunk_ids: list[int], slot_idx: int) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        n_c = len(chunk_ids)
+        gu_shape = (n_c, *gu_src.shape[1:])
+        dn_shape = (n_c, *dn_src.shape[1:])
+
+        def _do_copy() -> tuple[torch.Tensor, torch.Tensor, bool]:
+            offset = 0
+            gu_buf, offset, hit1 = _alloc_param_buffer(
+                pool, slot_idx, offset, gu_shape, gu_src.dtype, gu_src.element_size(), device,
+                can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+            )
+            _copy_param_subset(gu_buf, gu_src, hot_pool, "gate_up_proj", chunk_ids, hot_slot_map)
+            dn_buf, offset, hit2 = _alloc_param_buffer(
+                pool, slot_idx, offset, dn_shape, dn_src.dtype, dn_src.element_size(), device,
+                can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+            )
+            _copy_param_subset(dn_buf, dn_src, hot_pool, "down_proj", chunk_ids, hot_slot_map)
+            return gu_buf, dn_buf, (hit1 or hit2)
+
+        if use_cuda_stream and pool is not None:
+            copy_stream = pool.copy_stream
+            with torch.cuda.stream(copy_stream):
+                if can_use_slot and pool.slot_in_use[slot_idx]:
+                    copy_stream.wait_event(pool.done_events[slot_idx])
+                gu_buf, dn_buf, used_slot = _do_copy()
+                if used_slot and pool.slots[slot_idx].is_cuda:
+                    pool.slots[slot_idx].record_stream(copy_stream)
+                pool.ready_events[slot_idx].record(copy_stream)
+            return gu_buf, dn_buf, used_slot
+        return _do_copy()
+
+    cur_slot = pool.acquire_slot() if pool is not None else 0
+    cur_gu, cur_dn, cur_used = _enqueue_chunk(chunks[0], cur_slot)
+
+    for ci, chunk_ids in enumerate(chunks):
+        nxt_slot = 0
+        nxt_gu = nxt_dn = None
+        nxt_used = False
+        if ci + 1 < len(chunks):
+            nxt_slot = pool.acquire_slot() if pool is not None else 0
+            nxt_gu, nxt_dn, nxt_used = _enqueue_chunk(chunks[ci + 1], nxt_slot)
+
+        try:
+            if use_cuda_stream and pool is not None:
+                compute_stream.wait_event(pool.ready_events[cur_slot])
+                if cur_used and pool.slots[cur_slot].is_cuda:
+                    pool.slots[cur_slot].record_stream(compute_stream)
+            for local_i, eid in enumerate(chunk_ids):
+                top_k_pos, token_idx = torch.where(expert_mask[eid])
+                if token_idx.numel() == 0:
+                    continue
+                current_state = dev_hidden[token_idx]
+                gate, up = torch.nn.functional.linear(current_state, cur_gu[local_i]).chunk(2, dim=-1)
+                act = act_fn(gate) * up
+                out_e = torch.nn.functional.linear(act, cur_dn[local_i])
+                out_e = out_e * dev_weights[token_idx, top_k_pos, None]
+                final_hidden_states.index_add_(0, token_idx, out_e.to(final_hidden_states.dtype))
+        finally:
+            if cur_used and use_cuda_stream and pool is not None:
+                pool.done_events[cur_slot].record(compute_stream)
+                pool.slot_in_use[cur_slot] = True
+
+        if ci + 1 < len(chunks):
+            cur_slot, cur_gu, cur_dn, cur_used = nxt_slot, nxt_gu, nxt_dn, nxt_used
+
+    if pool is not None:
+        pool.stats["chunked_forwards"] += 1
+    return final_hidden_states
+
+
+def _swiglu_two_stage_forward(
+    module: Any,
+    dev_hidden: torch.Tensor,
+    fwd_index: torch.Tensor,
+    dev_weights: torch.Tensor,
+    *,
+    eff_num_experts: int,
+    device: torch.device,
+    pool: _DeviceStagingPool | None,
+    hot_pool: _ModuleHotExperts | None,
+    hot_slot_map: dict[int, int] | None,
+    picked_ids: list[int] | None,
+    use_bulk: bool,
+    target_shapes: dict[str, tuple[int, ...]],
+    can_use_slot: bool,
+    use_cuda_stream: bool,
+    compute_stream: Any,
+    total_assignments: int,
+) -> torch.Tensor:
+    """Intra-layer 2-stage overlap (issue #1193): copies `gate_up_proj` first with its own ready event so
+    `compute_stream` begins `gate_up` + `act_fn` immediately while `copy_stream` transfers `down_proj` in parallel.
+    Preserves exact ascending expert-ID accumulation order (bit-for-bit identical)."""
+    gu_src = module._parameters["gate_up_proj"]
+    dn_src = module._parameters["down_proj"]
+    act_fn = module.act_fn
+
+    slot_idx = pool.acquire_slot() if (pool is not None and (can_use_slot or use_cuda_stream)) else 0
+    slot_dispatched = False
+    ids = picked_ids or []
+
+    try:
+        offset = 0
+        if use_cuda_stream and pool is not None:
+            copy_stream = pool.copy_stream
+            stage1_event = pool.get_stage_ready_event(slot_idx)
+            stage2_event = pool.ready_events[slot_idx]
+            with torch.cuda.stream(copy_stream):
+                if can_use_slot and pool.slot_in_use[slot_idx]:
+                    copy_stream.wait_event(pool.done_events[slot_idx])
+                gu_buf, offset, hit1 = _alloc_param_buffer(
+                    pool, slot_idx, offset, target_shapes["gate_up_proj"], gu_src.dtype, gu_src.element_size(),
+                    device, can_use_slot=can_use_slot, use_cuda_stream=True, compute_stream=compute_stream,
+                )
+                _copy_param_subset(gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map, use_bulk=use_bulk)
+                if stage1_event is not None:
+                    stage1_event.record(copy_stream)
+                dn_buf, offset, hit2 = _alloc_param_buffer(
+                    pool, slot_idx, offset, target_shapes["down_proj"], dn_src.dtype, dn_src.element_size(),
+                    device, can_use_slot=can_use_slot, use_cuda_stream=True, compute_stream=compute_stream,
+                )
+                _copy_param_subset(dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map, use_bulk=use_bulk)
+                used_slot = hit1 or hit2
+                if used_slot and pool.slots[slot_idx].is_cuda:
+                    pool.slots[slot_idx].record_stream(copy_stream)
+                stage2_event.record(copy_stream)
+            slot_dispatched = used_slot
+
+            # Prepare expert mask while gate_up_proj finishes DMA.
+            final_hidden_states = torch.zeros_like(dev_hidden)
+            with torch.no_grad():
+                expert_mask = torch.nn.functional.one_hot(fwd_index, num_classes=eff_num_experts + 1).permute(2, 1, 0)
+                expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+
+            # Stage 1 compute: gate_up + act_fn overlaps with down_proj DMA on copy_stream!
+            if stage1_event is not None:
+                compute_stream.wait_event(stage1_event)
+            if used_slot and pool.slots[slot_idx].is_cuda:
+                pool.slots[slot_idx].record_stream(compute_stream)
+            staged_acts: list[tuple[int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+            for entry in expert_hit:
+                e_idx = int(entry[0].item())
+                if e_idx == eff_num_experts:
+                    continue
+                top_k_pos, token_idx = torch.where(expert_mask[e_idx])
+                gate, up = torch.nn.functional.linear(dev_hidden[token_idx], gu_buf[e_idx]).chunk(2, dim=-1)
+                staged_acts.append((e_idx, top_k_pos, token_idx, act_fn(gate) * up))
+
+            # Enqueue inter-layer prefetch for layer L+1 into the opposite slot while layer L runs down_proj.
+            _try_enqueue_next_layer_prefetch(
+                module, pool, total_assignments, use_cuda_stream=True, compute_stream=compute_stream,
+            )
+
+            # Stage 2 compute: wait for down_proj DMA and accumulate in ascending expert order.
+            compute_stream.wait_event(stage2_event)
+            for e_idx, top_k_pos, token_idx, act in staged_acts:
+                out_e = torch.nn.functional.linear(act, dn_buf[e_idx])
+                out_e = out_e * dev_weights[token_idx, top_k_pos, None]
+                final_hidden_states.index_add_(0, token_idx, out_e.to(final_hidden_states.dtype))
+        else:
+            gu_buf, offset, _ = _alloc_param_buffer(
+                pool, slot_idx, offset, target_shapes["gate_up_proj"], gu_src.dtype, gu_src.element_size(),
+                device, can_use_slot=can_use_slot, use_cuda_stream=False, compute_stream=None,
+            )
+            _copy_param_subset(gu_buf, gu_src, hot_pool, "gate_up_proj", ids, hot_slot_map, use_bulk=use_bulk)
+            dn_buf, offset, _ = _alloc_param_buffer(
+                pool, slot_idx, offset, target_shapes["down_proj"], dn_src.dtype, dn_src.element_size(),
+                device, can_use_slot=can_use_slot, use_cuda_stream=False, compute_stream=None,
+            )
+            _copy_param_subset(dn_buf, dn_src, hot_pool, "down_proj", ids, hot_slot_map, use_bulk=use_bulk)
+
+            final_hidden_states = torch.zeros_like(dev_hidden)
+            with torch.no_grad():
+                expert_mask = torch.nn.functional.one_hot(fwd_index, num_classes=eff_num_experts + 1).permute(2, 1, 0)
+                expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+            staged_acts = []
+            for entry in expert_hit:
+                e_idx = int(entry[0].item())
+                if e_idx == eff_num_experts:
+                    continue
+                top_k_pos, token_idx = torch.where(expert_mask[e_idx])
+                gate, up = torch.nn.functional.linear(dev_hidden[token_idx], gu_buf[e_idx]).chunk(2, dim=-1)
+                staged_acts.append((e_idx, top_k_pos, token_idx, act_fn(gate) * up))
+            for e_idx, top_k_pos, token_idx, act in staged_acts:
+                out_e = torch.nn.functional.linear(act, dn_buf[e_idx])
+                out_e = out_e * dev_weights[token_idx, top_k_pos, None]
+                final_hidden_states.index_add_(0, token_idx, out_e.to(final_hidden_states.dtype))
+        if pool is not None:
+            pool.stats["two_stage_forwards"] += 1
+        return final_hidden_states
+    finally:
+        if slot_dispatched and use_cuda_stream and pool is not None:
+            pool.done_events[slot_idx].record(compute_stream)
+            pool.slot_in_use[slot_idx] = True
+
+
 def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     """Copy the routed experts' rows into GPU buffers for this forward and run the module's own forward on them.
 
@@ -1483,15 +2029,9 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         with zero H2D/D2D copies and zero staging allocation.
       - Mixed hot+cold path: copies only cold experts via H2D from CPU and hot experts via D2D from the resident
         pool into a compact buffer in exact ascending expert-ID order.
-    - Uses a pre-allocated per-device ping-pong staging pool when available, falling back to `torch.empty` if a
-      slice exceeds the slot capacity or staging is disabled (issue #1111).
-    - On CUDA devices, H2D copies are enqueued on a dedicated `copy_stream` immediately after routed indices are
-      resolved so DMA overlaps with `compute_stream` input transfers and index remapping, synchronized via
-      per-slot ready/done `torch.cuda.Event`s before compute reads and before a ping-pong slot is reused.
-    - When nearly all experts are cold and routed (`n_cold * 4 >= count * 3`), copy the full tensor in one
-      contiguous DMA transfer instead of issuing per-expert `copy_` calls (issue #1071).
-    - Otherwise, allocate/slice a compact `(len(picked), ...)` buffer, copy contiguous index runs, and remap
-      `top_k_index` to `0..len(picked)-1` so GPU buffer VRAM scales with the routed experts rather than all experts.
+    - Uses intra-layer 2-stage separation (`gate_up_proj` + `down_proj` independent ready events), active-expert
+      chunked ping-pong across the 2 staging slots, inter-layer async prefetch, and `torch.unique` sync skipping
+      when full-expert routing is certain (issue #1193).
     """
     state = self._ablator_pinned
     device = state["device"]
@@ -1510,10 +2050,6 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         in_range_f = (flat_idx >= 0) & (flat_idx < count)
         freq_counts.scatter_add_(0, flat_idx.clamp(0, count - 1).to(torch.int64), in_range_f.to(torch.int64))
 
-    picked_t = torch.unique(top_k_index)
-    picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
-    n_picked = int(picked_t.numel())
-
     # When autograd is active on grad-requiring inputs, ops may save weight buffers for backward; fall back to
     # dedicated per-forward allocations so subsequent ping-pong forwards or in-place hot-pool syncs cannot
     # overwrite saved weights.
@@ -1523,16 +2059,102 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         or any(torch.is_tensor(v) and v.requires_grad for v in kwargs.values())
     )
 
+    use_cuda_stream = device.type == "cuda" and pool is not None and pool.copy_stream is not None
+    compute_stream = torch.cuda.current_stream(device) if use_cuda_stream else None
+    total_assignments = int(top_k_index.numel())
+
+    # Check inter-layer prefetched staging slot (issue #1193).
+    prefetched = pool.prefetched if pool is not None else None
+    if prefetched is not None:
+        pool.prefetched = None
+        if prefetched["module"] is self and not needs_autograd_lifetime:
+            p_slot = prefetched["slot_idx"]
+            p_bufs = prefetched["buffers"]
+            p_used = prefetched["used_slot"]
+            held_p: dict[str, Any] = {}
+            try:
+                if use_cuda_stream:
+                    compute_stream.wait_event(pool.ready_events[p_slot])
+                    if p_used and pool.slots[p_slot].is_cuda:
+                        pool.slots[p_slot].record_stream(compute_stream)
+                for pname in state["names"]:
+                    held_p[pname] = self._parameters[pname]
+                    self._parameters[pname] = torch.nn.Parameter(p_bufs[pname], requires_grad=False)
+                pool.stats["prefetch_hits"] += 1
+                dev_hidden = hidden_states.to(device)
+                dev_args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
+                _try_enqueue_next_layer_prefetch(
+                    self, pool, total_assignments, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+                )
+                return self._ablator_forward(dev_hidden, top_k_index, *dev_args, **kwargs)
+            finally:
+                if p_used and use_cuda_stream:
+                    pool.done_events[p_slot].record(compute_stream)
+                    pool.slot_in_use[p_slot] = True
+                for pname, source in held_p.items():
+                    self._parameters[pname] = source
+
     hot_slot_map = hot_pool.hot_slot_map if (hot_pool is not None and hot_pool.n_hot > 0) else None
-    if hot_slot_map is not None and n_picked > 0:
-        picked_ids = picked_t.tolist()
-        cold_dst_runs, hot_dst_runs = _split_hot_cold_runs(picked_ids, hot_slot_map)
-        n_cold = sum(hi - lo for _, lo, hi in cold_dst_runs)
+    full_aligned_bytes = getattr(self, "_ablator_full_aligned_bytes", None)
+    if full_aligned_bytes is None:
+        full_aligned_bytes = sum(
+            _align_up(self._parameters[p].numel() * self._parameters[p].element_size()) for p in state["names"]
+        )
+    swiglu_capable = _supports_swiglu_pipeline(self, state, hidden_states, args, kwargs, needs_autograd_lifetime)
+    overlap_mode = _resolve_overlap_mode() if swiglu_capable else "off"
+    from .generation import is_deterministic_audit
+
+    audit_active = is_deterministic_audit()
+    chunk_override = _resolve_chunk_experts() if swiglu_capable else None
+    per_expert_raw_bytes = sum(
+        self._parameters[p][0].numel() * self._parameters[p].element_size() for p in state["names"]
+    )
+    single_expert_aligned = sum(
+        _align_up(self._parameters[p][0].numel() * self._parameters[p].element_size()) for p in state["names"]
+    )
+
+    # Skip `torch.unique` + `.numel()` CPU-GPU sync when hot pool is inactive and batch*top_k >= 4*num_experts
+    # makes all-expert utilization near-certain (issue #1193).
+    fits_full_slot = pool is None or pool.slot_bytes == 0 or full_aligned_bytes <= pool.slot_bytes
+    can_chunk_without_unique = (
+        swiglu_capable
+        and overlap_mode in ("auto", "chunked")
+        and not audit_active
+        and pool is not None
+        and pool.slot_bytes >= single_expert_aligned
+        and single_expert_aligned > 0
+        and not fits_full_slot
+    )
+    skip_unique_sync = (
+        hot_slot_map is None
+        and count > 0
+        and total_assignments >= 4 * count
+        and not needs_autograd_lifetime
+        and (fits_full_slot or can_chunk_without_unique)
+    )
+
+    if skip_unique_sync:
+        if pool is not None:
+            pool.stats["unique_syncs_skipped"] += 1
+        picked_t = None
+        picked_ids = list(range(count)) if can_chunk_without_unique else None
+        n_picked = count
+        n_cold = count
+        cold_dst_runs: list[tuple[int, int, int]] = []
+        hot_dst_runs: list[tuple[int, int, int]] = []
     else:
-        picked_ids = None
-        cold_dst_runs = []
-        hot_dst_runs = []
-        n_cold = n_picked
+        picked_t = torch.unique(top_k_index)
+        picked_t = picked_t[(picked_t >= 0) & (picked_t < count)]
+        n_picked = int(picked_t.numel())
+        if hot_slot_map is not None and n_picked > 0:
+            picked_ids = picked_t.tolist()
+            cold_dst_runs, hot_dst_runs = _split_hot_cold_runs(picked_ids, hot_slot_map)
+            n_cold = sum(hi - lo for _, lo, hi in cold_dst_runs)
+        else:
+            picked_ids = None
+            cold_dst_runs = []
+            hot_dst_runs = []
+            n_cold = n_picked
 
     # All-hot fast path: every picked expert is already resident on `device` and autograd does not need a private
     # weight snapshot -> bind resident tensors directly with zero copies and zero staging overhead.
@@ -1574,15 +2196,106 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             for pname, source in held.items():
                 self._parameters[pname] = source
 
+    # SwiGLU pipelined execution (issue #1193):
+    # 1) Chunked ping-pong when active experts exceed one staging slot (or chunked mode is explicitly requested),
+    #    eliminating torch.empty fallbacks and overlapping chunk c+1 H2D with chunk c GEMMs.
+    # 2) Intra-layer 2-stage separation (gate_up_proj + down_proj separate ready events) on CUDA or explicit
+    #    two_stage mode, preserving strict bit-for-bit addition order even under --deterministic-audit.
+    if swiglu_capable and overlap_mode != "off" and n_picked > 0:
+        active_aligned_bytes = sum(
+            _align_up(n_picked * self._parameters[p][0].numel() * self._parameters[p].element_size())
+            for p in state["names"]
+        )
+        slot_cap = pool.slot_bytes if pool is not None else 0
+
+        def _max_experts_fitting_slot(cap: int) -> int:
+            if cap < single_expert_aligned or per_expert_raw_bytes <= 0:
+                return 0
+            k = min(n_picked, cap // per_expert_raw_bytes)
+            while k > 1 and sum(
+                _align_up(k * self._parameters[p][0].numel() * self._parameters[p].element_size())
+                for p in state["names"]
+            ) > cap:
+                k -= 1
+            return k
+
+        want_chunked = False
+        chunk_size = n_picked
+        if not audit_active and overlap_mode in ("auto", "chunked"):
+            if chunk_override is not None and chunk_override < n_picked:
+                want_chunked = True
+                chunk_size = chunk_override
+            elif slot_cap >= single_expert_aligned and active_aligned_bytes > slot_cap and single_expert_aligned > 0:
+                fit_per_slot = _max_experts_fitting_slot(slot_cap)
+                if 0 < fit_per_slot < n_picked:
+                    want_chunked = True
+                    chunk_size = fit_per_slot
+            elif overlap_mode == "chunked" and n_picked >= 2:
+                fit_per_slot = _max_experts_fitting_slot(slot_cap) if slot_cap >= single_expert_aligned else n_picked
+                chunk_size = min(max(1, fit_per_slot), max(1, (n_picked + 1) // 2))
+                want_chunked = chunk_size < n_picked
+
+        if want_chunked:
+            active_ids = picked_ids if picked_ids is not None else (
+                picked_t.tolist() if picked_t is not None else list(range(count))
+            )
+            dev_hidden = hidden_states.to(device)
+            dev_weights = args[0].to(device) if torch.is_tensor(args[0]) else args[0]
+            return _swiglu_chunked_ping_pong(
+                self, dev_hidden, top_k_index, dev_weights, active_ids, chunk_size,
+                count=count, device=device, pool=pool, hot_pool=hot_pool, hot_slot_map=hot_slot_map,
+                use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+            )
+
+        if overlap_mode == "two_stage" or (overlap_mode == "auto" and use_cuda_stream):
+            if pool is not None and pool.slot_bytes > 0:
+                fits_bulk = full_aligned_bytes <= pool.slot_bytes
+            else:
+                fits_bulk = n_cold >= count
+            use_bulk_2s = hot_slot_map is None and count > 0 and n_cold * 16 >= count * 15 and fits_bulk
+            use_compact_2s = not use_bulk_2s
+            ids_2s = (
+                (picked_ids if picked_ids is not None else picked_t.tolist())
+                if use_compact_2s
+                else None
+            )
+            t_shapes = {
+                pname: ((n_picked, *self._parameters[pname].shape[1:]) if use_compact_2s
+                        else self._parameters[pname].shape)
+                for pname in state["names"]
+            }
+            can_slot_2s = (
+                pool is not None
+                and pool.slot_bytes > 0
+                and any(math.prod(t_shapes[p]) * self._parameters[p].element_size() <= pool.slot_bytes
+                        for p in state["names"])
+            )
+            dev_hidden = hidden_states.to(device)
+            dev_weights = args[0].to(device) if torch.is_tensor(args[0]) else args[0]
+            if use_compact_2s and picked_t is not None:
+                remap = torch.empty(count, dtype=top_k_index.dtype, device=device)
+                remap[picked_t] = torch.arange(n_picked, dtype=top_k_index.dtype, device=device)
+                in_range = (top_k_index >= 0) & (top_k_index < count)
+                fwd_idx = torch.where(in_range, remap[top_k_index.clamp(0, count - 1)],
+                                      torch.where(top_k_index == count,
+                                                  torch.full_like(top_k_index, n_picked), top_k_index))
+                eff_n = n_picked
+            else:
+                fwd_idx = top_k_index
+                eff_n = count
+            return _swiglu_two_stage_forward(
+                self, dev_hidden, fwd_idx, dev_weights,
+                eff_num_experts=eff_n, device=device, pool=pool, hot_pool=hot_pool,
+                hot_slot_map=hot_slot_map, picked_ids=ids_2s, use_bulk=use_bulk_2s,
+                target_shapes=t_shapes, can_use_slot=can_slot_2s,
+                use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+                total_assignments=total_assignments,
+            )
+
     # Strict bulk-copy condition (issue #1190): only copy the full expert tensor in one contiguous DMA when
     # no hot pool is active, >= 93.75% of experts (15/16) are cold & routed, and the full module fits inside
     # the staging slot (or 100% are routed when staging is disabled). Avoids transferring unselected experts
     # (+33% wasted PCIe at the old 75% threshold) and avoids overflowing staging into `torch.empty`.
-    full_aligned_bytes = getattr(self, "_ablator_full_aligned_bytes", None)
-    if full_aligned_bytes is None:
-        full_aligned_bytes = sum(
-            _align_up(self._parameters[p].numel() * self._parameters[p].element_size()) for p in state["names"]
-        )
     if pool is not None and pool.slot_bytes > 0:
         fits_bulk_staging = full_aligned_bytes <= pool.slot_bytes
     else:
@@ -1603,8 +2316,6 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
         pname: ((n_picked, *self._parameters[pname].shape[1:]) if use_compact else self._parameters[pname].shape)
         for pname in state["names"]
     }
-    use_cuda_stream = device.type == "cuda" and pool is not None and pool.copy_stream is not None
-    compute_stream = torch.cuda.current_stream(device) if use_cuda_stream else None
     can_use_slot = (
         not needs_autograd_lifetime
         and pool is not None
@@ -1622,15 +2333,11 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             source = self._parameters[pname]
             held[pname] = source
             shape = target_shapes[pname]
-            buffer = None
-            if can_use_slot and pool is not None:
-                buffer, offset = pool.slice_from_slot(slot_idx, offset, shape, source.dtype, source.element_size())
-                if buffer is not None:
-                    used_slot = True
-            if buffer is None:
-                buffer = torch.empty(shape, dtype=source.dtype, device=device)
-                if use_cuda_stream and buffer.is_cuda:
-                    buffer.record_stream(compute_stream)
+            buffer, offset, hit = _alloc_param_buffer(
+                pool, slot_idx, offset, shape, source.dtype, source.element_size(), device,
+                can_use_slot=can_use_slot, use_cuda_stream=use_cuda_stream, compute_stream=compute_stream,
+            )
+            used_slot = used_slot or hit
             if use_bulk:
                 buffer.copy_(source.data, non_blocking=True)
             elif use_compact:
@@ -1656,7 +2363,7 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
     def _prepare_inputs():
         dev_hidden = hidden_states.to(device)
         dev_args = tuple(a.to(device) if torch.is_tensor(a) else a for a in args)
-        if use_compact:
+        if use_compact and picked_t is not None:
             remap = torch.empty(count, dtype=top_k_index.dtype, device=device)
             remap[picked_t] = torch.arange(n_picked, dtype=top_k_index.dtype, device=device)
             in_range = (top_k_index >= 0) & (top_k_index < count)
@@ -1688,6 +2395,9 @@ def _routed_forward(self, hidden_states, top_k_index, *args, **kwargs):
             if used_slot and pool.slots[slot_idx].is_cuda:
                 pool.slots[slot_idx].record_stream(compute_stream)
             slot_dispatched = used_slot
+            _try_enqueue_next_layer_prefetch(
+                self, pool, total_assignments, use_cuda_stream=True, compute_stream=compute_stream,
+            )
         else:
             _prepare_buffers()
             hidden_states, forward_index, args = _prepare_inputs()

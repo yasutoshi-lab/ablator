@@ -446,3 +446,362 @@ def test_real_cuda_staged_async_dma_matches_non_staged_bits():
     cleanup = expert_offload.unpin_offloaded_experts(staged)
     assert cleanup["modules"] == 2 and cleanup["released_bytes"] == rec["staging_bytes"]
     expert_offload.unpin_offloaded_experts(unstaged)
+
+
+def _install_fake_cuda_runtime(monkeypatch):
+    """Install a CPU-backed mocked CUDA stream/event harness so overlap timelines run deterministically on CPU CI."""
+    timeline: list[tuple] = []
+    current_stream_stack: list[str] = ["compute"]
+
+    class FakeEvent:
+        _counter = 0
+
+        def __init__(self):
+            self.idx = FakeEvent._counter
+            FakeEvent._counter += 1
+            self.label = f"ev{self.idx}"
+
+        def record(self, stream):
+            timeline.append(("record", self.label, stream.name))
+
+    class FakeStream:
+        def __init__(self, device=None, *, name="copy"):
+            self.device = device
+            self.name = name
+
+        def wait_event(self, event):
+            timeline.append(("wait_event", self.name, event.label))
+
+        def wait_stream(self, other):
+            timeline.append(("wait_stream", self.name, other.name))
+
+    compute_stream = FakeStream(name="compute")
+
+    @contextlib.contextmanager
+    def fake_stream_ctx(stream):
+        timeline.append(("enter_stream", stream.name))
+        current_stream_stack.append(stream.name)
+        try:
+            yield
+        finally:
+            current_stream_stack.pop()
+            timeline.append(("exit_stream", stream.name))
+
+    real_empty = torch.empty
+
+    def cpu_backed_empty(*args, **kwargs):
+        kwargs = dict(kwargs)
+        kwargs["device"] = torch.device("cpu")
+        return real_empty(*args, **kwargs)
+
+    real_arange = torch.arange
+
+    def cpu_backed_arange(*args, **kwargs):
+        kwargs = dict(kwargs)
+        if "device" in kwargs:
+            kwargs["device"] = torch.device("cpu")
+        return real_arange(*args, **kwargs)
+
+    orig_to = torch.Tensor.to
+
+    def cpu_backed_to(self, *args, **kwargs):
+        if args and isinstance(args[0], torch.device) and args[0].type == "cuda":
+            args = (torch.device("cpu"), *args[1:])
+        if "device" in kwargs and isinstance(kwargs["device"], torch.device) and kwargs["device"].type == "cuda":
+            kwargs = dict(kwargs, device=torch.device("cpu"))
+        return orig_to(self, *args, **kwargs)
+
+    orig_copy_ = torch.Tensor.copy_
+
+    def spy_copy_(self, src, non_blocking=False):
+        timeline.append(("copy", current_stream_stack[-1], tuple(self.shape), bool(non_blocking)))
+        return orig_copy_(self, src, non_blocking=non_blocking)
+
+    monkeypatch.setattr(expert_offload.torch.cuda, "Stream", lambda device=None: FakeStream(device=device, name="copy"))
+    monkeypatch.setattr(expert_offload.torch.cuda, "Event", FakeEvent)
+    monkeypatch.setattr(expert_offload.torch.cuda, "current_stream", lambda device=None: compute_stream)
+    monkeypatch.setattr(expert_offload.torch.cuda, "stream", fake_stream_ctx)
+    monkeypatch.setattr(expert_offload.torch, "empty", cpu_backed_empty)
+    monkeypatch.setattr(expert_offload.torch, "arange", cpu_backed_arange)
+    monkeypatch.setattr(torch.Tensor, "to", cpu_backed_to)
+    monkeypatch.setattr(torch.Tensor, "copy_", spy_copy_)
+    return timeline, current_stream_stack, FakeStream
+
+
+def test_two_stage_overlap_matches_bits_and_runs_gate_up_before_down_ready_event(monkeypatch):
+    """Issue #1193: intra-layer 2-stage separation preserves exact bit-for-bit outputs and starts gate_up GEMMs
+    right after `stage_ready` while `down_proj` transfers in parallel on `copy_stream`."""
+    ids = torch.randint(0, 64, (2, 4), generator=torch.Generator().manual_seed(21))
+    reference = _logits(_tiny_moe(), ids)
+
+    # 1) CPU output parity under explicit two_stage mode (exact on AVX-512/CUDA; allow 1-ULP float32 MKL
+    #    alignment rounding ~7.5e-9 observed on AVX2 small-matrix sgemm when staging per-expert activations).
+    monkeypatch.setenv(expert_offload.OVERLAP_MODE_ENV, "two_stage")
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked)
+    out = _logits(hooked, ids)
+    torch.testing.assert_close(out, reference, rtol=1e-6, atol=1e-6)
+    stats = expert_offload.get_staging_stats(hooked)
+    assert stats["two_stage_forwards"] == 2
+    assert stats["staging_fallbacks"] == 0
+
+    # 2) Mocked CUDA stream timeline verifying stage1_event / stage2_event ordering on real Qwen3MoeExperts.
+    timeline, stream_stack, _ = _install_fake_cuda_runtime(monkeypatch)
+    monkeypatch.setenv(expert_offload.PREFETCH_ENV, "0")
+    orig_linear = torch.nn.functional.linear
+
+    def spy_linear(inp, weight, bias=None):
+        timeline.append(("linear", stream_stack[-1], tuple(weight.shape)))
+        return orig_linear(inp, weight, bias)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", spy_linear)
+
+    ref_model = _tiny_moe()
+    experts = ref_model.model.layers[0].mlp.experts
+    torch.manual_seed(3)
+    h = torch.randn(3, 16)
+    idx = torch.tensor([[0, 2], [2, 5], [1, 5]], dtype=torch.long)
+    w = torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.7, 0.3]])
+    with torch.no_grad():
+        expected = experts(h, idx, w)
+
+    fake_cuda = torch.device("cuda:0")
+    pool = expert_offload._DeviceStagingPool(fake_cuda, slot_bytes=64 * 1024)
+    timeline.clear()
+    pool.ready_events[0].label = "down_ready_0"
+    pool.done_events[0].label = "done_0"
+    s0 = pool.get_stage_ready_event(0)
+    s0.label = "gate_up_ready_0"
+
+    experts._ablator_pinned = {"device": fake_cuda, "names": ["gate_up_proj", "down_proj"]}
+    experts._ablator_staging = pool
+    experts._ablator_forward = experts.forward
+    experts.forward = types.MethodType(expert_offload._routed_forward, experts)
+
+    with torch.no_grad():
+        actual = experts(h, idx, w)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+
+    # Verify gate_up_ready_0 is recorded between gate_up_proj copy and down_proj copy,
+    # and compute_stream waits on gate_up_ready_0 and runs gate_up linear BEFORE waiting on down_ready_0!
+    rec_gu = timeline.index(("record", "gate_up_ready_0", "copy"))
+    rec_dn = timeline.index(("record", "down_ready_0", "copy"))
+    wait_gu = timeline.index(("wait_event", "compute", "gate_up_ready_0"))
+    wait_dn = timeline.index(("wait_event", "compute", "down_ready_0"))
+    gu_linears = [i for i, ev in enumerate(timeline) if ev[0] == "linear" and ev[2] == (16, 16)]
+    dn_linears = [i for i, ev in enumerate(timeline) if ev[0] == "linear" and ev[2] == (16, 8)]
+    assert rec_gu < rec_dn < wait_gu
+    assert gu_linears and all(wait_gu < i < wait_dn for i in gu_linears)
+    assert dn_linears and all(wait_dn < i for i in dn_linears)
+    assert pool.stats["two_stage_forwards"] == 1
+    assert pool.stats["staging_fallbacks"] == 0
+
+
+def test_chunked_ping_pong_eliminates_staging_fallbacks_matches_bits_and_overlaps_chunks(monkeypatch):
+    """Issue #1193: chunked ping-pong auto-sizes to fit staging slots (0 fallbacks), matches bits (including
+    mixed hot+cold), yields to 2-stage under deterministic audit, and overlaps chunk c+1 H2D with chunk c GEMM."""
+    from ablator.generation import deterministic_audit_mode
+
+    ids = torch.randint(0, 64, (3, 6), generator=torch.Generator().manual_seed(29))
+    reference = _logits(_tiny_moe(), ids)
+
+    # Compute exact size for 2 experts (out of 6) so a tight staging slot fits 2 experts but NOT all 6.
+    probe = _tiny_moe().model.layers[0].mlp.experts
+    two_exp_aligned = sum(
+        expert_offload._align_up(2 * p[0].numel() * p.element_size())
+        for p in (probe.gate_up_proj, probe.down_proj)
+    )
+    assert two_exp_aligned > 0
+
+    # 1) Auto-chunked mode under tight staging cap -> 100% staging hit rate, 0 fallbacks, exact bit match!
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked, max_staging_bytes=2 * two_exp_aligned)
+
+    out = _logits(hooked, ids)
+    assert torch.equal(out, reference)
+    stats = expert_offload.get_staging_stats(hooked)
+    assert stats["chunked_forwards"] == 2
+    assert stats["staging_hits"] > 0
+    assert stats["staging_fallbacks"] == 0
+
+    # 2) Mixed hot+cold pool under chunked mode still matches bits!
+    per_exp = sum(p[0].numel() * p.element_size() for p in (probe.gate_up_proj, probe.down_proj))
+    expert_offload.populate_hot_experts(
+        hooked,
+        max_bytes=4 * per_exp,
+        counts={
+            "model.layers.0.mlp.experts": [10, 0, 10, 0, 0, 0],
+            "model.layers.1.mlp.experts": [0, 10, 0, 10, 0, 0],
+        },
+    )
+    assert torch.equal(_logits(hooked, ids), reference)
+    expert_offload.clear_hot_experts(hooked)
+
+    # 3) Under deterministic_audit_mode(True), auto mode must NOT run chunked ping-pong.
+    before_chunked = expert_offload.get_staging_stats(hooked)["chunked_forwards"]
+    with deterministic_audit_mode(True):
+        assert torch.equal(_logits(hooked, ids), reference)
+    assert expert_offload.get_staging_stats(hooked)["chunked_forwards"] == before_chunked
+
+    # 4) Mocked CUDA timeline verifying chunk 1 is enqueued on slot 1 BEFORE chunk 0 computes on slot 0.
+    timeline, stream_stack, _ = _install_fake_cuda_runtime(monkeypatch)
+    monkeypatch.setenv(expert_offload.OVERLAP_MODE_ENV, "chunked")
+    monkeypatch.setenv(expert_offload.CHUNK_EXPERTS_ENV, "2")
+    orig_linear = torch.nn.functional.linear
+
+    def spy_linear(inp, weight, bias=None):
+        timeline.append(("linear", stream_stack[-1], tuple(weight.shape)))
+        return orig_linear(inp, weight, bias)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", spy_linear)
+
+    ref_model = _tiny_moe()
+    experts = ref_model.model.layers[0].mlp.experts
+    torch.manual_seed(7)
+    h = torch.randn(4, 16)
+    idx = torch.tensor([[0, 1], [2, 3], [4, 5], [0, 5]], dtype=torch.long)
+    w = torch.full((4, 2), 0.5)
+    with torch.no_grad():
+        expected = experts(h, idx, w)
+
+    fake_cuda = torch.device("cuda:0")
+    pool = expert_offload._DeviceStagingPool(fake_cuda, slot_bytes=two_exp_aligned)
+    timeline.clear()
+    pool.ready_events[0].label = "ready_0"
+    pool.ready_events[1].label = "ready_1"
+    pool.done_events[0].label = "done_0"
+    pool.done_events[1].label = "done_1"
+
+    experts._ablator_pinned = {"device": fake_cuda, "names": ["gate_up_proj", "down_proj"]}
+    experts._ablator_staging = pool
+    experts._ablator_forward = experts.forward
+    experts.forward = types.MethodType(expert_offload._routed_forward, experts)
+
+    with torch.no_grad():
+        actual = experts(h, idx, w)
+    torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-6)
+    assert pool.stats["chunked_forwards"] == 1
+    assert pool.stats["staging_fallbacks"] == 0
+
+    # Chunk 0 -> slot 0 (`ready_0`), Chunk 1 -> slot 1 (`ready_1`) enqueued BEFORE Chunk 0 waits & computes,
+    # then Chunk 0 records `done_0`, then Chunk 2 reuses slot 0 waiting on `done_0`!
+    rec_r0 = timeline.index(("record", "ready_0", "copy"))
+    rec_r1 = timeline.index(("record", "ready_1", "copy"))
+    wait_r0 = timeline.index(("wait_event", "compute", "ready_0"))
+    rec_d0 = timeline.index(("record", "done_0", "compute"))
+    wait_d0_copy = timeline.index(("wait_event", "copy", "done_0"))
+    assert rec_r0 < rec_r1 < wait_r0 < rec_d0 < wait_d0_copy
+
+
+def test_inter_layer_prefetch_overlaps_next_expert_layer_and_invalidates_on_sync(monkeypatch):
+    """Issue #1193: layer L prefetches layer L+1 into the opposite slot when full-expert routing is certain,
+    layer L+1 consumes the prefetched slot with bit-exact output, `sync_hot_experts` invalidates stale prefetch,
+    and `FastAlignDevicesHook.prefetch_to_device` stages non-expert weights asynchronously."""
+    timeline, _, FakeStream = _install_fake_cuda_runtime(monkeypatch)
+    monkeypatch.setenv(expert_offload.PREFETCH_ENV, "1")
+    monkeypatch.setenv(expert_offload.OVERLAP_MODE_ENV, "two_stage")
+
+    ref_model = _tiny_moe()
+    e0 = ref_model.model.layers[0].mlp.experts
+    e1 = ref_model.model.layers[1].mlp.experts
+    torch.manual_seed(19)
+    # 12 tokens * top-2 = 24 assignments == 4 * 6 experts -> triggers inter-layer prefetch.
+    h = torch.randn(12, 16)
+    idx = torch.randint(0, 6, (12, 2), generator=torch.Generator().manual_seed(19))
+    w = torch.full((12, 2), 0.5)
+    with torch.no_grad():
+        exp0 = e0(h, idx, w)
+        exp1 = e1(exp0, idx, w)
+
+    fake_cuda = torch.device("cuda:0")
+    pool = expert_offload._DeviceStagingPool(fake_cuda, slot_bytes=64 * 1024)
+    timeline.clear()
+
+    import weakref
+
+    for mod, nxt in ((e0, e1), (e1, None)):
+        mod._ablator_pinned = {"device": fake_cuda, "names": ["gate_up_proj", "down_proj"]}
+        mod._ablator_staging = pool
+        mod._ablator_next_expert = weakref.ref(nxt) if nxt is not None else None
+        mod._ablator_forward = mod.forward
+        mod.forward = types.MethodType(expert_offload._routed_forward, mod)
+
+    with torch.no_grad():
+        act0 = e0(h, idx, w)
+        # Immediately after e0 finishes, e1 must already be staged in pool.prefetched!
+        assert pool.prefetched is not None and pool.prefetched["module"] is e1
+        act1 = e1(act0, idx, w)
+
+    assert torch.equal(act0, exp0)
+    assert torch.equal(act1, exp1)
+    assert pool.stats["prefetch_hits"] == 1
+    assert pool.stats["unique_syncs_skipped"] >= 1
+    assert pool.prefetched is None
+
+    # Re-run e0 to queue prefetch for e1, then sync_hot_experts must invalidate it so edited weights can't go stale.
+    with torch.no_grad():
+        e0(h, idx, w)
+    assert pool.prefetched is not None
+    expert_offload.sync_hot_experts(ref_model)
+    assert pool.prefetched is None
+
+    # Verify FastAlignDevicesHook.prefetch_to_device stages tensors onto execution_device and _onload_weights uses them,
+    # and chained non-expert offloaded layers automatically prefetch the next layer.
+    seq = torch.nn.Sequential(torch.nn.Linear(8, 8), torch.nn.Linear(8, 4))
+    cpu_offload(seq, execution_device=fake_cuda)
+    expert_offload.patch_offload_hooks(seq)
+    fast_cls = expert_offload._fast_align_hook_cls()
+
+    def _get_fast_hook(m):
+        rh = m._hf_hook
+        return rh if isinstance(rh, fast_cls) else next(h for h in rh.hooks if isinstance(h, fast_cls))
+
+    h0 = _get_fast_hook(seq[0])
+    h1 = _get_fast_hook(seq[1])
+    p_stream = FakeStream(device=fake_cuda, name="prefetch")
+    count = h0.prefetch_to_device(seq[0], stream=p_stream)
+    assert count == 2
+    assert set(h0._prefetched_tensors) == {"weight", "bias"}
+    h0._onload_weights(seq[0])
+    assert h0._prefetched_tensors is None
+    assert ("wait_stream", "compute", "prefetch") in timeline
+    # Automatic inter-layer non-expert prefetch should now have staged seq[1]'s tensors!
+    assert h1._prefetched_tensors is not None
+    assert set(h1._prefetched_tensors) == {"weight", "bias"}
+
+
+def test_skip_unique_sync_when_full_expert_routing_is_certain(monkeypatch):
+    """Issue #1193: when no hot pool is active and batch*top_k >= 4*num_experts, `_routed_forward` skips
+    `torch.unique` (eliminating per-layer CPU-GPU sync) while producing bit-identical outputs."""
+    # Batch 4 x seq 4 = 16 tokens x top-2 = 32 assignments >= 4 * 6 experts (24).
+    big_ids = torch.randint(0, 64, (4, 4), generator=torch.Generator().manual_seed(31))
+    small_ids = torch.randint(0, 64, (1, 2), generator=torch.Generator().manual_seed(31))
+    ref_big = _logits(_tiny_moe(), big_ids)
+    ref_small = _logits(_tiny_moe(), small_ids)
+
+    hooked = _tiny_moe()
+    cpu_offload(hooked, execution_device=torch.device("cpu"))
+    expert_offload.pin_offloaded_experts(hooked)
+
+    unique_calls = 0
+    real_unique = expert_offload.torch.unique
+
+    def spy_unique(*args, **kwargs):
+        nonlocal unique_calls
+        unique_calls += 1
+        return real_unique(*args, **kwargs)
+
+    monkeypatch.setattr(expert_offload.torch, "unique", spy_unique)
+
+    # Large batch -> 0 torch.unique calls across both layers!
+    out_big = _logits(hooked, big_ids)
+    assert torch.equal(out_big, ref_big)
+    assert unique_calls == 0
+    assert expert_offload.get_staging_stats(hooked)["unique_syncs_skipped"] == 2
+
+    # Small batch -> torch.unique IS used for compact routing.
+    out_small = _logits(hooked, small_ids)
+    assert torch.equal(out_small, ref_small)
+    assert unique_calls == 2
