@@ -232,7 +232,7 @@ class TestCacheAndDistillTrainLora:
             "model.embed_tokens",
             "model.layers.0.input_layernorm",
         ])
-        assert targets == ["o_proj", "down_proj"]
+        assert targets == ["model.layers.0.self_attn.o_proj", "model.layers.1.mlp.down_proj"]
 
         record = heal.train_lora(
             student,
@@ -250,9 +250,9 @@ class TestCacheAndDistillTrainLora:
         )
 
         assert record["loss_mode"] == loss_mode
-        assert record["lora"]["target_modules"] == ["o_proj", "down_proj"]
+        assert record["lora"]["target_modules"] == targets
         assert record["lora"]["init_lora_weights"] is True
-        assert captured_cfg["target_modules"] == ["o_proj", "down_proj"]
+        assert captured_cfg["target_modules"] == targets
         assert captured_cfg["init_lora_weights"] is True
         assert record["final_loss"] < initial_loss * 0.5
 
@@ -408,7 +408,13 @@ class TestEditedLayerTargetsAndOptimizerGuard:
             "transformer.ln_f",
             "lm_head.weight",
         ]
-        assert heal.edited_layer_lora_targets(edited) == ["o_proj", "down_proj"]
+        assert heal.edited_layer_lora_targets(edited) == [
+            "model.layers.0.self_attn.o_proj",
+            "model.layers.0.mlp.down_proj",
+            "model.layers.1.self_attn.o_proj",
+            "model.layers.1.mlp.down_proj",
+        ]
+        assert heal.edited_layer_lora_targets(["o_proj", "down_proj", "o_proj"]) == ["o_proj", "down_proj"]
         assert heal.edited_layer_lora_targets([]) == []
 
     def test_build_heal_optimizer_separates_lm_head_and_embed_tokens_eps(self):

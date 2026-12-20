@@ -533,7 +533,8 @@ def _is_output_embedding_param(name: str) -> bool:
 
 
 def edited_layer_lora_targets(edited_modules: Iterable[str]) -> list[str]:
-    """Extract unique LoRA target projection names (e.g. `o_proj`, `down_proj`) from edited module paths.
+    """Extract unique LoRA target module paths (e.g. `model.layers.0.self_attn.o_proj`, `o_proj`)
+    from edited module names while preserving layer identity for PEFT `target_modules`.
 
     Embeddings and normalization layers are excluded so they remain frozen by default (Recover-LoRA,
     arXiv:2606.04238; issue #1128).
@@ -551,9 +552,9 @@ def edited_layer_lora_targets(edited_modules: Iterable[str]) -> list[str]:
         leaf = name.rsplit(".", 1)[-1]
         if not leaf or _is_frozen_module_name(leaf):
             continue
-        if leaf not in seen:
-            seen.add(leaf)
-            targets.append(leaf)
+        if name not in seen:
+            seen.add(name)
+            targets.append(name)
     return targets
 
 
