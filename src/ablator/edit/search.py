@@ -1932,7 +1932,7 @@ class StrengthSearch:
         return self._base_capability_nll
 
     def run(self, direction: torch.Tensor, base_model, alpha_max: float = 1.0,
-            iterations: int = 6) -> dict:
+            iterations: int = 6, *, _reuse_base_cache: bool = False) -> dict:
         """Run the two-stage search. Returns the chosen alphas and the full trace.
 
         direction is (hidden,) or (rank, hidden); the subspace case projects
@@ -1955,32 +1955,11 @@ class StrengthSearch:
         # another run. The points the run measured belong to the direction this run read: the same strengths on
         # another direction put other rows, so a later run cannot answer a point from an earlier direction's
         # measurement (issue #194, review round 1).
-        # Reuse base logits across `run()` calls (e.g. rank / shape searches) when the base model object is
-        # non-offloaded, in eval mode, distinct from the edited model, and all parameters, buffers, and tokenizer
-        # identity/template are unchanged. Only the current signature's cache is retained so obsolete logits are
-        # freed immediately (issue #1082, PR #1107 review rounds 1-4).
-        base_key = None
-        if base_model is not None and base_model is not self.model and hasattr(base_model, "parameters"):
-            try:
-                tensors = list(base_model.parameters())
-                if hasattr(base_model, "buffers"):
-                    tensors.extend(base_model.buffers())
-                if tensors and all(isinstance(t, torch.Tensor) and t.device.type != "meta" for t in tensors):
-                    modes = tuple(bool(getattr(m, "training", False)) for m in base_model.modules()) \
-                        if hasattr(base_model, "modules") else (bool(getattr(base_model, "training", False)),)
-                    if not any(modes):
-                        sig = tuple((t.data_ptr(), int(t._version)) for t in tensors)
-                        tok_sig = (id(self.tokenizer),
-                                   getattr(self.tokenizer, "chat_template", None),
-                                   getattr(self.tokenizer, "padding_side", None))
-                        base_key = (id(base_model), sig, modes, tok_sig)
-            except RuntimeError:
-                base_key = None
-        if base_key is not None and getattr(self, "_base_logits_cache_key", None) == base_key:
-            pass  # keep existing self._base_logits_cache
-        else:
+        # Only reuse base logits across `run()` calls when explicitly requested by an outer multi-candidate search
+        # (`run_rank_search` / `run_shape_search`) that holds `base_model` and `tokenizer` fixed across candidates
+        # (issue #1082, PR #1107 review round 5).
+        if not (_reuse_base_cache and base_model is not None and base_model is not self.model):
             self._base_logits_cache = {}
-            self._base_logits_cache_key = base_key
         self._base_cache_reads = {"batches_forwarded": 0, "batches_read_from_cache": 0}
         # The points an earlier run measured are not this run's measurements, so the cache starts empty for each
         # run while the trace keeps what the runs before it put (issue #194, review round 2).
@@ -2381,7 +2360,8 @@ class StrengthSearch:
             self.m_tests = planned_m_tests
             try:
                 result = self.run(directions[:rank], base_model,
-                                  alpha_max=alpha_max, iterations=iterations)
+                                  alpha_max=alpha_max, iterations=iterations,
+                                  _reuse_base_cache=(rank > 1))
             finally:
                 self.m_tests = named_m_tests
             chosen = result["chosen"]
@@ -2662,7 +2642,8 @@ class StrengthSearch:
             named_m_tests = self.m_tests
             self.m_tests = planned_m_tests
             self.trace = self._new_trace()
-            result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations)
+            result = self.run(acquired, base_model, alpha_max=alpha_max, iterations=iterations,
+                              _reuse_base_cache=(trial_number > 0))
             self.m_tests = named_m_tests
             trial_record = {
                 "trial_number": trial_number, "point": point, "point_named_by": point_named_by,
