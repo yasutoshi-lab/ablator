@@ -18,6 +18,7 @@ routed experts are left untouched unless the run names a scope that reaches them
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -2278,3 +2279,82 @@ def apply_edit(
     # reporting precision would read as zero before that normalization, so a trial with a positive removal
     # could report that none of it fell on any row. The rounding happens when the number is reported.
     return stats
+
+
+def cans_neuron_scales(
+    grad: torch.Tensor,
+    diag_fisher: torch.Tensor,
+    *,
+    kl_budget: float,
+    damping: float = 1e-6,
+    direction_sign: float = -1.0,
+    min_scale: float = 0.0,
+    max_scale: float = 2.0,
+) -> torch.Tensor:
+    """Closed-form CANS diagonal-Fisher neuron scaling factors (arXiv:2610.35530, issue #1122).
+
+    Computes:
+        alpha_j* = 1 + sign * sqrt(2 * kl_budget / sum_k (g_k^2 / (F_k + damping))) * g_j / (F_j + damping)
+    clamped to `[min_scale, max_scale]`. Returns ones safely when `grad` is zero or `kl_budget == 0`.
+    """
+    if grad.dim() != 1 or diag_fisher.dim() != 1 or grad.shape != diag_fisher.shape:
+        raise ValueError(
+            f"grad and diag_fisher must be 1D tensors of the same shape, got {tuple(grad.shape)} and "
+            f"{tuple(diag_fisher.shape)}"
+        )
+    if kl_budget < 0.0:
+        raise ValueError(f"kl_budget must be non-negative, got {kl_budget}")
+    if damping < 0.0:
+        raise ValueError(f"damping must be non-negative, got {damping}")
+    if float(direction_sign) not in (-1.0, 1.0):
+        raise ValueError(f"direction_sign must be -1.0 or 1.0, got {direction_sign}")
+    if min_scale > max_scale:
+        raise ValueError(f"min_scale ({min_scale}) must be <= max_scale ({max_scale})")
+    if min_scale > 1.0 or max_scale < 1.0:
+        raise ValueError(
+            f"[min_scale, max_scale] ([{min_scale}, {max_scale}]) must include 1.0 so the identity scale is feasible"
+        )
+
+    out_dtype = grad.dtype if grad.is_floating_point() else torch.float32
+    g = grad.detach().to(dtype=torch.float64)
+    f = diag_fisher.detach().to(device=g.device, dtype=torch.float64)
+    if bool((f < 0.0).any().item()):
+        raise ValueError("diag_fisher must be non-negative")
+    denom = f + float(damping)
+    if bool((denom <= 0.0).any().item()):
+        raise ValueError("diag_fisher + damping must be strictly positive")
+
+    if g.numel() == 0 or kl_budget == 0.0:
+        return torch.ones_like(g).clamp(min=float(min_scale), max=float(max_scale)).to(dtype=out_dtype)
+
+    inv_f_g = g / denom
+    quad = float((g * inv_f_g).sum().item())
+    if quad <= 0.0:
+        return torch.ones_like(g).clamp(min=float(min_scale), max=float(max_scale)).to(dtype=out_dtype)
+
+    step = math.sqrt(2.0 * float(kl_budget) / quad)
+    scales = 1.0 + float(direction_sign) * step * inv_f_g
+    scales = scales.clamp(min=float(min_scale), max=float(max_scale))
+    return scales.to(dtype=out_dtype)
+
+
+def scale_writer_columns(weight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """Fold per-neuron scales into a writer matrix `W_down <- W_down @ diag(scales)` in-place (issue #1122).
+
+    `weight` has shape `(out_features, in_features)` and `scales` has shape `(in_features,)`.
+    Updates `weight` in-place and returns it for zero inference overhead.
+    """
+    if weight.dim() != 2:
+        raise ValueError(f"weight must be a 2D tensor (out_features, in_features), got shape {tuple(weight.shape)}")
+    if scales.dim() != 1:
+        raise ValueError(f"scales must be a 1D tensor (in_features,), got shape {tuple(scales.shape)}")
+    if int(weight.shape[1]) != int(scales.shape[0]):
+        raise ValueError(
+            f"weight has {int(weight.shape[1])} columns, but scales has length {int(scales.shape[0])}"
+        )
+    compute = projection_compute_dtype(weight, None)
+    s = scales.detach().to(device=weight.device, dtype=compute).unsqueeze(0)
+    scaled = (weight.detach().to(compute) * s).to(weight.dtype)
+    with torch.no_grad():
+        weight.copy_(scaled)
+    return weight
