@@ -1737,6 +1737,26 @@ def apply_edit(
                 W_decl = getattr(model.get_submodule(name), "weight", None)
                 if W_decl is not None:
                     _resolve_column_indices(column_masks[name], int(W_decl.shape[1]), torch.device("cpu"))
+        for entry in fused_modules or []:
+            if entry.get("axis") is None:
+                continue
+            fname = entry["parameter"]
+            if mlp_alphas.get(_layer_index(fname), 0.0) == 0.0:
+                continue
+            fparam = model.get_parameter(fname)
+            if fparam is None or (fparam.device.type == "meta" and not offload_holds(model, fname)):
+                continue
+            faxis = int(entry["axis"])
+            fside = entry.get("output_side", "first")
+            fslice = [s for k, s in enumerate(fparam.shape) if k != faxis]
+            if fused_slice_output_mismatch(fslice, rows.shape[-1], fside) is not None:
+                continue
+            in_cols = int(fslice[0] if fside == "last" else fslice[1])
+            for i in range(int(fparam.shape[faxis])):
+                key = f"{fname}#{i}"
+                fmask = column_masks[key] if key in column_masks else column_masks.get(fname)
+                if fmask is not None:
+                    _resolve_column_indices(fmask, in_cols, torch.device("cpu"))
 
     fused_read = stats["fused"]
     for entry in (fused_modules or []):
@@ -1788,6 +1808,7 @@ def apply_edit(
         energy = [0.0] * len(row_numbers)
         # Added on the device over the experts and read back once after the loop (review round 2).
         between = None
+        any_sparse_fused = False
         fro_before = float(moved.detach().norm().item())
         try:
             with torch.no_grad():
@@ -1801,6 +1822,8 @@ def apply_edit(
                     col_mask = ((column_masks or {}).get(f"{name}#{i}")
                                 if (column_masks and f"{name}#{i}" in column_masks)
                                 else (column_masks or {}).get(name))
+                    if col_mask is not None:
+                        any_sparse_fused = True
                     col_idx = (_resolve_column_indices(col_mask, W_orig.shape[1], W_orig.device)
                                if col_mask is not None else None)
                     # The same arithmetic the module path and the shard path run on one tensor, so a fused slice is
@@ -1844,9 +1867,11 @@ def apply_edit(
             mod_name = name.rsplit(".", 1)[0] if "." in name else None
             _sync_model_hot_experts(model, undo=undo, module=mod_name)
         # The bias is read against the rows its weight is read against: under a per-layer stack that is the layer's
-        # own row, not every row of a stack that is not orthonormal (issue #713).
-        bias_read = fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
-                                          r if rows_by_layer is None else read_rows, alpha, gain, undo=undo)
+        # own row, not every row of a stack that is not orthonormal (issue #713). For sparse column edits, leave
+        # the bias untouched so unselected inputs are unaffected (issue #1119).
+        bias_read = (None if any_sparse_fused else
+                     fused_bias_projection(model, name, int(moved.shape[0]), read_rows,
+                                           r if rows_by_layer is None else read_rows, alpha, gain, undo=undo))
         if bias_read is not None and bias_read.get("projected"):
             bias_read["rows"] = list(row_numbers)
         for j, row in enumerate(row_numbers):
@@ -2032,9 +2057,10 @@ def apply_edit(
                                                      "review round 1)")
                 continue
             # The hook projects the output with the bias in it, so the bias takes the same projection; the energy
-            # it gives up is recorded apart from the weight's rows (issue #262).
+            # it gives up is recorded apart from the weight's rows (issue #262). For sparse column edits, leave
+            # the bias untouched so inputs with zero activation on selected columns are unaffected (issue #1119).
             b = edit_bias(model, name)
-            if b is not None and b.device.type != "meta" and (col_idx is None or col_idx.numel() > 0):
+            if col_idx is None and b is not None and b.device.type != "meta":
                 b_gain = gain.to(device=b.device) if gain is not None else None
                 # The bias is read against the rows its weight is read against: under a per-layer stack that is the
                 # layer's own row, not every row of a stack that is not orthonormal (issue #713).

@@ -181,10 +181,24 @@ def score_writer_columns(
     refuse_not_orthonormal(R_cpu, "score_writer_columns")
 
     W_proj = _project_weight_rows(R_cpu, weight)  # (rank, in_features) on CPU float32
-    w_proj_signed = W_proj.sum(dim=0)  # (in_features,)
 
     harm_cpu = harmful_inputs.detach().to(device="cpu", dtype=torch.float32)
     benign_cpu = benign_inputs.detach().to(device="cpu", dtype=torch.float32)
+
+    # For rank-1, use the caller's signed refusal direction directly.
+    # For rank-k (k >= 2), orient along the subspace-invariant net harmful-minus-benign write direction
+    # u_hat = (R W (a_harm - a_benign)) / ||...|| so scoring is invariant to orthogonal rotations/sign flips of R.
+    if W_proj.shape[0] == 1:
+        w_proj_signed = W_proj[0]
+    else:
+        delta_all = harm_cpu.mean(dim=0) - benign_cpu.mean(dim=0)
+        net_write = W_proj @ delta_all  # (rank,)
+        net_norm = float(net_write.norm().item())
+        if net_norm > 0.0:
+            u_hat = net_write / net_norm
+            w_proj_signed = u_hat @ W_proj  # (in_features,)
+        else:
+            w_proj_signed = torch.zeros(in_features, dtype=torch.float32)
 
     # Disjoint subset split consistency filter: retain columns with z_j > 0 on every split.
     harm_chunks = torch.tensor_split(harm_cpu, splits, dim=0)

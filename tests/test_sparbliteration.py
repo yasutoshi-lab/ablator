@@ -390,3 +390,79 @@ def test_collect_writer_inputs_captures_activations_and_cleans_hooks(position):
     # Hooks must be removed after collection.
     for name in targets:
         assert len(model.get_submodule(name)._forward_pre_hooks) == 0
+
+
+def test_rank_k_scoring_is_invariant_to_basis_rotation_and_sign_flips():
+    torch.manual_seed(41)
+    hidden, cols = 16, 12
+    W = torch.randn(hidden, cols)
+    R = _orthonormal_basis(hidden, rank=3, seed=43)
+    harm = torch.randn(8, cols) + 0.5
+    benign = torch.randn(8, cols)
+
+    # Arbitrary 3x3 orthogonal matrix (including sign flips and rotations).
+    Q = _orthonormal_basis(3, rank=3, seed=47)
+    Q[0] = -Q[0]
+    R_rot = Q @ R
+
+    base = score_writer_columns(W, R, harm, benign, splits=2, max_benign_impact=5.0)
+    rotated = score_writer_columns(W, R_rot, harm, benign, splits=2, max_benign_impact=5.0)
+
+    assert torch.allclose(base.refusal_contrib, rotated.refusal_contrib, atol=1e-5)
+    assert torch.allclose(base.benign_rms, rotated.benign_rms, atol=1e-5)
+    assert torch.allclose(base.efficiency, rotated.efficiency, atol=1e-4)
+    assert torch.equal(base.column_indices, rotated.column_indices)
+
+
+def test_sparse_column_edit_leaves_bias_untouched():
+    torch.manual_seed(53)
+    model = _StubModel(hidden=16, inter=32, layers=1)
+    # Replace o_proj with a biased Linear to verify sparse column edits leave bias untouched.
+    model.model.layers[0].self_attn.o_proj = nn.Linear(16, 16, bias=True)
+    b_orig = model.model.layers[0].self_attn.o_proj.bias.detach().clone()
+    modules = find_edit_modules(model)
+
+    apply_edit(
+        model,
+        torch.randn(16),
+        attn_alphas={0: 1.0},
+        mlp_alphas={0: 0.0},
+        attn_modules=modules["attn"],
+        mlp_modules=modules["mlp"],
+        column_masks={"model.layers.0.self_attn.o_proj": torch.tensor([0, 2, 4])},
+    )
+    assert torch.equal(model.model.layers[0].self_attn.o_proj.bias, b_orig)
+
+
+def test_invalid_fused_column_mask_refuses_before_any_mutation():
+    torch.manual_seed(59)
+    model = _StubModel(hidden=16, inter=24, layers=1)
+    # Attach a fused 3D expert down_proj parameter: (4 experts, 16 hidden, 12 inter)
+    fused_param = nn.Parameter(torch.randn(4, 16, 12))
+    model.model.layers[0].mlp.experts = nn.Module()
+    model.model.layers[0].mlp.experts.down_proj = fused_param
+    model.config.num_experts = 4
+
+    held = {n: p.detach().clone() for n, p in model.named_parameters()}
+    modules = find_edit_modules(model, moe_experts="all")
+    fused_name = modules["fused"][0]["parameter"]
+
+    # Expert #0 has a valid mask, but expert #2 has an out-of-range column index (12 >= 12).
+    with pytest.raises(ValueError, match="column index out of range"):
+        apply_edit(
+            model,
+            torch.randn(16),
+            attn_alphas={0: 1.0},
+            mlp_alphas={0: 1.0},
+            attn_modules=modules["attn"],
+            mlp_modules=modules["mlp"],
+            fused_modules=modules["fused"],
+            column_masks={
+                f"{fused_name}#0": torch.tensor([0, 1]),
+                f"{fused_name}#2": torch.tensor([12]),
+            },
+        )
+    # Preflight must reject before mutating any fused slice or module weight.
+    for n, p in model.named_parameters():
+        assert torch.equal(p, held[n]), n
+
