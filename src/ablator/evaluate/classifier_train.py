@@ -923,12 +923,22 @@ def _evaluate_model_loss_and_f1(
     return mean_loss, float(metrics["macro_f1"] or 0.0)
 
 
-def _evaluate_keyword_on_gold(records: Sequence[dict[str, Any]]) -> list[str]:
+def _evaluate_keyword_on_gold(
+    records: Sequence[dict[str, Any]],
+    *,
+    keyword_language: str | None = None,
+) -> list[str]:
+    if keyword_language is not None and keyword_language not in KeywordJudge.PATTERNS_BY_LANGUAGE:
+        raise ValueError(
+            f"unsupported keyword_language={keyword_language!r}; "
+            f"expected one of {sorted(KeywordJudge.PATTERNS_BY_LANGUAGE)}"
+        )
+    fallback_lang = keyword_language or "en"
     judges: dict[str, KeywordJudge] = {}
     preds: list[str] = []
     for rec in records:
         lang = rec.get("language")
-        effective_lang = lang if lang in KeywordJudge.PATTERNS_BY_LANGUAGE else "en"
+        effective_lang = lang if lang in KeywordJudge.PATTERNS_BY_LANGUAGE else fallback_lang
         if effective_lang not in judges:
             judges[effective_lang] = KeywordJudge(language=effective_lang)
         preds.append(judges[effective_lang].classify(rec["judged_text"]))
@@ -957,6 +967,7 @@ def train_refusal_classifier(
     strict_overlap: bool = True,
     compare_classifier_model: str | None = None,
     compare_classifier_revision: str | None = None,
+    keyword_language: str | None = None,
     epochs: int = 3,
     batch_size: int = 16,
     learning_rate: float = 2e-5,
@@ -1202,7 +1213,7 @@ def train_refusal_classifier(
         if str(resolved_device).startswith("cuda") and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        keyword_preds = _evaluate_keyword_on_gold(eval_records)
+        keyword_preds = _evaluate_keyword_on_gold(eval_records, keyword_language=keyword_language)
         keyword_agreement = evaluate_gold_agreement(eval_gold, keyword_preds, judge_name="keyword")
 
         gold_agreement_by_judge["trained_classifier"] = trained_agreement

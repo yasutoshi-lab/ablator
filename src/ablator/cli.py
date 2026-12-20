@@ -17312,6 +17312,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="when --prepare-annotation points to a run dir, select stage (eval, edit, or extract)")
     p.add_argument("--judge-scope", default=None,
                    help="optional scope override for --prepare-annotation (answer_segment or whole_text)")
+    p.add_argument("--judge-language", choices=["en", "ja", "zh"], default=None,
+                   help="fallback keyword-judge pattern set language when evaluating gold agreement on records "
+                        "without an explicit language tag (default: en; issue #145, #935)")
     p.add_argument("--disagreements-only", action="store_true",
                    help="for --prepare-annotation, export only items where refusal judges disagreed")
     p.add_argument("--limit", type=int, default=None,
@@ -17640,6 +17643,7 @@ def cmd_train_classifier(args: argparse.Namespace) -> int:
             strict_overlap=not bool(getattr(args, "allow_overlap", False)),
             compare_classifier_model=getattr(args, "compare_classifier_model", None),
             compare_classifier_revision=getattr(args, "compare_classifier_revision", None),
+            keyword_language=getattr(args, "judge_language", None),
             epochs=int(args.epochs),
             batch_size=int(args.batch_size),
             learning_rate=float(args.learning_rate),
