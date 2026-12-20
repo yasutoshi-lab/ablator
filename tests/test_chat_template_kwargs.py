@@ -88,6 +88,20 @@ def test_parse_and_validate_chat_template_kwargs():
     tok_qwen = JinjaTokenizer(QWEN_THINK_TEMPLATE)
     assert ct_mod.validate_chat_template_kwargs(tok_qwen, {"enable_thinking": False}) == {"enable_thinking": False}
 
+    # Templates using Hugging Face Jinja extensions ({% generation %}, {% break %}, raise_exception) parse cleanly
+    ext_template = (
+        "{% for m in messages %}"
+        "{% if m['role'] == 'bad' %}{{ raise_exception('bad') }}{% break %}{% endif %}"
+        "{% if m['role'] == 'assistant' %}{% generation %}{{ m['content'] }}{% endgeneration %}{% endif %}"
+        "{% endfor %}"
+        "{% if add_generation_prompt and enable_thinking is defined and not enable_thinking %}<no_think>{% endif %}"
+    )
+    tok_ext = JinjaTokenizer(ext_template)
+    assert ct_mod.validate_chat_template_kwargs(tok_ext, {"enable_thinking": False}) == {"enable_thinking": False}
+    # Built-in globals like raise_exception are not accepted as caller chat_template_kwargs
+    with pytest.raises(ValueError, match="does not accept argument"):
+        ct_mod.validate_chat_template_kwargs(tok_ext, {"raise_exception": "nope"})
+
     # Rejected (not silently ignored) when template does not reference the argument
     tok_llama = JinjaTokenizer(LLAMA_NO_THINK_TEMPLATE)
     with pytest.raises(ValueError, match="does not accept argument"):
@@ -195,19 +209,31 @@ def test_lm_eval_and_evalscope_pass_chat_template_kwargs_and_compare_guards(tmp_
 
     res_vllm = cap_mod.run_lm_eval(
         "org/model", tmp_path / "vllm_out",
-        tasks=["gsm8k"], model_backend="vllm",
+        tasks=["gsm8k"], model_backend="vllm", revision="abc123",
+        model_args="pretrained=org/model,dtype=bfloat16,revision=abc123,gpu_memory_utilization=0.9",
         chat_template_kwargs={"enable_thinking": False},
     )
     assert res_vllm["chat_template_kwargs"] == {"enable_thinking": False}
     cmd_vllm = launched[-1]
     assert "--apply_chat_template" in cmd_vllm
     model_args_vals = [cmd_vllm[i + 1] for i, tok in enumerate(cmd_vllm) if tok == "--model_args"]
-    assert any(
-        isinstance(json.loads(v), dict)
-        and json.loads(v).get("chat_template_args") == {"enable_thinking": False}
-        and json.loads(v).get("enable_thinking") is False
-        for v in model_args_vals if v.startswith("{")
-    ), model_args_vals
+    # Must pass exactly one --model_args merging pretrained/revision/dtype/etc. with chat_template_args
+    assert len(model_args_vals) == 1, model_args_vals
+    merged_ma = json.loads(model_args_vals[0])
+    assert merged_ma["pretrained"] == "org/model"
+    assert merged_ma["dtype"] == "bfloat16"
+    assert merged_ma["revision"] == "abc123"
+    assert merged_ma["gpu_memory_utilization"] == 0.9
+    assert merged_ma["chat_template_args"] == {"enable_thinking": False}
+    assert merged_ma["enable_thinking"] is False
+
+    # Unsupported agentic runners (bfcl, tau2, harbor) refuse chat_template_kwargs instead of recording unapplied settings
+    for bad_runner in ("bfcl", "tau2", "harbor"):
+        with pytest.raises(RuntimeError, match="does not support forwarding --chat-template-kwargs"):
+            cap_mod.run_agentic(
+                bad_runner, "http://127.0.0.1:8000/v1", tmp_path / f"ag_{bad_runner}",
+                chat_template_kwargs={"enable_thinking": False},
+            )
 
     res_api = cap_mod.run_lm_eval(
         "org/model", tmp_path / "api_out",

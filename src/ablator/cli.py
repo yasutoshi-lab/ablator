@@ -9304,7 +9304,7 @@ def cmd_agentic(args: argparse.Namespace) -> int:
                 raise RuntimeError(str(exc)) from None
         elif ct_kwargs is None:
             ct_kwargs = resolve_run_chat_template_kwargs(manifest, None)
-        if ct_kwargs is not None:
+        if ct_kwargs is not None and args.runner == "evalscope":
             record["chat_template_kwargs"] = dict(ct_kwargs)
         result = run_agentic(args.runner, args.endpoint, agentic_dir, tasks=tasks, sample_fractions=shares,
                              extra_args=harness_argv, model_name=served, judge=judge,

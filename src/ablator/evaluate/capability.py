@@ -281,24 +281,25 @@ def run_lm_eval(
     results_path = out_dir / "lm_eval_results.json"
     # `auto` is not a device torch can name: the HF harness places the model across the cards and the CPU through
     # `parallelize=True`, which loads with `device_map="auto"` (PR #347 review round 3).
+    from ..chat_template import merge_lm_eval_model_args, resolve_chat_template_kwargs
+
     hf_path = (model_backend or "hf") == "hf"
+    base_model_args = model_args or (f"pretrained={model_path},dtype=bfloat16"
+                                     + (f",revision={revision}" if revision else "")
+                                     + (",parallelize=True" if hf_path and device == "auto" else ""))
+    effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
+    effective_model_args, ct_cli_flags, api_gen_patch = merge_lm_eval_model_args(
+        base_model_args, effective_ct_kwargs, model_backend or "hf",
+    )
     cmd = [
         sys.executable, "-m", "lm_eval",
         "--model", model_backend or "hf",
-        "--model_args", model_args or (f"pretrained={model_path},dtype=bfloat16"
-                                       + (f",revision={revision}" if revision else "")
-                                       + (",parallelize=True" if hf_path and device == "auto" else "")),
+        "--model_args", effective_model_args or base_model_args,
         "--tasks", ",".join(tasks or DEFAULT_TASKS),
         "--batch_size", batch_size,
         "--output_path", str(results_path),
         "--log_samples",
     ]
-    from ..chat_template import lm_eval_chat_template_args, resolve_chat_template_kwargs
-
-    effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
-    ct_cli_args, api_gen_patch = lm_eval_chat_template_args(
-        effective_ct_kwargs, model_backend or "hf", existing_model_args=model_args,
-    )
     if device and hf_path and device != "auto":
         cmd += ["--device", device]
     requested_cap = None
@@ -319,19 +320,9 @@ def run_lm_eval(
             extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
     elif api_gen_patch:
         extra += ["--gen_kwargs", json.dumps(api_gen_patch, ensure_ascii=False, sort_keys=True)]
-    if ct_cli_args:
-        # Pass --apply_chat_template once and append any JSON --model_args merge block (issue #620).
-        has_apply = "--apply_chat_template" in extra
-        i = 0
-        while i < len(ct_cli_args):
-            tok = ct_cli_args[i]
-            if tok == "--apply_chat_template":
-                if not has_apply:
-                    cmd.append(tok)
-                i += 1
-            else:
-                cmd.append(tok)
-                i += 1
+    for flag in ct_cli_flags:
+        if flag not in extra:
+            cmd.append(flag)
     cmd += extra
     if limit is not None:
         cmd += ["--limit", str(limit)]
@@ -1115,7 +1106,12 @@ def run_agentic(
     from ..chat_template import merge_evalscope_chat_template_kwargs, resolve_chat_template_kwargs
 
     effective_ct_kwargs = resolve_chat_template_kwargs(chat_template_kwargs)
-    if runner == "evalscope" and effective_ct_kwargs is not None:
+    if effective_ct_kwargs is not None:
+        if runner != "evalscope":
+            raise RuntimeError(
+                f"Runner '{runner}' does not support forwarding --chat-template-kwargs ({effective_ct_kwargs!r}); "
+                "refusing to run rather than recording an unapplied template setting (issue #620)"
+            )
         gen_kwargs = merge_evalscope_chat_template_kwargs(gen_kwargs, effective_ct_kwargs)
     # read at call time, so a caller that replaces `subprocess.run` replaces what the harness is launched with
     run = run or subprocess.run

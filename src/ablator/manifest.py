@@ -467,7 +467,7 @@ def append_event(run_dir: Path, manifest: dict[str, Any], event: str, *, status:
     from .chat_template import active_chat_template_kwargs
 
     active_ct = active_chat_template_kwargs()
-    if active_ct is not None and event != "reproduce":
+    if active_ct is not None and event != "reproduce" and status not in ("error", "refused"):
         if "chat_template_kwargs" not in manifest:
             manifest["chat_template_kwargs"] = dict(active_ct)
         if "chat_template_kwargs" not in details:

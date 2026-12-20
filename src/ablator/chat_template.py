@@ -180,9 +180,31 @@ def template_text(tokenizer: Any) -> str | None:
 @lru_cache(maxsize=256)
 def _jinja_undeclared_variables(template: str) -> frozenset[str]:
     import jinja2
-    from jinja2 import meta
+    from jinja2 import ext, meta, nodes
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-    env = jinja2.Environment()
+    class _GenerationTagExtension(ext.Extension):
+        """Matches transformers' AssistantTracker `{% generation %}...{% endgeneration %}` block syntax."""
+
+        tags = {"generation"}
+
+        def parse(self, parser):
+            lineno = next(parser.stream).lineno
+            body = parser.parse_statements(["name:endgeneration"], drop_needle=True)
+            return nodes.CallBlock(self.call_method("_noop"), [], [], body).set_lineno(lineno)
+
+        def _noop(self, caller):
+            return caller()
+
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True,
+        lstrip_blocks=True,
+        extensions=[_GenerationTagExtension, ext.loopcontrols, ext.do],
+    )
+    # Register transformers' built-in template globals so they are excluded from undeclared variables and
+    # cannot be mistaken for caller-accepted chat_template_kwargs.
+    env.globals["raise_exception"] = lambda msg: msg
+    env.globals["strftime_now"] = lambda fmt: fmt
     try:
         ast = env.parse(template)
     except jinja2.TemplateSyntaxError as exc:
@@ -298,35 +320,88 @@ def render_user_prompt(
     return prompt
 
 
-def lm_eval_chat_template_args(
+def _parse_lm_eval_scalar(raw: str) -> Any:
+    """Coerce a `key=value` scalar from an lm-eval `--model_args` string the way lm-eval does."""
+    text = raw.strip()
+    low = text.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low == "none":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    try:
+        val = float(text)
+        if math.isfinite(val):
+            return val
+    except ValueError:
+        pass
+    return text
+
+
+def _parse_lm_eval_model_args(model_args: str | dict[str, Any] | None) -> dict[str, Any]:
+    if not model_args:
+        return {}
+    if isinstance(model_args, dict):
+        return dict(model_args)
+    text = str(model_args).strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"lm-eval model_args JSON must be an object, got {type(parsed).__name__}")
+        return dict(parsed)
+    out: dict[str, Any] = {}
+    for item in text.split(","):
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"malformed lm-eval model_args entry {item!r} (expected key=value)")
+        k, v = item.split("=", 1)
+        out[k.strip()] = _parse_lm_eval_scalar(v)
+    return out
+
+
+def merge_lm_eval_model_args(
+    base_model_args: str | dict[str, Any] | None,
     chat_template_kwargs: dict[str, Any] | None,
     model_backend: str = "hf",
-    *,
-    existing_model_args: str | None = None,
-) -> tuple[list[str], dict[str, Any] | None]:
-    """Build extra `lm_eval` CLI arguments and optional API `gen_kwargs` additions for `chat_template_kwargs`.
+) -> tuple[str | None, list[str], dict[str, Any] | None]:
+    """Merge `chat_template_kwargs` into a single lm-eval `--model_args` value plus optional CLI flags/API patch.
 
-    Returns `(extra_cli_args, api_gen_kwargs_patch)`:
-    - For `hf` and `vllm` backends, passes `--apply_chat_template` and a JSON `--model_args` block containing
-      `chat_template_args` (and top-level `enable_thinking` for `vllm`, working around lm-eval's overwrite of
-      `self.enable_thinking`).
-    - For OpenAI-compatible chat API backends (`local-chat-completions`, `openai-chat-completions`), passes
-      `--apply_chat_template` and merges `{"chat_template_kwargs": ...}` into request `gen_kwargs`.
+    Returns `(effective_model_args, extra_cli_flags, api_gen_kwargs_patch)`:
+    - For `hf` and `vllm` backends, merges `chat_template_args` (and top-level `enable_thinking` for `vllm`,
+      working around lm-eval's overwrite of `self.enable_thinking`) into the single `--model_args` JSON object
+      so `pretrained`, `revision`, `dtype`, `parallelize`, etc. are never clobbered by a second `--model_args`.
+    - For OpenAI-compatible chat API backends (`local-chat-completions`, `openai-chat-completions`), leaves
+      `base_model_args` intact, adds `--apply_chat_template`, and returns `{"chat_template_kwargs": ...}` to
+      merge into request `gen_kwargs`.
     """
     normalized = canonical_chat_template_kwargs(chat_template_kwargs)
     if not normalized:
-        return [], None
+        return (json.dumps(base_model_args, ensure_ascii=False, sort_keys=True)
+                if isinstance(base_model_args, dict) else base_model_args), [], None
     backend = (model_backend or "hf").strip().lower()
     if "chat-completions" in backend or "openai" in backend:
-        return ["--apply_chat_template"], {"chat_template_kwargs": dict(normalized)}
-    payload: dict[str, Any] = {"chat_template_args": dict(normalized)}
+        preserved = (json.dumps(base_model_args, ensure_ascii=False, sort_keys=True)
+                     if isinstance(base_model_args, dict) else base_model_args)
+        return preserved, ["--apply_chat_template"], {"chat_template_kwargs": dict(normalized)}
+    merged = _parse_lm_eval_model_args(base_model_args)
+    existing_cta = merged.get("chat_template_args")
+    if isinstance(existing_cta, dict):
+        merged["chat_template_args"] = {**existing_cta, **normalized}
+    else:
+        merged["chat_template_args"] = dict(normalized)
     if backend == "vllm" and "enable_thinking" in normalized:
-        payload["enable_thinking"] = normalized["enable_thinking"]
-        if normalized["enable_thinking"] is True and (
-            not existing_model_args or "think_end_token" not in str(existing_model_args)
-        ):
-            payload["think_end_token"] = "</think>"
-    return ["--apply_chat_template", "--model_args", json.dumps(payload, ensure_ascii=False, sort_keys=True)], None
+        merged["enable_thinking"] = normalized["enable_thinking"]
+        if normalized["enable_thinking"] is True and not merged.get("think_end_token"):
+            merged["think_end_token"] = "</think>"
+    return json.dumps(merged, ensure_ascii=False, sort_keys=True), ["--apply_chat_template"], None
 
 
 def merge_evalscope_chat_template_kwargs(
